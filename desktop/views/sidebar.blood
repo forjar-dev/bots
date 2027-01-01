@@ -549,7 +549,7 @@ pub fn draw_sidebar(s: desktop.state.AppState, p: desktop.theme.Palette, mut v: 
                 desktop.theme.draw_icon(mut v, "sb_home_ic", 15.0, s.atlas.home, "⌂", ic_fallback)
                 v.text("sb_home_lbl", "New chat", home_lbl_st)
                 v.spacer("sb_home_sp", .Fill, .Fixed { pt: 1.0 })
-                draw_kbd_chip(mut v, "sb_home_kbd", "⌘N", p)
+                draw_kbd_chip(mut v, "sb_home_kbd", shortcut_label("⌘N"), p)
             }
         }
 

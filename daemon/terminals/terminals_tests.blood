@@ -194,6 +194,15 @@ test "resolve_shell picks executable shell across macOS and Linux fallbacks" {
     }
 }
 
+test "a terminal that names no shell opens the user's own" {
+    provide { std.sys.Host } {
+        let env = std.sys.EnvMap.from([("SHELL", "/bin/sh")])?
+        provide { std.sys.Env.Fixed(move env) } {
+            assert resolve_shell("")? == "/bin/sh"
+        }
+    }
+}
+
 test "find_safe_ring_start skips leading UTF-8 continuation bytes and incomplete ANSI CSI sequences" {
     // '€' is [0xE2, 0x82, 0xAC] followed by 'a' (0x61).
     let utf8_bytes: [u8; 5] = [0x61u8, 0xE2u8, 0x82u8, 0xACu8, 0x62u8]

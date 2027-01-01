@@ -1,0 +1,191 @@
+/// Links and file pickers on Linux, where Blood's `ui.desktop` answers `Unsupported`: both go
+/// through the system's own programs.
+namespace desktop.hosts
+
+pub const LINUX_LINK_OPENER: str = "xdg-open"
+pub const LINUX_FILE_PICKER: str = "zenity"
+
+const MAX_PICKED_BYTES: u64 = 1048576u64
+const OPENER_LAUNCH_TIMEOUT_NS: u64 = 5_000_000_000u64
+
+/// Hands `url` to `opener` and returns without waiting for it: `xdg-open` stays running as long
+/// as the browser it had to start. The shell leaves it to init, so closing the app closes nothing.
+/// `false` when `opener` is not installed.
+pub fn open_link_with(opener: str, url: str) -> bool needs { std.sys.Process } {
+    let script = "command -v \"$$1\" >/dev/null || exit 127; \"$$1\" \"$$2\" </dev/null >/dev/null 2>&1 &"
+    let cmd = std.sys.Command {
+        program: "/bin/sh",
+        args: ["-c", script, "_", opener.clone(), url.clone()],
+        cwd: "",
+        env: .None,
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns: OPENER_LAUNCH_TIMEOUT_NS,
+        raw_win_args: .None,
+    }
+    let output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    output.status == .Code { code: 0u8 }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum FilePickerKind {
+    ProjectFolder,
+    ChatAttachments,
+}
+
+@derive(std.Eq, std.Show)
+pub enum FilePickerAnswer {
+    Chosen { paths: Vec<str> },
+    Cancelled,
+    Failed,
+}
+
+@derive(std.Eq, std.Show)
+pub struct FilePickerReply {
+    pub kind: FilePickerKind
+    pub answer: FilePickerAnswer
+}
+
+struct OpenDialog {
+    kind: FilePickerKind
+    child: std.sys.IoChild
+    printed: std.bytes.Bytes
+}
+
+/// At most one system file dialog, polled so the window keeps drawing while it is open.
+pub struct FilePicker {
+    priv dialog: Option<OpenDialog> = .None
+}
+
+fn file_picker_args(kind: FilePickerKind) -> Vec<str> {
+    match kind {
+        .ProjectFolder => ["--file-selection", "--directory", "--title=Add project"]
+        .ChatAttachments => ["--file-selection", "--multiple", "--separator=\n", "--title=Attach files"]
+    }
+}
+
+pub fn FilePicker.idle() -> FilePicker {
+    FilePicker {}
+}
+
+pub fn FilePicker.is_open(p: FilePicker) -> bool {
+    p.dialog is .Some(_)
+}
+
+/// Opens the dialog. While one is already open, asking again changes nothing.
+pub fn FilePicker.show(mut p: FilePicker, program: str, kind: FilePickerKind) needs { std.sys.Process } fails { std.sys.IoError } {
+    if p.is_open() {
+        return
+    }
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: file_picker_args(kind),
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .Null,
+        timeout_ns: 0u64,
+        raw_win_args: .None,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts)?
+    if move std.mem.replace(mut p.dialog, .Some(OpenDialog { kind, child: move child, printed: std.bytes.Bytes.with_capacity(256u64) })) is .Some(old) {
+        close_dialog(move old)
+    }
+}
+
+/// `.None` while the dialog is still open, or when there is none. The reply is handed out once.
+pub fn FilePicker.poll(mut p: FilePicker) -> Option<FilePickerReply> needs { std.sys.Process } {
+    let .Some(dialog) = move std.mem.replace(mut p.dialog, .None) else {
+        return .None
+    }
+    let answer = dialog_answer(mut dialog)
+    if answer is .None {
+        if move std.mem.replace(mut p.dialog, .Some(move dialog)) is .Some(old) {
+            close_dialog(move old)
+        }
+        return .None
+    }
+    let kind = dialog.kind
+    close_dialog(move dialog)
+    match answer {
+        .Some(found) => .Some(FilePickerReply { kind, answer: found })
+        .None => .None
+    }
+}
+
+/// Closes a dialog left open when the app quits.
+pub fn FilePicker.close(move p: FilePicker) needs { std.sys.Process } {
+    let FilePicker { dialog } = move p
+    if move dialog is .Some(open) {
+        close_dialog(move open)
+    }
+}
+
+fn close_dialog(move dialog: OpenDialog) needs { std.sys.Process } {
+    let OpenDialog { kind: _, child, printed: _ } = move dialog
+    std.sys.IoChild.abort(move child)
+}
+
+/// Drains what the dialog has printed so far without blocking, so a long selection never fills the
+/// pipe. Answers once the program has exited, even if something it started still holds the pipe.
+fn dialog_answer(mut dialog: OpenDialog) -> Option<FilePickerAnswer> {
+    // Asked before draining: whatever an exited program printed is then already in the pipe.
+    let exit = try {
+        dialog.child.try_wait()?
+    } catch {
+        std.sys.IoError { .. } => return .Some(.Failed)
+    }
+    loop {
+        let read = try dialog.child.read_stdout_within(mut dialog.printed, 0u64)
+        match read {
+            .Ok(count) => {
+                if dialog.printed.len() > MAX_PICKED_BYTES {
+                    return .Some(.Failed)
+                }
+                if count == 0u64 {
+                    break
+                }
+            }
+            .Err(err) => {
+                if err.kind == .TimedOut {
+                    break
+                }
+                return .Some(.Failed)
+            }
+        }
+    }
+    match exit {
+        .None => .None
+        .Some(.Code { code: 0u8 }) => .Some(chosen_paths(dialog.printed.view_of()))
+        // zenity's Cancel button and closing its window.
+        .Some(.Code { code: 1u8 }) => .Some(.Cancelled)
+        .Some(_) => .Some(.Failed)
+    }
+}
+
+fn chosen_paths(printed: [u8]) -> FilePickerAnswer {
+    let text = try {
+        std.bytes.to_str(printed)?
+    } catch {
+        std.Malformed { .. } => return .Failed
+    }
+    let paths: Vec<str> = []
+    for line in std.text.split(text, "\n") {
+        if !line.is_empty() {
+            paths.push(line.clone())
+        }
+    }
+    .Chosen { paths }
+}

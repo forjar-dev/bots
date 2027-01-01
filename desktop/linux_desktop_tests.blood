@@ -1,0 +1,141 @@
+namespace desktop
+
+fn fake_system_program(dir: str, name: str, body: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let path = "$dir/$name"
+    std.sys.Fs.write_atomic(path, std.bytes.of_str("#!/bin/sh\n$body\n"))?
+    let chmod = std.sys.command("chmod")
+    std.sys.arg(mut chmod, "755")
+    std.sys.arg(mut chmod, path)
+    assert std.sys.Process.run_status(chmod)?.status == .Code { code: 0u8 }
+    path
+}
+
+fn send(mut s: desktop.state.AppState, move msg: desktop.views.Msg) {
+    let cmds = ui.Cmds<desktop.views.Msg>.new()
+    provide { desktop.text.ApproxLetters } {
+        desktop.views.on_msg_live(mut s, move msg, mut cmds)
+    }
+}
+
+/// Runs the main loop's Linux step until the dialog it opened has answered.
+fn serve_until_answered(mut s: desktop.state.AppState, mut picker: desktop.hosts.FilePicker, program: str) needs { std.sys.Process, std.sys.Clock } {
+    for _ in 0u64..500u64 {
+        let _ = serve_linux_desktop(mut s, mut picker, program, "/nonexistent/opener")
+        if !s.file_picker_open {
+            return
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+    }
+}
+
+fn last_toast(s: desktop.state.AppState) -> str {
+    let shown = s.toasts.items()
+    if shown.is_empty() { "" } else { shown[shown.len() - 1u64].title.clone() }
+}
+
+test "attaching a file on Linux puts the chosen files on the message" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-linux-attach-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dialog = fake_system_program(tmp.path(), "dialog", "printf '/home/ana/a.txt\\n/home/ana/b.png\\n'")?
+        let s = desktop.state.AppState.new()
+        let picker = desktop.hosts.FilePicker.idle()
+        defer desktop.hosts.FilePicker.close(move picker)
+        send(mut s, .AttachFilePicker)
+        serve_until_answered(mut s, mut picker, dialog)
+        assert s.chat.attachments == ["/home/ana/a.txt", "/home/ana/b.png"]
+        assert !s.chat.pending_attach_picker
+    }
+}
+
+test "adding a project on Linux saves the chosen folder" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-linux-project-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dialog = fake_system_program(tmp.path(), "dialog", "echo /home/ana/atlas")?
+        let s = desktop.state.AppState.new()
+        let picker = desktop.hosts.FilePicker.idle()
+        defer desktop.hosts.FilePicker.close(move picker)
+        s.sidebar.pending_add_project_picker = true
+        serve_until_answered(mut s, mut picker, dialog)
+        assert s.settings.projects == ["/home/ana/atlas"]
+        assert last_toast(s) == "Added project"
+    }
+}
+
+test "Linux without a file dialog program says which one to install" {
+    provide { std.sys.Host } {
+        let s = desktop.state.AppState.new()
+        let picker = desktop.hosts.FilePicker.idle()
+        defer desktop.hosts.FilePicker.close(move picker)
+        send(mut s, .AttachFilePicker)
+        assert serve_linux_desktop(mut s, mut picker, "/nonexistent/forjar-zenity", "/nonexistent/opener")
+        assert last_toast(s) == "Install zenity to choose files and folders"
+        assert !s.file_picker_open
+    }
+}
+
+test "while a Linux file dialog is open the app keeps asking and says so if asked for another" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-linux-open-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dialog = fake_system_program(tmp.path(), "dialog", "sleep 30")?
+        let s = desktop.state.AppState.new()
+        let picker = desktop.hosts.FilePicker.idle()
+        defer desktop.hosts.FilePicker.close(move picker)
+        assert file_picker_deadline_ns(s, 1u64) == .None
+        s.sidebar.pending_add_project_picker = true
+        let _ = serve_linux_desktop(mut s, mut picker, dialog, "/nonexistent/opener")
+        assert file_picker_deadline_ns(s, 1u64) is .Some(_)
+        send(mut s, .AttachFilePicker)
+        assert serve_linux_desktop(mut s, mut picker, dialog, "/nonexistent/opener")
+        assert last_toast(s) == "Close the open file dialog first"
+    }
+}
+
+test "a link pressed on Linux reaches the system opener and a missing opener is reported" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-linux-link-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let seen = "${tmp.path()}/seen"
+        let mkfifo = std.sys.command("mkfifo")
+        std.sys.arg(mut mkfifo, seen)
+        assert std.sys.Process.run_status(mkfifo)?.status == .Code { code: 0u8 }
+        let opener = fake_system_program(tmp.path(), "opener", "printf '%s' \"$$1\" > '$seen'")?
+        let s = desktop.state.AppState.new()
+        let picker = desktop.hosts.FilePicker.idle()
+        defer desktop.hosts.FilePicker.close(move picker)
+        send(mut s, .OpenExternalUrl { url: "https://example.com/pr/1" })
+        let _ = serve_linux_desktop(mut s, mut picker, "/nonexistent/dialog", opener)
+        let read = std.sys.command("cat")
+        std.sys.arg(mut read, seen)
+        assert std.sys.Process.run(read)?.stdout == "https://example.com/pr/1"
+        assert s.toasts.is_empty()
+
+        send(mut s, .OpenExternalUrl { url: "https://example.com/pr/2" })
+        assert serve_linux_desktop(mut s, mut picker, "/nonexistent/dialog", "/nonexistent/forjar-xdg-open")
+        assert last_toast(s) == "Could not open link"
+    }
+}
+
+test "a new terminal on default settings asks the machine for its user's shell" {
+    let s = desktop.state.AppState.new()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    apply_ui_prefs_to_state(mut s, desktop.hosts.UiPrefs {}, .None)
+    send(mut s, .SubmitNewTerminalTab)
+    let opened: Vec<str> = []
+    for rpc in s.pending_rpcs {
+        if rpc.method == protocol.METHOD_TERMINAL_OPEN {
+            opened.push(rpc.params_json.clone())
+        }
+    }
+    assert opened.len() == 1u64
+    let params = std.json.decode<protocol.OpenTerminalParams>(opened[0]) catch {
+        std.json.Bad { .. } => {
+            assert false
+            return
+        }
+    }
+    assert params.shell == desktop.hosts.default_shell_on(std.os.target())
+}

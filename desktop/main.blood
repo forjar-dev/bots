@@ -1,6 +1,11 @@
 namespace desktop
 
 const FILE_PICKER_UNSUPPORTED: str = "No file picker on this system yet"
+const LINUX_FILE_PICKER_MISSING: str = "Install zenity to choose files and folders"
+const FILE_PICKER_FAILED: str = "Could not open the file picker"
+const FILE_PICKER_ALREADY_OPEN: str = "Close the open file dialog first"
+const LINK_NOT_OPENED: str = "Could not open link"
+const FILE_PICKER_POLL_NS: u64 = 100_000_000u64
 
 struct CliOptions {
     pub theme_override: Option<desktop.theme.ThemeMode> = .None
@@ -1045,7 +1050,7 @@ fn ui_prefs_from_state(s: desktop.state.AppState) -> desktop.hosts.UiPrefs {
         theme_mode: desktop.hosts.theme_mode_to_pref(s.settings.theme_mode),
         notifications_enabled: s.settings.notifications_enabled,
         sounds_enabled: s.settings.sounds_enabled,
-        default_shell: if s.settings.default_shell.trim().is_empty() { "/bin/zsh" } else { s.settings.default_shell.clone() },
+        default_shell: if s.settings.default_shell.trim().is_empty() { desktop.hosts.default_shell_on(std.os.target()) } else { s.settings.default_shell.clone() },
         show_unread_count: s.settings.show_unread_count,
         reduce_motion: s.motion_pref != .Full,
         projects: s.settings.projects.clone(),
@@ -1240,6 +1245,77 @@ fn bootstrap_state(
     state
 }
 
+fn apply_picked_paths(mut state: desktop.state.AppState, kind: desktop.hosts.FilePickerKind, paths: [str]) {
+    match kind {
+        .ProjectFolder => {
+            if paths.is_empty() {
+                return
+            }
+            if state.add_saved_project(paths[0].trim()) {
+                state.push_toast("Added project", false)
+            } else {
+                state.push_toast("Project already saved", false)
+            }
+        }
+        .ChatAttachments => state.add_chat_attachments(paths)
+    }
+}
+
+/// Serves the pending picker and link requests with the system's programs. The dialog stays open
+/// across calls; `true` when the window needs a redraw.
+fn serve_linux_desktop(
+    mut state: desktop.state.AppState,
+    mut picker: desktop.hosts.FilePicker,
+    picker_program: str,
+    link_opener: str,
+) -> bool needs { std.sys.Process } {
+    let changed = false
+    let asked: Option<desktop.hosts.FilePickerKind> = if state.sidebar.pending_add_project_picker {
+        .Some(.ProjectFolder)
+    } else if state.chat.pending_attach_picker {
+        .Some(.ChatAttachments)
+    } else {
+        .None
+    }
+    state.sidebar.pending_add_project_picker = false
+    state.chat.pending_attach_picker = false
+    if asked.is_some() && picker.is_open() {
+        state.push_toast(FILE_PICKER_ALREADY_OPEN, true)
+        changed = true
+    } else if asked is .Some(kind) {
+        match try picker.show(picker_program, kind) {
+            .Ok(_) => {}
+            .Err(err) => {
+                state.push_toast(if err.kind == .NotFound { LINUX_FILE_PICKER_MISSING } else { FILE_PICKER_FAILED }, true)
+                changed = true
+            }
+        }
+    }
+    if picker.poll() is .Some(reply) {
+        match reply.answer {
+            .Chosen { paths } => apply_picked_paths(mut state, reply.kind, paths.view_of())
+            .Cancelled => {}
+            .Failed => state.push_toast(FILE_PICKER_FAILED, true)
+        }
+        changed = true
+    }
+    state.file_picker_open = picker.is_open()
+    if state.chat.pending_open_url is .Some(url) {
+        let target_url = url.clone()
+        state.chat.pending_open_url = .None
+        if !desktop.hosts.open_link_with(link_opener, target_url) {
+            state.push_toast(LINK_NOT_OPENED, true)
+            changed = true
+        }
+    }
+    changed
+}
+
+/// A system file dialog raises no window event, so the loop wakes itself to ask for its answer.
+fn file_picker_deadline_ns(s: desktop.state.AppState, now_ns: u64) -> Option<u64> {
+    if s.file_picker_open { .Some(now_ns + FILE_PICKER_POLL_NS) } else { .None }
+}
+
 fn declare_shell(s: desktop.state.AppState, mut sh: ui.app.Shell<ui.app.Main, desktop.views.Msg>) {
     sh.window_with(
         ui.app.MAIN,
@@ -1271,6 +1347,9 @@ fn declare_shell(s: desktop.state.AppState, mut sh: ui.app.Shell<ui.app.Main, de
     }
     if s.next_ssh_reconnect_deadline_ns(now_ns) is .Some(ssh_dl) {
         sh.at("ssh_reconnect", ssh_dl, desktop.views.Msg.SshReconnectTick)
+    }
+    if file_picker_deadline_ns(s, now_ns) is .Some(deadline_ns) {
+        sh.at("file_picker", deadline_ns, desktop.views.Msg.FilePickerTick)
     }
     if !s.toasts.is_empty() {
         let deadline_ns = if s.next_toast_tick_ns > 0u64 { s.next_toast_tick_ns } else { now_ns + 500_000_000u64 }
@@ -1667,7 +1746,9 @@ pub fn main() -> u8 {
     let dock_badge_init = false
     let last_dock_show = state.settings.show_unread_count
     let last_dock_count = state.inbox.needs_you_count
+    let file_picker = desktop.hosts.FilePicker.idle()
     provide { ui.WindowHost, std.sys.Host } {
+        defer desktop.hosts.FilePicker.close(move file_picker)
         defer desktop.hosts.HostRegistry.close(move reg)
         defer runner.close()
         defer std.sync.Shared.release_mutex(move widths)
@@ -1840,7 +1921,7 @@ pub fn main() -> u8 {
                         }
                     }
                     state.settings.last_notification_status = if sent {
-                        .Some("Test notification sent via macOS Notification Center.")
+                        .Some("Test notification sent${desktop.views.notification_route_on(std.os.target())}.")
                     } else {
                         .Some("Could not deliver test notification.")
                     }
@@ -1891,6 +1972,12 @@ pub fn main() -> u8 {
             }
             let clip_changed = false
             let picker_missing = false
+            // Takes the picker and link requests first; the `ui.desktop` calls below then find none.
+            if std.os.target() is .Linux && !opts.demo && !opts.no_daemon {
+                if serve_linux_desktop(mut state, mut file_picker, desktop.hosts.LINUX_FILE_PICKER, desktop.hosts.LINUX_LINK_OPENER) {
+                    clip_changed = true
+                }
+            }
             if state.sidebar.pending_add_project_picker {
                 state.sidebar.pending_add_project_picker = false
                 if !opts.demo && !opts.no_daemon {
@@ -1911,12 +1998,7 @@ pub fn main() -> u8 {
                         }
                     }
                     if picked is .Some(paths) && !paths.is_empty() {
-                        let chosen = paths[0].trim()
-                        if state.add_saved_project(chosen) {
-                            state.push_toast("Added project", false)
-                        } else {
-                            state.push_toast("Project already saved", false)
-                        }
+                        apply_picked_paths(mut state, .ProjectFolder, paths.view_of())
                         clip_changed = true
                     }
                 }
@@ -1938,7 +2020,7 @@ pub fn main() -> u8 {
                         }
                     }
                     if picked is .Some(paths) {
-                        state.add_chat_attachments(paths.view_of())
+                        apply_picked_paths(mut state, .ChatAttachments, paths.view_of())
                         clip_changed = true
                     }
                 }
@@ -1958,7 +2040,7 @@ pub fn main() -> u8 {
                         }
                     }
                     if !opened {
-                        state.push_toast("Could not open link", true)
+                        state.push_toast(LINK_NOT_OPENED, true)
                     }
                 }
             }

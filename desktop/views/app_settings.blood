@@ -213,7 +213,7 @@ pub fn draw_app_settings_pane(s: desktop.state.AppState, p: desktop.theme.Palett
                                 v.row("not_test_row", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: row_pad }) { mut v =>
                                     let status = match s.settings.last_notification_status {
                                         .Some(m) => m
-                                        .None => "Send a test notification via macOS Notification Center."
+                                        .None => notification_hint_on(std.os.target())
                                     }
                                     v.text("not_test_l", status, muted_st)
                                     v.spacer("not_test_sp", .Fill, .Fixed { pt: 1.0 })
@@ -225,16 +225,16 @@ pub fn draw_app_settings_pane(s: desktop.state.AppState, p: desktop.theme.Palett
                             v.text("sec_kbd_h", "Keyboard Shortcuts", sec_lbl_st)
                             v.col("sec_kbd_card", ui.Box { w: .Fixed { pt: 620.0 }, h: .Hug, style: card_st }) { mut v =>
                                 let rows: Vec<(str, str)> = [
-                                    ("New chat (Home)", "⌘N"),
-                                    ("Command Palette", "⌘K"),
-                                    ("Toggle sidebar", "⌘\\"),
-                                    ("Stop streaming / Close", "⌘."),
-                                    ("Bot / App Settings", "⌘,"),
+                                    ("New chat (Home)", shortcut_label("⌘N")),
+                                    ("Command Palette", shortcut_label("⌘K")),
+                                    ("Toggle sidebar", shortcut_label("⌘\\")),
+                                    ("Stop streaming / Close", shortcut_label("⌘.")),
+                                    ("Bot / App Settings", shortcut_label("⌘,")),
                                     ("Close modal / Back / Home Chat", "Esc"),
                                     ("New ticket (Board)", "N"),
                                     ("Filter by bot (Board)", "F"),
                                     ("Search (Board)", "/"),
-                                    ("Send / Newline (Chat composer)", "Enter / ⌥Enter"),
+                                    ("Send / Newline (Chat composer)", shortcut_label("Enter / ⌥Enter")),
                                 ]
                                 for i in 0..rows.len() {
                                     let (label, shortcut) = rows[i]
@@ -345,7 +345,7 @@ pub fn draw_app_settings_pane(s: desktop.state.AppState, p: desktop.theme.Palett
                                 v.row("term_shell_row", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, pad: row_pad }) { mut v =>
                                     v.text("term_shell_l", "Default shell", row_title_st)
                                     v.spacer("term_shell_sp", .Fill, .Fixed { pt: 1.0 })
-                                    v.field("term_shell_in", "/bin/zsh", s.settings.default_shell, ui.FieldSpec { w: .Fixed { pt: 220.0 }, h: .Fixed { pt: 32.0 }, style: v.style(ui.Style {
+                                    v.field("term_shell_in", shell_placeholder_on(std.os.target()), s.settings.default_shell, ui.FieldSpec { w: .Fixed { pt: 220.0 }, h: .Fixed { pt: 32.0 }, style: v.style(ui.Style {
                                         bg: .Some(desktop.theme.color_of(p.fill_1)),
                                         hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
                                         pressed_bg: .Some(desktop.theme.color_of(p.fill_2)),
@@ -376,3 +376,19 @@ pub fn draw_app_settings_pane(s: desktop.state.AppState, p: desktop.theme.Palett
     }
 }
 
+pub fn shell_placeholder_on(os: std.os.Os) -> str {
+    if os is .MacOs { "/bin/zsh" } else { "Your login shell" }
+}
+
+/// Names what delivers notifications, for the sentences that report one.
+pub fn notification_route_on(os: std.os.Os) -> str {
+    if os is .MacOs { " via macOS Notification Center" } else { "" }
+}
+
+pub fn notification_hint_on(os: std.os.Os) -> str {
+    if os is .MacOs {
+        "Send a test notification${notification_route_on(os)}."
+    } else {
+        "Desktop notifications are not available on this system yet."
+    }
+}

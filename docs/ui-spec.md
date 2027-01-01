@@ -193,6 +193,8 @@ leaving the tab or opening another bot.
 
 ## 5. Keyboard
 
+On Linux, read `⌘` as `Ctrl` and `⌥` as `Alt`; the app labels its shortcuts that way.
+
 | Keys | Action |
 |---|---|
 | `⌘N` | Home (new chat) |

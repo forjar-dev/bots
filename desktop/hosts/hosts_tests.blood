@@ -200,7 +200,7 @@ test "UiPrefs full roundtrip, mode 0600, backward-compat defaults, and symlink r
         assert legacy.theme_mode == "dark"
         assert legacy.notifications_enabled
         assert !legacy.sounds_enabled
-        assert legacy.default_shell == "/bin/zsh"
+        assert legacy.default_shell == default_shell_on(std.os.target())
         assert legacy.show_unread_count
         assert !legacy.reduce_motion
 

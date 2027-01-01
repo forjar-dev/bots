@@ -1,0 +1,147 @@
+namespace desktop.hosts
+
+fn stand_in_program(dir: str, name: str, body: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let path = "$dir/$name"
+    std.sys.Fs.write_atomic(path, std.bytes.of_str("#!/bin/sh\n$body\n"))?
+    let chmod = std.sys.command("chmod")
+    std.sys.arg(mut chmod, "755")
+    std.sys.arg(mut chmod, path)
+    assert std.sys.Process.run_status(chmod)?.status == .Code { code: 0u8 }
+    path
+}
+
+fn wait_for_reply(mut picker: FilePicker) -> Option<FilePickerReply> needs { std.sys.Process, std.sys.Clock } {
+    for _ in 0u64..500u64 {
+        if picker.poll() is .Some(reply) {
+            return .Some(reply)
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+    }
+    .None
+}
+
+test "a Linux folder choice asks the system dialog for a directory and returns the chosen one" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-picker-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dialog = stand_in_program(tmp.path(), "dialog", "for a in \"$$@\"; do [ \"$$a\" = --directory ] && echo '/home/ana/my project' && exit 0; done; echo /home/ana/file.txt")?
+        let picker = FilePicker.idle()
+        defer FilePicker.close(move picker)
+        picker.show(dialog, .ProjectFolder)?
+        assert wait_for_reply(mut picker) == .Some(FilePickerReply { kind: .ProjectFolder, answer: .Chosen { paths: ["/home/ana/my project"] } })
+        assert !picker.is_open()
+    }
+}
+
+test "a Linux file choice asks for several files and returns every one, past the size of a pipe" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-picker-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dialog = stand_in_program(tmp.path(), "dialog", "for a in \"$$@\"; do [ \"$$a\" = --multiple ] && many=1; done; [ \"$$many\" = 1 ] || exit 2; i=0; while [ $$i -lt 4000 ]; do echo \"/home/ana/notes/file-$$i.txt\"; i=$$((i+1)); done")?
+        let picker = FilePicker.idle()
+        defer FilePicker.close(move picker)
+        picker.show(dialog, .ChatAttachments)?
+        let .Some(reply) = wait_for_reply(mut picker) else {
+            assert false
+            return
+        }
+        let .Chosen { paths } = reply.answer else {
+            assert false
+            return
+        }
+        assert paths.len() == 4000u64
+        assert paths[3999] == "/home/ana/notes/file-3999.txt"
+    }
+}
+
+test "cancelling a Linux file dialog chooses nothing and a broken dialog is reported" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-picker-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cancelled = stand_in_program(tmp.path(), "cancelled", "exit 1")?
+        let broken = stand_in_program(tmp.path(), "broken", "echo /tmp/half; exit 255")?
+        let picker = FilePicker.idle()
+        defer FilePicker.close(move picker)
+        picker.show(cancelled, .ChatAttachments)?
+        assert wait_for_reply(mut picker) == .Some(FilePickerReply { kind: .ChatAttachments, answer: .Cancelled })
+        picker.show(broken, .ChatAttachments)?
+        assert wait_for_reply(mut picker) == .Some(FilePickerReply { kind: .ChatAttachments, answer: .Failed })
+    }
+}
+
+test "the window is not held while a Linux file dialog is open" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-picker-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let slow = stand_in_program(tmp.path(), "slow", "sleep 30")?
+        let picker = FilePicker.idle()
+        defer FilePicker.close(move picker)
+        picker.show(slow, .ProjectFolder)?
+        assert picker.poll() == .None
+        assert picker.is_open()
+    }
+}
+
+test "asking for another Linux file dialog keeps the one already open" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-picker-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let first = stand_in_program(tmp.path(), "first", "sleep 0.3; echo /tmp/first")?
+        let second = stand_in_program(tmp.path(), "second", "echo /tmp/second")?
+        let picker = FilePicker.idle()
+        defer FilePicker.close(move picker)
+        picker.show(first, .ProjectFolder)?
+        picker.show(second, .ChatAttachments)?
+        assert wait_for_reply(mut picker) == .Some(FilePickerReply { kind: .ProjectFolder, answer: .Chosen { paths: ["/tmp/first"] } })
+    }
+}
+
+test "a Linux file dialog that exits leaving something behind still delivers its choice" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-picker-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let lingering = stand_in_program(tmp.path(), "lingering", "sleep 30 & echo /tmp/a")?
+        let picker = FilePicker.idle()
+        defer FilePicker.close(move picker)
+        picker.show(lingering, .ChatAttachments)?
+        assert wait_for_reply(mut picker) == .Some(FilePickerReply { kind: .ChatAttachments, answer: .Chosen { paths: ["/tmp/a"] } })
+    }
+}
+
+test "a link is handed to the system opener without waiting for the browser it starts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-opener-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        // The opener stays blocked on the pipe until the test reads it, as xdg-open stays on a browser.
+        let seen = "${tmp.path()}/seen"
+        let mkfifo = std.sys.command("mkfifo")
+        std.sys.arg(mut mkfifo, seen)
+        assert std.sys.Process.run_status(mkfifo)?.status == .Code { code: 0u8 }
+        let opener = stand_in_program(tmp.path(), "opener", "printf '%s' \"$$1\" > '$seen'")?
+        let url = "https://example.com/a?b=1&c='d';$$(e)"
+        assert open_link_with(opener, url)
+        let read = std.sys.command("cat")
+        std.sys.arg(mut read, seen)
+        assert std.sys.Process.run(read)?.stdout == url
+    }
+}
+
+test "opening a link fails when the system has no opener" {
+    provide { std.sys.Host } {
+        assert !open_link_with("/nonexistent/forjar-xdg-open", "https://example.com")
+    }
+}
+
+test "the shell asked for by default is the Mac's on a Mac and the user's own elsewhere" {
+    assert default_shell_on(.MacOs) == "/bin/zsh"
+    assert default_shell_on(.Linux) == ""
+}
+
+test "a saved Mac default shell is dropped on Linux only where that shell does not exist" {
+    assert saved_shell_on(.Linux, "/bin/zsh", false) == ""
+    assert saved_shell_on(.Linux, "/bin/zsh", true) == "/bin/zsh"
+    assert saved_shell_on(.Linux, "/usr/bin/fish", false) == "/usr/bin/fish"
+    assert saved_shell_on(.Linux, "  ", false) == ""
+    assert saved_shell_on(.MacOs, "/bin/zsh", false) == "/bin/zsh"
+    assert saved_shell_on(.MacOs, "  ", false) == "/bin/zsh"
+}
