@@ -75,8 +75,9 @@ NOTARIZE=0
 if [ -n "${APPLE_NOTARY_PROFILE:-}" ] || [ -n "${APPLE_NOTARY_KEY:-}" ]; then
     [ -n "$SIGN_IDENTITY" ] || die "notarization needs APPLE_SIGN_IDENTITY (an ad-hoc signature cannot be notarized)"
     if [ -z "${APPLE_NOTARY_PROFILE:-}" ]; then
-        [ -n "${APPLE_NOTARY_KEY_ID:-}" ] && [ -n "${APPLE_NOTARY_ISSUER:-}" ] ||
+        if [ -z "${APPLE_NOTARY_KEY_ID:-}" ] || [ -z "${APPLE_NOTARY_ISSUER:-}" ]; then
             die "APPLE_NOTARY_KEY needs APPLE_NOTARY_KEY_ID and APPLE_NOTARY_ISSUER"
+        fi
     fi
     NOTARIZE=1
 fi
