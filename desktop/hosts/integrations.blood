@@ -184,7 +184,7 @@ pub fn normalize_connector_transport(raw: str) -> str {
 
 /// Validates a Connector/MCP spec before accepting it into state or sending it to the daemon.
 /// Returns `.None` when valid, or `.Some(user_facing_error)` when rejected.
-pub fn validate_connector_spec(spec: ConnectorSpec) -> Option<str> {
+pub fn validate_connector_spec(spec: ConnectorSpec, has_keychain: bool) -> Option<str> {
     if spec.name.trim().is_empty() {
         return .Some("Connector name is required.")
     }
@@ -200,11 +200,16 @@ pub fn validate_connector_spec(spec: ConnectorSpec) -> Option<str> {
     }
     // Reject inline plaintext secrets embedded directly in target URL or command args.
     if protocol.contains_raw_secret_pattern(tgt) {
-        return .Some("Do not put plaintext secrets in target. Reference macOS Keychain via {{secret:KEY}}.")
+        return .Some(if has_keychain {
+            "Do not put plaintext secrets in target. Reference macOS Keychain via {{secret:KEY}}."
+        } else {
+            "Do not put plaintext secrets in target. Use a reference like {{secret:KEY}}."
+        })
     }
     let sref = spec.secret_ref.trim()
     if !sref.is_empty() && extract_secret_key(sref) is .None {
-        return .Some("Secret must be a Keychain reference like {{secret:LINEAR_API_KEY}} ([A-Z_][A-Z0-9_]*, non-reserved env name). Plaintext secrets are rejected.")
+        let kind = if has_keychain { "Keychain reference" } else { "reference" }
+        return .Some("Secret must be a $kind like {{secret:LINEAR_API_KEY}} ([A-Z_][A-Z0-9_]*, non-reserved env name). Plaintext secrets are rejected.")
     }
     .None
 }

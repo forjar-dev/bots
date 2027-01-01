@@ -1455,7 +1455,7 @@ pub fn AppState.add_bot_connector(
     bot_id: str,
     spec: desktop.hosts.ConnectorSpec,
 ) -> Option<str> {
-    if desktop.hosts.validate_connector_spec(spec) is .Some(err) {
+    if desktop.hosts.validate_connector_spec(spec, s.settings.has_keychain) is .Some(err) {
         return .Some(err)
     }
     let .Some(bix) = s.bot_index(bot_id) else {

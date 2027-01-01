@@ -328,31 +328,31 @@ test "connector secret reference validation accepts {{secret:KEY}} only and reje
         transport: "url",
         target: "https://mcp.linear.app/sse",
         secret_ref: "{{secret:LINEAR_API_KEY}}",
-    }) == .None
+    }, true) == .None
     assert desktop.hosts.validate_connector_spec(desktop.hosts.ConnectorSpec {
         name: "LocalMCP",
         transport: "command",
         target: "npx -y mcp-server",
         secret_ref: "",
-    }) == .None
+    }, true) == .None
     assert desktop.hosts.validate_connector_spec(desktop.hosts.ConnectorSpec {
         name: "BadSecret",
         transport: "url",
         target: "https://mcp.example.com",
         secret_ref: "sk-raw-secret",
-    }) is .Some(_)
+    }, true) is .Some(_)
     assert desktop.hosts.validate_connector_spec(desktop.hosts.ConnectorSpec {
         name: "BadUrl",
         transport: "url",
         target: "https://mcp.example.com?token=ghp_abc",
         secret_ref: "",
-    }) is .Some(_)
+    }, true) is .Some(_)
     assert desktop.hosts.validate_connector_spec(desktop.hosts.ConnectorSpec {
         name: "BadScheme",
         transport: "url",
         target: "ftp://example.com",
         secret_ref: "",
-    }) is .Some(_)
+    }, true) is .Some(_)
 
     // All 10 daemon secret patterns must be rejected in target
     let leaked_targets: Vec<str> = [
@@ -374,7 +374,7 @@ test "connector secret reference validation accepts {{secret:KEY}} only and reje
             transport: tr,
             target: tgt.clone(),
             secret_ref: "",
-        }) is .Some(_)
+        }, true) is .Some(_)
     }
 
     // ui.desktop Notification helper via Memory layer

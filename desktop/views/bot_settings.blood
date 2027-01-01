@@ -1,5 +1,14 @@
 namespace desktop.views
 
+/// Without a keychain the machine's daemon is the only source, so the notice names the machine.
+fn missing_keys_label(s: desktop.state.AppState, machine_id: str, keys: str) -> str {
+    if s.settings.has_keychain {
+        "Missing keys: $keys"
+    } else {
+        "Missing keys on ${s.machine_name(machine_id)}: $keys"
+    }
+}
+
 /// Complete Bot Settings inside Center Pane.
 /// Strictly omits `Bot identity` / GitHub App under `Projects & GitHub`.
 pub fn draw_bot_settings_pane(
@@ -559,18 +568,19 @@ pub fn draw_bot_settings_pane(
                                         v.col("bs_cn_meta_$i", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
                                             v.row("bs_cn_nh_$i", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                                                 v.text("bs_cn_n_$i", c.name, row_val_st)
-                                                if s.settings.has_keychain && !c.missing_keys.is_empty() {
+                                                if !c.missing_keys.is_empty() {
                                                     draw_status_pill(mut v, "bs_cn_miss_$i", "Missing ${c.missing_keys.len()} key(s)", p.danger_bg, p.failed_text)
                                                 }
                                             }
                                             let sec_info = if c.secret_ref.is_empty() { "" } else { " · ${c.secret_ref}" }
                                             v.text("bs_cn_d_$i", "${c.transport} · ${c.target}$sec_info", sub_st)
-                                            if s.settings.has_keychain && !c.missing_keys.is_empty() {
+                                            if !c.missing_keys.is_empty() {
+                                                // Without a keychain the machine's daemon is the only source, so name it.
                                                 let keys_txt = join_strs(c.missing_keys, ", ")
-                                                v.text("bs_cn_mk_$i", "Missing keys: $keys_txt", err_st)
+                                                v.text("bs_cn_mk_$i", missing_keys_label(s, bot.machine_id, keys_txt), err_st)
                                             }
                                             if !sref_trim.is_empty() && !s.settings.has_keychain {
-                                                v.text("bs_cn_nokc_$i", "No keychain on this system: secret status not shown.", sub_st)
+                                                v.text("bs_cn_nokc_$i", "No keychain on this system: secrets cannot be saved or checked here.", sub_st)
                                             } else if !sref_trim.is_empty() {
                                                 let (kc_lbl, kc_rgba) = match kc_status {
                                                     .Some(true) => (desktop.hosts.connector_secret_status_label(true), p.success_text)

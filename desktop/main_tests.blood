@@ -1062,3 +1062,23 @@ test "a memory save the daemon refuses as stale reads the file again and keeps t
     assert again.content == "# Memory\nowner note\n"
     assert again.expected_base_hash == .Some(desktop.state.memory_content_hash("# Memory\nbot learning\n"))
 }
+
+test "the app starts knowing whether this platform has a keychain" {
+    provide {
+        std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Unix.Live, std.sys.Net.Live,
+        std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Stdio.Null, std.sys.Random.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-bots-home-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        // An isolated home: bootstrap reads preferences, never the owner's.
+        let env = std.sys.EnvMap.from([("FORJAR_HOME", tmp.path())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let reg = desktop.hosts.HostRegistry.new()
+            defer desktop.hosts.HostRegistry.close(move reg)
+
+            let s = bootstrap_state(mut reg, "", "", CliOptions { demo: true })
+
+            assert s.settings.has_keychain == (std.os.target() is .MacOs)
+        }
+    }
+}

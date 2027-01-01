@@ -373,6 +373,8 @@ running.
 Connector configuration references `{{secret:KEY}}`. The daemon reads values from
 `~/.forjar-bots/secrets` (`0600`). The desktop also stores them in the macOS Keychain and pushes
 them to a daemon with `secrets.set`. They are never written to `data.db`, `MEMORY.md` or Git.
+Removing the last connector that uses a secret deletes it (Keychain and local daemon) only for a
+bot on this computer; for a bot on another machine no key is deleted and the app says where it stays.
 
 ---
 
