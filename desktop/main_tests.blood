@@ -509,41 +509,152 @@ test "notification events queue deep-link payloads and route clicks" {
     }
 }
 
-test "Keychain connector UI clears transient secret value and surfaces status" {
+/// A bot whose add sheet sent a connector with a value that has not been answered.
+priv fn sent_connector_state() -> (desktop.state.AppState, str) {
     let s = desktop.state.AppState.new()
     s.upsert_bot(desktop.state.BotItem { bot_id: "forge", name: "Forge" })
     s.conn_status = .Connected
     s.sidebar.machines[0].status = .Connected
+    s.active_modal = .BotSettings { bot_id: "forge", tab: .SkillsAndConnectors }
     let cmds = ui.Cmds<desktop.views.Msg>.new()
-    desktop.views.on_msg_at(mut s, .SetConnectorName { value: "Linear" }, mut cmds, 1u64)
-    desktop.views.on_msg_at(mut s, .SetConnectorTarget { value: "https://mcp.linear.app/sse" }, mut cmds, 2u64)
-    desktop.views.on_msg_at(mut s, .SetConnectorSecretRef { value: "{{secret:LINEAR_API_KEY}}" }, mut cmds, 3u64)
-    desktop.views.on_msg_at(mut s, .SetConnectorSecretValue { value: "lin_api_test_placeholder" }, mut cmds, 4u64)
-    desktop.views.on_msg_at(mut s, .SubmitAddConnector { bot_id: "forge" }, mut cmds, 5u64)
+    provide { desktop.text.ApproxLetters } {
+        desktop.views.on_msg_at_with_letters(mut s, .ToggleAddConnectorSheet, mut cmds, 1u64)
+        desktop.views.on_msg_at_with_letters(mut s, .SetConnectorName { value: "Linear" }, mut cmds, 2u64)
+        desktop.views.on_msg_at_with_letters(mut s, .SetConnectorTarget { value: "https://mcp.linear.app/sse" }, mut cmds, 3u64)
+        desktop.views.on_msg_at_with_letters(mut s, .SetConnectorKeyName { value: "LINEAR_API_KEY" }, mut cmds, 4u64)
+        desktop.views.on_msg_at_with_letters(mut s, .SetConnectorKeyValue { value: "placeholder-value" }, mut cmds, 5u64)
+        desktop.views.on_msg_at_with_letters(mut s, .SubmitAddConnector { machine_id: "local", bot_id: "forge" }, mut cmds, 6u64)
+    }
+    let params = s.pending_rpcs[0].params_json.clone()
+    (s, params)
+}
 
-    // Transient secret value must be cleared immediately and queued only for Keychain storage.
-    // Do NOT queue pending_secret_check_ref in the same tick as pending_secret_store (avoids
-    // overwriting last_secret_status and hiding daemon sync errors).
-    assert s.settings.connector_secret_value.is_empty()
-    assert s.settings.pending_secret_store == .Some(("LINEAR_API_KEY", "lin_api_test_placeholder"))
-    assert s.settings.pending_secret_check_ref is .None
-    assert s.sidebar.bots[0].connectors.len() == 1u64
-    assert s.sidebar.bots[0].connectors[0].secret_ref == "{{secret:LINEAR_API_KEY}}"
+test "a confirmed connector add closes the sheet and drops the typed value" {
+    let (s, params) = sent_connector_state()
 
-    // Deleting the sole connector referencing a Keychain key queues Keychain + daemon delete.
-    let cid = s.sidebar.bots[0].connectors[0].connector_id.clone()
-    s.settings.pending_secret_store = .None
-    desktop.views.on_msg_at(mut s, .RemoveBotConnector { bot_id: "forge", connector_id: cid }, mut cmds, 6u64)
-    assert s.settings.pending_secret_delete == .Some("LINEAR_API_KEY")
+    apply_rpc_response(mut s, "local", protocol.METHOD_CONNECTORS_ADD, params, protocol.RpcResponse.success("r-1", "{}"))
 
-    // Submitting a connector with a ref but NO secret value still checks Keychain existence.
-    desktop.views.on_msg_at(mut s, .SetConnectorName { value: "GitHub" }, mut cmds, 7u64)
-    desktop.views.on_msg_at(mut s, .SetConnectorTarget { value: "https://mcp.github.example/sse" }, mut cmds, 8u64)
-    desktop.views.on_msg_at(mut s, .SetConnectorSecretRef { value: "{{secret:GH_TOKEN}}" }, mut cmds, 9u64)
-    desktop.views.on_msg_at(mut s, .SetConnectorSecretValue { value: "" }, mut cmds, 10u64)
-    desktop.views.on_msg_at(mut s, .SubmitAddConnector { bot_id: "forge" }, mut cmds, 11u64)
-    assert s.settings.pending_secret_store is .None
-    assert s.settings.pending_secret_check_ref == .Some("{{secret:GH_TOKEN}}")
+    assert !s.settings.add_connector_open
+    let .Some(form) = s.connector_form_of("local", "forge") else {
+        assert false
+        return
+    }
+    assert form.new_value.is_empty()
+}
+
+test "an unanswered or refused connector add keeps the value and claims nothing" {
+    let (s, params) = sent_connector_state()
+
+    handle_rpc_failure(mut s, "local", protocol.METHOD_CONNECTORS_ADD, params, .None, "Machine offline: gone")
+
+    assert s.settings.add_connector_open
+    assert s.settings.connector_error == .Some("Not confirmed: ${desktop.hosts.local_machine_name()} did not report adding Linear. Machine offline: gone")
+    assert s.sidebar.bots[0].connectors.is_empty()
+    let .Some(form) = s.connector_form_of("local", "forge") else {
+        assert false
+        return
+    }
+    assert form.new_value == "placeholder-value"
+}
+
+priv fn key_notice(s: desktop.state.AppState) -> Option<str> {
+    match s.settings.connector_form {
+        .Some(form) => form.notice.clone()
+        .None => .None
+    }
+}
+
+/// `forge` lives on the remote "Build VM" and its connectors are on screen.
+priv fn remote_connectors_state() -> desktop.state.AppState {
+    let s = desktop.state.AppState.new()
+    s.upsert_machine(desktop.state.MachineEntry { machine_id: "vm-1", name: "Build VM", kind: "ssh", status: .Connected })
+    s.upsert_bot(desktop.state.BotItem { bot_id: "forge", name: "Forge", machine_id: "vm-1" })
+    s.active_modal = .BotSettings { bot_id: "forge", tab: .SkillsAndConnectors }
+    s.settings.connector_form = s.open_connector_form()
+    s
+}
+
+test "a remote machine's replies are credited to that machine and its bot" {
+    let s = remote_connectors_state()
+    let list_params = std.json.encode(protocol.BotIdParams { bot_id: "forge" })
+    let listed: Vec<protocol.ConnectorDto> = [protocol.ConnectorDto { name: "Linear", url: "https://mcp.linear.app/sse", secret_refs: ["LINEAR_API_KEY"] }]
+    let items = std.json.encode(listed)
+
+    apply_rpc_response(mut s, "vm-1", protocol.METHOD_CONNECTORS_LIST, list_params, protocol.RpcResponse.success("r-1", items))
+    assert s.sidebar.bots[0].connectors[0].keys == [desktop.state.ConnectorKey { name: "LINEAR_API_KEY", status: .Saved }]
+
+    let set_params = desktop.hosts.encode_secret_set_params("LINEAR_API_KEY", "placeholder-value")
+    apply_rpc_response(mut s, "vm-1", protocol.METHOD_SECRETS_SET, set_params,
+        protocol.RpcResponse.success("r-2", "{\"key\":\"LINEAR_API_KEY\",\"stored\":true}"))
+    assert key_notice(s) == .Some("Saved LINEAR_API_KEY on Build VM.")
+
+    let delete_params = desktop.hosts.encode_secret_delete_params("LINEAR_API_KEY")
+    apply_rpc_response(mut s, "vm-1", protocol.METHOD_SECRETS_DELETE, delete_params,
+        protocol.RpcResponse.success("r-3", "{\"key\":\"LINEAR_API_KEY\",\"deleted\":true}"))
+    assert key_notice(s) == .Some("Deleted LINEAR_API_KEY from Build VM.")
+
+    apply_rpc_response(mut s, "vm-1", protocol.METHOD_SECRETS_DELETE, delete_params,
+        protocol.RpcResponse.success("r-4", "{\"key\":\"LINEAR_API_KEY\",\"deleted\":false}"))
+    assert key_notice(s) == .Some("Nothing was deleted: Build VM had no key named LINEAR_API_KEY.")
+
+    handle_rpc_failure(mut s, "vm-1", protocol.METHOD_SECRETS_SET, set_params, .None, "Socket I/O error: reset")
+    assert key_notice(s) == .Some("Not confirmed: Build VM did not report saving LINEAR_API_KEY. Socket I/O error: reset")
+
+    handle_rpc_failure(mut s, "vm-1", protocol.METHOD_SECRETS_DELETE, delete_params, .None, "Socket I/O error: reset")
+    assert key_notice(s) == .Some("Not confirmed: Build VM did not report deleting LINEAR_API_KEY. Socket I/O error: reset")
+}
+
+test "a remote machine's confirmation closes its add sheet" {
+    let s = remote_connectors_state()
+    s.settings.add_connector_open = true
+    s.settings.connector_form = .Some(desktop.state.ConnectorForm { machine_id: "vm-1", bot_id: "forge", new_value: "placeholder-value", submitted: .Some("Linear") })
+
+    apply_rpc_response(mut s, "vm-1", protocol.METHOD_CONNECTORS_ADD,
+        std.json.encode(protocol.AddConnectorParams { bot_id: "forge", name: "Linear" }),
+        protocol.RpcResponse.success("r-1", "{}"))
+
+    assert !s.settings.add_connector_open
+}
+
+test "a key failure with no connectors on screen is still reported" {
+    let s = desktop.state.AppState.new()
+
+    handle_rpc_failure(mut s, "local", protocol.METHOD_SECRETS_DELETE, desktop.hosts.encode_secret_delete_params("LINEAR_API_KEY"), .None, "Socket I/O error: reset")
+
+    assert s.toasts.len() == 1u64
+}
+
+test "a later add of the same name does not drop the value a machine refused" {
+    let (s, params) = sent_connector_state()
+    handle_rpc_failure(mut s, "local", protocol.METHOD_CONNECTORS_ADD, params, .None, "refused")
+
+    // Importing the connector of that name sends the same method with no value.
+    apply_rpc_response(mut s, "local", protocol.METHOD_CONNECTORS_ADD, params, protocol.RpcResponse.success("r-2", "{}"))
+
+    assert s.settings.add_connector_open
+    let .Some(form) = s.connector_form_of("local", "forge") else {
+        assert false
+        return
+    }
+    assert form.new_value == "placeholder-value"
+}
+
+test "an unconfirmed connector add with a value claims nothing about its key, even once the sheet stops waiting" {
+    let (s, params) = sent_connector_state()
+    let list_params = std.json.encode(protocol.BotIdParams { bot_id: "forge" })
+    let listed: Vec<protocol.ConnectorDto> = [protocol.ConnectorDto { name: "Other", url: "https://o.example", secret_refs: ["LINEAR_API_KEY"], missing_keys: ["LINEAR_API_KEY"] }]
+    let items = std.json.encode(listed)
+
+    // A list queued before the add answers, then the link drops on the add itself.
+    apply_rpc_response(mut s, "local", protocol.METHOD_CONNECTORS_LIST, list_params, protocol.RpcResponse.success("r-1", items))
+    handle_rpc_failure(mut s, "local", protocol.METHOD_CONNECTORS_ADD, params, .None, "Machine offline: gone")
+
+    assert s.sidebar.bots[0].connectors[0].keys[0].status == .Unreported
+
+    apply_rpc_response(mut s, "local", protocol.METHOD_CONNECTORS_LIST, list_params, protocol.RpcResponse.success("r-2", items))
+    handle_rpc_failure(mut s, "local", protocol.METHOD_CONNECTORS_ADD, params, .None, "Machine offline: gone")
+
+    assert s.sidebar.bots[0].connectors[0].keys[0].status == .Unreported
 }
 
 test "notification truncation respects UTF-8 char boundaries across byte 180" {
@@ -601,27 +712,32 @@ test "notification deep-link clears modal and Escape/CloseModal clear secret dra
     assert s.apply_notification_deep_link(desktop.hosts.NotificationDeepLink { bot_id: "", chat_id: "forge-home", ticket_id: "" })
     assert s.active_modal == .None
 
-    // Escape closes the innermost add_connector_open sheet first and clears connector_secret_value.
+    // Escape closes the innermost add_connector_open sheet first and drops its typed value.
+    s.upsert_bot(desktop.state.BotItem { bot_id: "forge", name: "Forge" })
     s.active_modal = .BotSettings { bot_id: "forge", tab: .SkillsAndConnectors }
     s.settings.add_connector_open = true
-    s.settings.connector_secret_value = "transient_secret_draft_1"
+    s.settings.connector_form = .Some(desktop.state.ConnectorForm { machine_id: "local", bot_id: "forge", new_value: "transient_secret_draft_1" })
     s.handle_escape_shortcut()
     assert s.active_modal == .BotSettings { bot_id: "forge", tab: .SkillsAndConnectors }
     assert !s.settings.add_connector_open
-    assert s.settings.connector_secret_value.is_empty()
+    let .Some(form) = s.connector_form_of("local", "forge") else {
+        assert false
+        return
+    }
+    assert form.new_value.is_empty()
     // Second Escape closes BotSettings.
     s.handle_escape_shortcut()
     assert s.active_modal == .None
 
-    // CloseModal clears connector_secret_value.
+    // CloseModal drops the whole form.
     let cmds = ui.Cmds<desktop.views.Msg>.new()
     s.active_modal = .BotSettings { bot_id: "forge", tab: .SkillsAndConnectors }
     s.settings.add_connector_open = true
-    s.settings.connector_secret_value = "transient_secret_draft_2"
+    s.settings.connector_form = .Some(desktop.state.ConnectorForm { machine_id: "local", bot_id: "forge", new_value: "transient_secret_draft_2" })
     desktop.views.on_msg_at(mut s, .CloseModal, mut cmds, 1u64)
     assert s.active_modal == .None
     assert !s.settings.add_connector_open
-    assert s.settings.connector_secret_value.is_empty()
+    assert s.settings.connector_form is .None
 }
 
 test "CheckMachine keeps Connected host Connected, Skipped reconciles status, and idle Connecting does not spin" {

@@ -439,7 +439,7 @@ pub fn draw_terminals_view(s: desktop.state.AppState, p: desktop.theme.Palette, 
                     v.col("term_empty_state", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
                         desktop.theme.draw_icon(mut v, "term_empty_ic", 26.0, s.atlas.terminal, ">_", ic_fb)
                         v.text("term_empty_title", "No terminals open", empty_title_st)
-                        v.text("term_empty_sub", "Open an owner shell on This Mac or any configured SSH machine. Workers never appear here.", empty_sub_st)
+                        v.text("term_empty_sub", "Open an owner shell on ${desktop.hosts.local_machine_name()} or any configured SSH machine. Workers never appear here.", empty_sub_st)
                         v.button_styled("term_empty_new", "+ New terminal", primary_st, .ToggleTerminalPicker)
                     }
                 }

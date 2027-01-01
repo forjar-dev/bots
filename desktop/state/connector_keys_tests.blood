@@ -1,0 +1,69 @@
+namespace desktop.state
+
+priv fn two_machine_state() -> AppState {
+    let s = AppState.new()
+    s.upsert_machine(MachineEntry { machine_id: "vm-1", name: "Build VM", kind: "ssh", status: .Connected })
+    s.upsert_bot(BotItem { bot_id: "b-1", name: "Forge" })
+    s.upsert_bot(BotItem { bot_id: "b-1", name: "Forge on the VM", machine_id: "vm-1" })
+    s
+}
+
+priv fn linear(missing: Vec<str>) -> protocol.ConnectorDto {
+    protocol.ConnectorDto {
+        name: "Linear",
+        url: "https://mcp.linear.app/sse",
+        secret_refs: ["LINEAR_API_KEY", "ACME_KEY"],
+        env_refs: ["ACME_KEY"],
+        missing_keys: missing.clone(),
+    }
+}
+
+priv fn notice(s: AppState) -> Option<str> {
+    match s.settings.connector_form {
+        .Some(form) => form.notice.clone()
+        .None => .None
+    }
+}
+
+test "a connector list changes only the bot of the machine that answered" {
+    let s = two_machine_state()
+
+    s.apply_bot_connectors("vm-1", "b-1", [linear(["ACME_KEY"])])
+
+    assert s.sidebar.bots[0].connectors.is_empty()
+    assert s.sidebar.bots[1].connectors[0].keys == [
+        ConnectorKey { name: "LINEAR_API_KEY", status: .Saved },
+        ConnectorKey { name: "ACME_KEY", status: .Missing },
+    ]
+}
+
+test "changing a key unreports it on that machine only" {
+    let s = two_machine_state()
+    s.apply_bot_connectors("local", "b-1", [linear([])])
+    s.apply_bot_connectors("vm-1", "b-1", [linear([])])
+
+    let users = s.unreport_connector_key("vm-1", "LINEAR_API_KEY")
+
+    assert users == ["b-1"]
+    assert s.sidebar.bots[0].connectors[0].keys[0].status == .Saved
+    assert s.sidebar.bots[1].connectors[0].keys[0].status == .Unreported
+    assert s.sidebar.bots[1].connectors[0].keys[1].status == .Saved
+}
+
+test "removing a connector claims as saved only the keys its machine reported saved" {
+    let s = two_machine_state()
+    s.active_modal = .BotSettings { bot_id: "b-1", tab: .SkillsAndConnectors }
+    s.settings.connector_form = s.open_connector_form()
+    s.apply_bot_connectors("local", "b-1", [linear([])])
+    s.note_keys_of_removed_connector("b-1", "Linear")
+    assert notice(s) == .Some("The keys LINEAR_API_KEY, ACME_KEY stay saved on ${desktop.hosts.local_machine_name()}.")
+
+    let _ = s.unreport_connector_key("local", "LINEAR_API_KEY")
+    let _ = s.unreport_connector_key("local", "ACME_KEY")
+    s.note_keys_of_removed_connector("b-1", "Linear")
+    assert notice(s) == .Some("Anything saved as LINEAR_API_KEY, ACME_KEY on ${desktop.hosts.local_machine_name()} stays there.")
+
+    s.apply_bot_connectors("local", "b-1", [linear(["LINEAR_API_KEY", "ACME_KEY"])])
+    s.note_keys_of_removed_connector("b-1", "Linear")
+    assert notice(s) is .None
+}

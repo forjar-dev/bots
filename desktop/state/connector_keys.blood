@@ -1,0 +1,325 @@
+/// Connector keys live only on the machine of the bot that reads them. The app holds their
+/// names, what that machine last said about each, and a value only while its field is on screen.
+namespace desktop.state
+
+/// What was typed in one bot's connector fields. No `std.Show`: it holds key values.
+pub struct ConnectorForm {
+    pub machine_id: str
+    pub bot_id: str
+    /// Value field of the add sheet.
+    pub new_value: str = ""
+    /// "Enter key" fields, by key name.
+    pub entered: Map<str, str> = Map.new()
+    /// Connector the add sheet sent and the machine has not answered yet.
+    pub submitted: Option<str> = .None
+    /// What happened to a key, shown under these connectors and nowhere else.
+    pub notice: Option<str> = .None
+}
+
+/// The identity of a `connectors.add` request and the keys it carried a value for, decoded
+/// without the values.
+@derive(std.Json)
+pub struct RequestedConnector {
+    pub bot_id: str
+    pub name: str
+    pub secrets: Vec<SentKey> = []
+}
+
+@derive(std.Json)
+pub struct SentKey {
+    pub key: str
+}
+
+/// Machine and bot whose connectors are on screen.
+pub fn AppState.connectors_on_screen(s: AppState) -> Option<(str, str)> {
+    match s.active_modal {
+        .BotSettings { bot_id, tab: .SkillsAndConnectors } => match s.bot_index(bot_id) {
+            .Some(ix) => .Some((s.sidebar.bots[ix].machine_id.clone(), bot_id.clone()))
+            .None => .None
+        }
+        _ => .None
+    }
+}
+
+/// The form of the connectors on screen, creating it if needed.
+pub fn AppState.open_connector_form(mut s: AppState) -> Option<ConnectorForm> {
+    let .Some((machine_id, bot_id)) = s.connectors_on_screen() else {
+        return .None
+    }
+    if s.settings.connector_form is .Some(form) && form.machine_id == machine_id && form.bot_id == bot_id {
+        return .Some(form.clone())
+    }
+    .Some(ConnectorForm { machine_id, bot_id })
+}
+
+/// The form, only when it belongs to `bot_id` on `machine_id`.
+pub fn AppState.connector_form_of(s: AppState, machine_id: str, bot_id: str) -> Option<ConnectorForm> {
+    match s.settings.connector_form {
+        .Some(form) if form.machine_id == machine_id && form.bot_id == bot_id => .Some(form.clone())
+        _ => .None
+    }
+}
+
+/// Nothing typed for a bot outlives its form.
+pub fn AppState.drop_connector_form(mut s: AppState) {
+    if s.settings.connector_form is .None {
+        return
+    }
+    s.settings.connector_form = .None
+    s.settings.add_connector_open = false
+    s.settings.connector_key_name = ""
+    s.settings.connector_error = .None
+    s.settings.rev += 1u64
+}
+
+/// A typed value goes with its field: once no connector of the bot names the key, it is dropped.
+pub fn AppState.drop_entered_values_without_field(mut s: AppState) {
+    let .Some(form) = s.settings.connector_form else { return }
+    let .Some(bix) = s.bot_index_for_machine(form.machine_id, form.bot_id) else { return }
+    let named: Vec<str> = []
+    for c in s.sidebar.bots[bix].connectors {
+        for k in c.keys {
+            named.push(k.name.clone())
+        }
+    }
+    let next = form.clone()
+    for key in form.entered.keys_view() {
+        if !named.contains(key) {
+            next.entered.remove(key.clone())
+        }
+    }
+    s.settings.connector_form = .Some(next)
+}
+
+/// Drops the form once its bot's connectors are no longer what is on screen.
+pub fn AppState.forget_connector_form_off_screen(mut s: AppState) {
+    let .Some(form) = s.settings.connector_form else {
+        return
+    }
+    if s.connectors_on_screen() is .Some((machine_id, bot_id)) {
+        if form.machine_id == machine_id && form.bot_id == bot_id {
+            return
+        }
+    }
+    s.drop_connector_form()
+}
+
+pub fn AppState.close_add_connector(mut s: AppState) {
+    s.settings.add_connector_open = false
+    s.settings.connector_key_name = ""
+    s.settings.connector_error = .None
+    if s.settings.connector_form is .Some(form) {
+        let next = form.clone()
+        next.new_value = ""
+        next.submitted = .None
+        s.settings.connector_form = .Some(next)
+    }
+    s.settings.rev += 1u64
+}
+
+/// The machine is asked again when it comes back: a reply may have been lost with the link.
+pub fn AppState.refresh_connectors_on_screen(mut s: AppState, machine_id: str) {
+    let .Some((shown_machine, bot_id)) = s.connectors_on_screen() else { return }
+    if shown_machine != machine_id {
+        return
+    }
+    s.enqueue_host_rpc(machine_id, protocol.METHOD_CONNECTORS_LIST, std.json.encode(protocol.BotIdParams { bot_id }))
+}
+
+/// A key action reaches the bot it was clicked on, or nothing: never another machine.
+pub fn AppState.has_bot_on_machine(s: AppState, machine_id: str, bot_id: str) -> bool {
+    s.machine_index(machine_id) is .Some(_) && s.bot_index_for_machine(machine_id, bot_id) is .Some(_)
+}
+
+pub fn AppState.apply_bot_connectors(mut s: AppState, machine_id: str, bot_id: str, items: Vec<protocol.ConnectorDto>) {
+    let .Some(bix) = s.bot_index_for_machine(machine_id, bot_id) else { return }
+    let next: Vec<ConnectorItem> = []
+    for c in items {
+        if c.name.trim().is_empty() {
+            continue
+        }
+        let is_url = !c.url.trim().is_empty()
+        let names: Vec<str> = []
+        for name in c.secret_refs {
+            if !names.contains(name) {
+                names.push(name.clone())
+            }
+        }
+        for name in c.env_refs {
+            if !names.contains(name) {
+                names.push(name.clone())
+            }
+        }
+        let keys: Vec<ConnectorKey> = []
+        for name in names {
+            let status: KeyStatus = if c.missing_keys.contains(name) { .Missing } else { .Saved }
+            keys.push(ConnectorKey { name: name.clone(), status })
+        }
+        next.push(ConnectorItem {
+            connector_id: c.name.clone(),
+            bot_id: bot_id.clone(),
+            name: c.name.clone(),
+            transport: if is_url { "url" } else { "command" },
+            target: if is_url { c.url.clone() } else { c.command.clone() },
+            keys,
+            enabled: true,
+        })
+    }
+    s.sidebar.bots[bix].connectors = next
+    s.drop_entered_values_without_field()
+    s.sidebar.rev += 1u64
+    s.settings.rev += 1u64
+}
+
+/// Drops what `machine_id` had said about `key` and returns the bots there that use it, so
+/// the caller asks the machine again.
+pub fn AppState.unreport_connector_key(mut s: AppState, machine_id: str, key: str) -> Vec<str> {
+    let users: Vec<str> = []
+    for b in 0..s.sidebar.bots.len() {
+        if s.sidebar.bots[b].machine_id != machine_id {
+            continue
+        }
+        for c in 0..s.sidebar.bots[b].connectors.len() {
+            for k in 0..s.sidebar.bots[b].connectors[c].keys.len() {
+                if s.sidebar.bots[b].connectors[c].keys[k].name != key {
+                    continue
+                }
+                s.sidebar.bots[b].connectors[c].keys[k].status = .Unreported
+                let bot_id = s.sidebar.bots[b].bot_id.clone()
+                if !users.contains(bot_id) {
+                    users.push(bot_id)
+                }
+            }
+        }
+    }
+    s.sidebar.rev += 1u64
+    s.settings.rev += 1u64
+    users
+}
+
+fn key_list(names: Vec<str>) -> str {
+    let out = ""
+    for i in 0..names.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(names[i])
+    }
+    out
+}
+
+/// Removing a connector deletes no key; this says what stays on the bot's machine.
+pub fn AppState.note_keys_of_removed_connector(mut s: AppState, bot_id: str, connector_id: str) {
+    s.clear_connector_key_notice()
+    let .Some(bix) = s.bot_index(bot_id) else { return }
+    let machine = s.machine_name(s.sidebar.bots[bix].machine_id)
+    let saved: Vec<str> = []
+    let unreported: Vec<str> = []
+    for c in s.sidebar.bots[bix].connectors {
+        if c.connector_id != connector_id {
+            continue
+        }
+        for k in c.keys {
+            match k.status {
+                .Saved => saved.push(k.name.clone())
+                .Unreported => unreported.push(k.name.clone())
+                .Missing => {}
+            }
+        }
+    }
+    let said: Vec<str> = []
+    if saved.len() == 1u64 {
+        said.push("The key ${key_list(saved)} stays saved on $machine.")
+    } else if saved.len() > 1u64 {
+        said.push("The keys ${key_list(saved)} stay saved on $machine.")
+    }
+    if !unreported.is_empty() {
+        said.push("Anything saved as ${key_list(unreported)} on $machine stays there.")
+    }
+    if !said.is_empty() {
+        let _ = s.note_connector_key(s.sidebar.bots[bix].machine_id, std.text.join(said, " "))
+    }
+}
+
+/// `false` when no connectors of `machine_id` are on screen to show it.
+fn AppState.note_connector_key(mut s: AppState, machine_id: str, notice: str) -> bool {
+    let .Some(form) = s.settings.connector_form else { return false }
+    if form.machine_id != machine_id {
+        return false
+    }
+    let next = form.clone()
+    next.notice = .Some(notice.clone())
+    s.settings.connector_form = .Some(next)
+    s.settings.rev += 1u64
+    true
+}
+
+pub fn AppState.clear_connector_key_notice(mut s: AppState) {
+    if s.settings.connector_form is .Some(form) {
+        let next = form.clone()
+        next.notice = .None
+        s.settings.connector_form = .Some(next)
+    }
+    s.settings.rev += 1u64
+}
+
+/// The machine confirmed `secrets.set`: only now is the typed value dropped.
+pub fn AppState.confirm_key_saved(mut s: AppState, machine_id: str, key: str) {
+    if s.settings.connector_form is .Some(form) && form.machine_id == machine_id {
+        let next = form.clone()
+        let _ = next.entered.remove(key)
+        s.settings.connector_form = .Some(next)
+    }
+    let _ = s.note_connector_key(machine_id, "Saved $key on ${s.machine_name(machine_id)}.")
+}
+
+pub fn AppState.confirm_key_deleted(mut s: AppState, machine_id: str, key: str, deleted: bool) {
+    let machine = s.machine_name(machine_id)
+    let _ = s.note_connector_key(machine_id, if deleted {
+        "Deleted $key from $machine."
+    } else {
+        "Nothing was deleted: $machine had no key named $key."
+    })
+}
+
+/// A refusal and a lost reply look alike from here, so neither is claimed: a list sent before
+/// the change may have answered in between, and what it said is dropped too.
+pub fn AppState.note_key_not_saved(mut s: AppState, machine_id: str, key: str, reason: str) -> bool {
+    let _ = s.unreport_connector_key(machine_id, key)
+    s.note_connector_key(machine_id, "Not confirmed: ${s.machine_name(machine_id)} did not report saving $key. $reason")
+}
+
+pub fn AppState.note_key_not_deleted(mut s: AppState, machine_id: str, key: str, reason: str) -> bool {
+    let _ = s.unreport_connector_key(machine_id, key)
+    s.note_connector_key(machine_id, "Not confirmed: ${s.machine_name(machine_id)} did not report deleting $key. $reason")
+}
+
+/// The add sheet closes only when the machine confirms the connector it sent.
+pub fn AppState.confirm_connector_added(mut s: AppState, machine_id: str, request: RequestedConnector) {
+    let .Some(form) = s.connector_form_of(machine_id, request.bot_id) else { return }
+    if form.submitted != .Some(request.name.clone()) {
+        return
+    }
+    s.settings.connector_name = ""
+    s.settings.connector_target = ""
+    s.close_add_connector()
+}
+
+/// `true` when the add sheet was waiting for this connector, so it shows the failure itself.
+pub fn AppState.note_connector_not_added(mut s: AppState, machine_id: str, request: RequestedConnector, reason: str) -> bool {
+    // A value may have been stored even though nothing confirmed it.
+    for sent in request.secrets {
+        let _ = s.unreport_connector_key(machine_id, sent.key)
+    }
+    let .Some(form) = s.connector_form_of(machine_id, request.bot_id) else { return false }
+    if form.submitted != .Some(request.name.clone()) {
+        return false
+    }
+    s.settings.connector_error = .Some("Not confirmed: ${s.machine_name(machine_id)} did not report adding ${request.name}. $reason")
+    // The sheet stops waiting: a later add of the same name is not this one.
+    let next = form.clone()
+    next.submitted = .None
+    s.settings.connector_form = .Some(next)
+    s.settings.rev += 1u64
+    true
+}

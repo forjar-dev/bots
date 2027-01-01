@@ -181,6 +181,28 @@ test "exponential reconnect backoff follows 1s 2s 4s 8s 16s 30s cap and resets" 
     assert b.next_delay_ms() == 1000u64
 }
 
+test "this computer is a Mac only on macOS" {
+    assert local_computer_on(.MacOs) == "Mac"
+    assert local_computer_on(.Linux) == "computer"
+}
+
+test "a stock local name saved by an earlier build follows the platform, and any other name is kept" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-bots-name-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let reg_path = "${tmp.path()}/machines.json"
+
+        let local = default_local_machine("/tmp/local.sock")
+        local.name = "This Mac"
+        save_machines(reg_path, [local.clone()])?
+        assert load_machines(reg_path, "/tmp/local.sock")[0].name == local_machine_name()
+
+        local.name = "Workbench"
+        save_machines(reg_path, [local.clone()])?
+        assert load_machines(reg_path, "/tmp/local.sock")[0].name == "Workbench"
+    }
+}
+
 test "machines.json and per-machine cache round-trip and reject traversal" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("forjar-bots-reg-")?
@@ -203,7 +225,7 @@ test "machines.json and per-machine cache round-trip and reject traversal" {
         let loaded = load_machines(reg_path, "/tmp/local.sock")
         assert loaded.len() == 2u64
         assert loaded[0].machine_id == LOCAL_MACHINE_ID
-        assert loaded[0].name == LOCAL_MACHINE_NAME
+        assert loaded[0].name == local_machine_name()
         assert loaded[1].machine_id == "vm-1"
         assert loaded[1].ssh_target == "alice@vm-1.local"
 

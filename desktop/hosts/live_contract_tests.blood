@@ -1,4 +1,5 @@
 /// Live desktop <-> daemon Unix socket contract tests against `out/forjar-botsd serve`.
+/// The daemon's PATH holds only fake CLIs, so no test can start a real agent.
 /// Verifies handshake Snapshot delivery, non-blocking `read_available()`, full RPC DTO round-trips
 /// (`bot.create`, `chat.create`, `ticket.create`, `wake.create`), and reconnect Snapshot hydration.
 /// Without the binary they return early, unless `FORJAR_REQUIRE_LIVE` is set (`./scripts/check`).
@@ -8,6 +9,11 @@ const LIVE_DAEMON_REL: str = "out/forjar-botsd"
 const LIVE_DAEMON_WAIT_MS: u64 = 3000u64
 const LIVE_DAEMON_STEP_MS: u64 = 25u64
 const LIVE_DAEMON_STOP_NS: u64 = 500_000_000u64
+/// Every CLI the daemon looks up by name.
+const FAKE_CLIS: [str; 7] = ["claude", "codex", "opencode", "cursor-agent", "agy", "copilot", "gh"]
+const FAKE_CLI_VERSION: str = "forjar-fake-cli"
+/// The only system tools the daemon runs by name in these tests.
+const LIVE_DAEMON_TOOLS: [(str, str); 2] = [("sh", "/bin/sh"), ("mkfifo", "/usr/bin/mkfifo")]
 
 @derive(std.Json, std.Eq, std.Show)
 struct LiveCreatedBotResp {
@@ -55,6 +61,41 @@ priv fn wait_for_snapshot(
     .None
 }
 
+/// A daemon whose whole PATH is `run_dir`: a fake for each CLI and the tools above. It also
+/// searches `/usr/local/bin` and Homebrew on its own, after PATH, so every CLI needs its fake to win.
+priv fn spawn_live_daemon(home_dir: str, run_dir: str) -> std.sys.IoChild needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    for name in FAKE_CLIS {
+        let fake = "$run_dir/$name"
+        write_private_atomic(fake, "#!/bin/sh\necho $FAKE_CLI_VERSION\n")?
+        let chmod = std.sys.command("chmod")
+        std.sys.arg(mut chmod, "+x")
+        std.sys.arg(mut chmod, fake)
+        let _ = std.sys.Process.run_status(chmod)?
+    }
+    for (name, target) in LIVE_DAEMON_TOOLS {
+        assert std.r#test.try_make_file_link("$run_dir/$name", target)?
+    }
+    let cmd = std.sys.Command {
+        program: LIVE_DAEMON_REL,
+        args: ["serve"],
+        cwd: "",
+        env: .Some(["FORJAR_HOME=$home_dir", "FORJAR_SOCK=$run_dir/d.sock", "PATH=$run_dir"]),
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns: 0u64,
+        raw_win_args: .None,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    std.sys.spawn_io(cmd, opts)?
+}
+
 priv fn stop_daemon_child(move child: std.sys.IoChild) needs { std.sys.Process } {
     let pid = child.pid()
     send_pgid_signal(pid, "-TERM")
@@ -85,30 +126,7 @@ test "live daemon handshake yields Welcome and Snapshot and persists RPC DTOs ac
         let sock_path = "${sock_tmp.path()}/d.sock"
         let home_dir = home_tmp.path()
 
-        let env_pairs: Vec<str> = [
-            "FORJAR_HOME=$home_dir",
-            "FORJAR_SOCK=$sock_path",
-            "PATH=/usr/bin:/bin",
-        ]
-        let cmd = std.sys.Command {
-            program: LIVE_DAEMON_REL,
-            args: ["serve"],
-            cwd: "",
-            env: .Some(env_pairs),
-            stdout: .Null,
-            stderr: .Null,
-            timeout_ns: 0u64,
-            raw_win_args: .None,
-        }
-        let opts = std.sys.SpawnOptions {
-            stdin: .Null,
-            stdout: .Null,
-            stderr: .Null,
-            own_group: true,
-            reset_sigpipe: true,
-            detached: false,
-        }
-        let daemon_child = std.sys.spawn_io(cmd, opts)?
+        let daemon_child = spawn_live_daemon(home_dir, sock_tmp.path())?
         defer stop_daemon_child(move daemon_child)
 
         assert wait_for_socket(sock_path)
@@ -239,30 +257,7 @@ test "live daemon incremental reconnect replays every missed event across 100 di
         let sock_path = "${sock_tmp.path()}/d.sock"
         let home_dir = home_tmp.path()
 
-        let env_pairs: Vec<str> = [
-            "FORJAR_HOME=$home_dir",
-            "FORJAR_SOCK=$sock_path",
-            "PATH=/usr/bin:/bin",
-        ]
-        let cmd = std.sys.Command {
-            program: LIVE_DAEMON_REL,
-            args: ["serve"],
-            cwd: "",
-            env: .Some(env_pairs),
-            stdout: .Null,
-            stderr: .Null,
-            timeout_ns: 0u64,
-            raw_win_args: .None,
-        }
-        let opts = std.sys.SpawnOptions {
-            stdin: .Null,
-            stdout: .Null,
-            stderr: .Null,
-            own_group: true,
-            reset_sigpipe: true,
-            detached: false,
-        }
-        let daemon_child = std.sys.spawn_io(cmd, opts)?
+        let daemon_child = spawn_live_daemon(home_dir, sock_tmp.path())?
         defer stop_daemon_child(move daemon_child)
 
         assert wait_for_socket(sock_path)
@@ -330,5 +325,98 @@ test "live daemon incremental reconnect replays every missed event across 100 di
             reader.disconnect()
         }
         assert seen_chat_ids.len() == total_cycles
+    }
+}
+
+/// The connector rows a client paints from a daemon's own `connectors.list` answer.
+priv fn live_connector_keys(mut link: LocalSocketLink, mut s: desktop.state.AppState) -> Vec<desktop.state.ConnectorKey> needs { std.sys.Net, std.sys.Poll } fails { HostError, std.json.Bad } {
+    let resp = link.rpc(protocol.METHOD_CONNECTORS_LIST, std.json.encode(protocol.BotIdParams { bot_id: "bot-keys" }))?
+    assert resp.ok
+    let items = std.json.decode<Vec<protocol.ConnectorDto>>(resp.result_json)?
+    s.apply_bot_connectors(LOCAL_MACHINE_ID, "bot-keys", items)
+    s.sidebar.bots[0].connectors[0].keys.clone()
+}
+
+test "a live daemon reports every key a connector names, and secrets.set and secrets.delete change it" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let bin_exists = std.sys.Fs.exists(LIVE_DAEMON_REL) catch {
+            std.sys.IoError { .. } => false
+        }
+        if !bin_exists {
+            assert !live_daemon_required()
+            return
+        }
+        let home_tmp = std.r#test.TempDir.with_prefix("fb-live-keys-")?
+        defer std.r#test.TempDir.close_quiet(move home_tmp)
+        let sock_tmp = std.r#test.TempDir.new_in("/tmp", "fbk-")?
+        defer std.r#test.TempDir.close_quiet(move sock_tmp)
+        let sock_path = "${sock_tmp.path()}/d.sock"
+        let home_dir = home_tmp.path()
+
+        let daemon_child = spawn_live_daemon(home_dir, sock_tmp.path())?
+        defer stop_daemon_child(move daemon_child)
+        assert wait_for_socket(sock_path)
+
+        let link = LocalSocketLink.new(sock_path)
+        defer LocalSocketLink.close(move link)
+        let _ = link.connect("desktop-live-keys", 0u64)?
+        let bot_params = protocol.CreateBotParams { bot_id: .Some("bot-keys"), name: "Keys", role: "Engineer", engine: "claude", permission: "ask" }
+        assert link.rpc(protocol.METHOD_BOT_CREATE, std.json.encode(bot_params))?.ok
+        let add = protocol.AddConnectorParams {
+            bot_id: "bot-keys",
+            name: "acme",
+            url: "https://example.com/mcp?a={{secret:ALPHA_KEY}}&b={{secret:BETA_KEY}}",
+            env_refs: ["GAMMA_KEY"],
+            secrets: [protocol.SecretEntryDto { key: "GAMMA_KEY", value: "placeholder-value" }],
+        }
+        assert link.rpc(protocol.METHOD_CONNECTORS_ADD, std.json.encode(add))?.ok
+
+        let s = desktop.state.AppState.new()
+        s.upsert_bot(desktop.state.BotItem { bot_id: "bot-keys", name: "Keys" })
+
+        assert live_connector_keys(mut link, mut s)? == [
+            desktop.state.ConnectorKey { name: "ALPHA_KEY", status: .Missing },
+            desktop.state.ConnectorKey { name: "BETA_KEY", status: .Missing },
+            desktop.state.ConnectorKey { name: "GAMMA_KEY", status: .Saved },
+        ]
+
+        assert link.rpc(protocol.METHOD_SECRETS_SET, encode_secret_set_params("BETA_KEY", "placeholder-value"))?.ok
+        assert live_connector_keys(mut link, mut s)?[1].status == .Saved
+
+        let deleted = link.rpc(protocol.METHOD_SECRETS_DELETE, encode_secret_delete_params("GAMMA_KEY"))?
+        assert decode_secret_deleted(deleted.result_json) == .Some(true)
+        assert live_connector_keys(mut link, mut s)?[2].status == .Missing
+    }
+}
+
+test "a live daemon under test finds and runs only the fake CLIs" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let bin_exists = std.sys.Fs.exists(LIVE_DAEMON_REL) catch {
+            std.sys.IoError { .. } => false
+        }
+        if !bin_exists {
+            assert !live_daemon_required()
+            return
+        }
+        let home_tmp = std.r#test.TempDir.with_prefix("fb-live-fake-")?
+        defer std.r#test.TempDir.close_quiet(move home_tmp)
+        let sock_tmp = std.r#test.TempDir.new_in("/tmp", "fbf-")?
+        defer std.r#test.TempDir.close_quiet(move sock_tmp)
+        let sock_path = "${sock_tmp.path()}/d.sock"
+        let daemon_child = spawn_live_daemon(home_tmp.path(), sock_tmp.path())?
+        defer stop_daemon_child(move daemon_child)
+        assert wait_for_socket(sock_path)
+
+        let link = LocalSocketLink.new(sock_path)
+        defer LocalSocketLink.close(move link)
+        let _ = link.connect("desktop-live-fakes", 0u64)?
+        let resp = link.rpc(protocol.METHOD_ENGINE_CATALOG, std.json.encode(protocol.EngineCatalogParams { force_refresh: true }))?
+        assert resp.ok
+        let listed = std.json.decode<protocol.EngineCatalogListDto>(resp.result_json)?
+
+        assert !listed.catalogs.is_empty()
+        for catalog in listed.catalogs {
+            assert catalog.version == FAKE_CLI_VERSION
+        }
     }
 }

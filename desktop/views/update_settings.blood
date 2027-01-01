@@ -182,23 +182,6 @@ fn handle_import_bot_connector(mut s: desktop.state.AppState, bot_id: str, name:
     let .Some(disc) = found else {
         return
     }
-    let target = if disc.transport == "url" || !disc.url.trim().is_empty() {
-        disc.url.clone()
-    } else {
-        disc.command.clone()
-    }
-    let transport = if disc.transport == "url" || !disc.url.trim().is_empty() { "url" } else { "command" }
-    let secret_ref = if !disc.env_keys.is_empty() {
-        "{{secret:${disc.env_keys[0]}}}"
-    } else {
-        ""
-    }
-    let _ = s.add_bot_connector(bot_id, desktop.hosts.ConnectorSpec {
-        name: disc.name.clone(),
-        transport,
-        target,
-        secret_ref,
-    })
     let params = protocol.AddConnectorParams {
         bot_id: bot_id.clone(),
         name: disc.name.clone(),
@@ -221,7 +204,7 @@ fn handle_import_bot_skill(mut s: desktop.state.AppState, bot_id: str, name: str
     }
     let clean_name = name.trim()
     let source_path = ""
-    let description = "Imported from This Mac"
+    let description = "Imported from ${desktop.hosts.local_machine_name()}"
     for item in s.settings.discovered_mac_skill_items {
         if item.name == clean_name {
             source_path = item.source_path.clone()
@@ -236,7 +219,7 @@ fn handle_import_bot_skill(mut s: desktop.state.AppState, bot_id: str, name: str
         bot_id: bot_id.clone(),
         name: clean_name.clone(),
         description,
-        content: if source_path.is_empty() { "# $clean_name\n\nImported from This Mac.\n" } else { "" },
+        content: if source_path.is_empty() { "# $clean_name\n\nImported from ${desktop.hosts.local_machine_name()}.\n" } else { "" },
         source: "mac",
         source_path,
     }
@@ -280,98 +263,131 @@ fn handle_reject_or_remove_skill(mut s: desktop.state.AppState, move bot_id: str
 }
 
 fn handle_toggle_add_connector_sheet(mut s: desktop.state.AppState) {
-    s.settings.add_connector_open = !s.settings.add_connector_open
-    s.settings.connector_secret_value = ""
+    if s.settings.add_connector_open {
+        s.close_add_connector()
+        return
+    }
+    s.settings.add_connector_open = true
+    s.settings.connector_error = .None
+    s.settings.connector_form = s.open_connector_form()
+    s.settings.rev += 1u64
+}
+
+fn handle_set_connector_key_value(mut s: desktop.state.AppState, value: str) {
+    let .Some(form) = s.open_connector_form() else { return }
+    form.new_value = value.clone()
+    s.settings.connector_form = .Some(form)
     s.settings.connector_error = .None
     s.settings.rev += 1u64
 }
 
-fn handle_check_connector_secret(mut s: desktop.state.AppState, secret_ref: str) {
-    let clean_ref = secret_ref.trim()
-    if !clean_ref.is_empty() {
-        s.settings.pending_secret_check_ref = .Some(clean_ref)
-        s.settings.last_secret_status = .Some("Checking Mac Keychain…")
-        s.settings.rev += 1u64
+fn handle_set_entered_key(mut s: desktop.state.AppState, key: str, value: str) {
+    let .Some(form) = s.open_connector_form() else { return }
+    form.entered.insert(key.clone(), value.clone())
+    s.settings.connector_form = .Some(form)
+    s.settings.rev += 1u64
+}
+
+/// The machine is asked again about every bot there that uses a key the app just changed.
+fn enqueue_connector_lists(mut s: desktop.state.AppState, machine_id: str, bot_ids: Vec<str>) {
+    for bot_id in bot_ids {
+        s.enqueue_host_rpc(machine_id, protocol.METHOD_CONNECTORS_LIST, std.json.encode(protocol.BotIdParams { bot_id: bot_id.clone() }))
     }
 }
 
-fn handle_sync_connector_secret(mut s: desktop.state.AppState, bot_id: str, secret_ref: str) {
-    let target_machine = s.bot_machine_id(bot_id)
-    if !s.guard_mutation_for_machine(target_machine, "sync connector secret") {
+fn handle_save_entered_key(mut s: desktop.state.AppState, machine_id: str, bot_id: str, key: str) {
+    if !s.has_bot_on_machine(machine_id, bot_id) {
         return
     }
-    let clean_ref = secret_ref.trim()
-    if desktop.hosts.extract_secret_key(clean_ref) is .Some(key) {
-        s.settings.pending_secret_sync = .Some((target_machine.clone(), key))
-        s.settings.last_secret_status = .Some("Syncing Mac Keychain secret to ${s.machine_name(target_machine)}…")
-        s.settings.rev += 1u64
+    let .Some(form) = s.connector_form_of(machine_id, bot_id) else { return }
+    let value = match form.entered.get_view(key) {
+        .Some(v) => v.to_owned()
+        .None => ""
     }
+    if value.is_empty() {
+        let next = form.clone()
+        next.notice = .Some("Type a value for $key first.")
+        s.settings.connector_form = .Some(next)
+        s.settings.rev += 1u64
+        return
+    }
+    if !s.guard_mutation_for_machine(machine_id, "save key") {
+        return
+    }
+    let users = s.unreport_connector_key(machine_id, key)
+    s.clear_connector_key_notice()
+    s.enqueue_host_rpc(machine_id, protocol.METHOD_SECRETS_SET, desktop.hosts.encode_secret_set_params(key, value))
+    enqueue_connector_lists(mut s, machine_id, users)
 }
 
-fn handle_delete_connector_secret(mut s: desktop.state.AppState, secret_ref: str) {
-    if !s.guard_mutation_for_machine(desktop.hosts.LOCAL_MACHINE_ID, "remove connector secret") {
+fn handle_delete_connector_key(mut s: desktop.state.AppState, machine_id: str, bot_id: str, key: str) {
+    if !s.has_bot_on_machine(machine_id, bot_id) || !s.guard_mutation_for_machine(machine_id, "delete key") {
         return
     }
-    if desktop.hosts.extract_secret_key(secret_ref.trim()) is .Some(key) {
-        s.settings.pending_secret_delete = .Some(key)
-        s.settings.connector_secret_statuses.insert(secret_ref.trim(), false)
-        s.settings.last_secret_status = .Some("Removing secret from Mac Keychain & target daemon…")
-        s.settings.rev += 1u64
-    }
+    let users = s.unreport_connector_key(machine_id, key)
+    // The answer is shown on this form, so it has to exist before it arrives.
+    s.settings.connector_form = s.open_connector_form()
+    s.clear_connector_key_notice()
+    s.enqueue_host_rpc(machine_id, protocol.METHOD_SECRETS_DELETE, desktop.hosts.encode_secret_delete_params(key))
+    enqueue_connector_lists(mut s, machine_id, users)
 }
 
-fn handle_submit_add_connector(mut s: desktop.state.AppState, bot_id: str) {
-    let target_machine = s.bot_machine_id(bot_id)
-    if !s.guard_mutation_for_machine(target_machine, "add connector") {
+fn handle_submit_add_connector(mut s: desktop.state.AppState, machine_id: str, bot_id: str) {
+    if !s.has_bot_on_machine(machine_id, bot_id) || !s.guard_mutation_for_machine(machine_id, "add connector") {
         return
     }
+    let .Some(form) = s.connector_form_of(machine_id, bot_id) else { return }
+    let key = s.settings.connector_key_name.trim()
     let spec = desktop.hosts.ConnectorSpec {
         name: s.settings.connector_name.clone(),
         transport: s.settings.connector_transport.clone(),
         target: s.settings.connector_target.clone(),
-        secret_ref: s.settings.connector_secret_ref.clone(),
+        key_name: key.clone(),
     }
-    let err = s.add_bot_connector(bot_id, spec)
-    if err is .Some(err_msg) {
-        s.settings.connector_error = .Some(err_msg)
+    let refused: Option<str> = match desktop.hosts.validate_connector_spec(spec) {
+        .Some(err) => .Some(err)
+        .None => if key.is_empty() && !form.new_value.is_empty() {
+            .Some("Enter the key name this value belongs to.")
+        } else {
+            .None
+        }
+    }
+    if refused is .Some(err) {
+        s.settings.connector_error = .Some(err)
         s.settings.rev += 1u64
         return
     }
-    let clean_ref = s.settings.connector_secret_ref.trim()
-    let secret_val = std.mem.replace(mut s.settings.connector_secret_value, "")
-    if !clean_ref.is_empty() {
-        if !secret_val.is_empty() {
-            if desktop.hosts.extract_secret_key(clean_ref) is .Some(key) {
-                s.settings.pending_secret_store = .Some((key, secret_val))
-                s.settings.pending_secret_check_ref = .None
-            }
-        } else {
-            s.settings.pending_secret_check_ref = .Some(clean_ref.clone())
+    let env_refs: Vec<str> = []
+    let secrets: Vec<protocol.SecretEntryDto> = []
+    let users: Vec<str> = []
+    if !key.is_empty() {
+        env_refs.push(key.clone())
+        if !form.new_value.is_empty() {
+            secrets.push(protocol.SecretEntryDto { key: key.clone(), value: form.new_value.clone() })
+            users = s.unreport_connector_key(machine_id, key)
         }
     }
+    if !users.contains(bot_id) {
+        users.push(bot_id.clone())
+    }
+    let name = s.settings.connector_name.trim()
     let transport = desktop.hosts.normalize_connector_transport(s.settings.connector_transport)
     let target = s.settings.connector_target.trim()
-    let env_refs: Vec<str> = match desktop.hosts.extract_secret_key(clean_ref) {
-        .Some(k) => [k]
-        .None => []
-    }
     let params = protocol.AddConnectorParams {
         bot_id: bot_id.clone(),
-        name: s.settings.connector_name.trim(),
+        name: name.clone(),
         command: if transport == "command" { target.clone() } else { "" },
         args: [],
         url: if transport == "url" { target } else { "" },
         env_refs,
-        secrets: [],
+        secrets,
     }
-    s.enqueue_host_rpc(target_machine, protocol.METHOD_CONNECTORS_ADD, std.json.encode(params))
-    s.enqueue_host_rpc(target_machine, protocol.METHOD_CONNECTORS_LIST, std.json.encode(protocol.BotIdParams { bot_id: bot_id.clone() }))
-    s.settings.connector_name = ""
-    s.settings.connector_target = ""
-    s.settings.connector_secret_ref = ""
-    s.settings.connector_secret_value = ""
+    form.submitted = .Some(name)
+    form.notice = .None
+    s.settings.connector_form = .Some(form)
     s.settings.connector_error = .None
-    s.settings.add_connector_open = false
+    s.enqueue_host_rpc(machine_id, protocol.METHOD_CONNECTORS_ADD, std.json.encode(params))
+    enqueue_connector_lists(mut s, machine_id, users)
     s.settings.rev += 1u64
 }
 
@@ -384,15 +400,8 @@ fn handle_remove_bot_connector(mut s: desktop.state.AppState, move bot_id: str, 
         .Some(n) => n
         .None => connector_id.clone()
     }
-    let maybe_ref = s.find_connector_secret_ref(bot_id, connector_id)
-    if maybe_ref is .Some(sref) {
-        if !s.any_other_connector_uses_secret(bot_id, connector_id, sref) {
-            if desktop.hosts.extract_secret_key(sref) is .Some(key) {
-                s.settings.pending_secret_delete = .Some(key)
-                s.settings.connector_secret_statuses.insert(sref, false)
-            }
-        }
-    }
+    s.settings.connector_form = s.open_connector_form()
+    s.note_keys_of_removed_connector(bot_id, connector_id)
     s.remove_bot_connector(bot_id, connector_id)
     s.enqueue_host_rpc(target_machine, protocol.METHOD_CONNECTORS_REMOVE, std.json.encode(protocol.ConnectorNameParams { bot_id: bot_id.clone(), name: conn_name }))
     s.enqueue_host_rpc(target_machine, protocol.METHOD_CONNECTORS_LIST, std.json.encode(protocol.BotIdParams { bot_id }))

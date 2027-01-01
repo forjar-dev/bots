@@ -1,5 +1,7 @@
 namespace desktop
 
+const FILE_PICKER_UNSUPPORTED: str = "No file picker on this system yet"
+
 struct CliOptions {
     pub theme_override: Option<desktop.theme.ThemeMode> = .None
     pub demo: bool = false
@@ -252,7 +254,40 @@ fn handle_rpc_failure(
     if handle_knowledge_or_runs_failure(mut state, method, params_json, msg) {
         return
     }
+    let failed = protocol.RpcRequest { id: "", method: method.clone(), params_json: params_json.clone() }
+    if handle_connector_key_failure(mut state, machine_id, failed, msg) {
+        return
+    }
     route_rpc_error(mut state, method, msg)
+}
+
+fn requested_connector(params_json: str) -> Option<desktop.state.RequestedConnector> {
+    let parsed = std.json.decode<desktop.state.RequestedConnector>(params_json) catch {
+        std.json.Bad { .. } => return .None
+    }
+    .Some(parsed)
+}
+
+/// Key failures stay under the connectors, where the owner asked for the change.
+fn handle_connector_key_failure(
+    mut state: desktop.state.AppState,
+    machine_id: str,
+    failed: protocol.RpcRequest,
+    msg: str,
+) -> bool {
+    if failed.method == protocol.METHOD_CONNECTORS_ADD {
+        let .Some(params) = requested_connector(failed.params_json) else { return false }
+        return state.note_connector_not_added(machine_id, params, msg)
+    }
+    if failed.method == protocol.METHOD_SECRETS_SET {
+        let .Some(key) = desktop.hosts.decode_secret_key_name(failed.params_json) else { return false }
+        return state.note_key_not_saved(machine_id, key, msg)
+    }
+    if failed.method == protocol.METHOD_SECRETS_DELETE {
+        let .Some(key) = desktop.hosts.decode_secret_key_name(failed.params_json) else { return false }
+        return state.note_key_not_deleted(machine_id, key, msg)
+    }
+    false
 }
 
 /// Failures of review and history calls stay where the owner asked for them, not in the chat banner.
@@ -591,7 +626,26 @@ fn apply_rpc_response(
         let items = std.json.decode<Vec<protocol.ConnectorDto>>(resp.result_json) catch {
             std.json.Bad { .. } => return
         }
-        state.apply_bot_connectors(bid, items)
+        state.apply_bot_connectors(machine_id, bid, items)
+        return
+    }
+    if method == protocol.METHOD_CONNECTORS_ADD {
+        let .Some(params) = requested_connector(params_json) else { return }
+        state.confirm_connector_added(machine_id, params)
+        return
+    }
+    if method == protocol.METHOD_SECRETS_SET {
+        if desktop.hosts.decode_secret_key_name(params_json) is .Some(key) {
+            state.confirm_key_saved(machine_id, key)
+        }
+        return
+    }
+    if method == protocol.METHOD_SECRETS_DELETE {
+        if desktop.hosts.decode_secret_key_name(params_json) is .Some(key) {
+            if desktop.hosts.decode_secret_deleted(resp.result_json) is .Some(deleted) {
+                state.confirm_key_deleted(machine_id, key, deleted)
+            }
+        }
         return
     }
     if method == protocol.METHOD_CONNECTORS_DISCOVER_MAC {
@@ -1734,6 +1788,7 @@ pub fn main() -> u8 {
                     state.atlas = desktop.theme.IconAtlas.empty()
                     runner.request_quit()
                     if !saved {
+                        std.sys.Stdio.eprintln("screenshot not saved to $out_path")
                         return 1u8
                     }
                     break
@@ -1834,124 +1889,8 @@ pub fn main() -> u8 {
                     runner.invalidate(ui.app.MAIN)
                 }
             }
-            let secret_changed = false
-            if move std.mem.replace(mut state.settings.pending_secret_store, .None) is .Some((skey, sval)) {
-                let sref = "{{secret:$skey}}"
-                let stored_ok = false
-                if !opts.demo && !opts.no_daemon {
-                    stored_ok = provide { ui.desktop.CredentialHost.Live } {
-                        let wres = try desktop.hosts.store_connector_secret(skey, std.bytes.of_str(sval))
-                        match wres {
-                            .Ok(_) => match try desktop.hosts.read_connector_secret(skey) {
-                                .Ok(bytes) => !bytes.is_empty()
-                                .Err(_) => false
-                            }
-                            .Err(_) => false
-                        }
-                    }
-                    if stored_ok && state.conn_status == .Connected {
-                        let payload = desktop.hosts.encode_secret_set_params(skey, sval)
-                        let sync_ok = match try reg.route_rpc(desktop.hosts.LOCAL_MACHINE_ID, desktop.hosts.METHOD_SECRETS_SET, payload) {
-                            .Ok(resp) => resp.ok
-                            .Err(_) => false
-                        }
-                        state.settings.last_secret_status = if sync_ok {
-                            .Some("Mac Keychain: Saved · Target machine (local daemon): Synced.")
-                        } else {
-                            .Some("Mac Keychain: Saved · Target machine (local daemon): Sync required.")
-                        }
-                    } else if stored_ok {
-                        state.settings.last_secret_status = .Some("Mac Keychain: Saved · Target machine: Sync required.")
-                    } else {
-                        state.settings.last_secret_status = .Some("Mac Keychain: Failed to save secret.")
-                    }
-                } else {
-                    stored_ok = !sval.is_empty()
-                    state.settings.last_secret_status = .Some("${desktop.hosts.connector_secret_status_label(stored_ok)}.")
-                }
-                state.settings.connector_secret_statuses.insert(sref, stored_ok)
-                state.settings.rev += 1u64
-                state.sidebar.rev += 1u64
-                secret_changed = true
-            }
-            if move std.mem.replace(mut state.settings.pending_secret_sync, .None) is .Some((target_mid, skey)) {
-                let sref = "{{secret:$skey}}"
-                let target_name = state.machine_name(target_mid)
-                if !opts.demo && !opts.no_daemon {
-                    let read_res = provide { ui.desktop.CredentialHost.Live } {
-                        try desktop.hosts.read_connector_secret(skey)
-                    }
-                    match read_res {
-                        .Ok(bytes) if !bytes.is_empty() => {
-                            let sval = std.text.from_utf8_lossy(bytes.view_of())
-                            let payload = desktop.hosts.encode_secret_set_params(skey, sval)
-                            let sync_ok = match try reg.route_rpc(target_mid, desktop.hosts.METHOD_SECRETS_SET, payload) {
-                                .Ok(resp) => resp.ok
-                                .Err(_) => false
-                            }
-                            state.settings.connector_secret_statuses.insert(sref, true)
-                            state.settings.last_secret_status = if sync_ok {
-                                .Some("Mac Keychain: Saved · Target machine ($target_name): Synced.")
-                            } else {
-                                .Some("Mac Keychain: Saved · Target machine ($target_name): Sync failed.")
-                            }
-                        }
-                        _ => {
-                            state.settings.connector_secret_statuses.insert(sref, false)
-                            state.settings.last_secret_status = .Some("Mac Keychain: Missing · Save secret before syncing to $target_name.")
-                        }
-                    }
-                } else {
-                    state.settings.last_secret_status = .Some("Mac Keychain: Saved · Target machine ($target_name): Synced.")
-                }
-                state.settings.rev += 1u64
-                state.sidebar.rev += 1u64
-                secret_changed = true
-            }
-            if move std.mem.replace(mut state.settings.pending_secret_delete, .None) is .Some(dkey) {
-                let dref = "{{secret:$dkey}}"
-                if !opts.demo && !opts.no_daemon {
-                    let del_ok = provide { ui.desktop.CredentialHost.Live } {
-                        match try desktop.hosts.delete_connector_secret(dkey) {
-                            .Ok(_) => true
-                            .Err(_) => false
-                        }
-                    }
-                    if state.conn_status == .Connected {
-                        let payload = desktop.hosts.encode_secret_delete_params(dkey)
-                        match try reg.route_rpc(desktop.hosts.LOCAL_MACHINE_ID, desktop.hosts.METHOD_SECRETS_DELETE, payload) {
-                            .Ok(_) => {}
-                            .Err(_) => { std.sys.Stdio.eprintln("daemon secrets.delete sync unavailable") }
-                        }
-                    }
-                    state.settings.last_secret_status = if del_ok {
-                        .Some("Removed from Mac Keychain & local daemon.")
-                    } else {
-                        .Some("Removed from target daemon.")
-                    }
-                } else {
-                    state.settings.last_secret_status = .Some("Secret removed.")
-                }
-                state.settings.connector_secret_statuses.insert(dref, false)
-                state.settings.rev += 1u64
-                state.sidebar.rev += 1u64
-                secret_changed = true
-            }
-            if state.settings.pending_secret_check_ref is .Some(sref) {
-                let ref_copy = sref.clone()
-                state.settings.pending_secret_check_ref = .None
-                if !opts.demo && !opts.no_daemon {
-                    let exists = provide { ui.desktop.CredentialHost.Live } {
-                        desktop.hosts.check_connector_secret_ref(ref_copy)
-                    }
-                    state.settings.connector_secret_statuses.insert(ref_copy, exists)
-                    state.settings.last_secret_status = .Some("${desktop.hosts.connector_secret_status_label(exists)}.")
-                    state.settings.rev += 1u64
-                    state.sidebar.rev += 1u64
-                    secret_changed = true
-                }
-            }
             let clip_changed = false
+            let picker_missing = false
             if state.sidebar.pending_add_project_picker {
                 state.sidebar.pending_add_project_picker = false
                 if !opts.demo && !opts.no_daemon {
@@ -1963,6 +1902,9 @@ pub fn main() -> u8 {
                             can_choose_directories: true,
                             allows_multiple: false,
                         })
+                        if res is .Err(.Unsupported) {
+                            picker_missing = true
+                        }
                         match res {
                             .Ok(opt) => opt
                             .Err(_) => .None
@@ -1987,6 +1929,9 @@ pub fn main() -> u8 {
                             title: .Some("Attach files"),
                             allows_multiple: true,
                         })
+                        if res is .Err(.Unsupported) {
+                            picker_missing = true
+                        }
                         match res {
                             .Ok(opt) => opt
                             .Err(_) => .None
@@ -1997,6 +1942,10 @@ pub fn main() -> u8 {
                         clip_changed = true
                     }
                 }
+            }
+            if picker_missing {
+                state.push_toast(FILE_PICKER_UNSUPPORTED, true)
+                clip_changed = true
             }
             if state.chat.pending_open_url is .Some(url) {
                 let target_url = url.clone()
@@ -2123,7 +2072,7 @@ pub fn main() -> u8 {
             if !opts.demo && !opts.no_daemon {
                 ssh_changed = handle_pending_ssh_actions(mut reg, mut state, std.perf.now_ns())
             }
-            if (vlist_changed || clip_changed || secret_changed || read_changed || rpc_changed || term_write_changed || ssh_changed) && runner.is_open(ui.app.MAIN) {
+            if (vlist_changed || clip_changed || read_changed || rpc_changed || term_write_changed || ssh_changed) && runner.is_open(ui.app.MAIN) {
                 runner.invalidate(ui.app.MAIN)
             }
             if state.settings.machines_dirty && !machines_path.is_empty() {

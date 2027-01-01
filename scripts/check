@@ -93,6 +93,11 @@ boundaries() {
         echo "boundary error: daemon/ must not reference ui* or desktop" >&2
         exit 1
     fi
+    # Connector keys live only on the bot's machine: the desktop never uses the OS credential store.
+    if grep -rnq 'CredentialHost' desktop/ --include='*.blood'; then
+        echo "boundary error: desktop/ must not use ui.desktop.CredentialHost" >&2
+        exit 1
+    fi
     # Repository rules: error catalog, SQL ownership, acyclic imports, portability,
     # UTF-8 slicing and (scope "all") the desktop view rules.
     python3 - "$scope" <<'PY'
@@ -635,7 +640,16 @@ smoke() {
         exit 1
     }
 
-    out/forjar-botsd serve --home "$TMP" --sock "$TMP/daemon.sock" &
+    # No real agent CLI: a fake for each name the daemon looks up, and only the tools it runs.
+    # It also searches /usr/local/bin and Homebrew by itself, after PATH, so the fakes must win.
+    mkdir "$TMP/bin"
+    for cli in claude codex opencode cursor-agent agy copilot gh; do
+        printf '#!/bin/sh\necho forjar-fake-cli\n' >"$TMP/bin/$cli"
+        chmod +x "$TMP/bin/$cli"
+    done
+    ln -s /bin/sh /usr/bin/mkfifo "$TMP/bin/"
+
+    env HOME="$TMP" PATH="$TMP/bin" out/forjar-botsd serve --home "$TMP" --sock "$TMP/daemon.sock" &
     DAEMON_PID=$!
 
     # Bounded wait for the socket (max 10 s).

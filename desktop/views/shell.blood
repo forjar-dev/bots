@@ -207,12 +207,12 @@ pub enum Msg {
     SetConnectorTransport { transport: str }
     SetConnectorName { value: str }
     SetConnectorTarget { value: str }
-    SetConnectorSecretRef { value: str }
-    SetConnectorSecretValue { value: str }
-    CheckConnectorSecret { secret_ref: str }
-    SyncConnectorSecret { bot_id: str, secret_ref: str }
-    DeleteConnectorSecret { secret_ref: str }
-    SubmitAddConnector { bot_id: str }
+    SetConnectorKeyName { value: str }
+    SetConnectorKeyValue { value: str }
+    SetEnteredKey { key: str, value: str }
+    SaveEnteredKey { machine_id: str, bot_id: str, key: str }
+    DeleteConnectorKey { machine_id: str, bot_id: str, key: str }
+    SubmitAddConnector { machine_id: str, bot_id: str }
     RemoveBotConnector { bot_id: str, connector_id: str }
     SetDeleteBotTransfer { bot_id: str }
     OpenNewWake
@@ -309,6 +309,16 @@ pub fn on_msg_live(mut s: desktop.state.AppState, move msg: Msg, mut cmds: ui.Cm
 }
 
 pub fn on_msg_at_with_letters(mut s: desktop.state.AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>, now_ns: u64) needs { desktop.text.Letters } {
+    let selected = s.sidebar.selected_bot.clone()
+    apply_msg(mut s, move msg, mut cmds, now_ns)
+    // Opening another bot leaves the form even while its settings pane stays up.
+    if s.sidebar.selected_bot != selected {
+        s.drop_connector_form()
+    }
+    s.forget_connector_form_off_screen()
+}
+
+fn apply_msg(mut s: desktop.state.AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>, now_ns: u64) needs { desktop.text.Letters } {
     match move msg {
         .ToggleSidebar => {
             s.toggle_sidebar()
@@ -493,7 +503,6 @@ pub fn on_msg_at_with_letters(mut s: desktop.state.AppState, move msg: Msg, mut 
             s.settings.connectors_import_open = false
             s.settings.bot_dropdown_open = ""
             s.settings.add_connector_open = false
-            s.settings.connector_secret_value = ""
             s.settings.connector_error = .None
         }
         .SelectBot { bot_id } => handle_select_bot(mut s, bot_id)
@@ -816,20 +825,16 @@ pub fn on_msg_at_with_letters(mut s: desktop.state.AppState, move msg: Msg, mut 
             s.settings.connector_error = .None
             s.settings.rev += 1u64
         }
-        .SetConnectorSecretRef { value } => {
-            s.settings.connector_secret_ref = value.clone()
+        .SetConnectorKeyName { value } => {
+            s.settings.connector_key_name = value.clone()
             s.settings.connector_error = .None
             s.settings.rev += 1u64
         }
-        .SetConnectorSecretValue { value } => {
-            s.settings.connector_secret_value = value.clone()
-            s.settings.connector_error = .None
-            s.settings.rev += 1u64
-        }
-        .CheckConnectorSecret { secret_ref } => handle_check_connector_secret(mut s, secret_ref)
-        .SyncConnectorSecret { bot_id, secret_ref } => handle_sync_connector_secret(mut s, bot_id, secret_ref)
-        .DeleteConnectorSecret { secret_ref } => handle_delete_connector_secret(mut s, secret_ref)
-        .SubmitAddConnector { bot_id } => handle_submit_add_connector(mut s, bot_id)
+        .SetConnectorKeyValue { value } => handle_set_connector_key_value(mut s, value)
+        .SetEnteredKey { key, value } => handle_set_entered_key(mut s, key, value)
+        .SaveEnteredKey { machine_id, bot_id, key } => handle_save_entered_key(mut s, machine_id, bot_id, key)
+        .DeleteConnectorKey { machine_id, bot_id, key } => handle_delete_connector_key(mut s, machine_id, bot_id, key)
+        .SubmitAddConnector { machine_id, bot_id } => handle_submit_add_connector(mut s, machine_id, bot_id)
         .RemoveBotConnector { bot_id, connector_id } => handle_remove_bot_connector(mut s, move bot_id, connector_id)
         .OpenNewWake => handle_open_new_wake(mut s)
         .OpenNewPrWatch { ticket_id, bot_id, repo, number } => handle_open_new_pr_watch(mut s, ticket_id, bot_id, repo, number)

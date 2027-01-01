@@ -214,7 +214,7 @@ pub struct MachineEntry {
 pub fn default_local_machine_entry() -> MachineEntry {
     MachineEntry {
         machine_id: desktop.hosts.LOCAL_MACHINE_ID,
-        name: desktop.hosts.LOCAL_MACHINE_NAME,
+        name: desktop.hosts.local_machine_name(),
         kind: "local",
         ssh_target: "",
         remote_sock: "",
@@ -239,6 +239,21 @@ pub struct SkillItem {
     pub over_budget: bool = false
 }
 
+/// What the bot's machine last said about one key. `.Unreported` until it answers.
+@derive(Copy, std.Eq, std.Show)
+pub enum KeyStatus {
+    Unreported
+    Saved
+    Missing
+}
+
+/// A key a connector reads on its bot's machine, by name. The app never holds its value.
+@derive(std.Eq, std.Show)
+pub struct ConnectorKey {
+    pub name: str
+    pub status: KeyStatus = .Unreported
+}
+
 @derive(std.Eq, std.Show)
 pub struct ConnectorItem {
     pub connector_id: str
@@ -246,10 +261,8 @@ pub struct ConnectorItem {
     pub name: str
     pub transport: str = "url"
     pub target: str = ""
-    /// Must be empty or strictly a Keychain reference `{{secret:KEY}}`. Never plaintext secrets.
-    pub secret_ref: str = ""
+    pub keys: Vec<ConnectorKey> = []
     pub enabled: bool = true
-    pub missing_keys: Vec<str> = []
 }
 
 @derive(std.Eq, std.Show)

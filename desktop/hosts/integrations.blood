@@ -1,12 +1,7 @@
 /// Integration helpers:
-/// - Strict `{{secret:KEY}}` reference validation for Connectors/MCP (never stores raw secrets in UI prefs or JSON).
-/// - macOS Keychain secret wrapper over `ui.desktop.CredentialHost`.
+/// - Connector/MCP spec validation and the `secrets.set` / `secrets.delete` payloads.
 /// - Desktop notifications wrapper over `ui.desktop.Host`.
 namespace desktop.hosts
-
-pub const CONNECTOR_KEYCHAIN_SERVICE: str = "com.forjar.bots.connector"
-pub const METHOD_SECRETS_SET: str = "secrets.set"
-pub const METHOD_SECRETS_DELETE: str = "secrets.delete"
 
 @derive(std.Json, std.Eq)
 struct SecretSetWire {
@@ -15,7 +10,7 @@ struct SecretSetWire {
 }
 
 @derive(std.Json, std.Eq, std.Show)
-struct SecretDeleteWire {
+struct SecretKeyWire {
     pub key: str
 }
 
@@ -26,7 +21,28 @@ pub fn encode_secret_set_params(key: str, value: str) -> str {
 
 /// Encodes RPC params for `secrets.delete`.
 pub fn encode_secret_delete_params(key: str) -> str {
-    std.json.encode(SecretDeleteWire { key: key.clone() })
+    std.json.encode(SecretKeyWire { key: key.clone() })
+}
+
+@derive(std.Json, Copy)
+struct SecretDeleteReplyWire {
+    pub deleted: bool
+}
+
+/// Whether `secrets.delete` removed anything: an ok reply also answers a key that was not there.
+pub fn decode_secret_deleted(result_json: str) -> Option<bool> {
+    let reply = std.json.decode<SecretDeleteReplyWire>(result_json) catch {
+        std.json.Bad { .. } => return .None
+    }
+    .Some(reply.deleted)
+}
+
+/// The key a `secrets.set` or `secrets.delete` request named, read without its value.
+pub fn decode_secret_key_name(params_json: str) -> Option<str> {
+    let parsed = std.json.decode<SecretKeyWire>(params_json) catch {
+        std.json.Bad { .. } => return .None
+    }
+    .Some(parsed.key)
 }
 
 @derive(std.Eq, std.Show)
@@ -73,21 +89,13 @@ pub fn parse_notification_payload(raw: str) -> Option<NotificationDeepLink> {
     .Some(NotificationDeepLink { bot_id, chat_id, ticket_id })
 }
 
-/// User-facing status label for a connector Mac Keychain entry check.
-pub fn connector_secret_status_label(exists: bool) -> str {
-    if exists {
-        "Mac Keychain: Saved"
-    } else {
-        "Mac Keychain: Missing"
-    }
-}
-
 @derive(std.Eq, std.Show)
 pub struct ConnectorSpec {
     pub name: str
     pub transport: str = "url"
     pub target: str
-    pub secret_ref: str = ""
+    /// Name of the key it reads on the bot's machine, or empty.
+    pub key_name: str = ""
 }
 
 priv fn is_secret_key_start_char(b: u8) -> bool {
@@ -119,23 +127,12 @@ pub fn is_forbidden_secret_key(raw: str) -> bool {
     false
 }
 
-/// Validates that `raw` is strictly a `{{secret:KEY}}` reference where `KEY` is 1..64 bytes
-/// matching `[A-Z_][A-Z0-9_]*` and is not a forbidden security-sensitive environment variable.
-/// Rejects raw tokens, leading digits, whitespace, lowercase keys, reserved env names, and extra text.
-pub fn validate_secret_ref(raw: str) -> bool {
-    if !raw.starts_with(protocol.SECRET_REF_PREFIX) || !raw.ends_with(protocol.SECRET_REF_SUFFIX) {
+/// A key name is 1..64 bytes of `[A-Z_][A-Z0-9_]*` and not a security-sensitive variable.
+pub fn validate_key_name(raw: str) -> bool {
+    if raw.len() == 0u64 || raw.len() > 64u64 {
         return false
     }
-    let plen = protocol.SECRET_REF_PREFIX.len()
-    let slen = protocol.SECRET_REF_SUFFIX.len()
-    if raw.len() <= plen + slen {
-        return false
-    }
-    let key = raw[plen..raw.len() - slen]
-    if key.len() == 0u64 || key.len() > 64u64 {
-        return false
-    }
-    let bytes = std.bytes.of_str(key)
+    let bytes = std.bytes.of_str(raw)
     if !is_secret_key_start_char(bytes[0]) {
         return false
     }
@@ -144,20 +141,8 @@ pub fn validate_secret_ref(raw: str) -> bool {
             return false
         }
     }
-    if is_forbidden_secret_key(key) {
-        return false
-    }
-    true
-}
-
-/// Extracts `KEY` from a valid `{{secret:KEY}}` reference, returning `.None` otherwise.
-pub fn extract_secret_key(raw: str) -> Option<str> {
-    if !validate_secret_ref(raw) {
-        return .None
-    }
-    let plen = protocol.SECRET_REF_PREFIX.len()
-    let slen = protocol.SECRET_REF_SUFFIX.len()
-    .Some("${raw[plen..raw.len() - slen]}")
+    // A key pasted into the name field would be stored and shown as a name.
+    !is_forbidden_secret_key(raw) && !protocol.contains_raw_secret_pattern(raw)
 }
 
 /// Normalizes connector transport strictly to `"url"` or `"command"`.
@@ -169,7 +154,7 @@ pub fn normalize_connector_transport(raw: str) -> str {
     }
 }
 
-/// Validates a Connector/MCP spec before accepting it into state or sending it to the daemon.
+/// Validates a Connector/MCP spec before sending it to the daemon.
 /// Returns `.None` when valid, or `.Some(user_facing_error)` when rejected.
 pub fn validate_connector_spec(spec: ConnectorSpec) -> Option<str> {
     if spec.name.trim().is_empty() {
@@ -187,37 +172,13 @@ pub fn validate_connector_spec(spec: ConnectorSpec) -> Option<str> {
     }
     // Reject inline plaintext secrets embedded directly in target URL or command args.
     if protocol.contains_raw_secret_pattern(tgt) {
-        return .Some("Do not put plaintext secrets in target. Reference macOS Keychain via {{secret:KEY}}.")
+        return .Some("Do not put plaintext secrets in target. Use a reference like {{secret:KEY}}.")
     }
-    let sref = spec.secret_ref.trim()
-    if !sref.is_empty() && extract_secret_key(sref) is .None {
-        return .Some("Secret must be a Keychain reference like {{secret:LINEAR_API_KEY}} ([A-Z_][A-Z0-9_]*, non-reserved env name). Plaintext secrets are rejected.")
+    let key = spec.key_name.trim()
+    if !key.is_empty() && !validate_key_name(key) {
+        return .Some("Key name must look like LINEAR_API_KEY: A-Z, 0-9 and _, not a reserved environment variable.")
     }
     .None
-}
-
-/// Checks whether the Keychain entry referenced by `{{secret:KEY}}` exists.
-pub fn check_connector_secret_ref(secret_ref: str) -> bool needs { ui.desktop.CredentialHost } {
-    let .Some(key) = extract_secret_key(secret_ref.trim()) else {
-        return false
-    }
-    let res = try ui.desktop.CredentialHost.get(CONNECTOR_KEYCHAIN_SERVICE, key)
-    match res {
-        .Ok(_) => true
-        .Err(_) => false
-    }
-}
-
-pub fn store_connector_secret(key: str, secret: [u8]) needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
-    ui.desktop.CredentialHost.set(CONNECTOR_KEYCHAIN_SERVICE, key, secret)?
-}
-
-pub fn read_connector_secret(key: str) -> Vec<u8> needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
-    ui.desktop.CredentialHost.get(CONNECTOR_KEYCHAIN_SERVICE, key)?
-}
-
-pub fn delete_connector_secret(key: str) needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
-    ui.desktop.CredentialHost.delete(CONNECTOR_KEYCHAIN_SERVICE, key)?
 }
 
 /// Dispatches a native desktop notification via `ui.desktop.Host`.

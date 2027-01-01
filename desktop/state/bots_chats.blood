@@ -1337,6 +1337,15 @@ pub fn AppState.apply_notification_deep_link(
     mut s: AppState,
     link: desktop.hosts.NotificationDeepLink,
 ) -> bool {
+    let routed = s.route_notification_deep_link(link)
+    s.forget_connector_form_off_screen()
+    routed
+}
+
+priv fn AppState.route_notification_deep_link(
+    mut s: AppState,
+    link: desktop.hosts.NotificationDeepLink,
+) -> bool {
     if !link.ticket_id.is_empty() && s.ticket_index(link.ticket_id) is .Some(_) {
         if !link.bot_id.is_empty() && s.bot_index(link.bot_id) is .Some(_) {
             s.select_bot(link.bot_id)
@@ -1363,39 +1372,6 @@ pub fn AppState.apply_notification_deep_link(
         s.active_view = .Chat
         s.pending_window_activate = true
         return true
-    }
-    false
-}
-
-pub fn AppState.find_connector_secret_ref(s: AppState, bot_id: str, connector_id: str) -> Option<str> {
-    let .Some(bix) = s.bot_index(bot_id) else { return .None }
-    for c in s.sidebar.bots[bix].connectors {
-        if c.connector_id == connector_id {
-            return if c.secret_ref.trim().is_empty() { .None } else { .Some(c.secret_ref.trim()) }
-        }
-    }
-    .None
-}
-
-pub fn AppState.any_other_connector_uses_secret(
-    s: AppState,
-    bot_id: str,
-    connector_id: str,
-    secret_ref: str,
-) -> bool {
-    let target = secret_ref.trim()
-    if target.is_empty() {
-        return false
-    }
-    for bot in s.sidebar.bots {
-        for c in bot.connectors {
-            if bot.bot_id == bot_id && c.connector_id == connector_id {
-                continue
-            }
-            if c.secret_ref.trim() == target {
-                return true
-            }
-        }
     }
     false
 }
@@ -1443,36 +1419,11 @@ pub fn AppState.import_bot_skill(mut s: AppState, bot_id: str, name: str) {
         skill_id: sid,
         bot_id: bot_id.clone(),
         name: clean,
-        description: "Imported from This Mac",
+        description: "Imported from ${desktop.hosts.local_machine_name()}",
         source: "mac",
         proposed: true,
     })
     s.sidebar.rev += 1
-}
-
-pub fn AppState.add_bot_connector(
-    mut s: AppState,
-    bot_id: str,
-    spec: desktop.hosts.ConnectorSpec,
-) -> Option<str> {
-    if desktop.hosts.validate_connector_spec(spec) is .Some(err) {
-        return .Some(err)
-    }
-    let .Some(bix) = s.bot_index(bot_id) else {
-        return .Some("Bot not found.")
-    }
-    let cid = s.next_id("conn")
-    s.sidebar.bots[bix].connectors.push(ConnectorItem {
-        connector_id: cid,
-        bot_id: bot_id.clone(),
-        name: spec.name.trim(),
-        transport: desktop.hosts.normalize_connector_transport(spec.transport),
-        target: spec.target.trim(),
-        secret_ref: spec.secret_ref.trim(),
-        enabled: true,
-    })
-    s.sidebar.rev += 1
-    .None
 }
 
 pub fn AppState.apply_bot_skills(mut s: AppState, bot_id: str, items: Vec<protocol.SkillDto>) {
@@ -1496,39 +1447,6 @@ pub fn AppState.apply_bot_skills(mut s: AppState, bot_id: str, items: Vec<protoc
         })
     }
     s.sidebar.bots[bix].skills = next
-    s.sidebar.rev += 1u64
-    s.settings.rev += 1u64
-}
-
-pub fn AppState.apply_bot_connectors(mut s: AppState, bot_id: str, items: Vec<protocol.ConnectorDto>) {
-    let .Some(bix) = s.bot_index(bot_id) else { return }
-    let next: Vec<ConnectorItem> = []
-    for c in items {
-        if c.name.trim().is_empty() {
-            continue
-        }
-        let is_url = !c.url.trim().is_empty()
-        let transport = if is_url { "url" } else { "command" }
-        let target = if is_url { c.url.clone() } else { c.command.clone() }
-        let secret_ref = if !c.secret_refs.is_empty() {
-            c.secret_refs[0].clone()
-        } else if !c.env_refs.is_empty() {
-            "{{secret:${c.env_refs[0]}}}"
-        } else {
-            ""
-        }
-        next.push(ConnectorItem {
-            connector_id: c.name.clone(),
-            bot_id: bot_id.clone(),
-            name: c.name.clone(),
-            transport,
-            target,
-            secret_ref,
-            enabled: true,
-            missing_keys: c.missing_keys.clone(),
-        })
-    }
-    s.sidebar.bots[bix].connectors = next
     s.sidebar.rev += 1u64
     s.settings.rev += 1u64
 }
@@ -1574,6 +1492,7 @@ pub fn AppState.question_text_draft(s: AppState, approval_id: str) -> str {
 pub fn AppState.remove_bot_connector(mut s: AppState, bot_id: str, connector_id: str) {
     let .Some(bix) = s.bot_index(bot_id) else { return }
     s.sidebar.bots[bix].connectors.retain(|c| c.connector_id != connector_id)
+    s.drop_entered_values_without_field()
     s.sidebar.rev += 1
 }
 
@@ -1612,10 +1531,7 @@ pub fn AppState.handle_escape_shortcut(mut s: AppState) {
                 return
             }
             if s.settings.add_connector_open {
-                s.settings.add_connector_open = false
-                s.settings.connector_secret_value = ""
-                s.settings.connector_error = .None
-                s.settings.rev += 1u64
+                s.close_add_connector()
                 return
             }
         }
@@ -1629,8 +1545,8 @@ pub fn AppState.handle_escape_shortcut(mut s: AppState) {
         s.settings.connectors_import_open = false
         s.settings.bot_dropdown_open = ""
         s.settings.add_connector_open = false
-        s.settings.connector_secret_value = ""
         s.settings.connector_error = .None
+        s.forget_connector_form_off_screen()
         return
     }
     if s.chat.attach_menu_open || s.chat.model_menu_open || s.sidebar.bot_menu_id is .Some(_) || s.sidebar.chat_menu_id is .Some(_) || s.sidebar.add_project_menu_open || s.sidebar.machine_menu_open || s.home.bot_picker_open || s.board.ticket_options_open || s.board.transfer_menu_open || s.terminals.picker_open {

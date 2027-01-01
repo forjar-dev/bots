@@ -97,7 +97,7 @@ pub struct RightPanelSlice {
     pub engine_label: str = "claude"
     pub model_label: str = ""
     pub effort_label: str = "default"
-    pub computer_name: str = "This Mac"
+    pub computer_name: str = desktop.hosts.local_machine_name()
     pub permission_mode: str = "ask"
     pub automations: Vec<AutomationPreview> = []
     pub show_closed_tickets: bool = false
@@ -179,12 +179,6 @@ pub struct SettingsSlice {
     pub sounds_enabled: bool = false
     pub last_notification_status: Option<str> = .None
     pub pending_test_notification: bool = false
-    pub pending_secret_check_ref: Option<str> = .None
-    pub pending_secret_store: Option<(str, str)> = .None
-    pub pending_secret_delete: Option<str> = .None
-    pub pending_secret_sync: Option<(str, str)> = .None
-    pub connector_secret_statuses: Map<str, bool> = Map.new()
-    pub last_secret_status: Option<str> = .None
     pub pending_check_machines: Vec<str> = []
     pub pending_deploy_machine_id: Option<str> = .None
     pub enabled_clis: Vec<str> = ["claude", "codex", "opencode", "cursor-agent", "agy", "copilot"]
@@ -210,8 +204,8 @@ pub struct SettingsSlice {
     pub connector_name: str = ""
     pub connector_transport: str = "url"
     pub connector_target: str = ""
-    pub connector_secret_ref: str = ""
-    pub connector_secret_value: str = ""
+    pub connector_key_name: str = ""
+    pub connector_form: Option<ConnectorForm> = .None
     pub connector_error: Option<str> = .None
     // Keyed by `catalog_key(machine_id, engine_id)` (`"<machine_id>:<engine_id>"`) so remote catalogs never bleed across machines.
     pub engine_catalogs: Map<str, protocol.EngineCatalogDto> = Map.new()
@@ -283,7 +277,7 @@ pub struct AppState {
     pub avatar_draft: AvatarDraft = AvatarDraft {}
     pub rename_draft: str = ""
     pub conn_status: desktop.hosts.ConnectionStatus = .Disconnected
-    pub daemon_machine: str = "This Mac"
+    pub daemon_machine: str = desktop.hosts.local_machine_name()
     pub daemon_version: str = ""
     pub current_seq: u64 = 0
     /// Unreadable events noted by the reducer; the main loop logs and clears them.
@@ -1012,6 +1006,7 @@ pub fn AppState.remove_machine(mut s: AppState, machine_id: str) -> bool {
     }
     s.sidebar.rev += 1
     s.settings.rev += 1
+    s.forget_connector_form_off_screen()
     true
 }
 
@@ -1031,6 +1026,7 @@ pub fn AppState.set_machine_status(
             s.sidebar.machines[ix].ssh_connect_in_flight = false
             // A snapshot applied before the link was marked up could not ask for them.
             s.request_missing_knowledge_diffs(machine_id)
+            s.refresh_connectors_on_screen(machine_id)
         } else if status == .Offline {
             s.sidebar.machines[ix].live_fd = .None
             s.sidebar.machines[ix].ssh_connect_in_flight = false
@@ -1159,6 +1155,7 @@ pub fn AppState.apply_snapshot(mut s: AppState, machine_id: str, snap: protocol.
     }
     s.sidebar.bots.retain(|b| b.machine_id != machine_id || seen_bots.contains(b.bot_id))
     s.sidebar.bot_count = s.sidebar.bots.len()
+    s.forget_connector_form_off_screen()
 
     let chats = std.json.decode<Vec<protocol.ChatDto>>(snap.chats_json) catch {
         std.json.Bad { .. } => []
@@ -1404,6 +1401,7 @@ pub fn AppState.apply_welcome(mut s: AppState, welcome: protocol.Welcome) {
     }
     // A local reconnect replays events instead of a snapshot, so nothing else would ask again.
     s.request_missing_knowledge_diffs(desktop.hosts.LOCAL_MACHINE_ID)
+    s.refresh_connectors_on_screen(desktop.hosts.LOCAL_MACHINE_ID)
 }
 
 pub fn AppState.set_connection_status(mut s: AppState, status: desktop.hosts.ConnectionStatus) {
