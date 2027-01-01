@@ -483,7 +483,7 @@ fn broadcast_event(mut state: ServerState, ev: protocol.EventEnvelope) {
 
 /// Sends the queued events. A client drops anything at or below the last `seq` it applied, and one unit of
 /// work may persist an event early and announce it late, so persisted events leave in ascending `seq`.
-fn flush_events(mut state: ServerState, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+fn flush_events(mut state: ServerState, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.os.Libc } {
     if state.outbound_events.is_empty() {
         return
     }
@@ -512,7 +512,7 @@ fn in_seq_order(queued: [protocol.EventEnvelope]) -> Vec<protocol.EventEnvelope>
     out
 }
 
-fn broadcast_raw(mut state: ServerState, mut poll: std.sys.Poller, bytes: [u8]) needs { std.sys.Poll, std.sys.Net } {
+fn broadcast_raw(mut state: ServerState, mut poll: std.sys.Poller, bytes: [u8]) needs { std.sys.Poll, std.sys.Net, std.os.Libc } {
     let fds: Vec<i32> = [fd for fd in state.clients.keys_view()]
     for fd in fds {
         let .Some(c) = state.clients.remove(fd) else { continue }
@@ -523,7 +523,7 @@ fn broadcast_raw(mut state: ServerState, mut poll: std.sys.Poller, bytes: [u8]) 
     }
 }
 
-fn broadcast_terminal_bytes(mut state: ServerState, mut poll: std.sys.Poller, bytes: [u8]) needs { std.sys.Poll, std.sys.Net } {
+fn broadcast_terminal_bytes(mut state: ServerState, mut poll: std.sys.Poller, bytes: [u8]) needs { std.sys.Poll, std.sys.Net, std.os.Libc } {
     let fds: Vec<i32> = [fd for fd in state.clients.keys_view()]
     for fd in fds {
         let .Some(c) = state.clients.remove(fd) else { continue }

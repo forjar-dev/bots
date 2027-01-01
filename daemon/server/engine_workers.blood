@@ -35,7 +35,7 @@ fn stop_live_worker_engine(
     mut db: bsqlite.Database,
     mut poll: std.sys.Poller,
     worker_id: str,
-) needs { std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+) needs { std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc } {
     let key = worker_engine_key(worker_id)
     withdraw_pending_approvals_for_key(mut state, mut db, key)
     if state.engines.remove(key) is .Some(eng) {
@@ -55,7 +55,7 @@ fn stop_worker_engines_confirmed(
     mut db: bsqlite.Database,
     mut poll: std.sys.Poller,
     workers: [daemon.workers.Worker],
-) -> Option<str> needs { std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+) -> Option<str> needs { std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc } {
     let survivor: Option<str> = .None
     for w in workers {
         let key = worker_engine_key(w.worker_id)
@@ -80,7 +80,7 @@ fn start_or_send_worker_engine(
     mut poll: std.sys.Poller,
     worker: daemon.workers.Worker,
     follow_up: str,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } fails { bsqlite.Error } {
     let key = worker_engine_key(worker.worker_id)
     let prompt_text = if !follow_up.trim().is_empty() {
         follow_up.trim()
@@ -449,7 +449,7 @@ fn close_turn_batches(
     closing_batch_id: Option<str>,
     closing_turn_id: Option<str>,
     now: str,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } fails { bsqlite.Error } {
     let bid_val = match closing_batch_id {
         .Some(b) => b.trim()
         .None => ""
@@ -526,7 +526,7 @@ fn deliver_batch_completion_now(
     mut db: bsqlite.Database,
     mut poll: std.sys.Poller,
     bc: daemon.workers.BatchCompletionResult,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } fails { bsqlite.Error } {
     let now_ts = std.sys.Clock.wall()
     let bot = try {
         daemon.bots.get_bot(mut db, bc.bot_id)?
@@ -564,7 +564,7 @@ fn dispatch_batch_completion(
     mut db: bsqlite.Database,
     mut poll: std.sys.Poller,
     bc: daemon.workers.BatchCompletionResult,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } fails { bsqlite.Error } {
     for ev in bc.events {
         broadcast_event(mut state, ev)
     }
@@ -583,7 +583,7 @@ fn finalize_worker(
     worker_id: str,
     status: str,
     summary: str,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } {
     stop_live_worker_engine(mut state, mut children, mut db, mut poll, worker_id)
     let trimmed_sum = if summary.len() > 2000 {
         "${summary[0..summary.floor_char_boundary(2000)]}…"

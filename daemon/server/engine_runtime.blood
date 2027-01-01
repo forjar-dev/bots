@@ -68,7 +68,7 @@ fn handle_bot_permission_updated(
     mut poll: std.sys.Poller,
     bot_id: str,
     new_permission: str,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let upgrading = new_permission == "full"
     let chat_entries: Vec<(str, str)> = []
     let worker_entries: Vec<(str, str)> = []
@@ -416,7 +416,7 @@ fn start_or_send_engine(
     mut db: bsqlite.Database,
     mut poll: std.sys.Poller,
     msg: OutboundMessage,
-) -> EngineSendOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+) -> EngineSendOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } fails { bsqlite.Error } {
     // Already written to an engine: only recording it is left.
     if state.handed_off.get_view(msg.delivery_id).is_some() {
         return .Accepted
@@ -769,7 +769,7 @@ fn deliver_decision_to_engine(
     mut poll: std.sys.Poller,
     approval_id: str,
     decision_json: str,
-) -> DeliveryOutcome needs { std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+) -> DeliveryOutcome needs { std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { bsqlite.Error } {
     let .Some(req) = state.pending_requests.remove(approval_id) else {
         return DeliveryOutcome {
             delivered: false,
@@ -886,7 +886,7 @@ fn serve_engine(
     mut db: bsqlite.Database,
     mut poll: std.sys.Poller,
     token: u64,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } fails { bsqlite.Error } {
     let .Some(engine_key) = state.engine_by_token.get_cloned(token) else { return }
     let .Some(proc) = move pop_child(mut children, engine_key) else { return }
     let drained = daemon.engines.drain_ready(mut proc)
@@ -969,7 +969,7 @@ fn apply_engine_event_isolated(
     mut poll: std.sys.Poller,
     engine_key: str,
     ev: daemon.engines.EngineEvent,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } {
     try {
         apply_engine_event(mut state, mut children, mut db, mut poll, engine_key, ev)?
     } catch {
@@ -984,7 +984,7 @@ fn evict_engine_quiet(
     mut poll: std.sys.Poller,
     engine_key: str,
     reason: str,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Random } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc } {
     let now = daemon.storage.now_rfc3339()
     withdraw_pending_approvals_for_key(mut state, mut db, engine_key)
     let .Some(eng) = state.engines.remove(engine_key) else { return }
@@ -1025,7 +1025,7 @@ fn heartbeat_engines(
     mut children: Vec<daemon.engines.ChildProcess>,
     mut db: bsqlite.Database,
     mut poll: std.sys.Poller,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } {
     let now_mono = std.sys.Clock.now()
     let ids: Vec<str> = [k.clone() for k in state.engines.keys_view()]
     for engine_key in ids {
@@ -1044,7 +1044,7 @@ fn heartbeat_engine(
     mut poll: std.sys.Poller,
     engine_key: str,
     now_mono: u64,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } fails { bsqlite.Error } {
     let should_evict = false
         let should_sigint = false
         let handshake_timed_out = false
@@ -1121,7 +1121,7 @@ fn reap_engine(
     mut db: bsqlite.Database,
     mut poll: std.sys.Poller,
     engine_key: str,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } fails { bsqlite.Error } {
     let now = daemon.storage.now_rfc3339()
     let is_worker = false
     let worker_id = ""
@@ -1319,7 +1319,7 @@ fn stop_all_engines_with_db(
     move children: Vec<daemon.engines.ChildProcess>,
     mut db: bsqlite.Database,
     mut poll: std.sys.Poller,
-) needs { std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+) needs { std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc } {
     let now = daemon.storage.now_rfc3339()
     let keys: Vec<str> = [k.clone() for k in state.pending_chat.values_view()]
     for k in keys {
@@ -1374,7 +1374,7 @@ fn stop_all_engines(
     mut state: ServerState,
     move children: Vec<daemon.engines.ChildProcess>,
     mut poll: std.sys.Poller,
-) needs { std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Fs } {
+) needs { std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Fs, std.os.Libc } {
     for k in state.engines.keys_view() {
         if state.engines.get_view(k) is .Some(eng) {
             cleanup_engine_temp_paths(eng.mcp_config_path, eng.opencode_config_dir)
@@ -1483,7 +1483,7 @@ fn send_queued_prompt(
     mut db: bsqlite.Database,
     mut poll: std.sys.Poller,
     msg: OutboundMessage,
-) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } fails { bsqlite.Error } {
     let delivery_id = msg.delivery_id.clone()
     let attempts: u64 = 0
     if !delivery_id.is_empty() {
@@ -1508,7 +1508,7 @@ fn apply_engine_event(
     mut poll: std.sys.Poller,
     engine_key: str,
     ev: daemon.engines.EngineEvent,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } fails { bsqlite.Error } {
     let now = daemon.storage.now_rfc3339()
     let now_mono = std.sys.Clock.now()
     let is_worker = false

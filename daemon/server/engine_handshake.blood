@@ -127,7 +127,7 @@ fn settle_mode_ack(
     mut poll: std.sys.Poller,
     engine_key: str,
     line: str,
-) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } fails { bsqlite.Error } {
     let .Some(peek) = state.engines.get_view(engine_key) else { return false }
     if peek.handshake_stage != HANDSHAKE_WAITING_MODE {
         return false
@@ -156,7 +156,7 @@ fn abort_unrestricted_engine(
     mut poll: std.sys.Poller,
     engine_key: str,
     cause: str,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } fails { bsqlite.Error } {
     let .Some(eng) = state.engines.remove(engine_key) else { return }
     let chat_id = eng.chat_id.clone()
     let worker_id = eng.worker_id.clone()
@@ -231,7 +231,7 @@ fn reply_unsupported_request(
 fn handle_engine_catalog_rpc(
     mut state: ServerState,
     req: protocol.RpcRequest,
-) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Clock, std.os.Libc } {
     let params = if req.params_json.trim().is_empty() {
         protocol.EngineCatalogParams {}
     } else {
@@ -293,7 +293,7 @@ fn resolve_pending_catalog_requests(
     mut poll: std.sys.Poller,
     engine_id: str,
     dto: protocol.EngineCatalogDto,
-) needs { std.sys.Poll, std.sys.Net } {
+) needs { std.sys.Poll, std.sys.Net, std.os.Libc } {
     if state.pending_catalog_reqs.is_empty() {
         return
     }
@@ -348,7 +348,7 @@ fn complete_catalog_probe(
     mut poll: std.sys.Poller,
     engine_id: str,
     dto: protocol.EngineCatalogDto,
-) needs { std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Net } {
+) needs { std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Net, std.os.Libc } {
     if state.catalog_probes.remove(engine_id) is .Some(probe) {
         let _ = state.catalog_by_token.remove(probe.poll_token)
         if move pop_child(mut children, probe.key) is .Some(proc) {
@@ -371,7 +371,7 @@ fn spawn_catalog_probe_main(
     mut children: Vec<daemon.engines.ChildProcess>,
     mut poll: std.sys.Poller,
     args: CatalogMainProbeArgs,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Clock, std.os.Libc } {
     let engine_id = args.engine_id
     let exe_path = args.exe_path
     let version = args.version
@@ -435,7 +435,7 @@ fn start_catalog_probe_version(
     engine_id: str,
     exe_path: str,
     now: str,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Clock, std.os.Libc } {
     let key = "$CATALOG_KEY_PREFIX$engine_id"
     let token = state.next_catalog_token
     state.next_catalog_token += 1
@@ -491,7 +491,7 @@ fn handle_engine_catalog_frame(
     mut poll: std.sys.Poller,
     fd: i32,
     req: protocol.RpcRequest,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Clock, std.os.Libc } {
     let params = if req.params_json.trim().is_empty() {
         protocol.EngineCatalogParams {}
     } else {
@@ -596,7 +596,7 @@ fn serve_catalog_probe(
     mut children: Vec<daemon.engines.ChildProcess>,
     mut poll: std.sys.Poller,
     token: u64,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Clock, std.os.Libc } {
     let .Some(engine_id) = state.catalog_by_token.get_cloned(token) else { return }
     let .Some(probe) = state.catalog_probes.remove(engine_id) else {
         let _ = state.catalog_by_token.remove(token)
@@ -664,7 +664,7 @@ fn tick_catalog_probes(
     mut state: ServerState,
     mut children: Vec<daemon.engines.ChildProcess>,
     mut poll: std.sys.Poller,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Clock, std.os.Libc } {
     let tokens: Vec<u64> = [tok for tok in state.catalog_by_token.keys_view()]
     for tok in tokens {
         serve_catalog_probe(mut state, mut children, mut poll, tok)
@@ -777,7 +777,7 @@ fn complete_pr_watch_probe(
     probe: ActivePrWatchProbe,
     exit_code: Option<i32>,
     timed_out: bool,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc } fails { bsqlite.Error } {
     let wake_opt: Option<daemon.wakes.Wake> = try {
         .Some(daemon.wakes.get_wake(mut db, probe.wake_id)?)
     } catch {
@@ -852,7 +852,7 @@ fn serve_pr_watch_probe(
     mut db: bsqlite.Database,
     mut poll: std.sys.Poller,
     token: u64,
-) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc } fails { bsqlite.Error } {
     let .Some(wake_id) = state.pr_watch_by_token.get_cloned(token) else { return false }
     let .Some(probe) = state.pr_watch_probes.remove(wake_id) else {
         let _ = state.pr_watch_by_token.remove(token)
@@ -888,7 +888,7 @@ fn tick_pr_watch_probes(
     mut children: Vec<daemon.engines.ChildProcess>,
     mut db: bsqlite.Database,
     mut poll: std.sys.Poller,
-) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc } fails { bsqlite.Error } {
     let any_finished = false
     let tokens: Vec<u64> = [tok for tok in state.pr_watch_by_token.keys_view()]
     for tok in tokens {

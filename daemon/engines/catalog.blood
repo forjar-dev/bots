@@ -144,7 +144,7 @@ struct AcpProbeSpec {
 /// Required because `agy acp` and `opencode acp` exit on stdin EOF before replying to `session/new`.
 fn run_interactive_acp_probe(
     spec: AcpProbeSpec,
-) -> (str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Process, std.sys.Clock } {
+) -> (str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Process, std.sys.Clock, std.os.Libc } {
     let poll = try {
         std.sys.Poll.open()?
     } catch {
@@ -767,7 +767,7 @@ pub fn build_catalog_dto(
 pub fn probe_engine_catalog(
     engine_id: str,
     ctx: CatalogProbeContext,
-) -> protocol.EngineCatalogDto needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+) -> protocol.EngineCatalogDto needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Clock, std.os.Libc } {
     let effective_path = ctx.effective_path.clone()
     let run_dir = ctx.run_dir.clone()
     let now = ctx.now.clone()
