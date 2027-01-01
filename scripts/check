@@ -93,6 +93,11 @@ boundaries() {
         echo "boundary error: daemon/ must not reference ui* or desktop" >&2
         exit 1
     fi
+    # Connector keys live only on the bot's machine: the desktop never uses the OS credential store.
+    if grep -rnq 'CredentialHost' desktop/ --include='*.blood'; then
+        echo "boundary error: desktop/ must not use ui.desktop.CredentialHost" >&2
+        exit 1
+    fi
     # Repository rules: error catalog, SQL ownership, acyclic imports, portability,
     # UTF-8 slicing and (scope "all") the desktop view rules.
     python3 - "$scope" <<'PY'
