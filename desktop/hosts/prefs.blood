@@ -23,12 +23,8 @@ pub fn default_shell_on(os: std.os.Os) -> str {
     if os is .MacOs { MAC_DEFAULT_SHELL } else { "" }
 }
 
-/// Earlier builds saved the Mac's default on Linux too, so off a Mac it counts as no choice.
 fn saved_shell_on(os: std.os.Os, saved: str) -> str {
     if saved.trim().is_empty() {
-        return default_shell_on(os)
-    }
-    if !(os is .MacOs) && saved == MAC_DEFAULT_SHELL {
         return default_shell_on(os)
     }
     saved.clone()

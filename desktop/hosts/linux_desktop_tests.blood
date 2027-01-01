@@ -266,20 +266,8 @@ test "the shell asked for by default is the Mac's on a Mac and the user's own el
     assert default_shell_on(.Linux) == ""
 }
 
-test "preferences saved with the Mac default shell load as this system's default" {
-    provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("forjar-shell-prefs-")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let path = "${tmp.path()}/ui-prefs.json"
-        assert save_ui_prefs(path, UiPrefs { default_shell: "/bin/zsh" })
-        assert load_ui_prefs(path).default_shell == default_shell_on(std.os.target())
-        assert save_ui_prefs(path, UiPrefs { default_shell: "/usr/bin/fish" })
-        assert load_ui_prefs(path).default_shell == "/usr/bin/fish"
-    }
-}
-
-test "a saved Mac default shell counts as no choice on Linux, and any other shell is kept" {
-    assert saved_shell_on(.Linux, "/bin/zsh") == ""
+test "a saved shell is kept as the owner wrote it, and a blank one counts as no choice" {
+    assert saved_shell_on(.Linux, "/bin/zsh") == "/bin/zsh"
     assert saved_shell_on(.Linux, "/usr/bin/zsh") == "/usr/bin/zsh"
     assert saved_shell_on(.Linux, "/usr/bin/fish") == "/usr/bin/fish"
     assert saved_shell_on(.Linux, "  ") == ""
