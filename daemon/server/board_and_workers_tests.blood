@@ -48,7 +48,7 @@ test "ticket.start transitions todo to working, delivers user message idempotent
 }
 
 test "worker strict worktree isolation refuses running code worker without worktree" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("forjar-srv-iso-")?
         defer { std.r#test.TempDir.close_quiet(move tmp) }
         let paths = daemon.storage.Paths.at("${tmp.path()}/.forjar-bots")
@@ -297,7 +297,7 @@ test "external worker.launch RPC ignores caller-supplied pid metadata and worker
 }
 
 test "worker retry relaunches, a missing CLI fails the worker, paused bots are refused, stale sessions and MCP files are cleared, and sleeping workers stay asleep" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-wrk-")?
         defer {
             bsqlite.Database.close(move db)
@@ -949,7 +949,7 @@ test "a paused bot rejects ticket.start and worker.retry, and hello includes ter
 }
 
 test "a ToolCallBlock coalesces in place and pr_merge forwards expected_head_sha" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-tc-")?
         defer {
             bsqlite.Database.close(move db)
@@ -1108,7 +1108,7 @@ test "ticket.close over handle_frame broadcasts ticket.closed and worker.stopped
 }
 
 test "chat.delete reassigns an active worker engine to the Home Chat instead of killing it" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-cdel-")?
         defer {
             bsqlite.Database.close(move db)
@@ -1176,7 +1176,7 @@ test "chat.delete reassigns an active worker engine to the Home Chat instead of 
 }
 
 test "a busy worker drains a queued worker.send instruction on TurnDone before closing" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-send-")?
         defer {
             bsqlite.Database.close(move db)
@@ -1274,7 +1274,7 @@ test "a busy worker drains a queued worker.send instruction on TurnDone before c
 }
 
 test "a non-blocking pr_watch probe hydrates the cursor, evaluates the poll and cleans up children" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-prob-")?
         defer {
             bsqlite.Database.close(move db)
@@ -1341,7 +1341,7 @@ test "a non-blocking pr_watch probe hydrates the cursor, evaluates the poll and 
 }
 
 test "a finished pr_watch probe ignores paused and completed wakes without clobbering their status" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-prw-")?
         defer {
             bsqlite.Database.close(move db)
@@ -1390,7 +1390,7 @@ test "a finished pr_watch probe ignores paused and completed wakes without clobb
 }
 
 test "a worker whose engine command cannot be built is finalized as failed" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-wcmd-")?
         defer {
             bsqlite.Database.close(move db)

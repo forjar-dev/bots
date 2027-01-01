@@ -387,7 +387,7 @@ fn sweep_idle_workers_independent(
     mut children: Vec<daemon.engines.ChildProcess>,
     mut db: bsqlite.Database,
     mut poll: std.sys.Poller,
-) -> Option<u64> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Net } fails { bsqlite.Error } {
+) -> Option<u64> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Net, std.os.Libc } fails { bsqlite.Error } {
     let now_ts = std.sys.Clock.wall()
     let now_epoch_s = now_ts.ns / 1_000_000_000
     let now_str = std.time.format_rfc3339(now_ts)
@@ -584,7 +584,7 @@ fn emit_wake_fired(
     mut db: bsqlite.Database,
     mut poll: std.sys.Poller,
     fired: daemon.wakes.WakeFired,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } fails { bsqlite.Error } {
     let now = daemon.storage.now_rfc3339()
     for ev in fired.events {
         broadcast_event(mut state, with_wake_event_stats(mut db, ev, now)?)
@@ -637,7 +637,7 @@ fn deliver_wake_run(
     mut poll: std.sys.Poller,
     run_id: str,
     msg: OutboundMessage,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } fails { bsqlite.Error } {
     let outcome = start_or_send_engine(mut state, mut children, mut db, mut poll, msg)?
     finish_broadcast_wake_run(mut state, mut db, run_id, wake_delivery_result(outcome))?
 }
@@ -714,7 +714,7 @@ fn drain_delivery(
     dlv: daemon.storage.PendingDelivery,
     now_ts: std.time.Timestamp,
     now_str: str,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } fails { bsqlite.Error } {
     let bot = try {
         daemon.bots.get_bot(mut db, dlv.bot_id)?
     } catch {
@@ -780,7 +780,7 @@ fn sweep_wakes_and_next_deadline_ns(
     mut db: bsqlite.Database,
     mut poll: std.sys.Poller,
     force_pr_sweep: bool,
-) -> Option<i64> needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+) -> Option<i64> needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } fails { bsqlite.Error } {
     let now_ts = std.sys.Clock.wall()
     let now_str = std.time.format_rfc3339(now_ts)
     let fired_sched: Vec<daemon.wakes.WakeFired> = try {

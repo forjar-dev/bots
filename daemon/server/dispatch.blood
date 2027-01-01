@@ -1491,7 +1491,7 @@ fn execute_engine_action(
     mut db: bsqlite.Database,
     mut poll: std.sys.Poller,
     action: EngineAction,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } fails { bsqlite.Error } {
     match action {
         .None => {}
         .SendMessage { chat_id, bot_id, message_id, text } => {

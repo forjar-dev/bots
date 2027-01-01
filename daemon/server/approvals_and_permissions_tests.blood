@@ -308,7 +308,7 @@ test "a launch whose profile was deleted and recreated under the same id fails c
 }
 
 test "live permission downgrade from full to ask takes effect immediately and withdrawal updates sqlite" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-perm-")?
         defer {
             bsqlite.Database.close(move db)
@@ -612,7 +612,7 @@ test "a wake_activation approval resolves atomically and rolls back on a stale r
 }
 
 test "agy and opencode engines are evicted on both Full->Ask and Ask->Full and the opencode dir is cleaned" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-perm-")?
         defer {
             bsqlite.Database.close(move db)
@@ -664,7 +664,7 @@ test "agy and opencode engines are evicted on both Full->Ask and Ask->Full and t
 }
 
 test "reaping an engine withdraws its pending approvals and bot.delete emits EvictChatsAndWorkers" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-reap-")?
         defer {
             bsqlite.Database.close(move db)
@@ -751,7 +751,7 @@ test "reaping an engine withdraws its pending approvals and bot.delete emits Evi
 }
 
 test "a bot permission change restarts copilot on both Ask->Full and Full->Ask" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-cop-")?
         defer {
             bsqlite.Database.close(move db)
@@ -798,7 +798,7 @@ test "a bot permission change restarts copilot on both Ask->Full and Full->Ask" 
 }
 
 test "worker permission and question approvals carry the worker ticket_id" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-wtkt-")?
         defer {
             bsqlite.Database.close(move db)
@@ -948,7 +948,7 @@ test "the cumulative Ask clamp gates worker.launch and rejects incompatible prof
 }
 
 test "Full -> Ask restarts every ACP engine without keeping the session its grants live in" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-acp-down-")?
         defer {
             bsqlite.Database.close(move db)

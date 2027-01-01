@@ -60,7 +60,7 @@ fn pump_until_received(
     log_path: str,
     method: str,
     window_ns: u64,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.Malformed } {
     let deadline = std.sys.Clock.now() + window_ns
     while std.sys.Clock.now() < deadline && !received(log_path)?.contains(method) {
         heartbeat_engines(mut state, mut children, mut db, mut poll)
@@ -72,7 +72,7 @@ fn pump_until_received(
 /// Starts a turn for an `ask` OpenCode bot with a durable delivery, then lets the fake engine answer
 /// `set_mode` with `verdict` once it is proven that the prompt waited for it. `refuse-init` is written
 /// before the spawn instead, so the engine fails `initialize`.
-fn run_gated_turn(verdict: str, stored_session_id: str) -> (str, str, u64, Vec<str>, str) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { daemon.bots.BotAlreadyExistsError, daemon.bots.InvalidBotInputError, daemon.chats.ChatNotFoundError, bsqlite.Error, std.sys.IoError, std.Malformed } {
+fn run_gated_turn(verdict: str, stored_session_id: str) -> (str, str, u64, Vec<str>, str) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } fails { daemon.bots.BotAlreadyExistsError, daemon.bots.InvalidBotInputError, daemon.chats.ChatNotFoundError, bsqlite.Error, std.sys.IoError, std.Malformed } {
     let tmp = std.r#test.TempDir.with_prefix("forjar-srv-modegate-")?
     defer { std.r#test.TempDir.close_quiet(move tmp) }
     let paths = daemon.storage.Paths.at("${tmp.path()}/.forjar-bots")
@@ -173,7 +173,7 @@ fn resolved_action(agent_json: str, tool: str) -> str fails { std.json.Bad } {
 }
 
 test "an ask turn waits for the set_mode acknowledgement before the engine reads the prompt" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (methods, status, running, _, _) = run_gated_turn("ok", "")?
         assert methods.contains("session/set_mode\nsession/prompt")
         // The fake engine never answers the prompt, so the delivery is not confirmed yet.
@@ -183,7 +183,7 @@ test "an ask turn waits for the set_mode acknowledgement before the engine reads
 }
 
 test "an ask engine that refuses set_mode is stopped without ever reading the prompt" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (methods, status, running, notices, _) = run_gated_turn("refuse", "")?
         assert !methods.contains("session/prompt")
         assert status == "pending:1"
@@ -194,7 +194,7 @@ test "an ask engine that refuses set_mode is stopped without ever reading the pr
 }
 
 test "an ask engine that fails initialize is stopped instead of being left ready for the next prompt" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (methods, status, running, notices, _) = run_gated_turn("refuse-init", "")?
         assert !methods.contains("session/prompt")
         assert status == "pending:1"
@@ -204,7 +204,7 @@ test "an ask engine that fails initialize is stopped instead of being left ready
 }
 
 test "a resumed session that refuses set_mode is forgotten instead of being loaded again" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (methods, _, running, _, kept_session_id) = run_gated_turn("refuse", "sid-old")?
         assert methods.contains("session/load\nsession/set_mode")
         assert !methods.contains("session/prompt")
@@ -261,7 +261,7 @@ test "installed opencode keeps asking when the repository disables build and all
 }
 
 test "engine.catalog RPC validates engine and caches results" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("forjar-srv-cat-")?
         defer { std.r#test.TempDir.close_quiet(move tmp) }
         let paths = daemon.storage.Paths.at("${tmp.path()}/.forjar-bots")
@@ -288,7 +288,7 @@ test "engine.catalog RPC validates engine and caches results" {
 }
 
 test "fake agy CLI handshake sends antigravity append, set_model, and delivers queued prompts FIFO" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("forjar-srv-fakeagy-")?
         defer { std.r#test.TempDir.close_quiet(move tmp) }
         let paths = daemon.storage.Paths.at("${tmp.path()}/.forjar-bots")
@@ -391,7 +391,7 @@ test "fake agy CLI handshake sends antigravity append, set_model, and delivers q
 }
 
 test "heartbeat_engines drains active FIFO to break macOS XNU >8KiB kqueue stall" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("forjar-srv-fifo12k-")?
         defer { std.r#test.TempDir.close_quiet(move tmp) }
         let paths = daemon.storage.Paths.at("${tmp.path()}/.forjar-bots")
@@ -454,7 +454,7 @@ test "heartbeat_engines drains active FIFO to break macOS XNU >8KiB kqueue stall
 }
 
 test "an unsupported ACP elicitation gets a reply and a question can be declined" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-elicit-")?
         defer {
             bsqlite.Database.close(move db)
@@ -546,7 +546,7 @@ test "an unsupported ACP elicitation gets a reply and a question can be declined
 }
 
 test "ACP session/load suppresses replayed history and tracks thought_level" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-replay-")?
         defer {
             bsqlite.Database.close(move db)
@@ -611,7 +611,7 @@ test "ACP session/load suppresses replayed history and tracks thought_level" {
 }
 
 test "an engine catalog frame probes asynchronously without blocking the event loop" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-catasync-")?
         defer {
             bsqlite.Database.close(move db)
@@ -830,7 +830,7 @@ test "codex multi-turn preserves thread_id and interrupt sends real turn_id" {
 }
 
 test "multi-token reasoning turn persists exactly one Thinking block and ACP deltas persist on TurnDone" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-think-acp-")?
         defer {
             bsqlite.Database.close(move db)
@@ -891,7 +891,7 @@ test "multi-token reasoning turn persists exactly one Thinking block and ACP del
 }
 
 test "reap_engine surfaces stderr excerpt on non-zero exit and removes err file" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-stderr-")?
         defer {
             bsqlite.Database.close(move db)
@@ -951,7 +951,7 @@ test "reap_engine surfaces stderr excerpt on non-zero exit and removes err file"
 }
 
 test "assistant_buf flushes before ToolCallBlock PermissionRequest and QuestionRequest in chronological order" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-flush-order-")?
         defer {
             bsqlite.Database.close(move db)
@@ -1217,7 +1217,7 @@ test "paused bots are enforced, engines idle out across sleep jumps, CLI and MCP
 }
 
 test "a MEMORY.md write during a turn lets it finish and reloads the engine for the next one" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-rt-memory-")?
         defer {
             bsqlite.Database.close(move db)

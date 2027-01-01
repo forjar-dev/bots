@@ -49,7 +49,7 @@ Needs: Xcode Command Line Tools 16.3+ (macOS) or Clang 16+ (Linux), `git`, Pytho
 one of the coding CLIs above. `gh` for pull requests. Tests also use `sqlite3`.
 
 ```sh
-./scripts/install-blood.sh               # Blood 0.0.28, pinned in workspace.blood
+./scripts/install-blood.sh               # Blood 0.0.29, pinned in workspace.blood
 export PATH="$HOME/.blood/bin:$PATH"
 
 mkdir -p out

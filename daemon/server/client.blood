@@ -1,7 +1,7 @@
 /// Unix socket client connection I/O, framing, outbox flushing, and synchronous CLI RPC helper.
 namespace daemon.server
 
-fn accept_client(mut clients: std.SecureMap<i32, Client>, mut poll: std.sys.Poller, listener_fd: i32) needs { std.sys.Unix, std.sys.Poll, std.sys.Net } {
+fn accept_client(mut clients: std.SecureMap<i32, Client>, mut poll: std.sys.Poller, listener_fd: i32) needs { std.sys.Unix, std.sys.Poll, std.sys.Net, std.os.Libc } {
     let l = std.os.from_raw(listener_fd)
     let accepted: Option<std.os.Fd> = try {
         .Some(std.sys.Unix.accept(l)?)
@@ -57,7 +57,7 @@ fn serve_client(
     }
 }
 
-fn read_frames(mut c: Client, mut poll: std.sys.Poller, mut out: Vec<protocol.Frame>) needs { std.sys.Poll, std.sys.Net } {
+fn read_frames(mut c: Client, mut poll: std.sys.Poller, mut out: Vec<protocol.Frame>) needs { std.sys.Poll, std.sys.Net, std.os.Libc } {
     let chunk = std.bytes.Bytes.with_capacity(READ_CHUNK_BYTES)
     let f = std.os.from_raw(c.fd)
     let max_buf = protocol.HEADER_LEN + protocol.MAX_FRAME_LEN
@@ -416,13 +416,13 @@ fn route_request(
     }
 }
 
-fn queue_response(mut c: Client, mut poll: std.sys.Poller, resp: protocol.RpcResponse) needs { std.sys.Poll, std.sys.Net } {
+fn queue_response(mut c: Client, mut poll: std.sys.Poller, resp: protocol.RpcResponse) needs { std.sys.Poll, std.sys.Net, std.os.Libc } {
     if try_encode_json(resp) is .Some(bytes) {
         queue_raw(mut c, mut poll, bytes.view_of())
     }
 }
 
-fn queue_raw(mut c: Client, mut poll: std.sys.Poller, bytes: [u8]) needs { std.sys.Poll, std.sys.Net } {
+fn queue_raw(mut c: Client, mut poll: std.sys.Poller, bytes: [u8]) needs { std.sys.Poll, std.sys.Net, std.os.Libc } {
     if c.gone {
         return
     }
@@ -430,7 +430,7 @@ fn queue_raw(mut c: Client, mut poll: std.sys.Poller, bytes: [u8]) needs { std.s
     flush_client(mut c, mut poll)
 }
 
-fn flush_client(mut c: Client, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+fn flush_client(mut c: Client, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.os.Libc } {
     let f = std.os.from_raw(c.fd)
     try {
         while c.sent < c.outbox.len() {
@@ -466,7 +466,7 @@ fn flush_client(mut c: Client, mut poll: std.sys.Poller) needs { std.sys.Poll, s
     }
 }
 
-fn flush_all(mut state: ServerState, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+fn flush_all(mut state: ServerState, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.os.Libc } {
     let fds: Vec<i32> = [fd for fd in state.clients.keys_view()]
     for fd in fds {
         let .Some(c) = state.clients.remove(fd) else { continue }
@@ -475,7 +475,7 @@ fn flush_all(mut state: ServerState, mut poll: std.sys.Poller) needs { std.sys.P
     }
 }
 
-fn close_all_clients(mut state: ServerState, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+fn close_all_clients(mut state: ServerState, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.os.Libc } {
     let fds: Vec<i32> = [fd for fd in state.clients.keys_view()]
     for fd in fds {
         let _ = state.clients.remove(fd)
@@ -484,7 +484,7 @@ fn close_all_clients(mut state: ServerState, mut poll: std.sys.Poller) needs { s
     }
 }
 
-fn drop_gone(mut clients: std.SecureMap<i32, Client>, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+fn drop_gone(mut clients: std.SecureMap<i32, Client>, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.os.Libc } {
     let gone: Vec<i32> = []
     for fd in clients.keys_view() {
         if clients.get_view(fd) is .Some(c) && c.gone {

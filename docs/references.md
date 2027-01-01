@@ -2,7 +2,7 @@
 
 Facts and pointers that the code itself does not explain.
 
-## Blood `0.0.28`
+## Blood `0.0.29`
 - Pinned in `workspace.blood`; `./scripts/install-blood.sh` installs it. Blood is pre-alpha:
   upgrade deliberately (`blood rewrite --to X.Y.Z`, `blood guide upgrading`).
 - Agent skill and guides: `~/.blood/default/share/skill/SKILL.md`, `blood guide list`,
@@ -14,8 +14,9 @@ Facts and pointers that the code itself does not explain.
 1. `std.sys.IoChild` exposes no `stdout` descriptor for `std.sys.Poll`. CLI spawning is isolated in
    `daemon/engines/process.blood` (FIFO plus `try_wait` heartbeat, 100 ms during an active turn),
    which also handles macOS `kqueue` going silent on FIFOs above 8 KiB.
-2. `ui.TextField` is single-line and `v.editor` has no turnkey keyboard handling, so markdown,
-   selection and the multiline composer live in `desktop/text/`.
+2. Markdown, selection and the multiline composer live in `desktop/text/` because `ui.TextField` is
+   single-line and `v.editor` had no turnkey keyboard handling in `0.0.28`. `0.0.29` reworked
+   `View.editor` input routing; whether it can replace `desktop/text/` has not been evaluated.
 3. There is no WebView package and `objc` is workspace-only: no embedded browser.
 4. `std.crypto`, `tls`, `http.tls` and `jwt` are unaudited: remote machines go through SSH, with no
    custom TLS. `std.crypto.sha256` is used only for content hashes.
