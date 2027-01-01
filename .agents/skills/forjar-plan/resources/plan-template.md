@@ -1,0 +1,83 @@
+# Plan file template
+
+The plan is the state of the work. Its checkboxes say what is done, so any agent can resume it: **the current phase is the first one with an unchecked task**.
+
+```markdown
+---
+title: <short task title>
+status: approved            # approved → in-progress (first phase started) → done
+created: <YYYY-MM-DDTHH:MM:SSZ>
+updated: <YYYY-MM-DDTHH:MM:SSZ>
+provenance:                 # only if the project records it
+  created_by: <tool> · <model and version>
+  implemented_by: []        # one line per phase: "<phase> · <tool> · <model>"
+---
+
+# <Title>
+
+## Goal
+
+<1 to 3 sentences>
+
+## Concept
+
+<4 to 6 lines: problem, approach, Model (glossary terms and invariants touched), what the user will see, what is out. Large or open changes only; validated before the phases>
+
+## Context
+
+- [`<path>`](<path>): <what to copy from it>
+- [`docs/<convention>.md`](docs/<convention>.md): <why it applies>
+
+## Decisions
+
+- <decision>. Discarded: <alternative>, because <reason>.
+- Risk: <what could hurt>. Handled: <phase N | accepted | out of scope>.
+- Out of scope: <list>.
+- Ruling: <what> — <why> — <cost if wrong> — <how to undo>.
+- <decision> ([ADR-NNNN](docs/adr/NNNN-slug.md)).
+
+## Phases
+
+### Phase 1: <what the user can do when it ends>
+
+Review: independent
+
+Contracts:
+
+- `ProductStockNotifier.notify(productId: string): void`
+- Event `acme.catalog.product.restocked` { quantity } (aggregate id: the product id)
+- `ProductStockNotifier should`: notify every shopper who asked · not notify twice the same shopper
+- Copy: "We will email you when it is back"
+
+Tasks:
+
+- [ ] <task>, copying `<existing file or class>`
+- [ ] Run the full verification command (`CI`) and fix what fails beyond the recorded baseline
+- [ ] Evaluate the approved contracts, review and evidence, then update the next step
+
+Done when: <observable check>
+Signal: <event, log or metric showing it works in production; only for a scope from a roadmap bet>
+
+### Phase 2: <...>
+
+...
+
+### Phase 3: <...>
+
+Wave 1, with Phase 4. Blocked by: Phase 2.
+
+...
+
+## Next step
+
+Phase 1: <name>.
+```
+
+A probe has no `Review:` line. `Wave` and `Blocked by` lines appear only when they apply.
+
+## Updating it
+
+- When a task is done, check it in the same change.
+- When a phase ends, set `updated`, add `implemented_by` if provenance is recorded, and rewrite **Next step**.
+- When every task is checked, set `status: done`. `Review pending` counts (`forjar-implement` step 6).
+- If implementing shows a contract or phase must change, never edit it silently: propose it and record it under **Decisions** once accepted.

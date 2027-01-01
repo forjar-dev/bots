@@ -42,6 +42,7 @@
 
 ## Working
 - Follow the `forjar-*` skills. Work on `main` with Conventional Commits.
+- The `forjar-*` skills in `.agents/skills/` (linked from `.claude/skills/`) are a copy: do not edit them here; change them in `forjar-dev/skills`.
 - **Tests:** place each one by the [Test Pyramid](docs/architecture.md#9-test-pyramid).
 - **One owner of verification:** workers run only the targeted tests for what they touch
   (`blood test -k <text>`); the coordinator runs `./scripts/check` once at the end. One heavy

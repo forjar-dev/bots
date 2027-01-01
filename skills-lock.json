@@ -1,0 +1,110 @@
+{
+  "skills": {
+    "forjar-architecture": {
+      "commit": "c473338f6bcac0f8e6ae08c4613ee3d5e231c0ba",
+      "computedHash": "9e13f8744b7e2903a3f2a9442c315c9cdf8c8cf764f07cb7e0b04ca0b30fa7a8",
+      "skillPath": "skills/forjar-architecture/SKILL.md",
+      "source": "forjar-dev/skills",
+      "sourceType": "github"
+    },
+    "forjar-clean-code": {
+      "commit": "c473338f6bcac0f8e6ae08c4613ee3d5e231c0ba",
+      "computedHash": "dd22d7bf23df32844cc7a73f591a1b9087470110b135d7cf694546629717042c",
+      "skillPath": "skills/forjar-clean-code/SKILL.md",
+      "source": "forjar-dev/skills",
+      "sourceType": "github"
+    },
+    "forjar-data-and-integration": {
+      "commit": "c473338f6bcac0f8e6ae08c4613ee3d5e231c0ba",
+      "computedHash": "9c50741f610920e0bcf72d8305d4a897268d1ca6f7b96ef96d934b3dc73c95c5",
+      "skillPath": "skills/forjar-data-and-integration/SKILL.md",
+      "source": "forjar-dev/skills",
+      "sourceType": "github"
+    },
+    "forjar-diagnose": {
+      "commit": "c473338f6bcac0f8e6ae08c4613ee3d5e231c0ba",
+      "computedHash": "6f635f8b1ce86b477b41780165a39393fb8e5db40b62fc4acdc47a4513700223",
+      "skillPath": "skills/forjar-diagnose/SKILL.md",
+      "source": "forjar-dev/skills",
+      "sourceType": "github"
+    },
+    "forjar-discovery": {
+      "commit": "c473338f6bcac0f8e6ae08c4613ee3d5e231c0ba",
+      "computedHash": "4fc49336688585f183693df155849eb68a61357016e91ef1183c67f512125ccb",
+      "skillPath": "skills/forjar-discovery/SKILL.md",
+      "source": "forjar-dev/skills",
+      "sourceType": "github"
+    },
+    "forjar-domain-modeling": {
+      "commit": "c473338f6bcac0f8e6ae08c4613ee3d5e231c0ba",
+      "computedHash": "e01307da468ecaa6af94916d176451e8af156facc6ea4d4c5d1ee10e00b07ef1",
+      "skillPath": "skills/forjar-domain-modeling/SKILL.md",
+      "source": "forjar-dev/skills",
+      "sourceType": "github"
+    },
+    "forjar-evaluate": {
+      "commit": "c473338f6bcac0f8e6ae08c4613ee3d5e231c0ba",
+      "computedHash": "54a6a089a74d759e0eb037eb995e3fc59421c51b6434e3cbfb1bf9014fd19dfc",
+      "skillPath": "skills/forjar-evaluate/SKILL.md",
+      "source": "forjar-dev/skills",
+      "sourceType": "github"
+    },
+    "forjar-frontend": {
+      "commit": "c473338f6bcac0f8e6ae08c4613ee3d5e231c0ba",
+      "computedHash": "3cea651f1655d362ac12c39220982a4b79362375d1603c21b69c9742398cdd15",
+      "skillPath": "skills/forjar-frontend/SKILL.md",
+      "source": "forjar-dev/skills",
+      "sourceType": "github"
+    },
+    "forjar-hexagonal-architecture": {
+      "commit": "c473338f6bcac0f8e6ae08c4613ee3d5e231c0ba",
+      "computedHash": "4e1c39e5be38d170eb99b5d7fb3564bba23f73f8894ffed0ddd7f9b25ca7377b",
+      "skillPath": "skills/forjar-hexagonal-architecture/SKILL.md",
+      "source": "forjar-dev/skills",
+      "sourceType": "github"
+    },
+    "forjar-implement": {
+      "commit": "c473338f6bcac0f8e6ae08c4613ee3d5e231c0ba",
+      "computedHash": "596d04c5e5c4ce3ee2671fa003f4f15c14def36a38e7f94e52411bece36477d7",
+      "skillPath": "skills/forjar-implement/SKILL.md",
+      "source": "forjar-dev/skills",
+      "sourceType": "github"
+    },
+    "forjar-plan": {
+      "commit": "c473338f6bcac0f8e6ae08c4613ee3d5e231c0ba",
+      "computedHash": "0631b810bf7c02fc8bde9d0a98ede0d9e413a0082257204b9238541b448a5527",
+      "skillPath": "skills/forjar-plan/SKILL.md",
+      "source": "forjar-dev/skills",
+      "sourceType": "github"
+    },
+    "forjar-roadmap": {
+      "commit": "c473338f6bcac0f8e6ae08c4613ee3d5e231c0ba",
+      "computedHash": "2208d9534e68cea567a8bb839ec93ffd680acba86cba7d681d7bb11a75078c97",
+      "skillPath": "skills/forjar-roadmap/SKILL.md",
+      "source": "forjar-dev/skills",
+      "sourceType": "github"
+    },
+    "forjar-rule": {
+      "commit": "c473338f6bcac0f8e6ae08c4613ee3d5e231c0ba",
+      "computedHash": "47baef768573886a6eb1e363604b4aa30fa32d3b52239be745c829d0f44a356b",
+      "skillPath": "skills/forjar-rule/SKILL.md",
+      "source": "forjar-dev/skills",
+      "sourceType": "github"
+    },
+    "forjar-testing": {
+      "commit": "c473338f6bcac0f8e6ae08c4613ee3d5e231c0ba",
+      "computedHash": "f8a8419ebb37f077c474bf0873fb5cbc081e8eae3bbf1e213f9cecb11d4544bd",
+      "skillPath": "skills/forjar-testing/SKILL.md",
+      "source": "forjar-dev/skills",
+      "sourceType": "github"
+    },
+    "forjar-workflow": {
+      "commit": "c473338f6bcac0f8e6ae08c4613ee3d5e231c0ba",
+      "computedHash": "e221fa98148ef8fe2dde9daf31c6e78704abbe5e7921d958fcd799d571608537",
+      "skillPath": "skills/forjar-workflow/SKILL.md",
+      "source": "forjar-dev/skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
