@@ -244,6 +244,8 @@ pub enum Msg {
     TransferTicket { ticket_id: str, to_bot_id: str }
     HostReadable { machine_id: str }
     SettleTick
+    /// Wakes the main loop while a system file dialog or link opener has yet to answer.
+    SystemReplyTick
     AnimTick
     AnvilBlink
     AnvilBlinkEnd
@@ -757,7 +759,7 @@ fn apply_msg(mut s: desktop.state.AppState, move msg: Msg, mut cmds: ui.Cmds<Msg
         }
         .SendTestNotification => {
             s.settings.pending_test_notification = true
-            s.settings.last_notification_status = .Some("Test notification queued via macOS Notification Center.")
+            s.settings.last_notification_status = .Some("Test notification queued${notification_route_on(std.os.target())}.")
             s.settings.rev += 1u64
         }
         .ToggleAppCli { cli_id } => s.toggle_app_cli(cli_id)
@@ -892,6 +894,7 @@ fn apply_msg(mut s: desktop.state.AppState, move msg: Msg, mut cmds: ui.Cmds<Msg
                 s.pending_readable_machines.push(machine_id)
             }
         }
+        .SystemReplyTick => {}
         .SettleTick => {
             s.chat.rev += 1u64
             s.inbox.rev += 1u64
@@ -1668,7 +1671,7 @@ pub fn draw(s: desktop.state.AppState, mut v: ui.View<Msg>) {
             let tip_side: ui.kit.PopoverSide = .Bottom
             if s.sidebar.collapsed {
                 if v.is_hovered(root_id.child("sidebar_expand_overlay").child("btn_expand_sidebar")) {
-                    tip_text = "Sidebar  ⌘\\"
+                    tip_text = shortcut_label("Sidebar  ⌘\\")
                     tip_left = LIGHTS_CLEAR_LEFT
                     tip_top = 42.0
                 }
@@ -1677,7 +1680,7 @@ pub fn draw(s: desktop.state.AppState, mut v: ui.View<Msg>) {
                 let hdr_id = sb_id.child("sidebar_header")
                 let rail_id = sb_id.child("sidebar_rail")
                 if v.is_hovered(topbar_id.child("btn_collapse_sidebar")) {
-                    tip_text = "Sidebar  ⌘\\"
+                    tip_text = shortcut_label("Sidebar  ⌘\\")
                     tip_left = LIGHTS_CLEAR_LEFT
                     tip_top = 42.0
                 } else if v.is_hovered(topbar_id.child("btn_inbox")) {
@@ -1685,7 +1688,7 @@ pub fn draw(s: desktop.state.AppState, mut v: ui.View<Msg>) {
                     tip_left = 228.0
                     tip_top = 42.0
                 } else if v.is_hovered(hdr_id.child("btn_search_palette")) {
-                    tip_text = "Search  ⌘K"
+                    tip_text = shortcut_label("Search  ⌘K")
                     tip_left = 152.0
                     tip_top = 86.0
                 } else if v.is_hovered(hdr_id.child("btn_add_project")) {
@@ -1693,7 +1696,7 @@ pub fn draw(s: desktop.state.AppState, mut v: ui.View<Msg>) {
                     tip_left = 186.0
                     tip_top = 86.0
                 } else if v.is_hovered(rail_id.child("rail_settings")) {
-                    tip_text = "Settings  ⌘,"
+                    tip_text = shortcut_label("Settings  ⌘,")
                     tip_left = 14.0
                     tip_bottom = 58.0
                     tip_side = .Top

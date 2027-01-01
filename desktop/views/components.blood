@@ -193,6 +193,19 @@ pub fn draw_status_pill(
     }
 }
 
+/// Shortcuts are written the Mac way. Elsewhere Blood delivers Ctrl as `cmd` and Alt as `opt`,
+/// so those are the keys to name.
+pub fn shortcut_label_on(os: std.os.Os, mac: str) -> str {
+    if os is .MacOs {
+        return mac.clone()
+    }
+    std.text.replace(std.text.replace(mac, "⌘", "Ctrl+"), "⌥", "Alt+")
+}
+
+pub fn shortcut_label(mac: str) -> str {
+    shortcut_label_on(std.os.target(), mac)
+}
+
 /// Keycap shortcut badge (`⌘K`, `⌥Enter`, `Esc`).
 pub fn draw_kbd_chip(mut v: ui.View<Msg>, key: str, keys: str, p: desktop.theme.Palette) {
     let box_st = v.style(ui.Style {

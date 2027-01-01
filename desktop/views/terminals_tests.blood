@@ -1,0 +1,38 @@
+namespace desktop.views
+
+priv struct TerminalWindow {
+    s: desktop.state.AppState
+    sent: Vec<ui.terminal.PaneInput>
+}
+
+priv fn draw_terminal_window(w: TerminalWindow, mut v: ui.View<Msg>) {
+    draw(w.s, mut v)
+}
+
+priv fn record_terminal_input(mut w: TerminalWindow, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if msg is .TerminalInput { input, .. } {
+        w.sent.push(input.clone())
+    }
+    cmds
+}
+
+test "Ctrl+K typed into a clicked terminal is sent to its shell" {
+    let s = desktop.state.AppState.new()
+    let _ = s.open_terminal_tab(desktop.state.TerminalTabItem { tab_id: "term-1", machine_id: "local" })
+    s.select_view(.Terminals)
+    let window = TerminalWindow { s: move s, sent: Vec.new() }
+    let scene = ui.Scene.open<Msg>(2048, 1280.0, 820.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = scene.step_outline_with(window.s, mut shell, text, draw)
+    scene.input_with(mut window, .Down { x: 800.0, y: 450.0 }, draw_terminal_window, record_terminal_input)
+    scene.input_with(mut window, .Up { x: 800.0, y: 450.0 }, draw_terminal_window, record_terminal_input)
+    window.sent.clear()
+
+    // The physical Ctrl key arrives as `ctrl` on a Mac and as `cmd` elsewhere.
+    let ctrl = if std.os.target() is .MacOs { ui.Mods { ctrl: true } } else { ui.Mods { cmd: true } }
+    scene.input_with(mut window, .Key { key: .Char { ch: 107u32 }, mods: ctrl }, draw_terminal_window, record_terminal_input)
+
+    assert window.sent.len() == 1u64
+    assert window.sent[0] is .Key(_)
+}

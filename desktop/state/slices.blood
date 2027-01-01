@@ -184,7 +184,7 @@ pub struct SettingsSlice {
     pub enabled_clis: Vec<str> = ["claude", "codex", "opencode", "cursor-agent", "agy", "copilot"]
     pub gh_account: str = "Your account (gh)"
     pub projects: Vec<str> = []
-    pub default_shell: str = "/bin/zsh"
+    pub default_shell: str = desktop.hosts.default_shell_on(std.os.target())
     pub show_unread_count: bool = true
     pub add_machine_name: str = ""
     pub add_machine_target: str = ""
@@ -323,6 +323,8 @@ pub struct AppState {
     pub last_anim_tick_ns: u64 = 0u64
     pub pending_anim_invalidate: bool = false
     pub pending_haptic: Option<u32> = .None
+    /// A system dialog or opener has yet to answer and the main loop has to keep asking.
+    pub awaiting_system_program: bool = false
     pub inbox_odometer: Option<motion.Odometer> = .None
     pub atlas: desktop.theme.IconAtlas = desktop.theme.IconAtlas.empty()
 }

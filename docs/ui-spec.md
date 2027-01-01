@@ -124,7 +124,10 @@ project, branch, worktree, profile, stage, permission and blind-review data; str
 ### Terminals
 Tabs of owner PTYs on any machine (title or `dir · command`, green dot or `○` when disconnected,
 machine and folder on the right) over a native `ui.terminal` + `vt` surface. Tabs persist across
-restarts. Workers never appear here.
+restarts. Workers never appear here. Copy, paste and find are `⌘C`/`⌘V`/`⌘F`; on Linux they are
+`Ctrl+Shift+C`/`V`/`F`, and `Ctrl` chords go to the shell, except `Ctrl+Q`, which quits the app.
+On Linux, `Ctrl+Shift+↑`/`↓` also jumps to the previous or next prompt, since window managers
+usually keep the `Super` chords.
 
 ### Bot Settings — 6 tabs
 | Tab | Contents |
@@ -192,6 +195,8 @@ leaving the tab or opening another bot.
 ---
 
 ## 5. Keyboard
+
+On Linux, read `⌘` as `Ctrl` and `⌥` as `Alt`; the app labels its shortcuts that way.
 
 | Keys | Action |
 |---|---|

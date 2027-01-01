@@ -774,3 +774,15 @@ test "views never show the removed Browser tab" {
         }
     }
 }
+
+test "shortcuts, the shell field and notification texts name Linux keys and no Mac there" {
+    assert shortcut_label_on(.Linux, "⌘N") == "Ctrl+N"
+    assert shortcut_label_on(.Linux, "Sidebar  ⌘\\") == "Sidebar  Ctrl+\\"
+    assert shortcut_label_on(.Linux, "Enter / ⌥Enter") == "Enter / Alt+Enter"
+    assert shortcut_label_on(.MacOs, "Enter / ⌥Enter") == "Enter / ⌥Enter"
+    assert shell_placeholder_on(.Linux) == "Your login shell"
+    assert shell_placeholder_on(.MacOs) == "/bin/zsh"
+    assert notification_hint_on(.Linux) == "Desktop notifications are not available on this system yet."
+    assert notification_route_on(.Linux) == ""
+    assert notification_hint_on(.MacOs) == "Send a test notification via macOS Notification Center."
+}

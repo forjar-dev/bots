@@ -6,7 +6,7 @@ pub struct UiPrefs {
     pub theme_mode: str = "light"
     pub notifications_enabled: bool = true
     pub sounds_enabled: bool = false
-    pub default_shell: str = "/bin/zsh"
+    pub default_shell: str = default_shell_on(std.os.target())
     pub show_unread_count: bool = true
     pub reduce_motion: bool = false
     pub projects: Vec<str> = []
@@ -14,6 +14,21 @@ pub struct UiPrefs {
 }
 
 const MAX_PREFS_BYTES: u64 = 65536u64
+
+const MAC_DEFAULT_SHELL: str = "/bin/zsh"
+
+/// The shell asked for when the owner chose none. Empty leaves it to the machine that opens the
+/// terminal, which uses its user's `$SHELL`.
+pub fn default_shell_on(os: std.os.Os) -> str {
+    if os is .MacOs { MAC_DEFAULT_SHELL } else { "" }
+}
+
+fn saved_shell_on(os: std.os.Os, saved: str) -> str {
+    if saved.trim().is_empty() {
+        return default_shell_on(os)
+    }
+    saved.clone()
+}
 
 pub fn default_home_dir() -> str needs { std.sys.Env } {
     if std.sys.Env.var("FORJAR_HOME") is .Some(explicit) {
@@ -58,7 +73,7 @@ pub fn load_ui_prefs(path: str) -> UiPrefs needs { std.sys.Fs } {
     let decoded = std.json.decode_bytes<UiPrefs>(raw.view_of()) catch {
         std.json.Bad { .. } => return UiPrefs {}
     }
-    let shell = if decoded.default_shell.trim().is_empty() { "/bin/zsh" } else { decoded.default_shell.clone() }
+    let shell = saved_shell_on(std.os.target(), decoded.default_shell)
     UiPrefs {
         theme_mode: theme_mode_to_pref(theme_mode_from_pref(decoded.theme_mode)),
         notifications_enabled: decoded.notifications_enabled,
