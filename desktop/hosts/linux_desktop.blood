@@ -6,29 +6,135 @@ pub const LINUX_LINK_OPENER: str = "xdg-open"
 pub const LINUX_FILE_PICKER: str = "zenity"
 
 const MAX_PICKED_BYTES: u64 = 1048576u64
-const OPENER_LAUNCH_TIMEOUT_NS: u64 = 5_000_000_000u64
+/// How long the opener is listened to. A link nothing can open fails at once; an opener still
+/// running after this is serving the browser it started.
+const OPENER_REPORT_NS: u64 = 10_000_000_000u64
 
-/// Hands `url` to `opener` and returns without waiting for it: `xdg-open` stays running as long
-/// as the browser it had to start. The shell leaves it to init, so closing the app closes nothing.
-/// `false` when `opener` is not installed.
-pub fn open_link_with(opener: str, url: str) -> bool needs { std.sys.Process } {
-    let script = "command -v \"$$1\" >/dev/null || exit 127; \"$$1\" \"$$2\" </dev/null >/dev/null 2>&1 &"
+@derive(Copy, std.Eq, std.Show)
+pub enum LinkOutcome {
+    Opened,
+    Failed,
+}
+
+struct WaitedLink {
+    child: std.sys.IoChild
+    printed: std.bytes.Bytes
+    give_up_ns: u64
+}
+
+/// The link last handed to the system's opener, listened to until it says how that went.
+pub struct LinkOpening {
+    priv waited: Option<WaitedLink> = .None
+}
+
+pub fn LinkOpening.idle() -> LinkOpening {
+    LinkOpening {}
+}
+
+pub fn LinkOpening.is_waiting(o: LinkOpening) -> bool {
+    o.waited is .Some(_)
+}
+
+/// Hands `url` to `opener` without waiting for it: `xdg-open` stays running as long as the browser
+/// it had to start. A newer link takes over the listening.
+///
+/// The shell prints the opener's exit status and leaves it to init, so closing the app closes
+/// neither the opener nor the browser.
+pub fn LinkOpening.start(mut o: LinkOpening, opener: str, url: str, now_ns: u64) needs { std.sys.Process } fails { std.sys.IoError } {
+    let script = "if ! command -v \"$$1\" >/dev/null; then echo 127; exit; fi; (\"$$1\" \"$$2\" </dev/null >/dev/null 2>&1; echo \"$$?\") 2>/dev/null &"
     let cmd = std.sys.Command {
         program: "/bin/sh",
         args: ["-c", script, "_", opener.clone(), url.clone()],
         cwd: "",
         env: .None,
-        stdout: .Null,
+        stdout: .Capture,
         stderr: .Null,
-        timeout_ns: OPENER_LAUNCH_TIMEOUT_NS,
+        timeout_ns: 0u64,
         raw_win_args: .None,
     }
-    let output = try {
-        std.sys.Process.run_status(cmd)?
-    } catch {
-        std.sys.IoError { .. } => return false
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
     }
-    output.status == .Code { code: 0u8 }
+    let child = std.sys.spawn_io(cmd, opts)?
+    let next = WaitedLink { child: move child, printed: std.bytes.Bytes.with_capacity(8u64), give_up_ns: now_ns + OPENER_REPORT_NS }
+    if move std.mem.replace(mut o.waited, .Some(move next)) is .Some(old) {
+        stop_listening(move old)
+    }
+}
+
+/// `.None` while the opener has not said yet, or when there is none. The outcome is handed out once.
+pub fn LinkOpening.poll(mut o: LinkOpening, now_ns: u64) -> Option<LinkOutcome> needs { std.sys.Process } {
+    let .Some(waited) = move std.mem.replace(mut o.waited, .None) else {
+        return .None
+    }
+    let outcome = link_outcome(mut waited, now_ns)
+    if outcome is .None {
+        if move std.mem.replace(mut o.waited, .Some(move waited)) is .Some(old) {
+            stop_listening(move old)
+        }
+        return .None
+    }
+    stop_listening(move waited)
+    outcome
+}
+
+/// Stops listening when the app quits.
+pub fn LinkOpening.close(move o: LinkOpening) needs { std.sys.Process } {
+    let LinkOpening { waited } = move o
+    if move waited is .Some(link) {
+        stop_listening(move link)
+    }
+}
+
+/// Never `abort`: it kills the process group, and the browser is in it.
+fn stop_listening(move waited: WaitedLink) needs { std.sys.Process } {
+    let WaitedLink { child, printed: _, give_up_ns: _ } = move waited
+    match move std.sys.IoChild.detach(move child) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let std.sys.IoDetachError { child: c, .. } = move e
+            std.sys.IoChild.abort(move c)
+        }
+    }
+}
+
+fn link_outcome(mut waited: WaitedLink, now_ns: u64) -> Option<LinkOutcome> {
+    // Asked before reading: it reaps the shell, which exits as soon as it has started the opener.
+    let exit = try {
+        waited.child.try_wait()?
+    } catch {
+        std.sys.IoError { .. } => return .Some(.Failed)
+    }
+    let ended = false
+    loop {
+        let read = try waited.child.read_stdout_within(mut waited.printed, 0u64)
+        match read {
+            .Ok(count) => {
+                if count == 0u64 {
+                    ended = true
+                    break
+                }
+            }
+            .Err(err) => {
+                if err.kind == .TimedOut {
+                    break
+                }
+                return .Some(.Failed)
+            }
+        }
+    }
+    let report = waited.printed.view_of()
+    let reported = ended || std.bytes.find_byte_opt(report, 10u8) is .Some(_)
+    if exit is .Some(_) && reported {
+        let succeeded = report.len == 2u64 && report[0u64] == 48u8
+        return .Some(if succeeded { .Opened } else { .Failed })
+    }
+    if now_ns >= waited.give_up_ns { .Some(.Opened) } else { .None }
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -39,7 +145,8 @@ pub enum FilePickerKind {
 
 @derive(std.Eq, std.Show)
 pub enum FilePickerAnswer {
-    Chosen { paths: Vec<str> },
+    /// `unreadable` counts the chosen names left out because they are not valid UTF-8.
+    Chosen { paths: Vec<str>, unreadable: u64 },
     Cancelled,
     Failed,
 }
@@ -64,7 +171,7 @@ pub struct FilePicker {
 fn file_picker_args(kind: FilePickerKind) -> Vec<str> {
     match kind {
         .ProjectFolder => ["--file-selection", "--directory", "--title=Add project"]
-        .ChatAttachments => ["--file-selection", "--multiple", "--separator=\n", "--title=Attach files"]
+        .ChatAttachments => ["--file-selection", "--multiple", "--separator=//", "--title=Attach files"]
     }
 }
 
@@ -175,17 +282,25 @@ fn dialog_answer(mut dialog: OpenDialog) -> Option<FilePickerAnswer> {
     }
 }
 
+/// zenity ends its answer with one newline and, asked to, separates paths with `//`, which no path
+/// holds. A file name may hold anything else, newlines and bytes that are not UTF-8 included.
 fn chosen_paths(printed: [u8]) -> FilePickerAnswer {
-    let text = try {
-        std.bytes.to_str(printed)?
-    } catch {
-        std.Malformed { .. } => return .Failed
-    }
+    let end = if printed.len > 0u64 && printed[printed.len - 1u64] == 10u8 { printed.len - 1u64 } else { printed.len }
     let paths: Vec<str> = []
-    for line in std.text.split(text, "\n") {
-        if !line.is_empty() {
-            paths.push(line.clone())
+    let unreadable = 0u64
+    let from = 0u64
+    while from < end {
+        let upto = std.bytes.find(printed, from, end, std.bytes.of_str("//"))
+        if upto > from {
+            let decoded = try std.bytes.to_str(printed[from..upto])
+            match decoded {
+                .Ok(path) => paths.push(path.clone())
+                .Err(_) => {
+                    unreadable += 1u64
+                }
+            }
         }
+        from = upto + 2u64
     }
-    .Chosen { paths }
+    .Chosen { paths, unreadable }
 }

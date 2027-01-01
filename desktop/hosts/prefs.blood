@@ -23,13 +23,12 @@ pub fn default_shell_on(os: std.os.Os) -> str {
     if os is .MacOs { MAC_DEFAULT_SHELL } else { "" }
 }
 
-/// Earlier builds saved the Mac's default on Linux too. Where that shell does not exist it was
-/// never chosen, and asking for it would keep every terminal from opening.
-fn saved_shell_on(os: std.os.Os, saved: str, mac_shell_exists: bool) -> str {
+/// Earlier builds saved the Mac's default on Linux too, so off a Mac it counts as no choice.
+fn saved_shell_on(os: std.os.Os, saved: str) -> str {
     if saved.trim().is_empty() {
         return default_shell_on(os)
     }
-    if !(os is .MacOs) && saved == MAC_DEFAULT_SHELL && !mac_shell_exists {
+    if !(os is .MacOs) && saved == MAC_DEFAULT_SHELL {
         return default_shell_on(os)
     }
     saved.clone()
@@ -78,10 +77,7 @@ pub fn load_ui_prefs(path: str) -> UiPrefs needs { std.sys.Fs } {
     let decoded = std.json.decode_bytes<UiPrefs>(raw.view_of()) catch {
         std.json.Bad { .. } => return UiPrefs {}
     }
-    let mac_shell_exists = std.sys.Fs.exists(MAC_DEFAULT_SHELL) catch {
-        std.sys.IoError { .. } => false
-    }
-    let shell = saved_shell_on(std.os.target(), decoded.default_shell, mac_shell_exists)
+    let shell = saved_shell_on(std.os.target(), decoded.default_shell)
     UiPrefs {
         theme_mode: theme_mode_to_pref(theme_mode_from_pref(decoded.theme_mode)),
         notifications_enabled: decoded.notifications_enabled,

@@ -323,8 +323,8 @@ pub struct AppState {
     pub last_anim_tick_ns: u64 = 0u64
     pub pending_anim_invalidate: bool = false
     pub pending_haptic: Option<u32> = .None
-    /// A system file dialog is on screen and the main loop has to keep asking for its answer.
-    pub file_picker_open: bool = false
+    /// A system dialog or opener has yet to answer and the main loop has to keep asking.
+    pub awaiting_system_program: bool = false
     pub inbox_odometer: Option<motion.Odometer> = .None
     pub atlas: desktop.theme.IconAtlas = desktop.theme.IconAtlas.empty()
 }

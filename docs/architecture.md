@@ -42,7 +42,8 @@ table list here drift from `protocol/catalog.blood` or `daemon/storage/schema.sq
 The released desktop is macOS-only: no Linux desktop build is tested in CI or shipped. It can
 be built from source on Linux, where Blood's `ui.desktop` answers `Unsupported`, so the app uses
 the system's programs instead: `xdg-open` for links and `zenity` for choosing folders and files
-(polled every 100 ms while a dialog is open). There are no desktop notifications there. A new
+(polled every 100 ms while a dialog is open, and for up to 10 s after a link so a failing opener
+is reported). There are no desktop notifications there. A new
 terminal asks for the machine user's `$SHELL` (`/bin/zsh` on a Mac).
 
 ### Remote machines

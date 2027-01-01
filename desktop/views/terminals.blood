@@ -164,6 +164,8 @@ pub fn translate_ui_input_to_pane_input(
         .Key { key, repeat } => {
             let cmd_only = mods.super_key && !mods.ctrl && !mods.alt && !mods.shift
             let ctrl_shift = mods.ctrl && mods.shift && !mods.super_key && !mods.alt
+            // Super+arrows belong to the window manager on Linux, so there it is Ctrl+Shift too.
+            let jumps = cmd_only || (ctrl_shift && !(os is .MacOs))
             match key {
                 .Char { ch } => {
                     if (cmd_only || ctrl_shift) && is_ascii_letter_ci(ch, 99u32) {
@@ -192,8 +194,8 @@ pub fn translate_ui_input_to_pane_input(
                         base_layout_key: .None,
                     }))
                 }
-                .Up if cmd_only => .Some(.JumpPrompt(-1i64))
-                .Down if cmd_only => .Some(.JumpPrompt(1i64))
+                .Up if jumps => .Some(.JumpPrompt(-1i64))
+                .Down if jumps => .Some(.JumpPrompt(1i64))
                 _ => {
                     if mods.super_key {
                         return .None

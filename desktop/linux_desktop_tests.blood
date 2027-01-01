@@ -17,11 +17,17 @@ fn send(mut s: desktop.state.AppState, move msg: desktop.views.Msg) {
     }
 }
 
-/// Runs the main loop's Linux step until the dialog it opened has answered.
-fn serve_until_answered(mut s: desktop.state.AppState, mut picker: desktop.hosts.FilePicker, program: str) needs { std.sys.Process, std.sys.Clock } {
+/// Runs the main loop's Linux step until the dialog and the opener it started have answered.
+fn serve_until_answered(
+    mut s: desktop.state.AppState,
+    mut picker: desktop.hosts.FilePicker,
+    mut opening: desktop.hosts.LinkOpening,
+    program: str,
+    opener: str,
+) needs { std.sys.Process, std.sys.Clock } {
     for _ in 0u64..500u64 {
-        let _ = serve_linux_desktop(mut s, mut picker, program, "/nonexistent/opener")
-        if !s.file_picker_open {
+        let _ = serve_linux_desktop(mut s, mut picker, mut opening, program, opener, 0u64)
+        if !s.awaiting_system_program {
             return
         }
         std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
@@ -37,12 +43,14 @@ test "attaching a file on Linux puts the chosen files on the message" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("forjar-linux-attach-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let dialog = fake_system_program(tmp.path(), "dialog", "printf '/home/ana/a.txt\\n/home/ana/b.png\\n'")?
+        let dialog = fake_system_program(tmp.path(), "dialog", "printf '/home/ana/a.txt///home/ana/b.png\\n'")?
         let s = desktop.state.AppState.new()
         let picker = desktop.hosts.FilePicker.idle()
         defer desktop.hosts.FilePicker.close(move picker)
+        let opening = desktop.hosts.LinkOpening.idle()
+        defer desktop.hosts.LinkOpening.close(move opening)
         send(mut s, .AttachFilePicker)
-        serve_until_answered(mut s, mut picker, dialog)
+        serve_until_answered(mut s, mut picker, mut opening, dialog, "/nonexistent/opener")
         assert s.chat.attachments == ["/home/ana/a.txt", "/home/ana/b.png"]
         assert !s.chat.pending_attach_picker
     }
@@ -56,8 +64,10 @@ test "adding a project on Linux saves the chosen folder" {
         let s = desktop.state.AppState.new()
         let picker = desktop.hosts.FilePicker.idle()
         defer desktop.hosts.FilePicker.close(move picker)
+        let opening = desktop.hosts.LinkOpening.idle()
+        defer desktop.hosts.LinkOpening.close(move opening)
         s.sidebar.pending_add_project_picker = true
-        serve_until_answered(mut s, mut picker, dialog)
+        serve_until_answered(mut s, mut picker, mut opening, dialog, "/nonexistent/opener")
         assert s.settings.projects == ["/home/ana/atlas"]
         assert last_toast(s) == "Added project"
     }
@@ -68,10 +78,29 @@ test "Linux without a file dialog program says which one to install" {
         let s = desktop.state.AppState.new()
         let picker = desktop.hosts.FilePicker.idle()
         defer desktop.hosts.FilePicker.close(move picker)
+        let opening = desktop.hosts.LinkOpening.idle()
+        defer desktop.hosts.LinkOpening.close(move opening)
         send(mut s, .AttachFilePicker)
-        assert serve_linux_desktop(mut s, mut picker, "/nonexistent/forjar-zenity", "/nonexistent/opener")
+        assert serve_linux_desktop(mut s, mut picker, mut opening, "/nonexistent/forjar-zenity", "/nonexistent/opener", 0u64)
         assert last_toast(s) == "Install zenity to choose files and folders"
-        assert !s.file_picker_open
+        assert !s.awaiting_system_program
+    }
+}
+
+test "choosing a name that is not UTF-8 on Linux attaches the rest and says so" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-linux-unreadable-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dialog = fake_system_program(tmp.path(), "dialog", "printf '/home/ana/a.txt///home/ana/\\377\\n'")?
+        let s = desktop.state.AppState.new()
+        let picker = desktop.hosts.FilePicker.idle()
+        defer desktop.hosts.FilePicker.close(move picker)
+        let opening = desktop.hosts.LinkOpening.idle()
+        defer desktop.hosts.LinkOpening.close(move opening)
+        send(mut s, .AttachFilePicker)
+        serve_until_answered(mut s, mut picker, mut opening, dialog, "/nonexistent/opener")
+        assert s.chat.attachments == ["/home/ana/a.txt"]
+        assert last_toast(s) == "Left out names that are not valid UTF-8"
     }
 }
 
@@ -83,17 +112,19 @@ test "while a Linux file dialog is open the app keeps asking and says so if aske
         let s = desktop.state.AppState.new()
         let picker = desktop.hosts.FilePicker.idle()
         defer desktop.hosts.FilePicker.close(move picker)
-        assert file_picker_deadline_ns(s, 1u64) == .None
+        let opening = desktop.hosts.LinkOpening.idle()
+        defer desktop.hosts.LinkOpening.close(move opening)
+        assert system_reply_deadline_ns(s, 1u64) == .None
         s.sidebar.pending_add_project_picker = true
-        let _ = serve_linux_desktop(mut s, mut picker, dialog, "/nonexistent/opener")
-        assert file_picker_deadline_ns(s, 1u64) is .Some(_)
+        let _ = serve_linux_desktop(mut s, mut picker, mut opening, dialog, "/nonexistent/opener", 0u64)
+        assert system_reply_deadline_ns(s, 1u64) is .Some(_)
         send(mut s, .AttachFilePicker)
-        assert serve_linux_desktop(mut s, mut picker, dialog, "/nonexistent/opener")
+        assert serve_linux_desktop(mut s, mut picker, mut opening, dialog, "/nonexistent/opener", 0u64)
         assert last_toast(s) == "Close the open file dialog first"
     }
 }
 
-test "a link pressed on Linux reaches the system opener and a missing opener is reported" {
+test "a link pressed on Linux reaches the system opener and one nothing can open is reported" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("forjar-linux-link-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -102,18 +133,26 @@ test "a link pressed on Linux reaches the system opener and a missing opener is 
         std.sys.arg(mut mkfifo, seen)
         assert std.sys.Process.run_status(mkfifo)?.status == .Code { code: 0u8 }
         let opener = fake_system_program(tmp.path(), "opener", "printf '%s' \"$$1\" > '$seen'")?
+        let no_handler = fake_system_program(tmp.path(), "no-handler", "exit 3")?
         let s = desktop.state.AppState.new()
         let picker = desktop.hosts.FilePicker.idle()
         defer desktop.hosts.FilePicker.close(move picker)
+        let opening = desktop.hosts.LinkOpening.idle()
+        defer desktop.hosts.LinkOpening.close(move opening)
         send(mut s, .OpenExternalUrl { url: "https://example.com/pr/1" })
-        let _ = serve_linux_desktop(mut s, mut picker, "/nonexistent/dialog", opener)
-        let read = std.sys.command("cat")
+        let _ = serve_linux_desktop(mut s, mut picker, mut opening, "/nonexistent/dialog", opener, 0u64)
+        assert system_reply_deadline_ns(s, 1u64) is .Some(_)
+        // Bounded, so an opener that never starts fails the test instead of hanging it.
+        let read = std.sys.command("timeout")
+        std.sys.arg(mut read, "5")
+        std.sys.arg(mut read, "cat")
         std.sys.arg(mut read, seen)
         assert std.sys.Process.run(read)?.stdout == "https://example.com/pr/1"
+        serve_until_answered(mut s, mut picker, mut opening, "/nonexistent/dialog", opener)
         assert s.toasts.is_empty()
 
         send(mut s, .OpenExternalUrl { url: "https://example.com/pr/2" })
-        assert serve_linux_desktop(mut s, mut picker, "/nonexistent/dialog", "/nonexistent/forjar-xdg-open")
+        serve_until_answered(mut s, mut picker, mut opening, "/nonexistent/dialog", no_handler)
         assert last_toast(s) == "Could not open link"
     }
 }

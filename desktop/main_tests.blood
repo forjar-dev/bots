@@ -165,7 +165,7 @@ test "translate_ui_input_to_pane_input handles typing, chords, clipboard shortcu
     assert desktop.views.translate_ui_input_to_pane_input(.MacOs, ev_wheel, metrics, size) is .Some(.Scroll { .. })
 }
 
-test "in a Linux terminal Ctrl reaches the shell and copy and paste are Ctrl+Shift" {
+test "in a Linux terminal Ctrl reaches the shell and copy, paste and find are Ctrl+Shift" {
     let metrics = ui.terminal.CellMetrics.default_mono()
     let size = vt.GridSize.new(24u64, 80u64)
     let r = ui.Rect { x: 0.0, y: 0.0, w: 640.0, h: 400.0 }
@@ -185,6 +185,27 @@ test "in a Linux terminal Ctrl reaches the shell and copy and paste are Ctrl+Shi
     let ev_paste = ui.InputEvent { kind: .Key { key: .Char { ch: 118u32 }, repeat: false }, x: 0.0, y: 0.0, rect: r, mods: ctrl_shift, time_ns: 3u64 }
     assert desktop.views.translate_ui_input_to_pane_input(.Linux, ev_copy, metrics, size) == .Some(.Copy)
     assert desktop.views.translate_ui_input_to_pane_input(.Linux, ev_paste, metrics, size) == .Some(.Paste(""))
+    let ev_find = ui.InputEvent { kind: .Key { key: .Char { ch: 102u32 }, repeat: false }, x: 0.0, y: 0.0, rect: r, mods: ctrl_shift, time_ns: 4u64 }
+    assert desktop.views.translate_ui_input_to_pane_input(.Linux, ev_find, metrics, size) == .Some(.OpenFind)
+}
+
+test "in a Linux terminal Ctrl+Shift with the arrows jumps between prompts, and on a Mac it does not" {
+    let metrics = ui.terminal.CellMetrics.default_mono()
+    let size = vt.GridSize.new(24u64, 80u64)
+    let r = ui.Rect { x: 0.0, y: 0.0, w: 640.0, h: 400.0 }
+    let linux_chord = ui.Mods { cmd: true, shift: true }
+    let up = ui.InputEvent { kind: .Key { key: .Up, repeat: false }, x: 0.0, y: 0.0, rect: r, mods: linux_chord, time_ns: 1u64 }
+    let down = ui.InputEvent { kind: .Key { key: .Down, repeat: false }, x: 0.0, y: 0.0, rect: r, mods: linux_chord, time_ns: 2u64 }
+    assert desktop.views.translate_ui_input_to_pane_input(.Linux, up, metrics, size) == .Some(.JumpPrompt(-1i64))
+    assert desktop.views.translate_ui_input_to_pane_input(.Linux, down, metrics, size) == .Some(.JumpPrompt(1i64))
+    // On a Mac the physical Ctrl key arrives as `ctrl`.
+    let mac_chord = ui.Mods { ctrl: true, shift: true }
+    let mac_up = ui.InputEvent { kind: .Key { key: .Up, repeat: false }, x: 0.0, y: 0.0, rect: r, mods: mac_chord, time_ns: 3u64 }
+    let .Some(.Key(sent)) = desktop.views.translate_ui_input_to_pane_input(.MacOs, mac_up, metrics, size) else {
+        assert false
+        return
+    }
+    assert sent.mods.ctrl
 }
 
 test "has_active_animation returns false when idle and true for active states" {

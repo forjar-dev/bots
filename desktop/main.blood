@@ -4,8 +4,9 @@ const FILE_PICKER_UNSUPPORTED: str = "No file picker on this system yet"
 const LINUX_FILE_PICKER_MISSING: str = "Install zenity to choose files and folders"
 const FILE_PICKER_FAILED: str = "Could not open the file picker"
 const FILE_PICKER_ALREADY_OPEN: str = "Close the open file dialog first"
+const FILE_PICKER_NAMES_UNREADABLE: str = "Left out names that are not valid UTF-8"
 const LINK_NOT_OPENED: str = "Could not open link"
-const FILE_PICKER_POLL_NS: u64 = 100_000_000u64
+const SYSTEM_REPLY_POLL_NS: u64 = 100_000_000u64
 
 struct CliOptions {
     pub theme_override: Option<desktop.theme.ThemeMode> = .None
@@ -1261,13 +1262,15 @@ fn apply_picked_paths(mut state: desktop.state.AppState, kind: desktop.hosts.Fil
     }
 }
 
-/// Serves the pending picker and link requests with the system's programs. The dialog stays open
-/// across calls; `true` when the window needs a redraw.
+/// Serves the pending picker and link requests with the system's programs. The dialog and the
+/// opener are listened to across calls; `true` when the window needs a redraw.
 fn serve_linux_desktop(
     mut state: desktop.state.AppState,
     mut picker: desktop.hosts.FilePicker,
+    mut opening: desktop.hosts.LinkOpening,
     picker_program: str,
     link_opener: str,
+    now_ns: u64,
 ) -> bool needs { std.sys.Process } {
     let changed = false
     let asked: Option<desktop.hosts.FilePickerKind> = if state.sidebar.pending_add_project_picker {
@@ -1293,27 +1296,39 @@ fn serve_linux_desktop(
     }
     if picker.poll() is .Some(reply) {
         match reply.answer {
-            .Chosen { paths } => apply_picked_paths(mut state, reply.kind, paths.view_of())
+            .Chosen { paths, unreadable } => {
+                apply_picked_paths(mut state, reply.kind, paths.view_of())
+                if unreadable > 0u64 {
+                    state.push_toast(FILE_PICKER_NAMES_UNREADABLE, true)
+                }
+            }
             .Cancelled => {}
             .Failed => state.push_toast(FILE_PICKER_FAILED, true)
         }
         changed = true
     }
-    state.file_picker_open = picker.is_open()
     if state.chat.pending_open_url is .Some(url) {
         let target_url = url.clone()
         state.chat.pending_open_url = .None
-        if !desktop.hosts.open_link_with(link_opener, target_url) {
-            state.push_toast(LINK_NOT_OPENED, true)
-            changed = true
+        match try opening.start(link_opener, target_url, now_ns) {
+            .Ok(_) => {}
+            .Err(_) => {
+                state.push_toast(LINK_NOT_OPENED, true)
+                changed = true
+            }
         }
     }
+    if opening.poll(now_ns) is .Some(.Failed) {
+        state.push_toast(LINK_NOT_OPENED, true)
+        changed = true
+    }
+    state.awaiting_system_program = picker.is_open() || opening.is_waiting()
     changed
 }
 
-/// A system file dialog raises no window event, so the loop wakes itself to ask for its answer.
-fn file_picker_deadline_ns(s: desktop.state.AppState, now_ns: u64) -> Option<u64> {
-    if s.file_picker_open { .Some(now_ns + FILE_PICKER_POLL_NS) } else { .None }
+/// A system dialog or opener raises no window event, so the loop wakes itself to ask for its answer.
+fn system_reply_deadline_ns(s: desktop.state.AppState, now_ns: u64) -> Option<u64> {
+    if s.awaiting_system_program { .Some(now_ns + SYSTEM_REPLY_POLL_NS) } else { .None }
 }
 
 fn declare_shell(s: desktop.state.AppState, mut sh: ui.app.Shell<ui.app.Main, desktop.views.Msg>) {
@@ -1348,8 +1363,8 @@ fn declare_shell(s: desktop.state.AppState, mut sh: ui.app.Shell<ui.app.Main, de
     if s.next_ssh_reconnect_deadline_ns(now_ns) is .Some(ssh_dl) {
         sh.at("ssh_reconnect", ssh_dl, desktop.views.Msg.SshReconnectTick)
     }
-    if file_picker_deadline_ns(s, now_ns) is .Some(deadline_ns) {
-        sh.at("file_picker", deadline_ns, desktop.views.Msg.FilePickerTick)
+    if system_reply_deadline_ns(s, now_ns) is .Some(deadline_ns) {
+        sh.at("system_reply", deadline_ns, desktop.views.Msg.SystemReplyTick)
     }
     if !s.toasts.is_empty() {
         let deadline_ns = if s.next_toast_tick_ns > 0u64 { s.next_toast_tick_ns } else { now_ns + 500_000_000u64 }
@@ -1747,8 +1762,10 @@ pub fn main() -> u8 {
     let last_dock_show = state.settings.show_unread_count
     let last_dock_count = state.inbox.needs_you_count
     let file_picker = desktop.hosts.FilePicker.idle()
+    let link_opening = desktop.hosts.LinkOpening.idle()
     provide { ui.WindowHost, std.sys.Host } {
         defer desktop.hosts.FilePicker.close(move file_picker)
+        defer desktop.hosts.LinkOpening.close(move link_opening)
         defer desktop.hosts.HostRegistry.close(move reg)
         defer runner.close()
         defer std.sync.Shared.release_mutex(move widths)
@@ -1974,7 +1991,7 @@ pub fn main() -> u8 {
             let picker_missing = false
             // Takes the picker and link requests first; the `ui.desktop` calls below then find none.
             if std.os.target() is .Linux && !opts.demo && !opts.no_daemon {
-                if serve_linux_desktop(mut state, mut file_picker, desktop.hosts.LINUX_FILE_PICKER, desktop.hosts.LINUX_LINK_OPENER) {
+                if serve_linux_desktop(mut state, mut file_picker, mut link_opening, desktop.hosts.LINUX_FILE_PICKER, desktop.hosts.LINUX_LINK_OPENER, std.perf.now_ns()) {
                     clip_changed = true
                 }
             }

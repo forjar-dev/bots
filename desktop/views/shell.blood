@@ -245,7 +245,7 @@ pub enum Msg {
     HostReadable { machine_id: str }
     SettleTick
     /// Wakes the main loop while a system file dialog is open.
-    FilePickerTick
+    SystemReplyTick
     AnimTick
     AnvilBlink
     AnvilBlinkEnd
@@ -894,7 +894,7 @@ fn apply_msg(mut s: desktop.state.AppState, move msg: Msg, mut cmds: ui.Cmds<Msg
                 s.pending_readable_machines.push(machine_id)
             }
         }
-        .FilePickerTick => {}
+        .SystemReplyTick => {}
         .SettleTick => {
             s.chat.rev += 1u64
             s.inbox.rev += 1u64
