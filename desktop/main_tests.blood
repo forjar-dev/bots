@@ -134,35 +134,57 @@ test "translate_ui_input_to_pane_input handles typing, chords, clipboard shortcu
 
     // Printable Text commits directly.
     let ev_text = ui.InputEvent { kind: .Text { text: "ls" }, x: 0.0, y: 0.0, rect: r, mods: ui.Mods {}, time_ns: 1u64 }
-    assert desktop.views.translate_ui_input_to_pane_input(ev_text, metrics, size) == .Some(.Commit { text: "ls", composed: false, repeat: false })
+    assert desktop.views.translate_ui_input_to_pane_input(.MacOs, ev_text, metrics, size) == .Some(.Commit { text: "ls", composed: false, repeat: false })
 
     // Unmodified KeyIn.Char is ignored so Text never double-types.
     let ev_char = ui.InputEvent { kind: .Key { key: .Char { ch: 97u32 }, repeat: false }, x: 0.0, y: 0.0, rect: r, mods: ui.Mods {}, time_ns: 2u64 }
-    assert desktop.views.translate_ui_input_to_pane_input(ev_char, metrics, size) == .None
+    assert desktop.views.translate_ui_input_to_pane_input(.MacOs, ev_char, metrics, size) == .None
 
     // Cmd+C -> Copy, Cmd+V -> Paste(""), Cmd+K -> None (passes through to command palette).
     let cmd = ui.Mods { cmd: true }
     let ev_copy = ui.InputEvent { kind: .Key { key: .Char { ch: 99u32 }, repeat: false }, x: 0.0, y: 0.0, rect: r, mods: cmd, time_ns: 3u64 }
     let ev_paste = ui.InputEvent { kind: .Key { key: .Char { ch: 118u32 }, repeat: false }, x: 0.0, y: 0.0, rect: r, mods: cmd, time_ns: 4u64 }
     let ev_cmd_k = ui.InputEvent { kind: .Key { key: .Char { ch: 107u32 }, repeat: false }, x: 0.0, y: 0.0, rect: r, mods: cmd, time_ns: 5u64 }
-    assert desktop.views.translate_ui_input_to_pane_input(ev_copy, metrics, size) == .Some(.Copy)
-    assert desktop.views.translate_ui_input_to_pane_input(ev_paste, metrics, size) == .Some(.Paste(""))
-    assert desktop.views.translate_ui_input_to_pane_input(ev_cmd_k, metrics, size) == .None
+    assert desktop.views.translate_ui_input_to_pane_input(.MacOs, ev_copy, metrics, size) == .Some(.Copy)
+    assert desktop.views.translate_ui_input_to_pane_input(.MacOs, ev_paste, metrics, size) == .Some(.Paste(""))
+    assert desktop.views.translate_ui_input_to_pane_input(.MacOs, ev_cmd_k, metrics, size) == .None
 
     // Ctrl+C sends Key event to PTY; Enter sends Enter; Focus/Blur forward.
     let ctrl = ui.Mods { ctrl: true }
     let ev_ctrl_c = ui.InputEvent { kind: .Key { key: .Char { ch: 99u32 }, repeat: false }, x: 0.0, y: 0.0, rect: r, mods: ctrl, time_ns: 6u64 }
-    assert desktop.views.translate_ui_input_to_pane_input(ev_ctrl_c, metrics, size) is .Some(.Key(_))
+    assert desktop.views.translate_ui_input_to_pane_input(.MacOs, ev_ctrl_c, metrics, size) is .Some(.Key(_))
     let ev_enter = ui.InputEvent { kind: .Key { key: .Enter, repeat: false }, x: 0.0, y: 0.0, rect: r, mods: ui.Mods {}, time_ns: 7u64 }
-    assert desktop.views.translate_ui_input_to_pane_input(ev_enter, metrics, size) is .Some(.Key(_))
+    assert desktop.views.translate_ui_input_to_pane_input(.MacOs, ev_enter, metrics, size) is .Some(.Key(_))
     let ev_focus = ui.InputEvent { kind: .Focus, x: 0.0, y: 0.0, rect: r, mods: ui.Mods {}, time_ns: 8u64 }
     let ev_blur = ui.InputEvent { kind: .Blur, x: 0.0, y: 0.0, rect: r, mods: ui.Mods {}, time_ns: 9u64 }
-    assert desktop.views.translate_ui_input_to_pane_input(ev_focus, metrics, size) == .Some(.Focus(true))
-    assert desktop.views.translate_ui_input_to_pane_input(ev_blur, metrics, size) == .Some(.Focus(false))
+    assert desktop.views.translate_ui_input_to_pane_input(.MacOs, ev_focus, metrics, size) == .Some(.Focus(true))
+    assert desktop.views.translate_ui_input_to_pane_input(.MacOs, ev_blur, metrics, size) == .Some(.Focus(false))
 
     // Wheel emits Scroll.
     let ev_wheel = ui.InputEvent { kind: .Wheel { dx: 0.0, dy: -48.0, precise: true }, x: 10.0, y: 10.0, rect: r, mods: ui.Mods {}, time_ns: 10u64 }
-    assert desktop.views.translate_ui_input_to_pane_input(ev_wheel, metrics, size) is .Some(.Scroll { .. })
+    assert desktop.views.translate_ui_input_to_pane_input(.MacOs, ev_wheel, metrics, size) is .Some(.Scroll { .. })
+}
+
+test "in a Linux terminal Ctrl reaches the shell and copy and paste are Ctrl+Shift" {
+    let metrics = ui.terminal.CellMetrics.default_mono()
+    let size = vt.GridSize.new(24u64, 80u64)
+    let r = ui.Rect { x: 0.0, y: 0.0, w: 640.0, h: 400.0 }
+    // Blood delivers the Linux Ctrl key as `cmd`.
+    let ctrl = ui.Mods { cmd: true }
+    let ctrl_shift = ui.Mods { cmd: true, shift: true }
+    for ch in [99u32, 100u32, 114u32, 118u32] {
+        let ev = ui.InputEvent { kind: .Key { key: .Char { ch }, repeat: false }, x: 0.0, y: 0.0, rect: r, mods: ctrl, time_ns: 1u64 }
+        let .Some(.Key(sent)) = desktop.views.translate_ui_input_to_pane_input(.Linux, ev, metrics, size) else {
+            assert false
+            return
+        }
+        assert sent.mods.ctrl
+        assert !sent.mods.super_key
+    }
+    let ev_copy = ui.InputEvent { kind: .Key { key: .Char { ch: 99u32 }, repeat: false }, x: 0.0, y: 0.0, rect: r, mods: ctrl_shift, time_ns: 2u64 }
+    let ev_paste = ui.InputEvent { kind: .Key { key: .Char { ch: 118u32 }, repeat: false }, x: 0.0, y: 0.0, rect: r, mods: ctrl_shift, time_ns: 3u64 }
+    assert desktop.views.translate_ui_input_to_pane_input(.Linux, ev_copy, metrics, size) == .Some(.Copy)
+    assert desktop.views.translate_ui_input_to_pane_input(.Linux, ev_paste, metrics, size) == .Some(.Paste(""))
 }
 
 test "has_active_animation returns false when idle and true for active states" {

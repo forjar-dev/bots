@@ -20,12 +20,15 @@ fn terminal_tab_label(s: desktop.state.AppState, ix: u64) -> str {
     if cmd.is_empty() { short_dir } else { "$short_dir · $cmd" }
 }
 
-fn ui_mods_to_vt(mods: ui.Mods) -> vt.KeyMods {
+/// Off the Mac, Blood delivers Ctrl as `cmd` and Super as `ctrl`; the shell has to get them back
+/// as Ctrl and Super, so Ctrl+C interrupts and copy is Ctrl+Shift+C.
+fn ui_mods_to_vt(os: std.os.Os, mods: ui.Mods) -> vt.KeyMods {
+    let mac = os is .MacOs
     vt.KeyMods {
         shift: mods.shift,
         alt: mods.opt,
-        ctrl: mods.ctrl,
-        super_key: mods.cmd,
+        ctrl: if mac { mods.ctrl } else { mods.cmd },
+        super_key: if mac { mods.cmd } else { mods.ctrl },
         caps_lock: false,
         num_lock: false,
         alt_side: .Either,
@@ -103,11 +106,12 @@ fn wheel_delta_lines(dy: f32, precise: bool, cell_h: f32) -> i64 {
 /// Returns `None` for events owned elsewhere (unmodified `KeyIn.Char` arrives via `InputKind.Text`,
 /// and unbound `Cmd` chords fall through to app-level shortcuts).
 pub fn translate_ui_input_to_pane_input(
+    os: std.os.Os,
     ev: ui.InputEvent,
     metrics: ui.terminal.CellMetrics,
     size: vt.GridSize,
 ) -> Option<ui.terminal.PaneInput> {
-    let mods = ui_mods_to_vt(ev.mods)
+    let mods = ui_mods_to_vt(os, ev.mods)
     match ev.kind {
         .Down { button, clicks } => {
             let (col, row) = metrics.hit_cell(ev.x, ev.y, size)
@@ -416,7 +420,7 @@ pub fn draw_terminals_view(s: desktop.state.AppState, p: desktop.theme.Palette, 
                                 let w_pt = ev.rect.w
                                 let h_pt = ev.rect.h
                                 let t_ns = ev.time_ns
-                                match translate_ui_input_to_pane_input(ev, metrics, grid_size) {
+                                match translate_ui_input_to_pane_input(std.os.target(), ev, metrics, grid_size) {
                                     .Some(input) => ui.Reply.Send(Msg.TerminalInput {
                                         tab_id: active_tid.clone(),
                                         input,
