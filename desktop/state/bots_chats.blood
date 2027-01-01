@@ -1492,6 +1492,7 @@ pub fn AppState.question_text_draft(s: AppState, approval_id: str) -> str {
 pub fn AppState.remove_bot_connector(mut s: AppState, bot_id: str, connector_id: str) {
     let .Some(bix) = s.bot_index(bot_id) else { return }
     s.sidebar.bots[bix].connectors.retain(|c| c.connector_id != connector_id)
+    s.drop_entered_values_without_field()
     s.sidebar.rev += 1
 }
 

@@ -65,6 +65,25 @@ pub fn AppState.drop_connector_form(mut s: AppState) {
     s.settings.rev += 1u64
 }
 
+/// A typed value goes with its field: once no connector of the bot names the key, it is dropped.
+pub fn AppState.drop_entered_values_without_field(mut s: AppState) {
+    let .Some(form) = s.settings.connector_form else { return }
+    let .Some(bix) = s.bot_index_for_machine(form.machine_id, form.bot_id) else { return }
+    let named: Vec<str> = []
+    for c in s.sidebar.bots[bix].connectors {
+        for k in c.keys {
+            named.push(k.name.clone())
+        }
+    }
+    let next = form.clone()
+    for key in form.entered.keys_view() {
+        if !named.contains(key) {
+            next.entered.remove(key.clone())
+        }
+    }
+    s.settings.connector_form = .Some(next)
+}
+
 /// Drops the form once its bot's connectors are no longer what is on screen.
 pub fn AppState.forget_connector_form_off_screen(mut s: AppState) {
     let .Some(form) = s.settings.connector_form else {
@@ -140,6 +159,7 @@ pub fn AppState.apply_bot_connectors(mut s: AppState, machine_id: str, bot_id: s
         })
     }
     s.sidebar.bots[bix].connectors = next
+    s.drop_entered_values_without_field()
     s.sidebar.rev += 1u64
     s.settings.rev += 1u64
 }
@@ -255,12 +275,15 @@ pub fn AppState.confirm_key_deleted(mut s: AppState, machine_id: str, key: str, 
     })
 }
 
-/// A refusal and a lost reply look alike from here, so neither is claimed.
+/// A refusal and a lost reply look alike from here, so neither is claimed: a list sent before
+/// the change may have answered in between, and what it said is dropped too.
 pub fn AppState.note_key_not_saved(mut s: AppState, machine_id: str, key: str, reason: str) -> bool {
+    let _ = s.unreport_connector_key(machine_id, key)
     s.note_connector_key(machine_id, "Not confirmed: ${s.machine_name(machine_id)} did not report saving $key. $reason")
 }
 
 pub fn AppState.note_key_not_deleted(mut s: AppState, machine_id: str, key: str, reason: str) -> bool {
+    let _ = s.unreport_connector_key(machine_id, key)
     s.note_connector_key(machine_id, "Not confirmed: ${s.machine_name(machine_id)} did not report deleting $key. $reason")
 }
 

@@ -366,3 +366,105 @@ test "a typed value does not survive opening another bot from the sidebar" {
 
     assert s.settings.connector_form is .None
 }
+
+priv fn entered(s: desktop.state.AppState, key: str) -> Option<str> {
+    let .Some(form) = s.settings.connector_form else { return .None }
+    match form.entered.get_view_str(key) {
+        .Some(value) => .Some(value.to_owned())
+        .None => .None
+    }
+}
+
+test "a typed value goes with its field, and stays while another connector still names the key" {
+    let s = connector_keys_state()
+    let linear = protocol.ConnectorDto { name: "Linear", url: "https://l.example", secret_refs: ["ACME_KEY"], missing_keys: ["ACME_KEY"] }
+    let other = protocol.ConnectorDto { name: "Other", url: "https://o.example", secret_refs: ["ACME_KEY"], missing_keys: ["ACME_KEY"] }
+    let both: Vec<protocol.ConnectorDto> = [linear, other.clone()]
+    s.apply_bot_connectors("vm-1", "anvil", both)
+    send(mut s, .SetEnteredKey { key: "ACME_KEY", value: "placeholder-value" })
+
+    send(mut s, .RemoveBotConnector { bot_id: "anvil", connector_id: "Linear" })
+    assert entered(s, "ACME_KEY") == .Some("placeholder-value")
+
+    send(mut s, .RemoveBotConnector { bot_id: "anvil", connector_id: "Other" })
+    assert entered(s, "ACME_KEY") is .None
+
+    let listed: Vec<protocol.ConnectorDto> = [other]
+    s.apply_bot_connectors("vm-1", "anvil", listed)
+    send(mut s, .SetEnteredKey { key: "ACME_KEY", value: "placeholder-value" })
+    let none: Vec<protocol.ConnectorDto> = []
+    s.apply_bot_connectors("vm-1", "anvil", none)
+    assert entered(s, "ACME_KEY") is .None
+}
+
+test "a typed value does not survive a reconnect snapshot that no longer has its bot" {
+    let s = connector_keys_state()
+    send(mut s, .SetEnteredKey { key: "ACME_KEY", value: "placeholder-value" })
+
+    s.apply_snapshot("vm-1", protocol.Snapshot { current_seq: 1u64, bots_json: "[]", chats_json: "[]", tickets_json: "[]", workers_json: "[]", approvals_json: "[]", wakes_json: "[]", terminals_json: "[]" }, 0u64)
+
+    assert s.settings.connector_form is .None
+}
+
+test "a key change its machine never confirmed claims neither saved nor missing, even after an earlier list answered" {
+    let s = connector_keys_state()
+    let listed = protocol.ConnectorDto {
+        name: "Linear",
+        url: "https://mcp.linear.app/sse",
+        secret_refs: ["LINEAR_API_KEY", "ACME_KEY"],
+        missing_keys: ["ACME_KEY"],
+    }
+    send(mut s, .DeleteConnectorKey { machine_id: "vm-1", bot_id: "anvil", key: "LINEAR_API_KEY" })
+    // The list sent before the delete answers, then the link drops on the delete itself.
+    let before_delete: Vec<protocol.ConnectorDto> = [listed.clone()]
+    s.apply_bot_connectors("vm-1", "anvil", before_delete)
+    let _ = s.note_key_not_deleted("vm-1", "LINEAR_API_KEY", "Machine offline: gone")
+
+    assert s.sidebar.bots[0].connectors[0].keys[0].status == .Unreported
+
+    let before_save: Vec<protocol.ConnectorDto> = [listed]
+    s.apply_bot_connectors("vm-1", "anvil", before_save)
+    let _ = s.note_key_not_saved("vm-1", "ACME_KEY", "Machine offline: gone")
+
+    assert s.sidebar.bots[0].connectors[0].keys[1].status == .Unreported
+}
+
+test "the local daemon coming back is asked again about the connectors on screen" {
+    let s = connector_keys_state()
+    send(mut s, .SelectBot { bot_id: "scout" })
+    send(mut s, .OpenActiveBotSettings { tab: .SkillsAndConnectors })
+    s.pending_rpcs = []
+
+    s.apply_welcome(protocol.Welcome { protocol_version: protocol.PROTOCOL_VERSION, daemon_version: "0", machine_name: "Desk", detected_clis: [], current_seq: 1u64 })
+
+    assert queued(s).contains("local connectors.list")
+}
+
+test "Save connector never sends what another bot's form holds" {
+    let s = connector_keys_state()
+    type_new_connector(mut s, "STRIPE_KEY", "placeholder-value")
+
+    send(mut s, .SubmitAddConnector { machine_id: "local", bot_id: "scout" })
+
+    assert s.pending_rpcs.is_empty()
+}
+
+test "one machine confirming a key keeps what was typed for another" {
+    let s = connector_keys_state()
+    send(mut s, .SetEnteredKey { key: "ACME_KEY", value: "placeholder-value" })
+
+    s.confirm_key_saved("local", "ACME_KEY")
+
+    assert entered(s, "ACME_KEY") == .Some("placeholder-value")
+}
+
+test "Delete key on an offline machine sends nothing and the row keeps what it said" {
+    let s = connector_keys_state()
+    s.set_machine_status("vm-1", .Offline, .None)
+    s.pending_rpcs = []
+
+    send(mut s, .DeleteConnectorKey { machine_id: "vm-1", bot_id: "anvil", key: "LINEAR_API_KEY" })
+
+    assert s.pending_rpcs.is_empty()
+    assert s.sidebar.bots[0].connectors[0].keys[0].status == .Saved
+}

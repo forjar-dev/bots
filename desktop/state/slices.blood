@@ -1155,6 +1155,7 @@ pub fn AppState.apply_snapshot(mut s: AppState, machine_id: str, snap: protocol.
     }
     s.sidebar.bots.retain(|b| b.machine_id != machine_id || seen_bots.contains(b.bot_id))
     s.sidebar.bot_count = s.sidebar.bots.len()
+    s.forget_connector_form_off_screen()
 
     let chats = std.json.decode<Vec<protocol.ChatDto>>(snap.chats_json) catch {
         std.json.Bad { .. } => []
