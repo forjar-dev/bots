@@ -175,6 +175,19 @@ fn file_picker_args(kind: FilePickerKind) -> Vec<str> {
     }
 }
 
+/// zenity prints in the locale's charset: without a UTF-8 one it turns every letter outside ASCII
+/// into `?` and says nothing. `CHARSET` changes only that, not the owner's language.
+fn file_picker_env() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for (name, value) in std.sys.Env.vars() {
+        if name != "CHARSET" {
+            env.push("$name=$value")
+        }
+    }
+    env.push("CHARSET=UTF-8")
+    env
+}
+
 pub fn FilePicker.idle() -> FilePicker {
     FilePicker {}
 }
@@ -184,7 +197,7 @@ pub fn FilePicker.is_open(p: FilePicker) -> bool {
 }
 
 /// Opens the dialog. While one is already open, asking again changes nothing.
-pub fn FilePicker.show(mut p: FilePicker, program: str, kind: FilePickerKind) needs { std.sys.Process } fails { std.sys.IoError } {
+pub fn FilePicker.show(mut p: FilePicker, program: str, kind: FilePickerKind) needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     if p.is_open() {
         return
     }
@@ -192,7 +205,7 @@ pub fn FilePicker.show(mut p: FilePicker, program: str, kind: FilePickerKind) ne
         program: program.clone(),
         args: file_picker_args(kind),
         cwd: "",
-        env: .None,
+        env: .Some(file_picker_env()),
         stdout: .Capture,
         stderr: .Null,
         timeout_ns: 0u64,

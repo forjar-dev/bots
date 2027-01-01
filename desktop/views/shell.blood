@@ -244,7 +244,7 @@ pub enum Msg {
     TransferTicket { ticket_id: str, to_bot_id: str }
     HostReadable { machine_id: str }
     SettleTick
-    /// Wakes the main loop while a system file dialog is open.
+    /// Wakes the main loop while a system file dialog or link opener has yet to answer.
     SystemReplyTick
     AnimTick
     AnvilBlink

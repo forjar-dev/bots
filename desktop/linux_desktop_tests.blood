@@ -24,7 +24,7 @@ fn serve_until_answered(
     mut opening: desktop.hosts.LinkOpening,
     program: str,
     opener: str,
-) needs { std.sys.Process, std.sys.Clock } {
+) needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
     for _ in 0u64..500u64 {
         let _ = serve_linux_desktop(mut s, mut picker, mut opening, program, opener, 0u64)
         if !s.awaiting_system_program {
@@ -143,10 +143,9 @@ test "a link pressed on Linux reaches the system opener and one nothing can open
         let _ = serve_linux_desktop(mut s, mut picker, mut opening, "/nonexistent/dialog", opener, 0u64)
         assert system_reply_deadline_ns(s, 1u64) is .Some(_)
         // Bounded, so an opener that never starts fails the test instead of hanging it.
-        let read = std.sys.command("timeout")
-        std.sys.arg(mut read, "5")
-        std.sys.arg(mut read, "cat")
+        let read = std.sys.command("cat")
         std.sys.arg(mut read, seen)
+        read.timeout_ns = 5_000_000_000u64
         assert std.sys.Process.run(read)?.stdout == "https://example.com/pr/1"
         serve_until_answered(mut s, mut picker, mut opening, "/nonexistent/dialog", opener)
         assert s.toasts.is_empty()

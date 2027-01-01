@@ -28,10 +28,9 @@ fn make_fifo(path: str) needs { std.sys.Process } fails { std.sys.IoError } {
 
 /// Bounded, so an opener that never starts or was killed fails the test instead of hanging it.
 fn bounded_read(fifo: str) -> std.sys.Command {
-    let read = std.sys.command("timeout")
-    std.sys.arg(mut read, "5")
-    std.sys.arg(mut read, "cat")
+    let read = std.sys.command("cat")
     std.sys.arg(mut read, fifo)
+    read.timeout_ns = 5_000_000_000u64
     read
 }
 
@@ -43,10 +42,12 @@ fn lingering_opener(dir: str, name: str) -> str needs { std.sys.Fs, std.sys.Proc
 }
 
 fn release_command(opener: str) -> std.sys.Command {
-    let command = std.sys.command("timeout")
-    for a in ["5", "sh", "-c", "echo > \"$$1-go\" && cat \"$$1-ran\"", "_", opener] {
+    let command = std.sys.command("sh")
+    // `exec`, so the time limit ends the only process holding the output.
+    for a in ["-c", "echo > \"$$1-go\" && exec cat \"$$1-ran\"", "_", opener.clone()] {
         std.sys.arg(mut command, a)
     }
+    command.timeout_ns = 5_000_000_000u64
     command
 }
 
@@ -170,6 +171,23 @@ test "a newline in a file or folder name stays part of that one name" {
     }
 }
 
+test "the Linux file dialog is told to answer in UTF-8 whatever the locale, and keeps its environment" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-picker-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dialog = stand_in_program(tmp.path(), "dialog", "echo \"/$$CHARSET/$$DISPLAY\"")?
+        let picker = FilePicker.idle()
+        defer FilePicker.close(move picker)
+        let env = std.sys.EnvMap.from([("CHARSET", "ISO-8859-1"), ("DISPLAY", ":7")])?
+        provide { std.sys.Env.Fixed(move env) } {
+            // One `CHARSET`: with two, `getenv` would answer with the owner's.
+            assert file_picker_env().len() == 2u64
+            picker.show(dialog, .ProjectFolder)?
+        }
+        assert wait_for_reply(mut picker) == .Some(FilePickerReply { kind: .ProjectFolder, answer: .Chosen { paths: ["/UTF-8/:7"], unreadable: 0u64 } })
+    }
+}
+
 test "a chosen name that is not UTF-8 is left out and counted, and the rest stay chosen" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("forjar-picker-")?
@@ -215,15 +233,17 @@ test "a link nothing can open is reported, whether the opener fails or is not in
     }
 }
 
-test "an opener still running after the report window is left running" {
+test "an opener still running 10 seconds after the link is left running" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("forjar-opener-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let opener = lingering_opener(tmp.path(), "browser")?
         let opening = LinkOpening.idle()
         defer LinkOpening.close(move opening)
-        opening.start(opener, "https://example.com", 0u64)?
-        assert opening.poll(OPENER_REPORT_NS) == .Some(.Opened)
+        let pressed_ns = 60_000_000_000u64
+        opening.start(opener, "https://example.com", pressed_ns)?
+        assert opening.poll(pressed_ns + 9_999_999_999u64) == .None
+        assert opening.poll(pressed_ns + 10_000_000_000u64) == .Some(.Opened)
         assert !opening.is_waiting()
         assert std.sys.Process.run(release_command(opener))?.stdout == "ran\n"
     }
@@ -244,6 +264,18 @@ test "opening another link or quitting the app kills no opener" {
 test "the shell asked for by default is the Mac's on a Mac and the user's own elsewhere" {
     assert default_shell_on(.MacOs) == "/bin/zsh"
     assert default_shell_on(.Linux) == ""
+}
+
+test "preferences saved with the Mac default shell load as this system's default" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-shell-prefs-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${tmp.path()}/ui-prefs.json"
+        assert save_ui_prefs(path, UiPrefs { default_shell: "/bin/zsh" })
+        assert load_ui_prefs(path).default_shell == default_shell_on(std.os.target())
+        assert save_ui_prefs(path, UiPrefs { default_shell: "/usr/bin/fish" })
+        assert load_ui_prefs(path).default_shell == "/usr/bin/fish"
+    }
 }
 
 test "a saved Mac default shell counts as no choice on Linux, and any other shell is kept" {

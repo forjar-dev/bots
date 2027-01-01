@@ -1271,7 +1271,7 @@ fn serve_linux_desktop(
     picker_program: str,
     link_opener: str,
     now_ns: u64,
-) -> bool needs { std.sys.Process } {
+) -> bool needs { std.sys.Process, std.sys.Env } {
     let changed = false
     let asked: Option<desktop.hosts.FilePickerKind> = if state.sidebar.pending_add_project_picker {
         .Some(.ProjectFolder)
