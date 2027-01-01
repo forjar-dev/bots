@@ -1024,6 +1024,7 @@ fn bootstrap_state(
     }
     let prefs_path = desktop.hosts.default_prefs_path()
     let saved_prefs = desktop.hosts.load_ui_prefs(prefs_path)
+    state.settings.has_keychain = std.os.target() is .MacOs
     state.prefs_path = if opts.theme_override is .Some(_) || opts.demo { "" } else { prefs_path }
     state.terminals.tabs_path = if opts.demo || opts.no_daemon { "" } else { desktop.hosts.default_terminal_tabs_path() }
     state.run_dir = desktop.hosts.default_run_dir()
@@ -1837,141 +1838,16 @@ pub fn main() -> u8 {
                     runner.invalidate(ui.app.MAIN)
                 }
             }
-            let secret_changed = false
-            let wants_keychain = state.settings.pending_secret_store is .Some(_)
-                || state.settings.pending_secret_sync is .Some(_)
-                || state.settings.pending_secret_check_ref is .Some(_)
-            if wants_keychain && !opts.demo && !opts.no_daemon {
-                let supported = provide { ui.desktop.CredentialHost.Live } { desktop.hosts.keychain_is_supported() }
-                if !supported {
-                    state.settings.pending_secret_store = .None
-                    state.settings.pending_secret_sync = .None
-                    state.settings.pending_secret_check_ref = .None
-                    state.settings.last_secret_status = .Some(desktop.hosts.KEYCHAIN_UNSUPPORTED_STATUS)
-                    state.settings.rev += 1u64
-                    state.sidebar.rev += 1u64
-                    secret_changed = true
-                }
-            }
-            if move std.mem.replace(mut state.settings.pending_secret_store, .None) is .Some((skey, sval)) {
-                let sref = "{{secret:$skey}}"
-                let stored_ok = false
-                if !opts.demo && !opts.no_daemon {
-                    stored_ok = provide { ui.desktop.CredentialHost.Live } {
-                        let wres = try desktop.hosts.store_connector_secret(skey, std.bytes.of_str(sval))
-                        match wres {
-                            .Ok(_) => match try desktop.hosts.read_connector_secret(skey) {
-                                .Ok(bytes) => !bytes.is_empty()
-                                .Err(_) => false
-                            }
-                            .Err(_) => false
+            let secret_changed = provide { ui.desktop.CredentialHost.Live } {
+                handle_secret_requests(mut state, !opts.demo && !opts.no_daemon, { mid: str, method: str, params: str =>
+                    match try reg.route_rpc(mid, method, params) {
+                        .Ok(resp) => if resp.ok { .Some(resp.result_json) } else { .None }
+                        .Err(_) => {
+                            std.sys.Stdio.eprintln("daemon $method unavailable")
+                            .None
                         }
                     }
-                    if stored_ok && state.conn_status == .Connected {
-                        let payload = desktop.hosts.encode_secret_set_params(skey, sval)
-                        let sync_ok = match try reg.route_rpc(desktop.hosts.LOCAL_MACHINE_ID, desktop.hosts.METHOD_SECRETS_SET, payload) {
-                            .Ok(resp) => resp.ok
-                            .Err(_) => false
-                        }
-                        state.settings.last_secret_status = if sync_ok {
-                            .Some("Mac Keychain: Saved · Target machine (local daemon): Synced.")
-                        } else {
-                            .Some("Mac Keychain: Saved · Target machine (local daemon): Sync required.")
-                        }
-                    } else if stored_ok {
-                        state.settings.last_secret_status = .Some("Mac Keychain: Saved · Target machine: Sync required.")
-                    } else {
-                        state.settings.last_secret_status = .Some("Mac Keychain: Failed to save secret.")
-                    }
-                } else {
-                    stored_ok = !sval.is_empty()
-                    state.settings.last_secret_status = .Some("${desktop.hosts.connector_secret_status_label(stored_ok)}.")
-                }
-                state.settings.connector_secret_statuses.insert(sref, stored_ok)
-                state.settings.rev += 1u64
-                state.sidebar.rev += 1u64
-                secret_changed = true
-            }
-            if move std.mem.replace(mut state.settings.pending_secret_sync, .None) is .Some((target_mid, skey)) {
-                let sref = "{{secret:$skey}}"
-                let target_name = state.machine_name(target_mid)
-                if !opts.demo && !opts.no_daemon {
-                    let read_res = provide { ui.desktop.CredentialHost.Live } {
-                        try desktop.hosts.read_connector_secret(skey)
-                    }
-                    match read_res {
-                        .Ok(bytes) if !bytes.is_empty() => {
-                            let sval = std.text.from_utf8_lossy(bytes.view_of())
-                            let payload = desktop.hosts.encode_secret_set_params(skey, sval)
-                            let sync_ok = match try reg.route_rpc(target_mid, desktop.hosts.METHOD_SECRETS_SET, payload) {
-                                .Ok(resp) => resp.ok
-                                .Err(_) => false
-                            }
-                            state.settings.connector_secret_statuses.insert(sref, true)
-                            state.settings.last_secret_status = if sync_ok {
-                                .Some("Mac Keychain: Saved · Target machine ($target_name): Synced.")
-                            } else {
-                                .Some("Mac Keychain: Saved · Target machine ($target_name): Sync failed.")
-                            }
-                        }
-                        _ => {
-                            state.settings.connector_secret_statuses.insert(sref, false)
-                            state.settings.last_secret_status = .Some("Mac Keychain: Missing · Save secret before syncing to $target_name.")
-                        }
-                    }
-                } else {
-                    state.settings.last_secret_status = .Some("Mac Keychain: Saved · Target machine ($target_name): Synced.")
-                }
-                state.settings.rev += 1u64
-                state.sidebar.rev += 1u64
-                secret_changed = true
-            }
-            if move std.mem.replace(mut state.settings.pending_secret_delete, .None) is .Some(dkey) {
-                let dref = "{{secret:$dkey}}"
-                if !opts.demo && !opts.no_daemon {
-                    let del_ok = provide { ui.desktop.CredentialHost.Live } {
-                        match try desktop.hosts.delete_connector_secret(dkey) {
-                            .Ok(_) => true
-                            .Err(_) => false
-                        }
-                    }
-                    let daemon_removed = false
-                    if state.conn_status == .Connected {
-                        let payload = desktop.hosts.encode_secret_delete_params(dkey)
-                        match try reg.route_rpc(desktop.hosts.LOCAL_MACHINE_ID, desktop.hosts.METHOD_SECRETS_DELETE, payload) {
-                            .Ok(resp) => { daemon_removed = resp.ok }
-                            .Err(_) => { std.sys.Stdio.eprintln("daemon secrets.delete sync unavailable") }
-                        }
-                    }
-                    let keychain = provide { ui.desktop.CredentialHost.Live } { desktop.hosts.keychain_is_supported() }
-                    state.settings.last_secret_status = if del_ok {
-                        .Some("Removed from Mac Keychain & local daemon.")
-                    } else if !keychain && !daemon_removed {
-                        .Some("Not removed: the local daemon did not confirm it.")
-                    } else {
-                        .Some("Removed from target daemon.")
-                    }
-                } else {
-                    state.settings.last_secret_status = .Some("Secret removed.")
-                }
-                state.settings.connector_secret_statuses.insert(dref, false)
-                state.settings.rev += 1u64
-                state.sidebar.rev += 1u64
-                secret_changed = true
-            }
-            if state.settings.pending_secret_check_ref is .Some(sref) {
-                let ref_copy = sref.clone()
-                state.settings.pending_secret_check_ref = .None
-                if !opts.demo && !opts.no_daemon {
-                    let exists = provide { ui.desktop.CredentialHost.Live } {
-                        desktop.hosts.check_connector_secret_ref(ref_copy)
-                    }
-                    state.settings.connector_secret_statuses.insert(ref_copy, exists)
-                    state.settings.last_secret_status = .Some("${desktop.hosts.connector_secret_status_label(exists)}.")
-                    state.settings.rev += 1u64
-                    state.sidebar.rev += 1u64
-                    secret_changed = true
-                }
+                })
             }
             let clip_changed = false
             let picker_missing = false

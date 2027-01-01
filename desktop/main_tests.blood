@@ -534,7 +534,7 @@ test "Keychain connector UI clears transient secret value and surfaces status" {
     let cid = s.sidebar.bots[0].connectors[0].connector_id.clone()
     s.settings.pending_secret_store = .None
     desktop.views.on_msg_at(mut s, .RemoveBotConnector { bot_id: "forge", connector_id: cid }, mut cmds, 6u64)
-    assert s.settings.pending_secret_delete == .Some("LINEAR_API_KEY")
+    assert s.settings.pending_secret_delete == .Some(("local", "LINEAR_API_KEY"))
 
     // Submitting a connector with a ref but NO secret value still checks Keychain existence.
     desktop.views.on_msg_at(mut s, .SetConnectorName { value: "GitHub" }, mut cmds, 7u64)

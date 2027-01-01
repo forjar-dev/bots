@@ -559,17 +559,19 @@ pub fn draw_bot_settings_pane(
                                         v.col("bs_cn_meta_$i", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
                                             v.row("bs_cn_nh_$i", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                                                 v.text("bs_cn_n_$i", c.name, row_val_st)
-                                                if !c.missing_keys.is_empty() {
+                                                if s.settings.has_keychain && !c.missing_keys.is_empty() {
                                                     draw_status_pill(mut v, "bs_cn_miss_$i", "Missing ${c.missing_keys.len()} key(s)", p.danger_bg, p.failed_text)
                                                 }
                                             }
                                             let sec_info = if c.secret_ref.is_empty() { "" } else { " · ${c.secret_ref}" }
                                             v.text("bs_cn_d_$i", "${c.transport} · ${c.target}$sec_info", sub_st)
-                                            if !c.missing_keys.is_empty() {
+                                            if s.settings.has_keychain && !c.missing_keys.is_empty() {
                                                 let keys_txt = join_strs(c.missing_keys, ", ")
                                                 v.text("bs_cn_mk_$i", "Missing keys: $keys_txt", err_st)
                                             }
-                                            if !sref_trim.is_empty() {
+                                            if !sref_trim.is_empty() && !s.settings.has_keychain {
+                                                v.text("bs_cn_nokc_$i", "No keychain on this system: secret status not shown.", sub_st)
+                                            } else if !sref_trim.is_empty() {
                                                 let (kc_lbl, kc_rgba) = match kc_status {
                                                     .Some(true) => (desktop.hosts.connector_secret_status_label(true), p.success_text)
                                                     .Some(false) => (desktop.hosts.connector_secret_status_label(false), p.waiting_text)
@@ -596,7 +598,7 @@ pub fn draw_bot_settings_pane(
                                                 v.text("bs_cn_tgt_$i", tgt_lbl, tgt_st)
                                             }
                                         }
-                                        if !sref_trim.is_empty() {
+                                        if s.settings.has_keychain && !sref_trim.is_empty() {
                                             v.button_styled("bs_cn_chk_$i", "Check Keychain", btn_st, .CheckConnectorSecret { secret_ref: sref_trim.clone() })
                                             if kc_status == .Some(true) && !c.missing_keys.is_empty() {
                                                 v.button_styled("bs_cn_sync_$i", "Sync to machine", primary_st, .SyncConnectorSecret { bot_id: bot.bot_id.clone(), secret_ref: sref_trim.clone() })
@@ -649,7 +651,8 @@ pub fn draw_bot_settings_pane(
                                             color: .Some(desktop.theme.color_of(if s.settings.connector_target.is_empty() { p.text_3 } else { p.text })),
                                             font: ui_font(12.5, ui.FACE_REGULAR, 1.25),
                                         }) }, |move value| Msg.SetConnectorTarget { value })
-                                        v.field("bs_cna_sec", "Keychain ref e.g. {{secret:LINEAR_API_KEY}}", s.settings.connector_secret_ref, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: v.style(ui.Style {
+                                        let ref_ph = if s.settings.has_keychain { "Keychain ref e.g. {{secret:LINEAR_API_KEY}}" } else { "Secret ref e.g. {{secret:LINEAR_API_KEY}}" }
+                                        v.field("bs_cna_sec", ref_ph, s.settings.connector_secret_ref, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: v.style(ui.Style {
                                             bg: .Some(desktop.theme.color_of(p.fill_1)),
                                             hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
                                             pressed_bg: .Some(desktop.theme.color_of(p.fill_2)),
@@ -660,18 +663,22 @@ pub fn draw_bot_settings_pane(
                                             color: .Some(desktop.theme.color_of(if s.settings.connector_secret_ref.is_empty() { p.text_3 } else { p.text })),
                                             font: ui_font(12.5, ui.FACE_REGULAR, 1.25),
                                         }) }, |move value| Msg.SetConnectorSecretRef { value })
-                                        v.field("bs_cna_sec_val", "Secret value (optional — saved to Mac Keychain & synced)", s.settings.connector_secret_value, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: v.style(ui.Style {
-                                            bg: .Some(desktop.theme.color_of(p.fill_1)),
-                                            hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
-                                            pressed_bg: .Some(desktop.theme.color_of(p.fill_2)),
-                                            border: .Some(desktop.theme.color_of(p.hairline)),
-                                            border_w: 1.0,
-                                            radius: 8.0,
-                                            pad: ui.Insets.xy(10.0, 6.0),
-                                            color: .Some(desktop.theme.color_of(if s.settings.connector_secret_value.is_empty() { p.text_3 } else { p.text })),
-                                            font: ui_font(12.5, ui.FACE_REGULAR, 1.25),
-                                        }) }, |move value| Msg.SetConnectorSecretValue { value })
-                                        v.text("bs_cna_sec_note", "Raw secret values are stored in Mac Keychain and synced explicitly to the target machine's daemon (never ui-prefs.json or connectors.json).", sub_st)
+                                        if s.settings.has_keychain {
+                                            v.field("bs_cna_sec_val", "Secret value (optional — saved to Mac Keychain & synced)", s.settings.connector_secret_value, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: v.style(ui.Style {
+                                                bg: .Some(desktop.theme.color_of(p.fill_1)),
+                                                hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+                                                pressed_bg: .Some(desktop.theme.color_of(p.fill_2)),
+                                                border: .Some(desktop.theme.color_of(p.hairline)),
+                                                border_w: 1.0,
+                                                radius: 8.0,
+                                                pad: ui.Insets.xy(10.0, 6.0),
+                                                color: .Some(desktop.theme.color_of(if s.settings.connector_secret_value.is_empty() { p.text_3 } else { p.text })),
+                                                font: ui_font(12.5, ui.FACE_REGULAR, 1.25),
+                                            }) }, |move value| Msg.SetConnectorSecretValue { value })
+                                            v.text("bs_cna_sec_note", "Raw secret values are stored in Mac Keychain and synced explicitly to the target machine's daemon (never ui-prefs.json or connectors.json).", sub_st)
+                                        } else {
+                                            v.text("bs_cna_sec_nokc", "No keychain on this system: secret values cannot be saved here. Only the reference is stored.", sub_st)
+                                        }
                                         if s.settings.connector_error is .Some(err) {
                                             v.text("bs_cna_err", err, err_st)
                                         }

@@ -24,6 +24,19 @@ pub fn encode_secret_set_params(key: str, value: str) -> str {
     std.json.encode(SecretSetWire { key: key.clone(), value: value.clone() })
 }
 
+@derive(std.Json, Copy)
+struct SecretDeleteReplyWire {
+    pub deleted: bool
+}
+
+/// Whether `secrets.delete` removed anything: an ok reply also answers a key that was not there.
+pub fn decode_secret_deleted(result_json: str) -> Option<bool> {
+    let reply = std.json.decode<SecretDeleteReplyWire>(result_json) catch {
+        std.json.Bad { .. } => return .None
+    }
+    .Some(reply.deleted)
+}
+
 /// Encodes RPC params for `secrets.delete`.
 pub fn encode_secret_delete_params(key: str) -> str {
     std.json.encode(SecretDeleteWire { key: key.clone() })
@@ -209,14 +222,6 @@ pub fn check_connector_secret_ref(secret_ref: str) -> bool needs { ui.desktop.Cr
 }
 
 pub const KEYCHAIN_UNSUPPORTED_STATUS: str = "No keychain on this system: secrets cannot be saved, checked or synced here."
-
-/// `false` only where there is no credential store at all, so the UI never reports a secret as missing there.
-pub fn keychain_is_supported() -> bool needs { ui.desktop.CredentialHost } {
-    match try ui.desktop.CredentialHost.get(CONNECTOR_KEYCHAIN_SERVICE, "FORJAR_SUPPORT_PROBE") {
-        .Err(.Unsupported) => false
-        _ => true
-    }
-}
 
 pub fn store_connector_secret(key: str, secret: [u8]) needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
     ui.desktop.CredentialHost.set(CONNECTOR_KEYCHAIN_SERVICE, key, secret)?

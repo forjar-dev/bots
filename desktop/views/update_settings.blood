@@ -313,7 +313,7 @@ fn handle_delete_connector_secret(mut s: desktop.state.AppState, secret_ref: str
         return
     }
     if desktop.hosts.extract_secret_key(secret_ref.trim()) is .Some(key) {
-        s.settings.pending_secret_delete = .Some(key)
+        s.settings.pending_secret_delete = .Some((desktop.hosts.LOCAL_MACHINE_ID, key))
         s.settings.connector_secret_statuses.insert(secret_ref.trim(), false)
         s.settings.last_secret_status = .Some("Removing secret from Mac Keychain & target daemon…")
         s.settings.rev += 1u64
@@ -388,7 +388,7 @@ fn handle_remove_bot_connector(mut s: desktop.state.AppState, move bot_id: str, 
     if maybe_ref is .Some(sref) {
         if !s.any_other_connector_uses_secret(bot_id, connector_id, sref) {
             if desktop.hosts.extract_secret_key(sref) is .Some(key) {
-                s.settings.pending_secret_delete = .Some(key)
+                s.settings.pending_secret_delete = .Some((target_machine.clone(), key))
                 s.settings.connector_secret_statuses.insert(sref, false)
             }
         }

@@ -181,7 +181,10 @@ pub struct SettingsSlice {
     pub pending_test_notification: bool = false
     pub pending_secret_check_ref: Option<str> = .None
     pub pending_secret_store: Option<(str, str)> = .None
-    pub pending_secret_delete: Option<str> = .None
+    /// Machine and key of a secret no connector uses any more.
+    pub pending_secret_delete: Option<(str, str)> = .None
+    /// `false` where the platform has no credential store.
+    pub has_keychain: bool = true
     pub pending_secret_sync: Option<(str, str)> = .None
     pub connector_secret_statuses: Map<str, bool> = Map.new()
     pub last_secret_status: Option<str> = .None
