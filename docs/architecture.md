@@ -40,7 +40,7 @@ table list here drift from `protocol/catalog.blood` or `daemon/storage/schema.sq
 | `forjar-bots` (desktop) | yes | **no** |
 
 The desktop is macOS-only. Blood's `ui` package has a Linux backend, but `ui.desktop` (file
-dialogs, notifications, Keychain) returns `Unsupported` there, and no Linux desktop build is
+dialogs, notifications) returns `Unsupported` there, and no Linux desktop build is
 linked, tested or shipped.
 
 ### Remote machines
@@ -370,12 +370,21 @@ A storage error inside one RPC or background step is logged to `daemon.log`; the
 running.
 
 ### Secrets
-Connector configuration references `{{secret:KEY}}`. The daemon reads values from
-`~/.forjar-bots/secrets` (`0600`). The desktop also stores them in the macOS Keychain and pushes
-them to a daemon with `secrets.set`. They are never written to `data.db`, `MEMORY.md` or Git.
-Removing the last connector that uses a secret deletes it (Keychain and local daemon) only for a
-bot on this computer; for a bot on another machine no key is deleted and the app says where it stays.
-While another connector uses the secret nothing is deleted, and the app says this Mac still has it.
+Connector configuration names keys (`{{secret:KEY}}` in a URL or command, or an env var name). The
+only copy of a value is `~/.forjar-bots/secrets` (`0600`) on the machine where the bot lives, and it
+is never written to `data.db`, `MEMORY.md` or Git. One value per name and machine: every bot there
+reads it, and writing it again replaces it.
+
+The desktop stores no value and never uses the OS credential store, on macOS or Linux:
+
+- A value typed when adding a connector travels in `connectors.add` to the bot's machine; a value
+  typed for a missing key travels in `secrets.set`. It stays in memory only while its field is on
+  screen and until that machine confirms it.
+- `Saved on <machine>` and `Missing on <machine>` come only from that machine's `connectors.list`
+  (`secret_refs`, `env_refs`, `missing_keys`, all bare names). After `secrets.set` or
+  `secrets.delete` the status is blank until the machine answers; the app asks again on reconnect.
+- Removing a connector deletes no key. `Delete key` sends `secrets.delete` to the bot's machine.
+- A key action whose bot or machine is gone sends nothing; it never falls back to this computer.
 
 ---
 

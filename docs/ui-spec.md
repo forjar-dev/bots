@@ -132,13 +132,23 @@ restarts. Workers never appear here.
 | `Profile` | `Edit avatar…`, name, role, instructions, `Save profile`, `Pin to top`, `Delete bot…` |
 | `How it works` | CLI, computer (read-only), model, effort, permissions, CLIs for workers, **Worker profiles** |
 | `Projects & GitHub` | projects, folders, your `gh` account |
-| `Skills & connectors` | skills (with proposals), import from this Mac, connectors |
+| `Skills & connectors` | skills (with proposals), import from this Mac, connectors and their keys |
 | `Memory` | `MEMORY.md` editor, `Automatic review`, `Review proposals` |
 | `Automations` | the bot's wakes |
 
 **Skill review:** a pending skill shows its `SKILL.md` preview, size and short hash. There is no
 `Approve` without a content hash. Over 8 KiB it warns: *"Over the 8 KiB prompt budget: only the
 first 8 KiB are shown and reach prompts. Approve covers the whole file, which the bot can read."*
+
+**Connector keys:** a row lists every key the connector names, as `KEY · Saved on <machine>` or
+`KEY · Missing on <machine>`, or the bare name until the machine reports it. A saved key has
+`Delete key`: *"If you delete it, every connector on <machine> that uses KEY stops working."* A
+missing key has a `Value for KEY` field and `Save key`: *"Sent to <machine> only. It replaces KEY
+for every bot on <machine>."* The add sheet takes a key name and an optional value: *"The value is
+sent to <machine> only and the app does not store it. If <machine> already has a key with this name,
+the new value replaces it for every bot there."* The sheet closes when the machine confirms. Removing
+a connector says which keys stay saved on which machine. A typed key name and value are dropped on
+leaving the tab or opening another bot.
 
 ### App Settings
 | Group | Sections |
@@ -160,7 +170,7 @@ first 8 KiB are shown and reach prompts. Approve covers the whole file, which th
   discarding needs an explicit choice.
 - **PR** proof and merge sheet; **Changes** diff sheet.
 - **Delete confirmations** for chats, automations and bots (a bot with open tickets transfers them
-  first). Removing a machine, worker profile, connector, secret, skill, project or folder is
+  first). Removing a machine, worker profile, connector, key, skill, project or folder is
   immediate.
 - Empty, loading, error and offline (`Offline · Read-only`) states, toasts, desktop notifications
   and dock badge.
