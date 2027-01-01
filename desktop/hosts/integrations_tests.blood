@@ -12,6 +12,14 @@ test "Keychain helpers round-trip via ui.desktop.CredentialHost.Memory" {
     }
 }
 
+test "a system without a credential store is told apart from a missing secret" {
+    provide { ui.desktop.CredentialHost.Memory } {
+        assert keychain_is_supported()
+        ui.desktop.MemoryCredentialCtrl.set_next_error(.Some(.Unsupported))
+        assert !keychain_is_supported()
+    }
+}
+
 test "notification deep-link format/parse and secret status labels" {
     let payload = format_notification_payload("forge", "forge-home", "t-42")
     assert payload == "bot:forge|chat:forge-home|ticket:t-42"

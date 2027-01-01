@@ -1,5 +1,7 @@
 namespace desktop
 
+const FILE_PICKER_UNSUPPORTED: str = "No file picker on this system yet"
+
 struct CliOptions {
     pub theme_override: Option<desktop.theme.ThemeMode> = .None
     pub demo: bool = false
@@ -1734,6 +1736,7 @@ pub fn main() -> u8 {
                     state.atlas = desktop.theme.IconAtlas.empty()
                     runner.request_quit()
                     if !saved {
+                        std.sys.Stdio.eprintln("screenshot not saved to $out_path")
                         return 1u8
                     }
                     break
@@ -1835,6 +1838,21 @@ pub fn main() -> u8 {
                 }
             }
             let secret_changed = false
+            let wants_keychain = state.settings.pending_secret_store is .Some(_)
+                || state.settings.pending_secret_sync is .Some(_)
+                || state.settings.pending_secret_check_ref is .Some(_)
+            if wants_keychain && !opts.demo && !opts.no_daemon {
+                let supported = provide { ui.desktop.CredentialHost.Live } { desktop.hosts.keychain_is_supported() }
+                if !supported {
+                    state.settings.pending_secret_store = .None
+                    state.settings.pending_secret_sync = .None
+                    state.settings.pending_secret_check_ref = .None
+                    state.settings.last_secret_status = .Some(desktop.hosts.KEYCHAIN_UNSUPPORTED_STATUS)
+                    state.settings.rev += 1u64
+                    state.sidebar.rev += 1u64
+                    secret_changed = true
+                }
+            }
             if move std.mem.replace(mut state.settings.pending_secret_store, .None) is .Some((skey, sval)) {
                 let sref = "{{secret:$skey}}"
                 let stored_ok = false
@@ -1917,15 +1935,19 @@ pub fn main() -> u8 {
                             .Err(_) => false
                         }
                     }
+                    let daemon_removed = false
                     if state.conn_status == .Connected {
                         let payload = desktop.hosts.encode_secret_delete_params(dkey)
                         match try reg.route_rpc(desktop.hosts.LOCAL_MACHINE_ID, desktop.hosts.METHOD_SECRETS_DELETE, payload) {
-                            .Ok(_) => {}
+                            .Ok(resp) => { daemon_removed = resp.ok }
                             .Err(_) => { std.sys.Stdio.eprintln("daemon secrets.delete sync unavailable") }
                         }
                     }
+                    let keychain = provide { ui.desktop.CredentialHost.Live } { desktop.hosts.keychain_is_supported() }
                     state.settings.last_secret_status = if del_ok {
                         .Some("Removed from Mac Keychain & local daemon.")
+                    } else if !keychain && !daemon_removed {
+                        .Some("Not removed: the local daemon did not confirm it.")
                     } else {
                         .Some("Removed from target daemon.")
                     }
@@ -1952,6 +1974,7 @@ pub fn main() -> u8 {
                 }
             }
             let clip_changed = false
+            let picker_missing = false
             if state.sidebar.pending_add_project_picker {
                 state.sidebar.pending_add_project_picker = false
                 if !opts.demo && !opts.no_daemon {
@@ -1963,6 +1986,9 @@ pub fn main() -> u8 {
                             can_choose_directories: true,
                             allows_multiple: false,
                         })
+                        if res is .Err(.Unsupported) {
+                            picker_missing = true
+                        }
                         match res {
                             .Ok(opt) => opt
                             .Err(_) => .None
@@ -1987,6 +2013,9 @@ pub fn main() -> u8 {
                             title: .Some("Attach files"),
                             allows_multiple: true,
                         })
+                        if res is .Err(.Unsupported) {
+                            picker_missing = true
+                        }
                         match res {
                             .Ok(opt) => opt
                             .Err(_) => .None
@@ -1997,6 +2026,10 @@ pub fn main() -> u8 {
                         clip_changed = true
                     }
                 }
+            }
+            if picker_missing {
+                state.push_toast(FILE_PICKER_UNSUPPORTED, true)
+                clip_changed = true
             }
             if state.chat.pending_open_url is .Some(url) {
                 let target_url = url.clone()
