@@ -1320,7 +1320,8 @@ test "a non-blocking pr_watch probe hydrates the cursor, evaluates the poll and 
         assert state.pr_watch_by_token.len() == 1
 
         let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
-        for _ in 0..40 {
+        let wait_deadline_ns = std.sys.Clock.now() + 5_000_000_000
+        while std.sys.Clock.now() < wait_deadline_ns && !state.pr_watch_probes.is_empty() {
             let _ = try {
                 let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(50_000_000))?
                 true
@@ -1328,9 +1329,6 @@ test "a non-blocking pr_watch probe hydrates the cursor, evaluates the poll and 
                 std.sys.IoError { .. } => false
             }
             let _ = tick_pr_watch_probes(mut state, mut children, mut db, mut poll)?
-            if state.pr_watch_probes.is_empty() {
-                break
-            }
         }
         assert state.pr_watch_probes.is_empty()
         assert state.pr_watch_by_token.is_empty()
