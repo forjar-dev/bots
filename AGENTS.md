@@ -21,7 +21,7 @@
   approval, deleting a worktree, merging).
 
 ## Commands
-- `./scripts/install-blood.sh` — Blood `0.0.29` (pinned in `workspace.blood`).
+- `./scripts/install-blood.sh` — Blood `0.0.30` (pinned in `workspace.blood`).
 - `export PATH="$HOME/.blood/bin:$PATH"` before any `blood` command.
 - `./scripts/check --quick` — inner loop: boundaries, doc drift, types, cached tests, lint.
 - `./scripts/check --daemon-only` — headless gate for `protocol` + `daemon` (macOS or Linux).

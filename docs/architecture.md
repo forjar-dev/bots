@@ -1,6 +1,6 @@
 # Forjar Bots — Architecture
 
-How the shipped code works (version in [`VERSION`](../VERSION), Blood `0.0.29`, protocol `1`). Terms are defined in
+How the shipped code works (version in [`VERSION`](../VERSION), Blood `0.0.30`, protocol `1`). Terms are defined in
 `GLOSSARY.md`; screens in `docs/ui-spec.md`. `./scripts/check` fails when the catalogs or the
 table list here drift from `protocol/catalog.blood` or `daemon/storage/schema.sql`.
 

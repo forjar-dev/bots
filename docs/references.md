@@ -2,13 +2,14 @@
 
 Facts and pointers that the code itself does not explain.
 
-## Blood `0.0.29`
+## Blood `0.0.30`
 - Pinned in `workspace.blood`; `./scripts/install-blood.sh` installs it. Blood is pre-alpha:
   upgrade deliberately (`blood rewrite --to X.Y.Z`, `blood guide upgrading`).
 - Agent skill and guides: `~/.blood/default/share/skill/SKILL.md`, `blood guide list`,
   `blood pkg search <keyword>`, `blood map --sig 'std.*'`.
-- Toolchain platforms: macOS 15+ on Apple silicon; Linux x86-64 (AVX2) and arm64 with glibc 2.27+
-  and Clang 16+. The released Linux binaries are built on Ubuntu 24.04 and need glibc 2.38+.
+- Toolchain platforms: macOS 15+ on Apple silicon with Apple Clang 17+ (Command Line Tools 16.3+);
+  Linux with glibc 2.27+, Clang 16+ on x86-64 (AVX2) and Clang 18+ on arm64. The released Linux
+  binaries are built on Ubuntu 24.04 and need glibc 2.38+.
 
 ### Quirks the code works around
 1. `std.sys.IoChild` exposes no `stdout` descriptor for `std.sys.Poll`. CLI spawning is isolated in
