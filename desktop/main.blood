@@ -254,7 +254,40 @@ fn handle_rpc_failure(
     if handle_knowledge_or_runs_failure(mut state, method, params_json, msg) {
         return
     }
+    let failed = protocol.RpcRequest { id: "", method: method.clone(), params_json: params_json.clone() }
+    if handle_connector_key_failure(mut state, machine_id, failed, msg) {
+        return
+    }
     route_rpc_error(mut state, method, msg)
+}
+
+fn requested_connector(params_json: str) -> Option<desktop.state.RequestedConnector> {
+    let parsed = std.json.decode<desktop.state.RequestedConnector>(params_json) catch {
+        std.json.Bad { .. } => return .None
+    }
+    .Some(parsed)
+}
+
+/// Key failures stay under the connectors, where the owner asked for the change.
+fn handle_connector_key_failure(
+    mut state: desktop.state.AppState,
+    machine_id: str,
+    failed: protocol.RpcRequest,
+    msg: str,
+) -> bool {
+    if failed.method == protocol.METHOD_CONNECTORS_ADD {
+        let .Some(params) = requested_connector(failed.params_json) else { return false }
+        return state.note_connector_not_added(machine_id, params, msg)
+    }
+    if failed.method == protocol.METHOD_SECRETS_SET {
+        let .Some(key) = desktop.hosts.decode_secret_key_name(failed.params_json) else { return false }
+        return state.note_key_not_saved(machine_id, key, msg)
+    }
+    if failed.method == protocol.METHOD_SECRETS_DELETE {
+        let .Some(key) = desktop.hosts.decode_secret_key_name(failed.params_json) else { return false }
+        return state.note_key_not_deleted(machine_id, key, msg)
+    }
+    false
 }
 
 /// Failures of review and history calls stay where the owner asked for them, not in the chat banner.
@@ -593,7 +626,26 @@ fn apply_rpc_response(
         let items = std.json.decode<Vec<protocol.ConnectorDto>>(resp.result_json) catch {
             std.json.Bad { .. } => return
         }
-        state.apply_bot_connectors(bid, items)
+        state.apply_bot_connectors(machine_id, bid, items)
+        return
+    }
+    if method == protocol.METHOD_CONNECTORS_ADD {
+        let .Some(params) = requested_connector(params_json) else { return }
+        state.confirm_connector_added(machine_id, params)
+        return
+    }
+    if method == protocol.METHOD_SECRETS_SET {
+        if desktop.hosts.decode_secret_key_name(params_json) is .Some(key) {
+            state.confirm_key_saved(machine_id, key)
+        }
+        return
+    }
+    if method == protocol.METHOD_SECRETS_DELETE {
+        if desktop.hosts.decode_secret_key_name(params_json) is .Some(key) {
+            if desktop.hosts.decode_secret_deleted(resp.result_json) is .Some(deleted) {
+                state.confirm_key_deleted(machine_id, key, deleted)
+            }
+        }
         return
     }
     if method == protocol.METHOD_CONNECTORS_DISCOVER_MAC {
@@ -1024,7 +1076,6 @@ fn bootstrap_state(
     }
     let prefs_path = desktop.hosts.default_prefs_path()
     let saved_prefs = desktop.hosts.load_ui_prefs(prefs_path)
-    state.settings.has_keychain = std.os.target() is .MacOs
     state.prefs_path = if opts.theme_override is .Some(_) || opts.demo { "" } else { prefs_path }
     state.terminals.tabs_path = if opts.demo || opts.no_daemon { "" } else { desktop.hosts.default_terminal_tabs_path() }
     state.run_dir = desktop.hosts.default_run_dir()
@@ -1838,17 +1889,6 @@ pub fn main() -> u8 {
                     runner.invalidate(ui.app.MAIN)
                 }
             }
-            let secret_changed = provide { ui.desktop.CredentialHost.Live } {
-                handle_secret_requests(mut state, !opts.demo && !opts.no_daemon, { mid: str, method: str, params: str =>
-                    match try reg.route_rpc(mid, method, params) {
-                        .Ok(resp) => if resp.ok { .Some(resp.result_json) } else { .None }
-                        .Err(_) => {
-                            std.sys.Stdio.eprintln("daemon $method unavailable")
-                            .None
-                        }
-                    }
-                })
-            }
             let clip_changed = false
             let picker_missing = false
             if state.sidebar.pending_add_project_picker {
@@ -2032,7 +2072,7 @@ pub fn main() -> u8 {
             if !opts.demo && !opts.no_daemon {
                 ssh_changed = handle_pending_ssh_actions(mut reg, mut state, std.perf.now_ns())
             }
-            if (vlist_changed || clip_changed || secret_changed || read_changed || rpc_changed || term_write_changed || ssh_changed) && runner.is_open(ui.app.MAIN) {
+            if (vlist_changed || clip_changed || read_changed || rpc_changed || term_write_changed || ssh_changed) && runner.is_open(ui.app.MAIN) {
                 runner.invalidate(ui.app.MAIN)
             }
             if state.settings.machines_dirty && !machines_path.is_empty() {

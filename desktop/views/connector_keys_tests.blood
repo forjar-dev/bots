@@ -1,0 +1,368 @@
+namespace desktop.views
+
+/// `anvil` lives on the remote "Build VM" with one connector naming a saved and a missing key;
+/// `scout` lives on this computer. Anvil's connectors are on screen.
+priv fn connector_keys_state() -> desktop.state.AppState {
+    let s = desktop.state.AppState.new()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    s.upsert_machine(desktop.state.MachineEntry { machine_id: "vm-1", name: "Build VM", kind: "ssh", status: .Connected })
+    s.upsert_bot(desktop.state.BotItem { bot_id: "anvil", name: "Anvil", machine_id: "vm-1" })
+    s.upsert_bot(desktop.state.BotItem { bot_id: "scout", name: "Scout" })
+    s.apply_bot_connectors("vm-1", "anvil", [
+        protocol.ConnectorDto {
+            name: "Linear",
+            url: "https://mcp.linear.app/sse",
+            secret_refs: ["LINEAR_API_KEY", "ACME_KEY"],
+            missing_keys: ["ACME_KEY"],
+        },
+    ])
+    s.select_bot("anvil")
+    s.active_modal = .BotSettings { bot_id: "anvil", tab: .SkillsAndConnectors }
+    s
+}
+
+priv fn send(mut s: desktop.state.AppState, move msg: Msg) {
+    let cmds = ui.Cmds<Msg>.new()
+    on_msg(mut s, move msg, mut cmds)
+}
+
+priv fn notice(s: desktop.state.AppState) -> Option<str> {
+    match s.settings.connector_form {
+        .Some(form) => form.notice.clone()
+        .None => .None
+    }
+}
+
+/// What was queued for a daemon, as `machine method`.
+priv fn queued(s: desktop.state.AppState) -> Vec<str> {
+    let out: Vec<str> = []
+    for rpc in s.pending_rpcs {
+        out.push("${rpc.machine_id} ${rpc.method}")
+    }
+    out
+}
+
+/// What a screen reader says on reaching a node of the connector card, or `.None` when the
+/// node is not on screen.
+priv fn connector_card_says(s: desktop.state.AppState, path: Vec<str>) -> Option<str> {
+    let scene = ui.Scene.open<Msg>(4096, 1280.0, 900.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+    let id = ui.key("root_stack").child("app_shell").child("frame_outer").child("app_frame")
+        .child("bot_settings_pane").child("bs_scroll").child("bs_center_col").child("bs_body_col")
+        .child("bs_conn_card")
+    for k in path {
+        id = id.child(k)
+    }
+    if scene.rect_of(id) is .Some(_) {
+        .Some(scene.a11y.speak(id))
+    } else {
+        .None
+    }
+}
+
+priv fn says(s: desktop.state.AppState, path: Vec<str>, expected: str) -> bool {
+    match connector_card_says(s, path) {
+        .Some(said) => said.starts_with(expected)
+        .None => false
+    }
+}
+
+priv fn key_node(key_ix: str, rest: Vec<str>) -> Vec<str> {
+    let path: Vec<str> = ["bs_cn_r_0", "bs_cn_meta_0", key_ix.clone()]
+    for k in rest {
+        path.push(k.clone())
+    }
+    path
+}
+
+priv fn type_new_connector(mut s: desktop.state.AppState, key_name: str, value: str) {
+    send(mut s, .ToggleAddConnectorSheet)
+    send(mut s, .SetConnectorName { value: "Stripe" })
+    send(mut s, .SetConnectorTarget { value: "https://mcp.stripe.com" })
+    send(mut s, .SetConnectorKeyName { value: key_name.clone() })
+    send(mut s, .SetConnectorKeyValue { value: value.clone() })
+}
+
+test "a connector row says saved or missing on the bot's machine for every key it names" {
+    let s = connector_keys_state()
+
+    assert says(s, key_node("bs_cn_k_0", ["bs_cn_kh", "bs_cn_ks"]), "LINEAR_API_KEY · Saved on Build VM")
+    assert says(s, key_node("bs_cn_k_1", ["bs_cn_kh", "bs_cn_ks"]), "ACME_KEY · Missing on Build VM")
+}
+
+test "only a missing key offers a field, and only a saved one a Delete key button" {
+    let s = connector_keys_state()
+
+    assert connector_card_says(s, key_node("bs_cn_k_0", ["bs_cn_ke", "bs_cn_kin"])) is .None
+    assert connector_card_says(s, key_node("bs_cn_k_0", ["bs_cn_kh", "bs_cn_kdel"])) is .Some(_)
+    assert connector_card_says(s, key_node("bs_cn_k_1", ["bs_cn_ke", "bs_cn_kin"])) is .Some(_)
+    assert connector_card_says(s, key_node("bs_cn_k_1", ["bs_cn_ke", "bs_cn_ksave"])) is .Some(_)
+    assert connector_card_says(s, key_node("bs_cn_k_1", ["bs_cn_kh", "bs_cn_kdel"])) is .None
+}
+
+test "a key its machine has not reported claims neither saved nor missing" {
+    let s = connector_keys_state()
+    let _ = s.unreport_connector_key("vm-1", "LINEAR_API_KEY")
+
+    let said = connector_card_says(s, key_node("bs_cn_k_0", ["bs_cn_kh", "bs_cn_ks"]))
+
+    assert said is .Some(_)
+    assert !says(s, key_node("bs_cn_k_0", ["bs_cn_kh", "bs_cn_ks"]), "LINEAR_API_KEY · ")
+    assert connector_card_says(s, key_node("bs_cn_k_0", ["bs_cn_kh", "bs_cn_kdel"])) is .None
+    assert connector_card_says(s, key_node("bs_cn_k_0", ["bs_cn_ke", "bs_cn_kin"])) is .None
+}
+
+test "Delete key says every connector on the machine that uses the name stops working" {
+    let s = connector_keys_state()
+
+    assert says(s, key_node("bs_cn_k_0", ["bs_cn_kdt"]),
+        "If you delete it, every connector on Build VM that uses LINEAR_API_KEY stops working.")
+}
+
+test "both value fields say a value replaces the key for every bot on the machine" {
+    let s = connector_keys_state()
+    send(mut s, .ToggleAddConnectorSheet)
+
+    assert says(s, key_node("bs_cn_k_1", ["bs_cn_ket"]),
+        "Sent to Build VM only. It replaces ACME_KEY for every bot on Build VM.")
+    assert says(s, ["bs_cna_sheet", "bs_cna_sec_note"],
+        "The value is sent to Build VM only and the app does not store it. If Build VM already has a key with this name, the new value replaces it for every bot there.")
+}
+
+test "a value typed when adding a connector goes to the bot's machine and is dropped once it confirms" {
+    let s = connector_keys_state()
+    type_new_connector(mut s, "STRIPE_KEY", "placeholder-value")
+
+    send(mut s, .SubmitAddConnector { machine_id: "vm-1", bot_id: "anvil" })
+
+    assert queued(s) == ["vm-1 connectors.add", "vm-1 connectors.list"]
+    let params = std.json.decode<protocol.AddConnectorParams>(s.pending_rpcs[0].params_json)?
+    assert params.env_refs == ["STRIPE_KEY"]
+    assert params.secrets == [protocol.SecretEntryDto { key: "STRIPE_KEY", value: "placeholder-value" }]
+    // Until the machine answers, the value is not lost and no row claims anything.
+    assert s.settings.add_connector_open
+    assert s.sidebar.bots[0].connectors.len() == 1u64
+    let .Some(waiting) = s.connector_form_of("vm-1", "anvil") else {
+        assert false
+        return
+    }
+    assert waiting.new_value == "placeholder-value"
+
+    s.confirm_connector_added("vm-1", desktop.state.RequestedConnector { bot_id: "anvil", name: "Stripe" })
+
+    assert !s.settings.add_connector_open
+    let .Some(done) = s.connector_form_of("vm-1", "anvil") else {
+        assert false
+        return
+    }
+    assert done.new_value.is_empty()
+}
+
+test "a value without a key name, or a secret typed as one, is refused and sends nothing" {
+    for (key_name, expected) in [("", "Enter the key name"), ("sk-raw-secret", "Key name must look like")] {
+        let s = connector_keys_state()
+        type_new_connector(mut s, key_name, "placeholder-value")
+
+        send(mut s, .SubmitAddConnector { machine_id: "vm-1", bot_id: "anvil" })
+
+        assert s.pending_rpcs.is_empty()
+        if s.settings.connector_error is .Some(err) {
+            assert err.starts_with(expected)
+        } else {
+            assert false
+        }
+    }
+}
+
+test "Enter key sends secrets.set to the bot's machine and keeps the value until it confirms" {
+    let s = connector_keys_state()
+    send(mut s, .SetEnteredKey { key: "ACME_KEY", value: "placeholder-value" })
+
+    send(mut s, .SaveEnteredKey { machine_id: "vm-1", bot_id: "anvil", key: "ACME_KEY" })
+
+    assert queued(s) == ["vm-1 secrets.set", "vm-1 connectors.list"]
+    assert s.pending_rpcs[0].params_json == desktop.hosts.encode_secret_set_params("ACME_KEY", "placeholder-value")
+    assert s.sidebar.bots[0].connectors[0].keys[1].status == .Unreported
+    // The field stays, with its value, until the machine confirms.
+    assert connector_card_says(s, key_node("bs_cn_k_1", ["bs_cn_ke", "bs_cn_kin"])) is .Some(_)
+
+    s.confirm_key_saved("vm-1", "ACME_KEY")
+
+    assert notice(s) == .Some("Saved ACME_KEY on Build VM.")
+    assert connector_card_says(s, key_node("bs_cn_k_1", ["bs_cn_ke", "bs_cn_kin"])) is .None
+}
+
+test "Delete key sends secrets.delete to the bot's machine at once and asks it about every bot using the name" {
+    let s = connector_keys_state()
+    s.upsert_bot(desktop.state.BotItem { bot_id: "forge", name: "Forge", machine_id: "vm-1" })
+    s.apply_bot_connectors("vm-1", "forge", [
+        protocol.ConnectorDto { name: "Boards", url: "https://boards.example", secret_refs: ["LINEAR_API_KEY"] },
+    ])
+
+    send(mut s, .DeleteConnectorKey { machine_id: "vm-1", bot_id: "anvil", key: "LINEAR_API_KEY" })
+
+    assert queued(s) == ["vm-1 secrets.delete", "vm-1 connectors.list", "vm-1 connectors.list"]
+    assert s.pending_rpcs[0].params_json == "{\"key\":\"LINEAR_API_KEY\"}"
+    assert s.sidebar.bots[0].connectors[0].keys[0].status == .Unreported
+    assert s.sidebar.bots[2].connectors[0].keys[0].status == .Unreported
+}
+
+test "removing a connector never deletes a key and says which stay saved on the bot's machine" {
+    let s = connector_keys_state()
+
+    send(mut s, .RemoveBotConnector { bot_id: "anvil", connector_id: "Linear" })
+
+    assert queued(s) == ["vm-1 connectors.remove", "vm-1 connectors.list"]
+    assert notice(s) == .Some("The key LINEAR_API_KEY stays saved on Build VM.")
+}
+
+/// Types both kinds of value for anvil, leaves by `route`, then opens scout's connectors.
+priv fn assert_nothing_typed_survives(move route: Msg) {
+    let s = connector_keys_state()
+    type_new_connector(mut s, "STRIPE_KEY", "placeholder-value")
+    send(mut s, .SetEnteredKey { key: "ACME_KEY", value: "placeholder-value" })
+    assert s.settings.connector_form is .Some(_)
+
+    send(mut s, move route)
+
+    assert s.settings.connector_form is .None
+    assert !s.settings.add_connector_open
+    assert s.settings.connector_key_name.is_empty()
+
+    send(mut s, .SelectBot { bot_id: "scout" })
+    send(mut s, .OpenActiveBotSettings { tab: .SkillsAndConnectors })
+    s.pending_rpcs = []
+    send(mut s, .SubmitAddConnector { machine_id: "local", bot_id: "scout" })
+    send(mut s, .SaveEnteredKey { machine_id: "local", bot_id: "scout", key: "ACME_KEY" })
+    assert s.pending_rpcs.is_empty()
+}
+
+test "a typed value does not survive leaving for Home, Board, Terminals, Automations, another tab or bot" {
+    assert_nothing_typed_survives(.SelectHome)
+    assert_nothing_typed_survives(.SelectBoard)
+    assert_nothing_typed_survives(.SelectTerminals)
+    assert_nothing_typed_survives(.SelectAutomations)
+    assert_nothing_typed_survives(.CloseModal)
+    assert_nothing_typed_survives(.SetBotSettingsTab { bot_id: "anvil", tab: .Profile })
+    assert_nothing_typed_survives(.SelectBot { bot_id: "scout" })
+}
+
+test "a typed value does not survive a notification or escape" {
+    let s = connector_keys_state()
+    send(mut s, .SetEnteredKey { key: "ACME_KEY", value: "placeholder-value" })
+
+    assert s.apply_notification_deep_link(desktop.hosts.NotificationDeepLink { bot_id: "scout" })
+    assert s.settings.connector_form is .None
+
+    let e = connector_keys_state()
+    send(mut e, .SetEnteredKey { key: "ACME_KEY", value: "placeholder-value" })
+    e.handle_escape_shortcut()
+    assert e.settings.connector_form is .None
+}
+
+test "a value typed for one bot is never sent for another" {
+    let s = connector_keys_state()
+    send(mut s, .SetEnteredKey { key: "ACME_KEY", value: "placeholder-value" })
+
+    send(mut s, .SaveEnteredKey { machine_id: "local", bot_id: "scout", key: "ACME_KEY" })
+
+    assert s.pending_rpcs.is_empty()
+}
+
+test "a key action for a bot or machine that is gone sends nothing, not even to this computer" {
+    let s = connector_keys_state()
+    send(mut s, .SetEnteredKey { key: "ACME_KEY", value: "placeholder-value" })
+    s.sidebar.bots.retain(|b| b.bot_id != "anvil")
+
+    send(mut s, .DeleteConnectorKey { machine_id: "vm-1", bot_id: "anvil", key: "LINEAR_API_KEY" })
+    send(mut s, .SaveEnteredKey { machine_id: "vm-1", bot_id: "anvil", key: "ACME_KEY" })
+    send(mut s, .SubmitAddConnector { machine_id: "vm-1", bot_id: "anvil" })
+
+    assert s.pending_rpcs.is_empty()
+
+    let m = connector_keys_state()
+    m.sidebar.machines.retain(|machine| machine.machine_id != "vm-1")
+    send(mut m, .DeleteConnectorKey { machine_id: "vm-1", bot_id: "anvil", key: "LINEAR_API_KEY" })
+    assert m.pending_rpcs.is_empty()
+}
+
+test "a key action goes to the machine of the clicked row, not to the first bot with that id" {
+    let s = desktop.state.AppState.new()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    s.upsert_machine(desktop.state.MachineEntry { machine_id: "vm-1", name: "Build VM", kind: "ssh", status: .Connected })
+    // Listed first, so a lookup by id alone would find this one.
+    s.upsert_bot(desktop.state.BotItem { bot_id: "anvil", name: "Anvil copy" })
+    s.upsert_bot(desktop.state.BotItem { bot_id: "anvil", name: "Anvil", machine_id: "vm-1" })
+
+    send(mut s, .DeleteConnectorKey { machine_id: "vm-1", bot_id: "anvil", key: "LINEAR_API_KEY" })
+
+    assert s.pending_rpcs[0].machine_id == "vm-1"
+}
+
+test "a value for a key name another bot uses unreports it there and asks the machine again" {
+    let s = connector_keys_state()
+    s.upsert_bot(desktop.state.BotItem { bot_id: "forge", name: "Forge", machine_id: "vm-1" })
+    s.apply_bot_connectors("vm-1", "forge", [
+        protocol.ConnectorDto { name: "Boards", url: "https://boards.example", secret_refs: ["STRIPE_KEY"] },
+    ])
+    type_new_connector(mut s, "STRIPE_KEY", "placeholder-value")
+
+    send(mut s, .SubmitAddConnector { machine_id: "vm-1", bot_id: "anvil" })
+
+    assert queued(s) == ["vm-1 connectors.add", "vm-1 connectors.list", "vm-1 connectors.list"]
+    assert s.sidebar.bots[2].connectors[0].keys[0].status == .Unreported
+}
+
+/// Runs `action`, then leaves: what it said about the key goes with the form.
+priv fn assert_notice_stays_with_its_bot(move action: Msg) {
+    let s = connector_keys_state()
+    send(mut s, move action)
+    s.confirm_key_deleted("vm-1", "LINEAR_API_KEY", true)
+    assert notice(s) is .Some(_)
+
+    send(mut s, .SelectHome)
+
+    assert s.settings.connector_form is .None
+}
+
+test "what happened to a key is not shown under another bot" {
+    assert_notice_stays_with_its_bot(.DeleteConnectorKey { machine_id: "vm-1", bot_id: "anvil", key: "LINEAR_API_KEY" })
+    assert_notice_stays_with_its_bot(.RemoveBotConnector { bot_id: "anvil", connector_id: "Linear" })
+}
+
+test "a machine that comes back is asked again about the connectors on screen" {
+    let s = connector_keys_state()
+    let _ = s.unreport_connector_key("vm-1", "LINEAR_API_KEY")
+    s.set_machine_status("vm-1", .Offline, .None)
+    s.pending_rpcs = []
+
+    s.set_machine_status("vm-1", .Connected, .None)
+
+    assert queued(s).contains("vm-1 connectors.list")
+}
+
+test "a typed value does not survive its bot or machine being removed elsewhere" {
+    let s = connector_keys_state()
+    send(mut s, .SetEnteredKey { key: "ACME_KEY", value: "placeholder-value" })
+    s.delete_bot_for_machine("vm-1", "anvil")
+    assert s.settings.connector_form is .None
+
+    let m = connector_keys_state()
+    send(mut m, .SetEnteredKey { key: "ACME_KEY", value: "placeholder-value" })
+    m.sidebar.bots.retain(|b| b.bot_id != "anvil")
+    assert m.remove_machine("vm-1")
+    assert m.settings.connector_form is .None
+}
+
+test "a typed value does not survive opening another bot from the sidebar" {
+    let s = connector_keys_state()
+    send(mut s, .SetEnteredKey { key: "ACME_KEY", value: "placeholder-value" })
+
+    send(mut s, .SelectBot { bot_id: "scout" })
+
+    assert s.settings.connector_form is .None
+}

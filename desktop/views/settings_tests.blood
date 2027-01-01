@@ -151,7 +151,7 @@ test "offline machine blocks mutating actions with error banner and renders Mach
     let _ = scene.step_outline_with(s, mut shell, text, draw)
 }
 
-test "closing a terminal tab or removing a secret waits for the machine to be connected" {
+test "closing a terminal tab or deleting a key waits for the machine to be connected" {
     let s = desktop.state.AppState.new()
     let cmds = ui.Cmds<Msg>.new()
     s.conn_status = .Connecting
@@ -159,10 +159,10 @@ test "closing a terminal tab or removing a secret waits for the machine to be co
     s.terminals.tabs.push(desktop.state.TerminalTabItem { tab_id: "term-1", machine_id: "local" })
 
     on_msg_at(mut s, .CloseTerminalTab { tab_id: "term-1" }, mut cmds, 1_000_000_000u64)
-    on_msg_at(mut s, .DeleteConnectorSecret { secret_ref: "{{secret:GH_TOKEN}}" }, mut cmds, 2_000_000_000u64)
+    s.upsert_bot(desktop.state.BotItem { bot_id: "b-1", name: "Forge" })
+    on_msg_at(mut s, .DeleteConnectorKey { machine_id: "local", bot_id: "b-1", key: "GH_TOKEN" }, mut cmds, 2_000_000_000u64)
 
     assert s.terminals.tabs.len() == 1u64
-    assert s.settings.pending_secret_delete is .None
     assert s.pending_rpcs.is_empty()
 }
 
@@ -303,56 +303,34 @@ test "AppSettings includes all MVP sections and strictly omits legacy IDE tabs" 
     assert !labels.contains("Browser")
 }
 
-test "connector secret reference validation accepts {{secret:KEY}} only and rejects raw secrets" {
-    assert desktop.hosts.validate_secret_ref("{{secret:LINEAR_API_KEY}}")
-    assert desktop.hosts.validate_secret_ref("{{secret:GH_TOKEN_2}}")
-    assert desktop.hosts.validate_secret_ref("{{secret:_PRIVATE_KEY}}")
-    assert desktop.hosts.extract_secret_key("{{secret:LINEAR_API_KEY}}") == .Some("LINEAR_API_KEY")
-
-    assert !desktop.hosts.validate_secret_ref("")
-    assert !desktop.hosts.validate_secret_ref("{{secret:lowercase}}")
-    assert !desktop.hosts.validate_secret_ref("{{secret:}}")
-    assert !desktop.hosts.validate_secret_ref("{{secret:123_KEY}}")
-    assert !desktop.hosts.validate_secret_ref("{{secret:PATH}}")
-    assert !desktop.hosts.validate_secret_ref("{{secret:HOME}}")
-    assert !desktop.hosts.validate_secret_ref("{{secret:DYLD_INSERT_LIBRARIES}}")
-    assert !desktop.hosts.validate_secret_ref("{{secret:LD_PRELOAD}}")
-    assert !desktop.hosts.validate_secret_ref("{{secret:FORJAR_HOME}}")
-    assert !desktop.hosts.validate_secret_ref("{{secret:SSH_AUTH_SOCK}}")
-    assert !desktop.hosts.validate_secret_ref("sk-live-1234567890")
-    assert !desktop.hosts.validate_secret_ref("ghp_1234567890abcdef")
-    assert !desktop.hosts.validate_secret_ref("Bearer secret")
-
+test "connector specs reject plaintext secrets and bad targets" {
     assert desktop.hosts.validate_connector_spec(desktop.hosts.ConnectorSpec {
         name: "Linear",
         transport: "url",
         target: "https://mcp.linear.app/sse",
-        secret_ref: "{{secret:LINEAR_API_KEY}}",
-    }, true) == .None
+        key_name: "LINEAR_API_KEY",
+    }) == .None
     assert desktop.hosts.validate_connector_spec(desktop.hosts.ConnectorSpec {
         name: "LocalMCP",
         transport: "command",
         target: "npx -y mcp-server",
-        secret_ref: "",
-    }, true) == .None
+    }) == .None
     assert desktop.hosts.validate_connector_spec(desktop.hosts.ConnectorSpec {
-        name: "BadSecret",
+        name: "BadKey",
         transport: "url",
         target: "https://mcp.example.com",
-        secret_ref: "sk-raw-secret",
-    }, true) is .Some(_)
+        key_name: "sk-raw-secret",
+    }) is .Some(_)
     assert desktop.hosts.validate_connector_spec(desktop.hosts.ConnectorSpec {
         name: "BadUrl",
         transport: "url",
         target: "https://mcp.example.com?token=ghp_abc",
-        secret_ref: "",
-    }, true) is .Some(_)
+    }) is .Some(_)
     assert desktop.hosts.validate_connector_spec(desktop.hosts.ConnectorSpec {
         name: "BadScheme",
         transport: "url",
         target: "ftp://example.com",
-        secret_ref: "",
-    }, true) is .Some(_)
+    }) is .Some(_)
 
     // All 10 daemon secret patterns must be rejected in target
     let leaked_targets: Vec<str> = [
@@ -373,8 +351,7 @@ test "connector secret reference validation accepts {{secret:KEY}} only and reje
             name: "Leaked",
             transport: tr,
             target: tgt.clone(),
-            secret_ref: "",
-        }, true) is .Some(_)
+        }) is .Some(_)
     }
 
     // ui.desktop Notification helper via Memory layer
@@ -462,11 +439,13 @@ test "terminal, skill and connector actions send payloads that match the daemon 
 
     // 4. connectors.add (url and command): uses url/command/env_refs/secrets, NOT connector_id/transport/target/secret_ref
     s.pending_rpcs = []
+    s.active_modal = .BotSettings { bot_id: "anvil", tab: .SkillsAndConnectors }
+    on_msg(mut s, .ToggleAddConnectorSheet, mut cmds)
     on_msg(mut s, .SetConnectorTransport { transport: "url" }, mut cmds)
     on_msg(mut s, .SetConnectorName { value: "Stripe" }, mut cmds)
     on_msg(mut s, .SetConnectorTarget { value: "https://mcp.stripe.com" }, mut cmds)
-    on_msg(mut s, .SetConnectorSecretRef { value: "{{secret:STRIPE_KEY}}" }, mut cmds)
-    on_msg(mut s, .SubmitAddConnector { bot_id: "anvil" }, mut cmds)
+    on_msg(mut s, .SetConnectorKeyName { value: "STRIPE_KEY" }, mut cmds)
+    on_msg(mut s, .SubmitAddConnector { machine_id: "local", bot_id: "anvil" }, mut cmds)
     let add_url_json = s.pending_rpcs[0].params_json.clone()
     assert s.pending_rpcs[0].method == protocol.METHOD_CONNECTORS_ADD
     assert s.pending_rpcs[1].method == protocol.METHOD_CONNECTORS_LIST
@@ -485,8 +464,8 @@ test "terminal, skill and connector actions send payloads that match the daemon 
     on_msg(mut s, .SetConnectorTransport { transport: "command" }, mut cmds)
     on_msg(mut s, .SetConnectorName { value: "LocalMCP" }, mut cmds)
     on_msg(mut s, .SetConnectorTarget { value: "npx" }, mut cmds)
-    on_msg(mut s, .SetConnectorSecretRef { value: "" }, mut cmds)
-    on_msg(mut s, .SubmitAddConnector { bot_id: "anvil" }, mut cmds)
+    on_msg(mut s, .SetConnectorKeyName { value: "" }, mut cmds)
+    on_msg(mut s, .SubmitAddConnector { machine_id: "local", bot_id: "anvil" }, mut cmds)
     assert s.pending_rpcs[0].method == protocol.METHOD_CONNECTORS_ADD
     assert s.pending_rpcs[1].method == protocol.METHOD_CONNECTORS_LIST
     let decoded_cmd_conn = std.json.decode<protocol.AddConnectorParams>(s.pending_rpcs[0].params_json)?
@@ -552,21 +531,17 @@ test "BotSettings How it works, Projects & GitHub, and Skills & connectors actio
     on_msg(mut s, .RejectOrRemoveSkill { bot_id: "anvil", skill_id: "sk-1" }, mut cmds)
     assert s.sidebar.bots[0].skills.len() == 1u64
 
-    // Reject plaintext secret when adding connector
+    // Reject a plaintext secret typed as a key name
+    s.active_modal = .BotSettings { bot_id: "anvil", tab: .SkillsAndConnectors }
+    on_msg(mut s, .ToggleAddConnectorSheet, mut cmds)
     on_msg(mut s, .SetConnectorTransport { transport: "url" }, mut cmds)
     on_msg(mut s, .SetConnectorName { value: "Stripe" }, mut cmds)
     on_msg(mut s, .SetConnectorTarget { value: "https://mcp.stripe.com" }, mut cmds)
-    on_msg(mut s, .SetConnectorSecretRef { value: "sk_live_plaintext" }, mut cmds)
-    on_msg(mut s, .SubmitAddConnector { bot_id: "anvil" }, mut cmds)
+    on_msg(mut s, .SetConnectorKeyName { value: "sk_live_plaintext" }, mut cmds)
+    s.pending_rpcs = []
+    on_msg(mut s, .SubmitAddConnector { machine_id: "local", bot_id: "anvil" }, mut cmds)
     assert s.settings.connector_error is .Some(_)
-    assert s.sidebar.bots[0].connectors.len() == 1u64
-
-    // Accept valid Keychain reference
-    on_msg(mut s, .SetConnectorSecretRef { value: "{{secret:STRIPE_KEY}}" }, mut cmds)
-    on_msg(mut s, .SubmitAddConnector { bot_id: "anvil" }, mut cmds)
-    assert s.settings.connector_error is .None
-    assert s.sidebar.bots[0].connectors.len() == 2u64
-    assert s.sidebar.bots[0].connectors[1].secret_ref == "{{secret:STRIPE_KEY}}"
+    assert s.pending_rpcs.is_empty()
 }
 
 test "terminals, palette, settings, skills, projects and work views render headlessly" {

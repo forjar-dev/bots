@@ -322,7 +322,7 @@ fn seed_demo_state(mut s: desktop.state.AppState) {
                 name: "Linear",
                 transport: "url",
                 target: "https://mcp.linear.app/sse",
-                secret_ref: "{{secret:LINEAR_API_KEY}}",
+                keys: [desktop.state.ConnectorKey { name: "LINEAR_API_KEY", status: .Saved }],
                 enabled: true,
             },
         ]

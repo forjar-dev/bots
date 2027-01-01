@@ -312,18 +312,18 @@ test "recompute_bot_live_status enforces NeedsYou > Working > Paused > Available
     assert s.sidebar.bots[0].live_status == .Available
 }
 
-test "skills and connectors hydrate missing_keys and survive bot.updated" {
+test "skills and connectors hydrate their keys and survive bot.updated" {
     let s = AppState.new()
     s.upsert_bot(BotItem { bot_id: "b-1", name: "Forge" })
     s.apply_bot_skills("b-1", [
         protocol.SkillDto { bot_id: "b-1", name: "review", description: "Code review", source: "mac", status: "approved" },
         protocol.SkillDto { bot_id: "b-1", name: "deploy", description: "Deploy helper", source: "bot", status: "pending" },
     ])
-    s.apply_bot_connectors("b-1", [
+    s.apply_bot_connectors("local", "b-1", [
         protocol.ConnectorDto {
             name: "linear",
             url: "https://mcp.linear.app",
-            secret_refs: ["{{secret:LINEAR_API_KEY}}"],
+            secret_refs: ["LINEAR_API_KEY"],
             missing_keys: ["LINEAR_API_KEY"],
         },
     ])
@@ -331,12 +331,12 @@ test "skills and connectors hydrate missing_keys and survive bot.updated" {
     assert !s.sidebar.bots[0].skills[0].proposed
     assert s.sidebar.bots[0].skills[1].proposed
     assert s.sidebar.bots[0].connectors.len() == 1u64
-    assert s.sidebar.bots[0].connectors[0].missing_keys == ["LINEAR_API_KEY"]
+    assert s.sidebar.bots[0].connectors[0].keys == [ConnectorKey { name: "LINEAR_API_KEY", status: .Missing }]
 
     upsert_bot_from_dto_for_machine(mut s, protocol.BotDto { bot_id: "b-1", name: "Forge Updated" }, "local")
     assert s.sidebar.bots[0].skills.len() == 2u64
     assert s.sidebar.bots[0].connectors.len() == 1u64
-    assert s.sidebar.bots[0].connectors[0].missing_keys == ["LINEAR_API_KEY"]
+    assert s.sidebar.bots[0].connectors[0].keys == [ConnectorKey { name: "LINEAR_API_KEY", status: .Missing }]
 }
 
 test "escape precedence clears chat selection search automation detail and leaves terminals alone" {

@@ -1,18 +1,18 @@
 namespace desktop.hosts
 
-test "Keychain helpers round-trip via ui.desktop.CredentialHost.Memory" {
-    provide { ui.desktop.CredentialHost.Memory, ui.desktop.Host.Memory } {
-        assert !check_connector_secret_ref("{{secret:LINEAR_API_KEY}}")
-        store_connector_secret("LINEAR_API_KEY", std.bytes.of_str("tok"))?
-        assert check_connector_secret_ref("{{secret:LINEAR_API_KEY}}")
-        let got = read_connector_secret("LINEAR_API_KEY")?
-        assert got.view_of() == std.bytes.of_str("tok")
-        delete_connector_secret("LINEAR_API_KEY")?
-        assert !check_connector_secret_ref("{{secret:LINEAR_API_KEY}}")
+test "a key name is an unreserved upper-case environment variable, never a value or a wrapped reference" {
+    for name in ["LINEAR_API_KEY", "GH_TOKEN_2", "_PRIVATE_KEY"] {
+        assert validate_key_name(name)
+    }
+    for raw in [
+        "", "lowercase", "123_KEY", "PATH", "HOME", "DYLD_INSERT_LIBRARIES", "LD_PRELOAD", "FORJAR_HOME",
+        "SSH_AUTH_SOCK", "AKIAIOSFODNN7EXAMPLE", "sk-live-1234567890", "ghp_1234567890abcdef", "Bearer secret", "{{secret:LINEAR_API_KEY}}",
+    ] {
+        assert !validate_key_name(raw)
     }
 }
 
-test "notification deep-link format/parse and secret status labels" {
+test "notification deep-link format/parse and secret RPC payloads" {
     let payload = format_notification_payload("forge", "forge-home", "t-42")
     assert payload == "bot:forge|chat:forge-home|ticket:t-42"
     let parsed = parse_notification_payload(payload)
@@ -28,10 +28,7 @@ test "notification deep-link format/parse and secret status labels" {
     assert parse_notification_payload("bot:|chat:|ticket:") is .None
     assert parse_notification_payload("bot:forge|bogus:1") is .None
 
-    assert connector_secret_status_label(true) == "Mac Keychain: Saved"
-    assert connector_secret_status_label(false) == "Mac Keychain: Missing"
-    assert METHOD_SECRETS_SET == "secrets.set"
-    assert METHOD_SECRETS_DELETE == "secrets.delete"
+    assert decode_secret_key_name(encode_secret_set_params("MY_KEY", "val")) == .Some("MY_KEY")
     assert encode_secret_set_params("MY_KEY", "val").contains("\"key\":\"MY_KEY\"")
     assert encode_secret_delete_params("MY_KEY") == "{\"key\":\"MY_KEY\"}"
 }

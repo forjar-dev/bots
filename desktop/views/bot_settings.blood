@@ -1,14 +1,5 @@
 namespace desktop.views
 
-/// Without a keychain the machine's daemon is the only source, so the notice names the machine.
-fn missing_keys_label(s: desktop.state.AppState, machine_id: str, keys: str) -> str {
-    if s.settings.has_keychain {
-        "Missing keys: $keys"
-    } else {
-        "Missing keys on ${s.machine_name(machine_id)}: $keys"
-    }
-}
-
 /// Complete Bot Settings inside Center Pane.
 /// Strictly omits `Bot identity` / GitHub App under `Projects & GitHub`.
 pub fn draw_bot_settings_pane(
@@ -553,77 +544,32 @@ pub fn draw_bot_settings_pane(
                                 for i in 0..bot.connectors.len() {
                                     let c = bot.connectors[i]
                                     v.rect("bs_cn_s_$i", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
-                                    let sref_trim = c.secret_ref.trim()
-                                    let kc_status: Option<bool> = if sref_trim.is_empty() {
-                                        .None
-                                    } else {
-                                        try {
-                                            .Some(s.settings.connector_secret_statuses.get(sref_trim)?)
-                                        } catch {
-                                            std.NotFound { .. } => .None
-                                        }
-                                    }
                                     v.row("bs_cn_r_$i", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, pad: ui.Insets.xy(18.0, 13.0) }) { mut v =>
                                         desktop.theme.draw_icon(mut v, "bs_cn_ic_$i", 14.0, s.atlas.branch, "⎇", ic_fb)
                                         v.col("bs_cn_meta_$i", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
                                             v.row("bs_cn_nh_$i", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                                                 v.text("bs_cn_n_$i", c.name, row_val_st)
-                                                if !c.missing_keys.is_empty() {
-                                                    draw_status_pill(mut v, "bs_cn_miss_$i", "Missing ${c.missing_keys.len()} key(s)", p.danger_bg, p.failed_text)
+                                                let missing = missing_key_count(c.keys)
+                                                if missing > 0u64 {
+                                                    draw_status_pill(mut v, "bs_cn_miss_$i", "Missing $missing key(s)", p.danger_bg, p.failed_text)
                                                 }
                                             }
-                                            let sec_info = if c.secret_ref.is_empty() { "" } else { " · ${c.secret_ref}" }
-                                            v.text("bs_cn_d_$i", "${c.transport} · ${c.target}$sec_info", sub_st)
-                                            if !c.missing_keys.is_empty() {
-                                                // Without a keychain the machine's daemon is the only source, so name it.
-                                                let keys_txt = join_strs(c.missing_keys, ", ")
-                                                v.text("bs_cn_mk_$i", missing_keys_label(s, bot.machine_id, keys_txt), err_st)
-                                            }
-                                            if !sref_trim.is_empty() && !s.settings.has_keychain {
-                                                v.text("bs_cn_nokc_$i", "No keychain on this system: secrets cannot be saved or checked here.", sub_st)
-                                            } else if !sref_trim.is_empty() {
-                                                let (kc_lbl, kc_rgba) = match kc_status {
-                                                    .Some(true) => (desktop.hosts.connector_secret_status_label(true), p.success_text)
-                                                    .Some(false) => (desktop.hosts.connector_secret_status_label(false), p.waiting_text)
-                                                    .None => ("Mac Keychain: Not checked", p.text_3)
-                                                }
-                                                let kc_st = v.style(ui.Style {
-                                                    color: .Some(desktop.theme.color_of(kc_rgba)),
-                                                    font: ui_font(11.0, ui.FACE_MEDIUM, 1.25),
-                                                })
-                                                let is_local = bot.machine_id == desktop.hosts.LOCAL_MACHINE_ID
-                                                let mach_lbl = s.machine_name(bot.machine_id)
-                                                let (tgt_lbl, tgt_rgba) = if !c.missing_keys.is_empty() {
-                                                    ("Target machine ($mach_lbl): Sync required", p.waiting_text)
-                                                } else if is_local {
-                                                    ("Target machine ($mach_lbl): Local daemon · Synced", p.success_text)
-                                                } else {
-                                                    ("Target machine ($mach_lbl): Synced", p.success_text)
-                                                }
-                                                let tgt_st = v.style(ui.Style {
-                                                    color: .Some(desktop.theme.color_of(tgt_rgba)),
-                                                    font: ui_font(11.0, ui.FACE_MEDIUM, 1.25),
-                                                })
-                                                v.text("bs_cn_kc_$i", kc_lbl, kc_st)
-                                                v.text("bs_cn_tgt_$i", tgt_lbl, tgt_st)
-                                            }
-                                        }
-                                        if s.settings.has_keychain && !sref_trim.is_empty() {
-                                            v.button_styled("bs_cn_chk_$i", "Check Keychain", btn_st, .CheckConnectorSecret { secret_ref: sref_trim.clone() })
-                                            if kc_status == .Some(true) && !c.missing_keys.is_empty() {
-                                                v.button_styled("bs_cn_sync_$i", "Sync to machine", primary_st, .SyncConnectorSecret { bot_id: bot.bot_id.clone(), secret_ref: sref_trim.clone() })
-                                            }
-                                            if kc_status == .Some(true) {
-                                                v.button_styled("bs_cn_dels_$i", "Remove secret", btn_st, .DeleteConnectorSecret { secret_ref: sref_trim })
+                                            v.text("bs_cn_d_$i", "${c.transport} · ${c.target}", sub_st)
+                                            for j in 0..c.keys.len() {
+                                                draw_connector_key(s, bot, c.keys[j], p, btn_st, j, mut v)
                                             }
                                         }
                                         v.button_styled("bs_cn_rm_$i", "−", btn_st, .RemoveBotConnector { bot_id: bot.bot_id.clone(), connector_id: c.connector_id.clone() })
                                     }
                                 }
-                                if s.settings.last_secret_status is .Some(sec_msg) {
+                                let notice: Option<str> = match s.connector_form_of(bot.machine_id, bot.bot_id) {
+                                    .Some(form) => form.notice.clone()
+                                    .None => .None
+                                }
+                                if notice is .Some(said) {
                                     v.rect("bs_cn_st_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
                                     v.row("bs_cn_st_row", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(18.0, 8.0) }) { mut v =>
-                                        v.text("bs_cn_st_lbl", sec_msg, sub_st)
+                                        v.text("bs_cn_st_lbl", said, sub_st)
                                     }
                                 }
                                 v.rect("bs_cn_add_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
@@ -661,40 +607,22 @@ pub fn draw_bot_settings_pane(
                                             color: .Some(desktop.theme.color_of(if s.settings.connector_target.is_empty() { p.text_3 } else { p.text })),
                                             font: ui_font(12.5, ui.FACE_REGULAR, 1.25),
                                         }) }, |move value| Msg.SetConnectorTarget { value })
-                                        let ref_ph = if s.settings.has_keychain { "Keychain ref e.g. {{secret:LINEAR_API_KEY}}" } else { "Secret ref e.g. {{secret:LINEAR_API_KEY}}" }
-                                        v.field("bs_cna_sec", ref_ph, s.settings.connector_secret_ref, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: v.style(ui.Style {
-                                            bg: .Some(desktop.theme.color_of(p.fill_1)),
-                                            hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
-                                            pressed_bg: .Some(desktop.theme.color_of(p.fill_2)),
-                                            border: .Some(desktop.theme.color_of(p.hairline)),
-                                            border_w: 1.0,
-                                            radius: 8.0,
-                                            pad: ui.Insets.xy(10.0, 6.0),
-                                            color: .Some(desktop.theme.color_of(if s.settings.connector_secret_ref.is_empty() { p.text_3 } else { p.text })),
-                                            font: ui_font(12.5, ui.FACE_REGULAR, 1.25),
-                                        }) }, |move value| Msg.SetConnectorSecretRef { value })
-                                        if s.settings.has_keychain {
-                                            v.field("bs_cna_sec_val", "Secret value (optional — saved to Mac Keychain & synced)", s.settings.connector_secret_value, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: v.style(ui.Style {
-                                                bg: .Some(desktop.theme.color_of(p.fill_1)),
-                                                hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
-                                                pressed_bg: .Some(desktop.theme.color_of(p.fill_2)),
-                                                border: .Some(desktop.theme.color_of(p.hairline)),
-                                                border_w: 1.0,
-                                                radius: 8.0,
-                                                pad: ui.Insets.xy(10.0, 6.0),
-                                                color: .Some(desktop.theme.color_of(if s.settings.connector_secret_value.is_empty() { p.text_3 } else { p.text })),
-                                                font: ui_font(12.5, ui.FACE_REGULAR, 1.25),
-                                            }) }, |move value| Msg.SetConnectorSecretValue { value })
-                                            v.text("bs_cna_sec_note", "Raw secret values are stored in Mac Keychain and synced explicitly to the target machine's daemon (never ui-prefs.json or connectors.json).", sub_st)
-                                        } else {
-                                            v.text("bs_cna_sec_nokc", "No keychain on this system: secret values cannot be saved here. Only the reference is stored.", sub_st)
+                                        let machine = s.machine_name(bot.machine_id)
+                                        let name_spec = key_field_spec(mut v, p, s.settings.connector_key_name.is_empty())
+                                        v.field("bs_cna_sec", "Key name (optional), e.g. LINEAR_API_KEY", s.settings.connector_key_name, name_spec, |move value| Msg.SetConnectorKeyName { value })
+                                        let typed = match s.connector_form_of(bot.machine_id, bot.bot_id) {
+                                            .Some(form) => form.new_value.clone()
+                                            .None => ""
                                         }
+                                        let value_spec = key_field_spec(mut v, p, typed.is_empty())
+                                        v.field("bs_cna_sec_val", "Key value (optional), saved on $machine", typed, value_spec, |move value| Msg.SetConnectorKeyValue { value })
+                                        v.text("bs_cna_sec_note", "The value is sent to $machine only and the app does not store it. If $machine already has a key with this name, the new value replaces it for every bot there.", sub_st)
                                         if s.settings.connector_error is .Some(err) {
                                             v.text("bs_cna_err", err, err_st)
                                         }
                                         v.row("bs_cna_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
                                             v.button_styled("bs_cna_cancel", "Cancel", btn_st, .ToggleAddConnectorSheet)
-                                            v.button_styled("bs_cna_save", "Save connector", primary_st, .SubmitAddConnector { bot_id: bot.bot_id.clone() })
+                                            v.button_styled("bs_cna_save", "Save connector", primary_st, .SubmitAddConnector { machine_id: bot.machine_id.clone(), bot_id: bot.bot_id.clone() })
                                         }
                                     }
                                 }
@@ -823,4 +751,14 @@ fn draw_skill_review(mut v: ui.View<Msg>, key: str, sk: desktop.state.SkillItem,
             v.text("${key}_budget", SKILL_OVER_BUDGET_NOTE, muted_st)
         }
     }
+}
+
+fn missing_key_count(keys: Vec<desktop.state.ConnectorKey>) -> u64 {
+    let count: u64 = 0u64
+    for key in keys {
+        if key.status == .Missing {
+            count += 1u64
+        }
+    }
+    count
 }

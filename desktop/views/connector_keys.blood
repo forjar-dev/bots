@@ -1,0 +1,74 @@
+namespace desktop.views
+
+/// One key of a connector, as the bot's machine last reported it. A missing key takes its
+/// value here; the typed value stays until that machine confirms it.
+fn draw_connector_key(
+    s: desktop.state.AppState,
+    bot: desktop.state.BotItem,
+    key: desktop.state.ConnectorKey,
+    p: desktop.theme.Palette,
+    btn: ui.StyleId,
+    ix: u64,
+    mut v: ui.View<Msg>,
+) {
+    let machine = s.machine_name(bot.machine_id)
+    let name = key.name.clone()
+    let sub_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(12.5, ui.FACE_REGULAR, 1.35),
+    })
+    let status_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(match key.status {
+            .Saved => p.success_text
+            .Missing => p.failed_text
+            .Unreported => p.text_2
+        })),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.35),
+    })
+    let typed = match s.connector_form_of(bot.machine_id, bot.bot_id) {
+        .Some(form) => match form.entered.get_view(name) {
+            .Some(value) => value.to_owned()
+            .None => ""
+        }
+        .None => ""
+    }
+    v.col("bs_cn_k_$ix", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets.xy(0.0, 3.0) }) { mut v =>
+        v.row("bs_cn_kh", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.text("bs_cn_ks", match key.status {
+                .Saved => "$name · Saved on $machine"
+                .Missing => "$name · Missing on $machine"
+                .Unreported => name.clone()
+            }, status_st)
+            if key.status == .Saved {
+                v.button_styled("bs_cn_kdel", "Delete key", btn, .DeleteConnectorKey { machine_id: bot.machine_id.clone(), bot_id: bot.bot_id.clone(), key: name.clone() })
+            }
+        }
+        if key.status == .Saved {
+            v.text("bs_cn_kdt", "If you delete it, every connector on $machine that uses $name stops working.", sub_st)
+        }
+        // A value not yet confirmed keeps its field, so a failed save can be retried.
+        if key.status == .Missing || !typed.is_empty() {
+            let typed_name = name.clone()
+            v.row("bs_cn_ke", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                let spec = key_field_spec(mut v, p, typed.is_empty())
+                v.field("bs_cn_kin", "Value for $name", typed, spec, |move value| Msg.SetEnteredKey { key: typed_name.clone(), value })
+                v.button_styled("bs_cn_ksave", "Save key", btn, .SaveEnteredKey { machine_id: bot.machine_id.clone(), bot_id: bot.bot_id.clone(), key: name.clone() })
+            }
+            v.text("bs_cn_ket", "Sent to $machine only. It replaces $name for every bot on $machine.", sub_st)
+        }
+    }
+}
+
+fn key_field_spec(mut v: ui.View<Msg>, p: desktop.theme.Palette, is_empty: bool) -> ui.FieldSpec {
+    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        pressed_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+        color: .Some(desktop.theme.color_of(if is_empty { p.text_3 } else { p.text })),
+        font: ui_font(12.5, ui.FACE_REGULAR, 1.25),
+    }) }
+}

@@ -1158,6 +1158,7 @@ pub fn AppState.delete_bot_for_machine(mut s: AppState, machine_id: str, bot_id:
         std.NotFound { .. } => return
     }
     let _ = move removed
+    s.forget_connector_form_off_screen()
     if s.bot_index(bot_id) is .None {
         s.sidebar.chats.retain(|c| c.bot_id != bot_id)
         s.drop_queued_messages_without_chat()
