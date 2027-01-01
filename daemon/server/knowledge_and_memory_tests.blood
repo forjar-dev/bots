@@ -555,7 +555,7 @@ test "a permission changed after a write was stored never turns it into an appli
 }
 
 test "a permission card for the memory tool keeps the target and size, not the text" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-toolcard-")?
         defer {
             bsqlite.Database.close(move db)
@@ -593,7 +593,7 @@ test "a permission card for the memory tool keeps the target and size, not the t
 }
 
 test "an ACP memory write is redacted whatever its title says" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-acp-mem-")?
         defer {
             bsqlite.Database.close(move db)

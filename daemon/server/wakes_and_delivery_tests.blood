@@ -73,7 +73,7 @@ fn rt_send(
     mut db: bsqlite.Database,
     mut poll: std.sys.Poller,
     message: OutboundMessage,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } fails { bsqlite.Error } {
     assert start_or_send_engine(mut state, mut children, mut db, mut poll, message)? is .QueuedInMemory
 }
 
@@ -100,7 +100,7 @@ fn write_idle_cli(bin_dir: str, name: str) needs { std.sys.Fs, std.sys.Process }
 }
 
 test "a schedule wake run closes as failed or succeeded and every outgoing wake carries its stats" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-wr-sched-")?
         defer {
             bsqlite.Database.close(move db)
@@ -194,7 +194,7 @@ test "a schedule wake run closes as failed or succeeded and every outgoing wake 
 }
 
 test "every pr_watch transition records its own run, a repeated one included, and an unchanged snapshot fires nothing" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-wr-pr-")?
         defer {
             bsqlite.Database.close(move db)
@@ -251,7 +251,7 @@ test "every pr_watch transition records its own run, a repeated one included, an
 }
 
 test "two due wakes reach a client in ascending seq, and live, replay and snapshot agree on their run stats" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-rt-order-")?
         defer {
             bsqlite.Database.close(move db)
@@ -371,7 +371,7 @@ test "two due wakes reach a client in ascending seq, and live, replay and snapsh
 }
 
 test "a restart tells the parent of a closed single-turn batch that its worker was interrupted" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-rt-restart-")?
         defer {
             bsqlite.Database.close(move db)
@@ -416,7 +416,7 @@ test "a restart tells the parent of a closed single-turn batch that its worker w
 }
 
 test "an approved bot_message waits out a busy and then paused target and is delivered on resume" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-rt-botmsg-")?
         defer {
             bsqlite.Database.close(move db)
@@ -469,7 +469,7 @@ test "an approved bot_message waits out a busy and then paused target and is del
 }
 
 test "an interrupted turn sends the next queued message and a dead engine leaves the rest durable" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-rt-queue-")?
         defer {
             bsqlite.Database.close(move db)
@@ -514,7 +514,7 @@ test "an interrupted turn sends the next queued message and a dead engine leaves
 }
 
 test "a message queued for a chat or a bot that is then deleted is dropped, never re-addressed" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-rt-deleted-")?
         defer {
             bsqlite.Database.close(move db)
@@ -544,7 +544,7 @@ test "a message queued for a chat or a bot that is then deleted is dropped, neve
 }
 
 test "messages held by a rate limit wait for its reset instead of being spent against it" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-rt-limit-")?
         defer {
             bsqlite.Database.close(move db)
@@ -575,7 +575,7 @@ test "messages held by a rate limit wait for its reset instead of being spent ag
 }
 
 test "a batch summary and a restart alert refused by a rate limit are kept and held until it resets" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-rt-hold-")?
         defer {
             bsqlite.Database.close(move db)
@@ -628,7 +628,7 @@ test "a batch summary and a restart alert refused by a rate limit are kept and h
 }
 
 test "a prompt answered with a rate limit error is kept, though no turn end follows" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-rt-refused-")?
         defer {
             bsqlite.Database.close(move db)
@@ -759,7 +759,7 @@ test "an approved bot_message is queued with its approval even if the daemon nev
 }
 
 test "a rejected block write still closes the turn, and the text is stored once storage accepts it" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-defer-blk-")?
         defer {
             bsqlite.Database.close(move db)
@@ -804,7 +804,7 @@ test "a rejected block write still closes the turn, and the text is stored once 
 }
 
 test "later notices wait behind queued text, and a block already stored never holds the chat" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-defer-order-")?
         defer {
             bsqlite.Database.close(move db)
@@ -837,7 +837,7 @@ test "later notices wait behind queued text, and a block already stored never ho
 }
 
 test "a rejected worker completion stops the engine and completes the worker later" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-defer-wrk-")?
         defer {
             bsqlite.Database.close(move db)
@@ -885,7 +885,7 @@ test "a rejected worker completion stops the engine and completes the worker lat
 }
 
 test "failed note reads and writes never drop or orphan an engine" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-notes-fail-")?
         defer {
             bsqlite.Database.close(move db)
@@ -937,7 +937,7 @@ test "failed note reads and writes never drop or orphan an engine" {
 }
 
 test "a worker spawned while its row cannot be updated stays registered" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-spawn-fail-")?
         defer {
             bsqlite.Database.close(move db)
@@ -977,7 +977,7 @@ test "after a storage error the loop retries in five seconds, whatever the next 
 }
 
 test "a daemon-assigned batch emits one WorkerSummary and one delivery in either completion order" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-sum-")?
         defer {
             bsqlite.Database.close(move db)
@@ -1076,7 +1076,7 @@ test "a daemon-assigned batch emits one WorkerSummary and one delivery in either
 }
 
 test "a paused parent bot defers batch delivery until bot.resume delivers it once" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-psd-")?
         defer {
             bsqlite.Database.close(move db)
@@ -1144,7 +1144,7 @@ test "a paused parent bot defers batch delivery until bot.resume delivers it onc
 }
 
 test "the recipient columns win over the payload, a corrupt payload marks the delivery failed and a failed spawn keeps the turn notes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-rcpt-")?
         defer {
             bsqlite.Database.close(move db)
@@ -1222,7 +1222,7 @@ test "the recipient columns win over the payload, a corrupt payload marks the de
 }
 
 test "an explicit batch_id binds to the active turn and closes on TurnDone, and closes immediately outside a turn" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-btrn-")?
         defer {
             bsqlite.Database.close(move db)
@@ -1291,7 +1291,7 @@ test "an explicit batch_id binds to the active turn and closes on TurnDone, and 
 }
 
 test "queued deliveries are deduplicated on direct send and failed turns, keep real attempts and survive a cold Claude TurnStarted" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-dedup-")?
         defer {
             bsqlite.Database.close(move db)
@@ -1629,7 +1629,7 @@ test "bot.message wakes the target on question and handoff with HelperReply and 
 }
 
 test "a completed worker batch wakes the parent bot once and respects bot.paused" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (tmp, paths, db) = open_test_db("forjar-srv-batch-")?
         defer {
             bsqlite.Database.close(move db)
@@ -1678,7 +1678,7 @@ test "a completed worker batch wakes the parent bot once and respects bot.paused
 }
 
 test "a delivery already written to the engine is not sent again while its status cannot be recorded" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("forjar-srv-redeliver-")?
         defer { std.r#test.TempDir.close_quiet(move tmp) }
         let paths = daemon.storage.Paths.at("${tmp.path()}/.forjar-bots")

@@ -149,7 +149,7 @@ test "fake engine records turns decisions and interrupts deterministically" {
 }
 
 test "process fifo helper spawns drains and cleans up child and fifo" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("forjar-proc-")?
         defer {
             let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
@@ -212,7 +212,7 @@ test "process fifo helper spawns drains and cleans up child and fifo" {
 }
 
 test "process fifo open does not hang when child exits before opening stdout" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("forjar-proc-nonblock-")?
         defer {
             let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }

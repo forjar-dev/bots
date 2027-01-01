@@ -454,7 +454,7 @@ test "acp elicitation/create cursor/ask_question decision permissions and unknow
 }
 
 test "drain_ready drains a >32 KiB multi-line FIFO burst in a single call for edge-triggered Poller" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("forjar-fifo-drain-")?
         defer { std.r#test.TempDir.close_quiet(move tmp) }
         let poll = std.sys.Poll.open()?
