@@ -16,11 +16,18 @@ pub struct ConnectorForm {
     pub notice: Option<str> = .None
 }
 
-/// The identity of a `connectors.add` request, decoded without its key values.
+/// The identity of a `connectors.add` request and the keys it carried a value for, decoded
+/// without the values.
 @derive(std.Json)
 pub struct RequestedConnector {
     pub bot_id: str
     pub name: str
+    pub secrets: Vec<SentKey> = []
+}
+
+@derive(std.Json)
+pub struct SentKey {
+    pub key: str
 }
 
 /// Machine and bot whose connectors are on screen.
@@ -300,6 +307,10 @@ pub fn AppState.confirm_connector_added(mut s: AppState, machine_id: str, reques
 
 /// `true` when the add sheet was waiting for this connector, so it shows the failure itself.
 pub fn AppState.note_connector_not_added(mut s: AppState, machine_id: str, request: RequestedConnector, reason: str) -> bool {
+    // A value may have been stored even though nothing confirmed it.
+    for sent in request.secrets {
+        let _ = s.unreport_connector_key(machine_id, sent.key)
+    }
     let .Some(form) = s.connector_form_of(machine_id, request.bot_id) else { return false }
     if form.submitted != .Some(request.name.clone()) {
         return false

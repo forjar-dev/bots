@@ -639,6 +639,24 @@ test "a later add of the same name does not drop the value a machine refused" {
     assert form.new_value == "placeholder-value"
 }
 
+test "an unconfirmed connector add with a value claims nothing about its key, even once the sheet stops waiting" {
+    let (s, params) = sent_connector_state()
+    let list_params = std.json.encode(protocol.BotIdParams { bot_id: "forge" })
+    let listed: Vec<protocol.ConnectorDto> = [protocol.ConnectorDto { name: "Other", url: "https://o.example", secret_refs: ["LINEAR_API_KEY"], missing_keys: ["LINEAR_API_KEY"] }]
+    let items = std.json.encode(listed)
+
+    // A list queued before the add answers, then the link drops on the add itself.
+    apply_rpc_response(mut s, "local", protocol.METHOD_CONNECTORS_LIST, list_params, protocol.RpcResponse.success("r-1", items))
+    handle_rpc_failure(mut s, "local", protocol.METHOD_CONNECTORS_ADD, params, .None, "Machine offline: gone")
+
+    assert s.sidebar.bots[0].connectors[0].keys[0].status == .Unreported
+
+    apply_rpc_response(mut s, "local", protocol.METHOD_CONNECTORS_LIST, list_params, protocol.RpcResponse.success("r-2", items))
+    handle_rpc_failure(mut s, "local", protocol.METHOD_CONNECTORS_ADD, params, .None, "Machine offline: gone")
+
+    assert s.sidebar.bots[0].connectors[0].keys[0].status == .Unreported
+}
+
 test "notification truncation respects UTF-8 char boundaries across byte 180" {
     let s = desktop.state.AppState.new()
     // Build strings whose multi-byte chars straddle byte 180 (2B 'á', 3B '€', 4B emoji).
