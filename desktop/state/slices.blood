@@ -97,7 +97,7 @@ pub struct RightPanelSlice {
     pub engine_label: str = "claude"
     pub model_label: str = ""
     pub effort_label: str = "default"
-    pub computer_name: str = "This Mac"
+    pub computer_name: str = desktop.hosts.local_machine_name()
     pub permission_mode: str = "ask"
     pub automations: Vec<AutomationPreview> = []
     pub show_closed_tickets: bool = false
@@ -277,7 +277,7 @@ pub struct AppState {
     pub avatar_draft: AvatarDraft = AvatarDraft {}
     pub rename_draft: str = ""
     pub conn_status: desktop.hosts.ConnectionStatus = .Disconnected
-    pub daemon_machine: str = "This Mac"
+    pub daemon_machine: str = desktop.hosts.local_machine_name()
     pub daemon_version: str = ""
     pub current_seq: u64 = 0
     /// Unreadable events noted by the reducer; the main loop logs and clears them.

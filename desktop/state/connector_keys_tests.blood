@@ -56,12 +56,12 @@ test "removing a connector claims as saved only the keys its machine reported sa
     s.settings.connector_form = s.open_connector_form()
     s.apply_bot_connectors("local", "b-1", [linear([])])
     s.note_keys_of_removed_connector("b-1", "Linear")
-    assert notice(s) == .Some("The keys LINEAR_API_KEY, ACME_KEY stay saved on This Mac.")
+    assert notice(s) == .Some("The keys LINEAR_API_KEY, ACME_KEY stay saved on ${desktop.hosts.local_machine_name()}.")
 
     let _ = s.unreport_connector_key("local", "LINEAR_API_KEY")
     let _ = s.unreport_connector_key("local", "ACME_KEY")
     s.note_keys_of_removed_connector("b-1", "Linear")
-    assert notice(s) == .Some("Anything saved as LINEAR_API_KEY, ACME_KEY on This Mac stays there.")
+    assert notice(s) == .Some("Anything saved as LINEAR_API_KEY, ACME_KEY on ${desktop.hosts.local_machine_name()} stays there.")
 
     s.apply_bot_connectors("local", "b-1", [linear(["LINEAR_API_KEY", "ACME_KEY"])])
     s.note_keys_of_removed_connector("b-1", "Linear")

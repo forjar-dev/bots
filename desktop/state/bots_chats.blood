@@ -1419,7 +1419,7 @@ pub fn AppState.import_bot_skill(mut s: AppState, bot_id: str, name: str) {
         skill_id: sid,
         bot_id: bot_id.clone(),
         name: clean,
-        description: "Imported from This Mac",
+        description: "Imported from ${desktop.hosts.local_machine_name()}",
         source: "mac",
         proposed: true,
     })

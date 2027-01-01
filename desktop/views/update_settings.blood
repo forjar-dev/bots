@@ -204,7 +204,7 @@ fn handle_import_bot_skill(mut s: desktop.state.AppState, bot_id: str, name: str
     }
     let clean_name = name.trim()
     let source_path = ""
-    let description = "Imported from This Mac"
+    let description = "Imported from ${desktop.hosts.local_machine_name()}"
     for item in s.settings.discovered_mac_skill_items {
         if item.name == clean_name {
             source_path = item.source_path.clone()
@@ -219,7 +219,7 @@ fn handle_import_bot_skill(mut s: desktop.state.AppState, bot_id: str, name: str
         bot_id: bot_id.clone(),
         name: clean_name.clone(),
         description,
-        content: if source_path.is_empty() { "# $clean_name\n\nImported from This Mac.\n" } else { "" },
+        content: if source_path.is_empty() { "# $clean_name\n\nImported from ${desktop.hosts.local_machine_name()}.\n" } else { "" },
         source: "mac",
         source_path,
     }

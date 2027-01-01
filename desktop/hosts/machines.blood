@@ -4,7 +4,6 @@
 namespace desktop.hosts
 
 pub const LOCAL_MACHINE_ID: str = "local"
-pub const LOCAL_MACHINE_NAME: str = "This Mac"
 pub const DEFAULT_REMOTE_SOCK_REL: str = ".forjar-bots/daemon.sock"
 pub const DEFAULT_REMOTE_BIN: str = "~/.forjar-bots/bin/forjar-botsd"
 const MAX_CONFIG_BYTES: u64 = 1_048_576u64
@@ -109,10 +108,34 @@ pub struct ParsedSshTarget {
     pub port: Option<u16>
 }
 
+/// What the computer the app runs on is: a "Mac", or a "computer" anywhere else.
+pub fn local_computer_on(os: std.os.Os) -> str {
+    if os is .MacOs { "Mac" } else { "computer" }
+}
+
+pub fn local_computer() -> str {
+    local_computer_on(std.os.target())
+}
+
+/// What the local machine is called on screen.
+pub fn local_machine_name() -> str {
+    "This ${local_computer()}"
+}
+
+/// A stock name saved by an earlier build follows the platform; any other name is kept.
+fn saved_local_name(saved: str) -> str {
+    let name = saved.trim()
+    if name.is_empty() || name == "This Mac" || name == "This computer" {
+        local_machine_name()
+    } else {
+        saved.clone()
+    }
+}
+
 pub fn default_local_machine(local_sock: str) -> MachineConfig {
     MachineConfig {
         machine_id: LOCAL_MACHINE_ID,
-        name: LOCAL_MACHINE_NAME,
+        name: local_machine_name(),
         kind: "local",
         ssh_target: "",
         remote_sock: "",
@@ -446,7 +469,7 @@ pub fn write_private_atomic(path: str, contents: str) needs { std.sys.Fs } fails
     std.sys.AtomicFile.commit(move f)?
 }
 
-/// Loads `machines.json`. Always ensures `"local"` (`"This Mac"`) exists at index 0.
+/// Loads `machines.json`. Always ensures `"local"` (`local_machine_name`) exists at index 0.
 /// Rejects symlinks, unknown `kind`, unsafe paths, and duplicate `machine_id` entries.
 pub fn load_machines(path: str, default_local_sock: str) -> Vec<MachineConfig> needs { std.sys.Fs } {
     let out: Vec<MachineConfig> = [default_local_machine(default_local_sock)]
@@ -473,7 +496,7 @@ pub fn load_machines(path: str, default_local_sock: str) -> Vec<MachineConfig> n
             }
             out[0] = MachineConfig {
                 machine_id: LOCAL_MACHINE_ID,
-                name: if m.name.trim().is_empty() { LOCAL_MACHINE_NAME } else { m.name.clone() },
+                name: saved_local_name(m.name),
                 kind: "local",
                 ssh_target: "",
                 remote_sock: "",

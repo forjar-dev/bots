@@ -222,7 +222,7 @@ fn seed_demo_state(mut s: desktop.state.AppState) {
             kind: "pr_watch",
             config_json: "CI, review or merge",
             trigger_label: "CI, review or merge",
-            prompt: "Send changes in CI or review back to Forge. Check again when this Mac wakes.",
+            prompt: "Send changes in CI or review back to Forge. Check again when this ${desktop.hosts.local_computer()} wakes.",
             enabled: true,
             status: "active",
             next_run_at: "Next GitHub event",
@@ -278,7 +278,7 @@ fn seed_demo_state(mut s: desktop.state.AppState) {
             event_id: "wev-1",
             wake_id: "wake-eod",
             title: "Last checked 2 minutes ago",
-            detail: "This Mac · Today at 18:00",
+            detail: "${desktop.hosts.local_machine_name()} · Today at 18:00",
             status: "ok",
             occurred_at: "2m ago",
         },
@@ -286,7 +286,7 @@ fn seed_demo_state(mut s: desktop.state.AppState) {
             event_id: "wev-2",
             wake_id: "wake-pr-811",
             title: "PR #811 CI checks running",
-            detail: "This Mac · 4 minutes ago",
+            detail: "${desktop.hosts.local_machine_name()} · 4 minutes ago",
             status: "ok",
             occurred_at: "4m ago",
         },
@@ -303,7 +303,7 @@ fn seed_demo_state(mut s: desktop.state.AppState) {
     s.select_chat("forge-home")
     s.right_panel.model_label = "Opus"
     s.right_panel.effort_label = "Default"
-    s.right_panel.computer_name = "This Mac"
+    s.right_panel.computer_name = desktop.hosts.local_machine_name()
     s.right_panel.permission_mode = "full"
 
     // Demo-only Bot Settings data (projects, folders, skills, proposed skill, connectors)

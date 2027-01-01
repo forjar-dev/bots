@@ -548,7 +548,7 @@ test "an unanswered or refused connector add keeps the value and claims nothing"
     handle_rpc_failure(mut s, "local", protocol.METHOD_CONNECTORS_ADD, params, .None, "Machine offline: gone")
 
     assert s.settings.add_connector_open
-    assert s.settings.connector_error == .Some("Not confirmed: This Mac did not report adding Linear. Machine offline: gone")
+    assert s.settings.connector_error == .Some("Not confirmed: ${desktop.hosts.local_machine_name()} did not report adding Linear. Machine offline: gone")
     assert s.sidebar.bots[0].connectors.is_empty()
     let .Some(form) = s.connector_form_of("local", "forge") else {
         assert false

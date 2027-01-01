@@ -132,7 +132,7 @@ restarts. Workers never appear here.
 | `Profile` | `Edit avatar…`, name, role, instructions, `Save profile`, `Pin to top`, `Delete bot…` |
 | `How it works` | CLI, computer (read-only), model, effort, permissions, CLIs for workers, **Worker profiles** |
 | `Projects & GitHub` | projects, folders, your `gh` account |
-| `Skills & connectors` | skills (with proposals), import from this Mac, connectors and their keys |
+| `Skills & connectors` | skills (with proposals), import from this computer, connectors and their keys |
 | `Memory` | `MEMORY.md` editor, `Automatic review`, `Review proposals` |
 | `Automations` | the bot's wakes |
 

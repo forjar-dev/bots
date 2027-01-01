@@ -457,7 +457,7 @@ pub fn draw_bot_settings_pane(
                                 v.row("bs_sk_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: ui.Insets.all(18.0) }) { mut v =>
                                     v.text("bs_sk_t", "Skills", row_lbl_st)
                                     v.spacer("bs_sk_sp", .Fill, .Fixed { pt: 1.0 })
-                                    v.button_styled("bs_sk_import", "Import from Mac…", btn_st, .ToggleImportSkillsSheet)
+                                    v.button_styled("bs_sk_import", "Import from ${desktop.hosts.local_computer()}…", btn_st, .ToggleImportSkillsSheet)
                                 }
                                 for i in 0..bot.skills.len() {
                                     let sk = bot.skills[i]
@@ -494,9 +494,9 @@ pub fn draw_bot_settings_pane(
                                 if s.settings.import_skills_open {
                                     v.rect("bs_ski_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
                                     v.col("bs_ski_sheet", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets.all(16.0) }) { mut v =>
-                                        v.text("bs_ski_title", "Import skill from This Mac", sec_title_st)
+                                        v.text("bs_ski_title", "Import skill from ${desktop.hosts.local_machine_name()}", sec_title_st)
                                         if s.settings.discovered_mac_skills.is_empty() {
-                                            v.text("bs_ski_empty", "No skills discovered on This Mac yet.", sub_st)
+                                            v.text("bs_ski_empty", "No skills discovered on ${desktop.hosts.local_machine_name()} yet.", sub_st)
                                         } else {
                                             for ci in 0..s.settings.discovered_mac_skills.len() {
                                                 let cname = s.settings.discovered_mac_skills[ci]
@@ -516,14 +516,14 @@ pub fn draw_bot_settings_pane(
                                 v.row("bs_cn_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: ui.Insets.all(18.0) }) { mut v =>
                                     v.text("bs_cn_t", "Connectors", row_lbl_st)
                                     v.spacer("bs_cn_sp", .Fill, .Fixed { pt: 1.0 })
-                                    v.button_styled("bs_cn_import", "Import from Mac…", btn_st, .ToggleImportConnectorsSheet)
+                                    v.button_styled("bs_cn_import", "Import from ${desktop.hosts.local_computer()}…", btn_st, .ToggleImportConnectorsSheet)
                                 }
                                 if s.settings.connectors_import_open {
                                     v.rect("bs_cni_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
                                     v.col("bs_cni_sheet", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets.all(16.0) }) { mut v =>
-                                        v.text("bs_cni_title", "Import connector from This Mac", sec_title_st)
+                                        v.text("bs_cni_title", "Import connector from ${desktop.hosts.local_machine_name()}", sec_title_st)
                                         if s.settings.discovered_connectors.is_empty() {
-                                            v.text("bs_cni_empty", "No MCP connectors discovered on This Mac yet.", sub_st)
+                                            v.text("bs_cni_empty", "No MCP connectors discovered on ${desktop.hosts.local_machine_name()} yet.", sub_st)
                                         } else {
                                             for ci in 0..s.settings.discovered_connectors.len() {
                                                 let dc = s.settings.discovered_connectors[ci]

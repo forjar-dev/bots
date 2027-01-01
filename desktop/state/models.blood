@@ -214,7 +214,7 @@ pub struct MachineEntry {
 pub fn default_local_machine_entry() -> MachineEntry {
     MachineEntry {
         machine_id: desktop.hosts.LOCAL_MACHINE_ID,
-        name: desktop.hosts.LOCAL_MACHINE_NAME,
+        name: desktop.hosts.local_machine_name(),
         kind: "local",
         ssh_target: "",
         remote_sock: "",
