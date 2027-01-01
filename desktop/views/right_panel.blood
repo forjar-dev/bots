@@ -1,0 +1,357 @@
+namespace desktop.views
+
+fn display_model_label(raw: str) -> str {
+    match raw.trim().lower() {
+        "" | "default" => "Default"
+        "opus" => "Opus"
+        "sonnet" => "Sonnet"
+        "haiku" => "Haiku"
+        _ => raw.trim()
+    }
+}
+
+fn display_effort_label(raw: str) -> str {
+    match raw.trim().lower() {
+        "default" | "" => "Default"
+        "low" => "Low"
+        "medium" => "Medium"
+        "high" => "High"
+        "xhigh" => "XHigh"
+        "max" => "Max"
+        _ => raw.trim()
+    }
+}
+
+fn draw_ticket_status_icon(mut v: ui.View<Msg>, key: str, status: str, atlas: desktop.theme.IconAtlas, fb: ui.StyleId) {
+    let id = match desktop.state.normalize_ticket_status_wire(status) {
+        "working" => atlas.status_half
+        "waiting" => atlas.status_paused
+        "needs_you" => atlas.status_needs
+        "closed" => atlas.status_closed
+        _ => atlas.status_todo
+    }
+    desktop.theme.draw_icon(mut v, key, 13.0, id, "◦", fb)
+}
+
+pub fn draw_right_panel(s: desktop.state.AppState, p: desktop.theme.Palette, mut v: ui.View<Msg>) {
+    let sep_style = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.hairline)),
+    })
+    let panel_style = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.page)),
+        pad: ui.Insets.xy(16.0, 12.0),
+    })
+    let section_lbl_style = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.3),
+        pad: ui.Insets { left: 4.0, top: 0.0, right: 0.0, bottom: 0.0, specified: true },
+    })
+    let group_card_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.card)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 14.0,
+        pad: ui.Insets.xy(8.0, 6.0),
+        clip_children: true,
+    })
+    let section_line_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.hairline)),
+    })
+    let more_btn_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.transparent)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        radius: 8.0,
+        pad: ui.Insets.xy(8.0, 6.0),
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(11.5, ui.FACE_MEDIUM, 1.2),
+    })
+    let name_style = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(17.0, ui.FACE_SEMIBOLD, 1.25),
+    })
+    let row_title_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(12.5, ui.FACE_SEMIBOLD, 1.25),
+    })
+    let row_sub_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(11.5, ui.FACE_REGULAR, 1.25),
+    })
+    let model_pill_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.card)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        corners: .Capsule,
+        shadow_blur: 8.0,
+        shadow_dy: 2.0,
+        shadow_alpha: if p.mode == .Dark { 0.25 } else { 0.05 },
+        pad: ui.Insets.xy(12.0, 6.0),
+    })
+    let model_txt_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.2),
+    })
+    let model_eff_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(12.0, ui.FACE_REGULAR, 1.2),
+    })
+    let ic_fb = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.0),
+    })
+    let is_offline = s.is_active_bot_offline()
+    let status_color = if is_offline {
+        desktop.theme.color_of(p.text_3)
+    } else {
+        match s.right_panel.preview_status {
+            .Available => desktop.theme.color_of(p.success_text)
+            .NeedsYou => desktop.theme.color_of(p.ember)
+            .Working => desktop.theme.color_of(p.working)
+            .Paused => desktop.theme.color_of(p.text_3)
+        }
+    }
+    let status_style = v.style(ui.Style {
+        color: .Some(status_color),
+        font: ui_font(12.5, ui.FACE_MEDIUM, 1.25),
+    })
+
+    v.row("right_panel_wrap", ui.Box { w: .Fixed { pt: 288.0 }, h: .Fill }) { mut v =>
+        v.rect("right_panel_divider", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: sep_style })
+        let rp_rev = s.right_panel.rev * 3u64 + s.settings.rev * 7u64 + s.board.rev * 19u64 + s.automations.rev * 23u64 + (if s.atlas.loaded { 101u64 } else { 0u64 }) + (if p.mode == .Dark { 53u64 } else { 0u64 })
+        v.col_rev(
+            "right_panel_col",
+            rp_rev,
+            ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: panel_style },
+        ) { mut v =>
+            // Top bar: circular gear button (left) · circular close × button (right)
+            v.row("rp_topbar", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                draw_circle_icon_btn(mut v, "btn_rp_settings", 32.0, 15.0, s.atlas.settings, "⚙", true, p, .OpenActiveBotSettings { tab: .Profile })
+                v.spacer("rp_hdr_spacer", .Fill, .Fixed { pt: 1.0 })
+                draw_circle_icon_btn(mut v, "btn_rp_close", 32.0, 14.0, s.atlas.close, "×", true, p, .ToggleRightPanel)
+            }
+
+            v.scroll("rp_body_scroll", ui.Box { w: .Fill, h: .Fill, gap: 16.0 }) { mut v =>
+                // Profile block: 84 pt Retina anvil · Name · Status · Floating capsule model pill
+                v.col("rp_profile", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    let pose = desktop.theme.auto_pose(s.right_panel.preview_status)
+                    let rp_now_ns = std.perf.now_ns()
+                    let (rp_anim, rp_phase) = match s.sidebar.selected_bot {
+                        .Some(bid) => match s.bot_index(bid) {
+                            .Some(bix) => s.bot_anim_state(s.sidebar.bots[bix], true, rp_now_ns)
+                            .None => (desktop.theme.AnvilAnimState.Static, 0u64)
+                        }
+                        .None => (desktop.theme.AnvilAnimState.Static, 0u64)
+                    }
+                    desktop.theme.draw_anvil_animated(
+                        mut v,
+                        "rp_anvil_84",
+                        84.0,
+                        pose,
+                        rp_anim,
+                        s.right_panel.preview_color,
+                        p.mode,
+                        s.atlas,
+                        rp_phase,
+                        s.motion_pref,
+                        rp_now_ns,
+                    )
+                    v.text("rp_bot_name", s.right_panel.preview_bot_name, name_style)
+                    let status_text = if is_offline {
+                        "Offline"
+                    } else {
+                        match s.right_panel.preview_status {
+                            .Available => "Available"
+                            .NeedsYou => "Needs you"
+                            .Working => "Working"
+                            .Paused => "Paused"
+                        }
+                    }
+                    v.text("rp_bot_status", status_text, status_style)
+                    v.row("rp_model_pill", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: model_pill_st }) { mut v =>
+                        v.on_click(.ToggleModelMenu)
+                        desktop.theme.draw_icon(mut v, "rp_model_ic", 13.0, provider_icon_id(s.atlas, s.right_panel.engine_label), provider_icon_fallback(s.right_panel.engine_label), ic_fb)
+                        v.text("rp_model_name", display_model_label(s.right_panel.model_label), model_txt_st)
+                        v.text("rp_model_eff", display_effort_label(s.right_panel.effort_label), model_eff_st)
+                        desktop.theme.draw_icon(mut v, "rp_model_chev", 11.0, s.atlas.chevron_down, "▾", ic_fb)
+                    }
+                }
+
+                // Tickets card group (closed tickets folded behind "Show more")
+                v.col("rp_tickets_sec", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    v.row("rp_tickets_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                        v.text("rp_tickets_label", "Tickets", section_lbl_style)
+                        v.spacer("rp_tickets_sp", .Fill, .Fixed { pt: 1.0 })
+                        draw_icon_btn(mut v, "rp_new_ticket", 24.0, 13.0, s.atlas.plus, "+", false, p, .OpenNewTicket)
+                    }
+                    let bot_tickets: Vec<desktop.state.TicketItem> = match s.sidebar.selected_bot {
+                        .Some(bid) => s.tickets_for_bot(bid)
+                        .None => []
+                    }
+                    let open_tickets: Vec<desktop.state.TicketItem> = []
+                    let closed_tickets: Vec<desktop.state.TicketItem> = []
+                    for bt in bot_tickets {
+                        if bt.status == "closed" {
+                            closed_tickets.push(bt.clone())
+                        } else {
+                            open_tickets.push(bt.clone())
+                        }
+                    }
+                    v.col("rp_tickets_card", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: group_card_st }) { mut v =>
+                        if bot_tickets.is_empty() {
+                            let empty_row_st = v.style(ui.Style {
+                                bg: .Some(desktop.theme.color_of(p.transparent)),
+                                hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+                                radius: 9.0,
+                                pad: ui.Insets.xy(8.0, 8.0),
+                            })
+                            v.row("rp_tickets_empty_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: empty_row_st }) { mut v =>
+                                v.on_click(.OpenNewTicket)
+                                desktop.theme.draw_icon(mut v, "rp_t_add_ic", 13.0, s.atlas.plus, "+", ic_fb)
+                                v.text("rp_tickets_empty", "New ticket", row_sub_st)
+                            }
+                        } else {
+                            let shown_open = if open_tickets.len() > 6u64 { 6u64 } else { open_tickets.len() }
+                            for i in 0..shown_open {
+                                let t = open_tickets[i]
+                                if i > 0u64 {
+                                    v.rect("rp_to_sep_$i", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: section_line_st })
+                                }
+                                let t_row_st = v.style(ui.Style {
+                                    bg: .Some(desktop.theme.color_of(p.transparent)),
+                                    hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+                                    radius: 9.0,
+                                    pad: ui.Insets.xy(6.0, 7.0),
+                                })
+                                v.row("rp_t_${t.ticket_id}", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: t_row_st }) { mut v =>
+                                    v.on_click(.OpenTicket { ticket_id: t.ticket_id.clone() })
+                                    draw_ticket_status_icon(mut v, "rp_t_ic_${t.ticket_id}", t.status, s.atlas, ic_fb)
+                                    v.col("rp_t_col_${t.ticket_id}", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                                        v.text("rp_t_t_${t.ticket_id}", t.title, row_title_st)
+                                        v.text("rp_t_s_${t.ticket_id}", "${t.key()} · ${ticket_status_label(t.status)}", row_sub_st)
+                                    }
+                                }
+                            }
+                            if !closed_tickets.is_empty() && s.right_panel.show_closed_tickets {
+                                for ci in 0..closed_tickets.len() {
+                                    let t = closed_tickets[ci]
+                                    if shown_open > 0u64 || ci > 0u64 {
+                                        v.rect("rp_tc_sep_$ci", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: section_line_st })
+                                    }
+                                    let t_row_st = v.style(ui.Style {
+                                        bg: .Some(desktop.theme.color_of(p.transparent)),
+                                        hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+                                        radius: 9.0,
+                                        pad: ui.Insets.xy(6.0, 7.0),
+                                    })
+                                    v.row("rp_t_${t.ticket_id}", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: t_row_st }) { mut v =>
+                                        v.on_click(.OpenTicket { ticket_id: t.ticket_id.clone() })
+                                        draw_ticket_status_icon(mut v, "rp_t_ic_${t.ticket_id}", t.status, s.atlas, ic_fb)
+                                        v.col("rp_t_col_${t.ticket_id}", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                                            v.text("rp_t_t_${t.ticket_id}", t.title, row_title_st)
+                                            v.text("rp_t_s_${t.ticket_id}", "${t.key()} · ${ticket_status_label(t.status)}", row_sub_st)
+                                        }
+                                    }
+                                }
+                            }
+                            if !closed_tickets.is_empty() {
+                                if shown_open > 0u64 || s.right_panel.show_closed_tickets {
+                                    v.rect("rp_tm_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: section_line_st })
+                                }
+                                let more_lbl = if s.right_panel.show_closed_tickets {
+                                    "Hide closed (${closed_tickets.len()})"
+                                } else {
+                                    "Show more (${closed_tickets.len()} closed)"
+                                }
+                                v.button_styled("rp_closed_toggle", more_lbl, more_btn_st, .ToggleRightPanelClosedTickets)
+                            }
+                        }
+                    }
+                }
+
+                // Automations card group wired to live s.automations.wakes
+                v.col("rp_autos_sec", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    v.row("rp_autos_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                        v.text("rp_autos_label", "Automations", section_lbl_style)
+                        v.spacer("rp_autos_sp", .Fill, .Fixed { pt: 1.0 })
+                        draw_icon_btn(mut v, "rp_new_auto", 24.0, 13.0, s.atlas.plus, "+", false, p, .OpenNewWake)
+                    }
+                    let bot_wakes: Vec<desktop.state.WakeItem> = match s.sidebar.selected_bot {
+                        .Some(bid) => s.wakes_for_bot(bid)
+                        .None => s.automations.wakes.clone()
+                    }
+                    v.col("rp_autos_card", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: group_card_st }) { mut v =>
+                        if bot_wakes.is_empty() {
+                            let a_row_st = v.style(ui.Style {
+                                bg: .Some(desktop.theme.color_of(p.transparent)),
+                                hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+                                radius: 9.0,
+                                pad: ui.Insets.xy(8.0, 8.0),
+                            })
+                            v.row("rp_auto_empty_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: a_row_st }) { mut v =>
+                                v.on_click(.OpenNewWake)
+                                desktop.theme.draw_icon(mut v, "rp_auto_add_ic", 13.0, s.atlas.plus, "+", ic_fb)
+                                v.text("rp_auto_add_lbl", "New automation", row_sub_st)
+                            }
+                        } else {
+                            let limit = if bot_wakes.len() > 6u64 { 6u64 } else { bot_wakes.len() }
+                            for ai in 0..limit {
+                                if ai > 0u64 {
+                                    v.rect("rp_a_sep_$ai", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: section_line_st })
+                                }
+                                let w = bot_wakes[ai]
+                                let a_row_st = v.style(ui.Style {
+                                    bg: .Some(desktop.theme.color_of(p.transparent)),
+                                    hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+                                    radius: 9.0,
+                                    pad: ui.Insets.xy(6.0, 7.0),
+                                })
+                                let trig_sub = if !w.trigger_label.is_empty() {
+                                    w.trigger_label.clone()
+                                } else {
+                                    desktop.state.format_wake_trigger(w.kind, w.config_json)
+                                }
+                                v.row("rp_auto_${w.wake_id}", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: a_row_st }) { mut v =>
+                                    v.on_click(.OpenWakeDetail { wake_id: w.wake_id.clone() })
+                                    desktop.theme.draw_icon(mut v, "rp_auto_ic_${w.wake_id}", 14.0, s.atlas.clock, "◷", ic_fb)
+                                    v.col("rp_auto_col_${w.wake_id}", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                                        v.text("rp_auto_t_${w.wake_id}", w.name, row_title_st)
+                                        v.text("rp_auto_s_${w.wake_id}", trig_sub, row_sub_st)
+                                    }
+                                    draw_toggle_btn(mut v, "rp_auto_sw_${w.wake_id}", w.enabled, p, .ToggleWake { wake_id: w.wake_id.clone() })
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Computer card group
+                v.col("rp_computer_sec", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    v.text("rp_computer_label", "Computer", section_lbl_style)
+                    v.col("rp_computer_card", ui.Box { w: .Fill, h: .Hug, style: group_card_st }) { mut v =>
+                        let c_row_st = v.style(ui.Style {
+                            bg: .Some(desktop.theme.color_of(p.transparent)),
+                            hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+                            radius: 9.0,
+                            pad: ui.Insets.xy(6.0, 7.0),
+                        })
+                        v.row("rp_computer_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: c_row_st }) { mut v =>
+                            v.on_click(.OpenActiveBotSettings { tab: .HowItWorks })
+                            desktop.theme.draw_icon(mut v, "rp_comp_ic", 15.0, s.atlas.computer, "▣", ic_fb)
+                            v.col("rp_comp_col", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                                v.text("rp_computer_name", s.right_panel.computer_name, row_title_st)
+                                let comp_sub = if is_offline {
+                                    "Offline · Read-only"
+                                } else {
+                                    permission_label(s.right_panel.permission_mode)
+                                }
+                                v.text("rp_computer_perm", comp_sub, row_sub_st)
+                            }
+                            desktop.theme.draw_icon(mut v, "rp_comp_chev", 12.0, s.atlas.chevron_right, "›", ic_fb)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

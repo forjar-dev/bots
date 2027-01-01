@@ -1,0 +1,900 @@
+/// Engine handshake state transitions, protocol refusal replies, and async catalog / `pr_watch` probes.
+namespace daemon.server
+
+fn begin_handshake_or_send(
+    mut proc: daemon.engines.ChildProcess,
+    eng_name: str,
+    cfg: daemon.engines.EngineConfig,
+    msg: OutboundMessage,
+) -> (u8, bool, Vec<OutboundMessage>, bool) needs { std.sys.Process } {
+    let resuming = cfg.resume_session_id is .Some(sid) && !sid.trim().is_empty()
+    match daemon.engines.engine_kind_of(eng_name) {
+        .Some(.Codex) => {
+            // Sequence strictly: send initialize first, wait for response before initialized + thread/start|resume.
+            let ok = daemon.engines.say(mut proc, daemon.engines.codex_initialize_line(1))
+            (HANDSHAKE_WAITING_INIT, resuming, [msg.clone()], ok)
+        }
+        .Some(.Acp) => {
+            // Sequence strictly: send flavor-specific initialize first, wait for response before session/new|load.
+            let ok = daemon.engines.say(mut proc, daemon.engines.acp_initialize_line_for(1, eng_name))
+            (HANDSHAKE_WAITING_INIT, resuming, [msg.clone()], ok)
+        }
+        _ => {
+            let ok = daemon.engines.say(mut proc, daemon.engines.claude_user_line(msg.message_id, msg.text))
+            (HANDSHAKE_READY, resuming, [], ok)
+        }
+    }
+}
+
+fn advance_engine_handshake(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    engine_key: str,
+    line: str,
+) -> bool needs { std.sys.Process } {
+    let .Some(eng) = state.engines.get_view(engine_key) else { return false }
+    if eng.handshake_stage != HANDSHAKE_WAITING_INIT {
+        return false
+    }
+    if !daemon.engines.is_jsonrpc_response_for(line, 1) {
+        return false
+    }
+    let .Some(cfg) = eng.spawn_config.clone() else { return false }
+    let eng_name = eng.engine.clone()
+    let resume_id = cfg.resume_session_id.clone()
+    let acp_injected = false
+    if move pop_child(mut children, engine_key) is .Some(proc) {
+        match daemon.engines.engine_kind_of(eng_name) {
+            .Some(.Codex) => {
+                let _ = daemon.engines.say(mut proc, daemon.engines.codex_initialized_notification())
+                if resume_id is .Some(tid) && !tid.trim().is_empty() {
+                    let _ = daemon.engines.say(mut proc, daemon.engines.codex_thread_resume_line(2, tid.trim(), cfg))
+                } else {
+                    let _ = daemon.engines.say(mut proc, daemon.engines.codex_thread_start_line(2, cfg))
+                }
+            }
+            .Some(.Acp) => {
+                if resume_id is .Some(sid) && !sid.trim().is_empty() {
+                    let _ = daemon.engines.say(mut proc, daemon.engines.acp_session_load_line(2, sid.trim(), cfg.cwd, cfg.mcp_servers_json))
+                    acp_injected = true
+                } else {
+                    let (req_line, injected) = daemon.engines.acp_session_new_line_full(2, eng_name, line, cfg)
+                    acp_injected = injected
+                    let _ = daemon.engines.say(mut proc, req_line)
+                }
+            }
+            _ => {}
+        }
+        children.push_linear(move proc)
+    }
+    if state.engines.remove(engine_key) is .Some(mut_eng) {
+        mut_eng.handshake_stage = HANDSHAKE_WAITING_SESSION
+        mut_eng.init_response_json = line.clone()
+        mut_eng.acp_instructions_prepended = acp_injected
+        state.engines.insert(engine_key.clone(), mut_eng)
+    }
+    true
+}
+
+/// The mode an engine has to be in before it may read a prompt; `.None` for `full` and for engines that
+/// are not held to a mode.
+fn restricted_mode_of(eng: ActiveEngine) -> Option<str> {
+    if daemon.engines.engine_kind_of(eng.engine) != .Some(.Acp) {
+        return .None
+    }
+    let .Some(cfg) = eng.spawn_config else { return .None }
+    let mode_id = daemon.engines.acp_mode_for(eng.engine, cfg.permission)
+    if cfg.permission == "full" || mode_id.is_empty() { .None } else { .Some(mode_id) }
+}
+
+/// Anything but `full` must be in its restricted mode before the engine reads a prompt. Sends
+/// `session/set_mode` and returns `true` while the turn has to wait for the answer.
+fn hold_for_mode_ack(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    engine_key: str,
+    session_id: str,
+) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let .Some(peek) = state.engines.get_view(engine_key) else { return false }
+    if peek.mode_confirmed {
+        return false
+    }
+    let .Some(mode_id) = restricted_mode_of(peek) else { return false }
+    if peek.handshake_stage == HANDSHAKE_WAITING_MODE {
+        return true
+    }
+    let .Some(eng) = state.engines.remove(engine_key) else { return false }
+    if move pop_child(mut children, engine_key) is .Some(proc) {
+        // A closed pipe needs no handling here: the engine is reaped with the prompt still unsent.
+        let _ = daemon.engines.say(mut proc, daemon.engines.acp_session_set_mode_line(eng.next_rpc_id, session_id, mode_id))
+        children.push_linear(move proc)
+    }
+    eng.session_id = .Some(session_id.clone())
+    eng.mode_rpc_id = eng.next_rpc_id
+    eng.next_rpc_id += 1
+    eng.handshake_stage = HANDSHAKE_WAITING_MODE
+    eng.handshake_deadline_ns = .Some(std.sys.Clock.now() + daemon.engines.HANDSHAKE_TIMEOUT_NS)
+    state.engines.insert(engine_key.clone(), eng)
+    true
+}
+
+/// Consumes the answer to `session/set_mode`: the held turn starts on success, and the engine is stopped
+/// without ever reading the prompt on error.
+fn settle_mode_ack(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    engine_key: str,
+    line: str,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+    let .Some(peek) = state.engines.get_view(engine_key) else { return false }
+    if peek.handshake_stage != HANDSHAKE_WAITING_MODE {
+        return false
+    }
+    match daemon.engines.jsonrpc_reply_to(line, peek.mode_rpc_id) {
+        .None => false
+        .Some(.Result) => {
+            let .Some(eng) = state.engines.remove(engine_key) else { return false }
+            eng.mode_confirmed = true
+            let session_id = (eng.session_id ?? "").clone()
+            state.engines.insert(engine_key.clone(), eng)
+            apply_engine_event_isolated(mut state, mut children, mut db, mut poll, engine_key, daemon.engines.EngineEvent.TurnStarted { session_id })
+            true
+        }
+        .Some(.Error) => {
+            abort_unrestricted_engine(mut state, mut children, mut db, mut poll, engine_key, "session/set_mode refused: $line")?
+            true
+        }
+    }
+}
+
+fn abort_unrestricted_engine(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    engine_key: str,
+    cause: str,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+    let .Some(eng) = state.engines.remove(engine_key) else { return }
+    let chat_id = eng.chat_id.clone()
+    let worker_id = eng.worker_id.clone()
+    let engine_name = eng.engine.clone()
+    let unsent: Vec<str> = [q.delivery_id.clone() for q in eng.queued_prompts]
+    let resuming = eng.resuming_session
+    // The session never took the restricted mode, so eviction must not store it for a later resume.
+    eng.session_id = .None
+    // Rescheduled below with the reason: eviction must not count a second attempt.
+    eng.queued_prompts = []
+    state.engines.insert(engine_key.clone(), eng)
+    daemon.storage.append_log(state.paths, "engine=$engine_name key=$engine_key not in restricted mode, prompt not sent: $cause")
+    evict_engine_quiet(mut state, mut children, mut db, mut poll, engine_key, "mode_not_confirmed")
+    let reason = "Could not put $engine_name in Ask mode, so it was stopped before reading your message."
+    // Durable deliveries back off instead of being lost: a later engine is held to the same acknowledgement.
+    let now_ts = std.sys.Clock.wall()
+    for delivery_id in unsent {
+        if delivery_id.is_empty() {
+            continue
+        }
+        if daemon.storage.get_pending_delivery(mut db, delivery_id)? is .Some(delivery) {
+            apply_delivery_outcome(mut state, mut db, delivery_id, delivery.attempts, now_ts, .RetryableError { reason: reason.clone() })?
+        }
+    }
+    // As after a resume that times out, the next turn starts a fresh session.
+    if worker_id.is_none() && resuming {
+        daemon.chats.set_engine_session_id(mut db, chat_id, "", daemon.storage.now_rfc3339())?
+    }
+    if worker_id is .Some(wid) {
+        finalize_worker(mut state, mut children, mut db, mut poll, wid, "failed", reason)
+    } else {
+        emit_system_notice(mut state, mut db, chat_id, reason)?
+    }
+}
+
+fn reply_unsupported_request(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    engine_key: str,
+    request_id: str,
+    raw_line: str,
+) needs { std.sys.Process } {
+    let eng_name = match state.engines.get_view(engine_key) {
+        .Some(eng) => eng.engine.clone()
+        .None => daemon.engines.CLAUDE_PROGRAM
+    }
+    let method = extract_json_str(raw_line, "method") ?? ""
+    let reply = match daemon.engines.engine_kind_of(eng_name) {
+        .Some(.Acp) => match method {
+            "elicitation/create" | "cursor/ask_question" => {
+                daemon.engines.acp_invalid_params_line(request_id, "Unsupported $method request")
+            }
+            "session/request_permission" | "" => {
+                daemon.engines.acp_refusal_line(request_id)
+            }
+            _ => daemon.engines.acp_method_not_found_line(request_id, method)
+        }
+        .Some(.Codex) => match method {
+            "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" | "item/tool/requestUserInput" | "" => {
+                daemon.engines.encode_engine_refusal(eng_name, request_id)
+            }
+            _ => daemon.engines.codex_method_not_found_line(request_id, method)
+        }
+        _ => daemon.engines.encode_engine_refusal(eng_name, request_id)
+    }
+    if move pop_child(mut children, engine_key) is .Some(proc) {
+        let _ = daemon.engines.say(mut proc, reply)
+        children.push_linear(move proc)
+    }
+}
+
+fn handle_engine_catalog_rpc(
+    mut state: ServerState,
+    req: protocol.RpcRequest,
+) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let params = if req.params_json.trim().is_empty() {
+        protocol.EngineCatalogParams {}
+    } else {
+        std.json.decode<protocol.EngineCatalogParams>(req.params_json) catch {
+            std.json.Bad { .. } => return plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid engine.catalog params JSON"))
+        }
+    }
+    let now = daemon.storage.now_rfc3339()
+    let wanted: Vec<str> = if !params.engine.trim().is_empty() {
+        let e = params.engine.trim()
+        if !daemon.engines.is_supported_engine(e) {
+            return plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_BOT_INPUT, "unsupported engine '$e'"))
+        }
+        [e]
+    } else {
+        let all: Vec<str> = []
+        for id in daemon.engines.KNOWN_ENGINE_IDS {
+            all.push(id.clone())
+        }
+        all
+    }
+    let catalogs: Vec<protocol.EngineCatalogDto> = []
+    for eid in wanted {
+        if !params.force_refresh {
+            if state.engine_catalogs.get_view(eid) is .Some(cached) {
+                catalogs.push(cached.to_owned())
+                continue
+            }
+        }
+        let dto = daemon.engines.probe_engine_catalog(eid, daemon.engines.CatalogProbeContext {
+            effective_path: state.effective_path.clone(),
+            run_dir: state.paths.run_dir(),
+            now: now.clone(),
+        })
+        state.engine_catalogs.insert(eid.clone(), dto.clone())
+        catalogs.push(dto)
+    }
+    let out = protocol.EngineCatalogListDto { catalogs }
+    plain_result(protocol.RpcResponse.success(req.id, std.json.encode(out)))
+}
+
+fn catalog_wanted_engines(params: protocol.EngineCatalogParams) -> Result<Vec<str>, str> {
+    if !params.engine.trim().is_empty() {
+        let e = params.engine.trim()
+        if !daemon.engines.is_supported_engine(e) {
+            return .Err("unsupported engine '$e'")
+        }
+        return .Ok([e])
+    }
+    let all: Vec<str> = []
+    for id in daemon.engines.KNOWN_ENGINE_IDS {
+        all.push(id.clone())
+    }
+    .Ok(all)
+}
+
+fn resolve_pending_catalog_requests(
+    mut state: ServerState,
+    mut poll: std.sys.Poller,
+    engine_id: str,
+    dto: protocol.EngineCatalogDto,
+) needs { std.sys.Poll, std.sys.Net } {
+    if state.pending_catalog_reqs.is_empty() {
+        return
+    }
+    let still_pending: Vec<PendingCatalogRequest> = []
+    let old_reqs = std.mem.replace(mut state.pending_catalog_reqs, [])
+    for pr_view in old_reqs {
+        if state.clients.get_view(pr_view.client_fd).is_none() {
+            continue
+        }
+        let has_engine = pr_view.wanted.contains(engine_id)
+        let already = for (k, _) in pr_view.results {
+            if k == engine_id {
+                break true
+            }
+        } else {
+            false
+        }
+        let results: Vec<(str, protocol.EngineCatalogDto)> = pr_view.results.clone()
+        if has_engine && !already {
+            results.push((engine_id.clone(), dto.clone()))
+        }
+        if results.len() >= pr_view.wanted.len() {
+            let ordered: Vec<protocol.EngineCatalogDto> = []
+            for wid in pr_view.wanted {
+                for (k, v) in results {
+                    if k == wid {
+                        ordered.push(v.clone())
+                        break
+                    }
+                }
+            }
+            let out = protocol.EngineCatalogListDto { catalogs: ordered }
+            if state.clients.remove(pr_view.client_fd) is .Some(c) {
+                queue_response(mut c, mut poll, protocol.RpcResponse.success(pr_view.req_id, std.json.encode(out)))
+                state.clients.insert(pr_view.client_fd, move c)
+            }
+        } else {
+            still_pending.push(PendingCatalogRequest {
+                client_fd: pr_view.client_fd,
+                req_id: pr_view.req_id.clone(),
+                wanted: pr_view.wanted.clone(),
+                results,
+            })
+        }
+    }
+    state.pending_catalog_reqs = still_pending
+}
+
+fn complete_catalog_probe(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut poll: std.sys.Poller,
+    engine_id: str,
+    dto: protocol.EngineCatalogDto,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Net } {
+    if state.catalog_probes.remove(engine_id) is .Some(probe) {
+        let _ = state.catalog_by_token.remove(probe.poll_token)
+        if move pop_child(mut children, probe.key) is .Some(proc) {
+            daemon.engines.close_child(move proc, mut poll)
+        }
+    }
+    state.engine_catalogs.insert(engine_id.clone(), dto.clone())
+    resolve_pending_catalog_requests(mut state, mut poll, engine_id, dto)
+}
+
+struct CatalogMainProbeArgs {
+    engine_id: str,
+    exe_path: str,
+    version: str,
+    now: str,
+}
+
+fn spawn_catalog_probe_main(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut poll: std.sys.Poller,
+    args: CatalogMainProbeArgs,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let engine_id = args.engine_id
+    let exe_path = args.exe_path
+    let version = args.version
+    let now = args.now
+    let spec = daemon.engines.catalog_probe_spec(engine_id, exe_path)
+    if engine_id != "claude" && engine_id != "codex" && !spec.is_acp {
+        let dto = daemon.engines.build_catalog_dto(engine_id, version, false, "", "", now)
+        complete_catalog_probe(mut state, mut children, mut poll, engine_id, dto)
+        return
+    }
+    let key = "$CATALOG_KEY_PREFIX$engine_id"
+    let token = state.next_catalog_token
+    state.next_catalog_token += 1
+    let tag = if engine_id == "cursor-agent" { "cursor" } else { engine_id.clone() }
+    let fifo_path = "${state.paths.run_dir()}/fb-cat-${std.os.current_pid()}-${std.sys.Clock.now()}-$tag.fifo"
+    let env = daemon.engines.engine_env_from_host([("PATH", state.effective_path.clone())])
+    let cmd = std.sys.Command {
+        program: spec.program.clone(),
+        args: spec.args.clone(),
+        cwd: "/tmp",
+        env: .Some(env),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: daemon.engines.CATALOG_PROBE_TIMEOUT_NS,
+        raw_win_args: .None,
+    }
+    let proc_opt: Option<daemon.engines.ChildProcess> = try {
+        .Some(daemon.engines.spawn_child(mut poll, key, token, cmd, fifo_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.sys.Nonzero { .. } => .None
+    }
+    let .Some(proc) = move proc_opt else {
+        let dto = daemon.engines.build_catalog_dto(engine_id, version, false, "", "failed to spawn catalog probe", now)
+        complete_catalog_probe(mut state, mut children, mut poll, engine_id, dto)
+        return
+    }
+    if !spec.req1.is_empty() {
+        let _ = daemon.engines.say(mut proc, spec.req1)
+    }
+    children.push_linear(move proc)
+    let deadline_ns = std.sys.Clock.now() + daemon.engines.CATALOG_PROBE_TIMEOUT_NS
+    state.catalog_by_token.insert(token, engine_id.clone())
+    state.catalog_probes.insert(engine_id.clone(), ActiveCatalogProbe {
+        engine_id: engine_id.clone(),
+        key,
+        poll_token: token,
+        stage: PROBE_STAGE_MAIN,
+        exe_path: exe_path.clone(),
+        version: version.clone(),
+        deadline_ns,
+        fifo_path,
+        now: now.clone(),
+    })
+}
+
+fn start_catalog_probe_version(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut poll: std.sys.Poller,
+    engine_id: str,
+    exe_path: str,
+    now: str,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let key = "$CATALOG_KEY_PREFIX$engine_id"
+    let token = state.next_catalog_token
+    state.next_catalog_token += 1
+    let tag = if engine_id == "cursor-agent" { "cursor" } else { engine_id.clone() }
+    let fifo_path = "${state.paths.run_dir()}/fb-cat-ver-${std.os.current_pid()}-${std.sys.Clock.now()}-$tag.fifo"
+    let env = daemon.engines.engine_env_from_host([("PATH", state.effective_path.clone())])
+    let cmd = std.sys.Command {
+        program: exe_path.clone(),
+        args: ["--version"],
+        cwd: "/tmp",
+        env: .Some(env),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: daemon.engines.CATALOG_PROBE_TIMEOUT_NS,
+        raw_win_args: .None,
+    }
+    let proc_opt: Option<daemon.engines.ChildProcess> = try {
+        .Some(daemon.engines.spawn_child(mut poll, key, token, cmd, fifo_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.sys.Nonzero { .. } => .None
+    }
+    let .Some(proc) = move proc_opt else {
+        spawn_catalog_probe_main(mut state, mut children, mut poll, CatalogMainProbeArgs {
+            engine_id: engine_id.clone(),
+            exe_path: exe_path.clone(),
+            version: "",
+            now: now.clone(),
+        })
+        return
+    }
+    children.push_linear(move proc)
+    let deadline_ns = std.sys.Clock.now() + daemon.engines.CATALOG_PROBE_TIMEOUT_NS
+    state.catalog_by_token.insert(token, engine_id.clone())
+    state.catalog_probes.insert(engine_id.clone(), ActiveCatalogProbe {
+        engine_id: engine_id.clone(),
+        key,
+        poll_token: token,
+        stage: PROBE_STAGE_VERSION,
+        exe_path: exe_path.clone(),
+        deadline_ns,
+        fifo_path,
+        now: now.clone(),
+    })
+}
+
+/// Non-blocking `engine.catalog` frame handler for the live event loop.
+/// Serves invalid/cached/missing responses synchronously via `handle_engine_catalog_rpc`,
+/// and runs installed uncached probes asynchronously on `Poller`.
+fn handle_engine_catalog_frame(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut poll: std.sys.Poller,
+    fd: i32,
+    req: protocol.RpcRequest,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let params = if req.params_json.trim().is_empty() {
+        protocol.EngineCatalogParams {}
+    } else {
+        std.json.decode<protocol.EngineCatalogParams>(req.params_json) catch {
+            std.json.Bad { .. } => {
+                if state.clients.remove(fd) is .Some(c) {
+                    queue_response(mut c, mut poll, protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid engine.catalog params JSON"))
+                    state.clients.insert(fd, move c)
+                }
+                return
+            }
+        }
+    }
+    let wanted = match catalog_wanted_engines(params) {
+        .Ok(w) => w
+        .Err(msg) => {
+            if state.clients.remove(fd) is .Some(c) {
+                queue_response(mut c, mut poll, protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_BOT_INPUT, msg))
+                state.clients.insert(fd, move c)
+            }
+            return
+        }
+    }
+    let needs_live_probe = for eid in wanted {
+        if !params.force_refresh && state.engine_catalogs.get_view(eid).is_some() {
+            continue
+        }
+        if daemon.engines.find_engine_executable(state.effective_path, eid).is_some() {
+            break true
+        }
+    } else {
+        false
+    }
+    if !needs_live_probe {
+        let fast = handle_engine_catalog_rpc(mut state, req)
+        if state.clients.remove(fd) is .Some(c) {
+            queue_response(mut c, mut poll, fast.response)
+            state.clients.insert(fd, move c)
+        }
+        return
+    }
+    let now = daemon.storage.now_rfc3339()
+    let results: Vec<(str, protocol.EngineCatalogDto)> = []
+    let to_probe: Vec<(str, str)> = []
+    for eid in wanted {
+        if !params.force_refresh {
+            if state.engine_catalogs.get_view(eid) is .Some(cached) {
+                results.push((eid.clone(), cached.to_owned()))
+                continue
+            }
+        }
+        let .Some(exe) = daemon.engines.find_engine_executable(state.effective_path, eid) else {
+            let missing_dto = daemon.engines.catalog_not_installed_dto(eid, now)
+            state.engine_catalogs.insert(eid.clone(), missing_dto.clone())
+            results.push((eid.clone(), missing_dto))
+            continue
+        }
+        if state.catalog_probes.get_view(eid).is_none() {
+            to_probe.push((eid.clone(), exe))
+        }
+    }
+    if results.len() >= wanted.len() {
+        let ordered: Vec<protocol.EngineCatalogDto> = []
+        for wid in wanted {
+            for (k, v) in results {
+                if k == wid {
+                    ordered.push(v.clone())
+                    break
+                }
+            }
+        }
+        let out = protocol.EngineCatalogListDto { catalogs: ordered }
+        if state.clients.remove(fd) is .Some(c) {
+            queue_response(mut c, mut poll, protocol.RpcResponse.success(req.id, std.json.encode(out)))
+            state.clients.insert(fd, move c)
+        }
+        return
+    }
+    state.pending_catalog_reqs.push(PendingCatalogRequest {
+        client_fd: fd,
+        req_id: req.id.clone(),
+        wanted,
+        results,
+    })
+    for (eid, exe) in to_probe {
+        start_catalog_probe_version(mut state, mut children, mut poll, eid, exe, now)
+    }
+}
+
+fn earliest_catalog_deadline_ns(state: ServerState) -> Option<u64> {
+    let best: Option<u64> = .None
+    for k in state.catalog_probes.keys_view() {
+        if state.catalog_probes.get_view(k) is .Some(p) {
+            best = min_timeout(best, p.deadline_ns)
+        }
+    }
+    best
+}
+
+fn serve_catalog_probe(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut poll: std.sys.Poller,
+    token: u64,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let .Some(engine_id) = state.catalog_by_token.get_cloned(token) else { return }
+    let .Some(probe) = state.catalog_probes.remove(engine_id) else {
+        let _ = state.catalog_by_token.remove(token)
+        return
+    }
+    let .Some(proc) = move pop_child(mut children, probe.key) else {
+        let _ = state.catalog_by_token.remove(token)
+        let dto = daemon.engines.build_catalog_dto(engine_id, probe.version, false, probe.output, "catalog probe process disappeared", probe.now)
+        state.engine_catalogs.insert(engine_id.clone(), dto.clone())
+        resolve_pending_catalog_requests(mut state, mut poll, engine_id, dto)
+        return
+    }
+    let _ = daemon.engines.pour(mut proc)
+    let drained = daemon.engines.drain_ready(mut proc)
+    let exited = if drained.ended { daemon.engines.has_exited(mut proc) } else { false }
+    let timed_out = std.sys.Clock.now() >= probe.deadline_ns
+    let done = false
+    let spec = daemon.engines.catalog_probe_spec(engine_id, probe.exe_path)
+    for line in drained.lines {
+        probe.output.push(line)
+        probe.output.push("\n")
+        if probe.stage == PROBE_STAGE_MAIN {
+            if spec.is_acp && !probe.sent_req2 && daemon.engines.catalog_should_send_req2(line) {
+                let _ = daemon.engines.say(mut proc, spec.req2)
+                probe.sent_req2 = true
+            } else if daemon.engines.catalog_is_done_line(engine_id, probe.sent_req2, line) {
+                done = true
+            }
+        }
+    }
+    if probe.stage == PROBE_STAGE_VERSION {
+        if (drained.ended && exited) || timed_out {
+            let ver = daemon.engines.catalog_parse_version(probe.output)
+            let exe = probe.exe_path.clone()
+            let now = probe.now.clone()
+            let _ = state.catalog_by_token.remove(token)
+            daemon.engines.close_child(move proc, mut poll)
+            spawn_catalog_probe_main(mut state, mut children, mut poll, CatalogMainProbeArgs {
+                engine_id,
+                exe_path: exe,
+                version: ver,
+                now,
+            })
+            return
+        }
+        children.push_linear(move proc)
+        state.catalog_probes.insert(engine_id, probe)
+        return
+    }
+    if done || (drained.ended && exited) || timed_out {
+        let stderr_tail = daemon.engines.child_stderr_tail(proc)
+        let probe_ok = if done { true } else { proc.exit_code == .Some(0) }
+        let _ = state.catalog_by_token.remove(token)
+        daemon.engines.close_child(move proc, mut poll)
+        let dto = daemon.engines.build_catalog_dto(engine_id, probe.version, probe_ok, probe.output, stderr_tail, probe.now)
+        state.engine_catalogs.insert(engine_id.clone(), dto.clone())
+        resolve_pending_catalog_requests(mut state, mut poll, engine_id, dto)
+        return
+    }
+    children.push_linear(move proc)
+    state.catalog_probes.insert(engine_id, probe)
+}
+
+fn tick_catalog_probes(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut poll: std.sys.Poller,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let tokens: Vec<u64> = [tok for tok in state.catalog_by_token.keys_view()]
+    for tok in tokens {
+        serve_catalog_probe(mut state, mut children, mut poll, tok)
+    }
+}
+
+fn earliest_pr_watch_deadline_ns(state: ServerState) -> Option<u64> {
+    let best: Option<u64> = .None
+    for k in state.pr_watch_probes.keys_view() {
+        if state.pr_watch_probes.get_view(k) is .Some(p) {
+            best = min_timeout(best, p.deadline_ns)
+        }
+    }
+    best
+}
+
+fn alloc_pr_watch_token(mut state: ServerState) -> u64 {
+    let tok = state.next_pr_watch_token
+    state.next_pr_watch_token += 1
+    if state.next_pr_watch_token >= PR_WATCH_TOKEN_LIMIT {
+        state.next_pr_watch_token = PR_WATCH_TOKENS
+    }
+    tok
+}
+
+fn start_pr_watch_probe(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    wake_id: str,
+    target: daemon.wakes.PrWatchTarget,
+    is_initial_hydrate: bool,
+    now_str: str,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Poll, std.sys.Clock } fails { bsqlite.Error } {
+    if state.pr_watch_probes.get_view(wake_id).is_some() {
+        return false
+    }
+    if state.pr_watch_probes.len() >= MAX_CONCURRENT_PR_WATCHES {
+        return false
+    }
+    let .Some(gh_exe) = resolve_cli_executable_in_path(state.effective_path, "gh") else {
+        let _ = daemon.wakes.record_pr_watch_poll_error(mut db, wake_id, "gh CLI not found on PATH", now_str)?
+        return false
+    }
+    let key = "$PR_WATCH_KEY_PREFIX$wake_id"
+    let token = alloc_pr_watch_token(mut state)
+    let started_ns = std.sys.Clock.now()
+    let fifo_path = "${state.paths.run_dir()}/fb-prw-${std.os.current_pid()}-$started_ns-$token.fifo"
+    let env = daemon.engines.engine_env_from_host([("PATH", state.effective_path.clone())])
+    let cmd = std.sys.Command {
+        program: "/bin/sh",
+        args: [
+            "-c",
+            "rc=0; \"$$@\" || rc=$$?; printf '\\n'; exit \"$$rc\"",
+            "sh",
+            gh_exe,
+            "pr",
+            "view",
+            "${target.number}",
+            "--repo",
+            target.repo.clone(),
+            "--json",
+            "headRefOid,headRefName,author,statusCheckRollup,reviews,comments,state,mergedAt,url",
+        ],
+        cwd: "/tmp",
+        env: .Some(env),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: PR_WATCH_TIMEOUT_NS,
+        raw_win_args: .None,
+    }
+    let spawn_err = ""
+    let proc_opt: Option<daemon.engines.ChildProcess> = try {
+        .Some(daemon.engines.spawn_child(mut poll, key, token, cmd, fifo_path)?)
+    } catch {
+        std.sys.IoError { kind, path } => {
+            spawn_err = if path.trim().is_empty() { "$kind" } else { "$kind ($path)" }
+            .None
+        }
+        std.sys.Nonzero { output } => {
+            spawn_err = "exit ${output.status}"
+            .None
+        }
+    }
+    let .Some(proc) = move proc_opt else {
+        let _ = daemon.wakes.record_pr_watch_poll_error(mut db, wake_id, "failed to spawn gh pr view: $spawn_err", now_str)?
+        return false
+    }
+    children.push_linear(move proc)
+    state.pr_watch_by_token.insert(token, wake_id.clone())
+    state.pr_watch_probes.insert(wake_id.clone(), ActivePrWatchProbe {
+        wake_id: wake_id.clone(),
+        key,
+        target: target.clone(),
+        poll_token: token,
+        is_initial_hydrate,
+        started_ns,
+        deadline_ns: started_ns + PR_WATCH_TIMEOUT_NS,
+        fifo_path,
+    })
+    true
+}
+
+fn complete_pr_watch_probe(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    probe: ActivePrWatchProbe,
+    exit_code: Option<i32>,
+    timed_out: bool,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let wake_opt: Option<daemon.wakes.Wake> = try {
+        .Some(daemon.wakes.get_wake(mut db, probe.wake_id)?)
+    } catch {
+        daemon.wakes.WakeNotFoundError { .. } => .None
+        err => fail err
+    }
+    let .Some(cur_wake) = wake_opt else { return }
+    if !cur_wake.enabled || cur_wake.status == "paused" || cur_wake.status == "completed" {
+        return
+    }
+    let now_str = daemon.storage.now_rfc3339()
+    if timed_out {
+        let _ = daemon.wakes.record_pr_watch_poll_error(mut db, probe.wake_id, "gh pr view timed out", now_str)?
+        return
+    }
+    if exit_code != .Some(0) {
+        let err_msg = if !probe.stderr_buf.trim().is_empty() {
+            probe.stderr_buf.trim()
+        } else {
+            "gh pr view exited with code ${exit_code ?? -1}"
+        }
+        let _ = daemon.wakes.record_pr_watch_poll_error(mut db, probe.wake_id, err_msg, now_str)?
+        return
+    }
+    let parse_err = ""
+    let snap_opt: Option<daemon.tickets.PrSnapshot> = try {
+        .Some(daemon.wakes.parse_pr_snapshot_json(probe.target, probe.stdout_buf)?)
+    } catch {
+        daemon.wakes.InvalidWakeInputError { reason } => {
+            parse_err = reason
+            .None
+        }
+    }
+    let .Some(snap) = snap_opt else {
+        let _ = daemon.wakes.record_pr_watch_poll_error(mut db, probe.wake_id, parse_err, now_str)?
+        return
+    }
+    let err_msg = ""
+    let ok = try {
+        if probe.is_initial_hydrate && !snap.merged {
+            let _ = daemon.wakes.hydrate_pr_cursor(mut db, probe.wake_id, snap)?
+            daemon.wakes.set_wake_poll_status(mut db, probe.wake_id, "active", "Watching")?
+            daemon.wakes.bump_wake_next_run(mut db, probe.wake_id, now_str)?
+            daemon.storage.append_log(state.paths, "hydrated initial pr_watch cursor wake_id=${probe.wake_id}")
+        } else {
+            let fired = daemon.wakes.evaluate_pr_poll(mut db, probe.wake_id, snap, now_str)?
+            if fired.fired {
+                fired.run = record_pr_watch_run(mut db, cur_wake.cursor_json, fired.wake, fired.events, now_str)?
+            }
+            daemon.wakes.set_wake_poll_status(mut db, probe.wake_id, "active", if fired.fired { fired.wake.last_note.clone() } else { "Watching" })?
+            if fired.fired {
+                emit_wake_fired(mut state, mut children, mut db, mut poll, fired)?
+            }
+        }
+        true
+    } catch {
+        daemon.wakes.WakeNotFoundError { .. } => true
+        daemon.wakes.InvalidWakeInputError { reason } => {
+            err_msg = reason
+            false
+        }
+        err => fail err
+    }
+    if !ok && !err_msg.is_empty() {
+        let _ = daemon.wakes.record_pr_watch_poll_error(mut db, probe.wake_id, err_msg, now_str)?
+    }
+}
+
+fn serve_pr_watch_probe(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    token: u64,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let .Some(wake_id) = state.pr_watch_by_token.get_cloned(token) else { return false }
+    let .Some(probe) = state.pr_watch_probes.remove(wake_id) else {
+        let _ = state.pr_watch_by_token.remove(token)
+        return false
+    }
+    let .Some(proc) = move pop_child(mut children, probe.key) else {
+        let _ = state.pr_watch_by_token.remove(token)
+        let _ = daemon.wakes.record_pr_watch_poll_error(mut db, wake_id, "pr_watch probe process disappeared", daemon.storage.now_rfc3339())?
+        return true
+    }
+    let drained = daemon.engines.drain_ready(mut proc)
+    let exited = if drained.ended { daemon.engines.has_exited(mut proc) } else { false }
+    let timed_out = std.sys.Clock.now() >= probe.deadline_ns
+    for line in drained.lines {
+        probe.stdout_buf.push(line)
+        probe.stdout_buf.push("\n")
+    }
+    if (drained.ended && exited) || timed_out {
+        probe.stderr_buf = daemon.engines.child_stderr_tail(proc)
+        let exit_code = proc.exit_code
+        let _ = state.pr_watch_by_token.remove(token)
+        daemon.engines.close_child(move proc, mut poll)
+        complete_pr_watch_probe(mut state, mut children, mut db, mut poll, probe, exit_code, timed_out)?
+        return true
+    }
+    children.push_linear(move proc)
+    state.pr_watch_probes.insert(wake_id, probe)
+    false
+}
+
+fn tick_pr_watch_probes(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let any_finished = false
+    let tokens: Vec<u64> = [tok for tok in state.pr_watch_by_token.keys_view()]
+    for tok in tokens {
+        if serve_pr_watch_probe(mut state, mut children, mut db, mut poll, tok)? {
+            any_finished = true
+        }
+    }
+    any_finished
+}

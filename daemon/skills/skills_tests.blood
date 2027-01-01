@@ -1,0 +1,743 @@
+namespace daemon.skills
+
+fn open_test_env(prefix: str) -> (std.r#test.TempDir, daemon.storage.Paths, bsqlite.Database) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    let tmp = std.r#test.TempDir.with_prefix(prefix)?
+    let paths = daemon.storage.Paths.at(tmp.path())
+    let prep_err: Option<std.sys.IoError> = try {
+        daemon.storage.prepare(paths)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if prep_err is .Some(e) {
+        std.r#test.TempDir.close_quiet(move tmp)
+        fail e
+    }
+    let db = try { daemon.storage.open(paths)? } catch {
+        e => {
+            std.r#test.TempDir.close_quiet(move tmp)
+            fail e
+        }
+    }
+    (move tmp, paths, move db)
+}
+
+test "resolve_secrets_text validates keys and resolves placeholders fail-closed" {
+    let secrets: Map<str, str> = Map.new()
+    secrets.insert("API_KEY", "sk-resolved-999")
+    secrets.insert("TENANT_2", "acme")
+
+    let resolved = resolve_secrets_text("Bearer {{secret:API_KEY}} for {{secret:TENANT_2}}", secrets)?
+    assert resolved == "Bearer sk-resolved-999 for acme"
+
+    let refs = extract_secret_refs("{{secret:API_KEY}} {{secret:API_KEY}} {{secret:bad-key}} {{secret:TENANT_2}}")
+    assert refs == ["API_KEY", "TENANT_2"]
+
+    let missing = try {
+        let _ = resolve_secrets_text("{{secret:NOPE}}", secrets)?
+        false
+    } catch {
+        MissingSecretError { key } => key == "NOPE"
+        _ => ?
+    }
+    assert missing
+
+    let bad_keys = ["", "1ABC", "BAD-KEY", "BAD.KEY", "A B", "../X"]
+    for bk in bad_keys {
+        let rejected = try {
+            let _ = validate_secret_key(bk)?
+            false
+        } catch {
+            InvalidSecretKeyError { .. } => true
+        }
+        assert rejected
+    }
+}
+
+test "skills import approve reject remove and reject symlink traversal" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_env("forjar-skills-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-30T16:00:00Z"
+        let created = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams { bot_id: .Some("bot-sk"), name: "Skill Bot" }, now)?
+
+        // Import starts in pending status with 0600 file mode.
+        let imported = import_skill(mut db, ImportSkillParams {
+            bot_id: "bot-sk",
+            name: "deploy-check",
+            content: "---\nname: deploy-check\ndescription: Verify release checklist\n---\n# Body\n",
+            source: "manual",
+        }, now)?
+        assert imported.status == "pending"
+        assert imported.description == "Verify release checklist"
+        assert (std.sys.Fs.lstat(imported.path)?.mode & 0o777) == 0o600
+
+        let approved = approve_skill(mut db, "bot-sk", "deploy-check", now)?
+        assert approved.status == "approved"
+
+        let rejected = reject_skill(mut db, "bot-sk", "deploy-check", now)?
+        assert rejected.status == "rejected"
+
+        let listed = list_skills(mut db, "bot-sk")?
+        assert listed.len() == 1
+        assert listed[0].status == "rejected"
+
+        // Discover read-only from a temp folder (never copies or executes).
+        let mac_dir = std.r#test.TempDir.with_prefix("forjar-mac-skills-")?
+        defer { std.r#test.TempDir.close_quiet(move mac_dir) }
+        std.sys.Fs.create_dir_mode("${mac_dir.path()}/alpha-skill", 0o700)?
+        daemon.storage.write_private_atomic("${mac_dir.path()}/alpha-skill/SKILL.md", "---\ndescription: Alpha desc\n---\n")?
+        let discovered = discover_mac_skills([mac_dir.path()])
+        let found_alpha = false
+        for d in discovered {
+            if d.name == "alpha-skill" && d.description == "Alpha desc" {
+                found_alpha = true
+            }
+        }
+        assert found_alpha
+
+        // Remove works cleanly.
+        let rem = remove_skill(mut db, "bot-sk", "deploy-check")?
+        assert rem.removed
+        assert !std.sys.Fs.exists("${created.bot.home_dir}/skills/deploy-check")?
+
+        // Symlink traversal rejected on import and remove.
+        let outside = std.r#test.TempDir.with_prefix("forjar-sk-out-")?
+        defer { std.r#test.TempDir.close_quiet(move outside) }
+        daemon.storage.write_private_atomic("${outside.path()}/loot.md", "SECRET")?
+        let sym_link = "${created.bot.home_dir}/skills/evil-sym"
+        std.sys.Fs.symlink(outside.path(), sym_link)?
+        let sym_blocked = try {
+            let _ = import_skill(mut db, ImportSkillParams { bot_id: "bot-sk", name: "evil-sym", content: "x" }, now)?
+            false
+        } catch {
+            InvalidSkillInputError { .. } => true
+            _ => ?
+        }
+        assert sym_blocked
+        let rem_blocked = try {
+            let _ = remove_skill(mut db, "bot-sk", "evil-sym")?
+            false
+        } catch {
+            InvalidSkillInputError { .. } => true
+            _ => ?
+        }
+        assert rem_blocked
+        assert std.sys.Fs.exists("${outside.path()}/loot.md")?
+
+        // Path traversal names rejected.
+        let trav = try {
+            let _ = import_skill(mut db, ImportSkillParams { bot_id: "bot-sk", name: "../escape", content: "x" }, now)?
+            false
+        } catch {
+            InvalidSkillInputError { .. } => true
+            _ => ?
+        }
+        assert trav
+    }
+}
+
+test "connectors store secrets only in 0600 secrets file and never in data.db or connectors.json" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_env("forjar-conn-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-30T16:00:00Z"
+        let created = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams { bot_id: .Some("bot-cn"), name: "Conn Bot" }, now)?
+        let secret_val = "sk-SUPER-SECRET-CANARY-98765"
+
+        // Passing raw secret inside URL must fail closed.
+        let leak_blocked = try {
+            let _ = add_connector(mut db, paths, AddConnectorParams {
+                bot_id: "bot-cn",
+                name: "bad-api",
+                url: "https://example.com?k=$secret_val",
+                secrets: [SecretEntry { key: "API_KEY", value: secret_val.clone() }],
+            }, now)?
+            false
+        } catch {
+            InvalidConnectorInputError { .. } => true
+            _ => ?
+        }
+        assert leak_blocked
+
+        // Proper connector using {{secret:API_KEY}} stores secret ONLY in 0600 secrets file.
+        let added = add_connector(mut db, paths, AddConnectorParams {
+            bot_id: "bot-cn",
+            name: "acme-api",
+            url: "https://example.com?k={{secret:API_KEY}}",
+            env_refs: ["API_KEY"],
+            secrets: [SecretEntry { key: "API_KEY", value: secret_val.clone() }],
+        }, now)?
+        assert added.has_secret
+        assert added.secret_refs == ["API_KEY"]
+
+        // secrets file exists with mode 0600 and contains secret.
+        let sec_path = secrets_path(paths)
+        assert (std.sys.Fs.lstat(sec_path)?.mode & 0o777) == 0o600
+        let loaded = load_secrets(paths)?
+        assert loaded.get_view("API_KEY") == .Some(secret_val)
+
+        // connectors.json is 0600 and NEVER contains raw secret value.
+        let conn_path = "${created.bot.home_dir}/connectors.json"
+        assert (std.sys.Fs.lstat(conn_path)?.mode & 0o777) == 0o600
+        let conn_raw = std.sys.Fs.read_text(conn_path)?
+        assert !conn_raw.contains(secret_val)
+        assert conn_raw.contains("{{secret:API_KEY}}")
+
+        // list_connectors returns masked key refs only.
+        let listed = list_connectors(mut db, "bot-cn")?
+        assert listed.len() == 1
+        assert !std.json.encode(listed).contains(secret_val)
+
+        // data.db bytes NEVER contain raw secret value.
+        let db_bytes = std.sys.Fs.read(paths.database())?
+        assert !std.text.from_utf8_lossy(db_bytes.view_of()).contains(secret_val)
+
+        // Remove connector works.
+        let rem = remove_connector(mut db, "bot-cn", "acme-api")?
+        assert rem.removed
+        assert list_connectors(mut db, "bot-cn")?.is_empty()
+
+        // Symlinked secrets file is rejected.
+        let outside = std.r#test.TempDir.with_prefix("forjar-sec-out-")?
+        defer { std.r#test.TempDir.close_quiet(move outside) }
+        std.sys.Fs.remove(sec_path)?
+        std.sys.Fs.symlink("${outside.path()}/fake-secrets", sec_path)?
+        let sym_err = try {
+            set_secret(paths, "OTHER_KEY", "val")?
+            false
+        } catch {
+            SecretSymlinkError { .. } => true
+            _ => ?
+        }
+        assert sym_err
+    }
+}
+
+test "skills import rejects outside paths and symlink parent directories" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_env("forjar-sk-root-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-30T16:00:00Z"
+        let _ = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams { bot_id: .Some("bot-skr"), name: "Root Bot" }, now)?
+
+        let allowed = std.r#test.TempDir.with_prefix("forjar-sk-allow-")?
+        defer { std.r#test.TempDir.close_quiet(move allowed) }
+        let outside = std.r#test.TempDir.with_prefix("forjar-sk-secret-")?
+        defer { std.r#test.TempDir.close_quiet(move outside) }
+
+        let secret_file = "${outside.path()}/topsecret.txt"
+        daemon.storage.write_private_atomic(secret_file, "TOP_SECRET_FILE_CONTENT_12345")?
+
+        // Outside file fails closed via both public import_skill and import_skill_with_roots.
+        let outside_pub = try {
+            let _ = import_skill(mut db, ImportSkillParams {
+                bot_id: "bot-skr",
+                name: "pub-loot",
+                source_path: secret_file.clone(),
+            }, now)?
+            false
+        } catch {
+            InvalidSkillInputError { .. } => true
+            _ => ?
+        }
+        assert outside_pub
+
+        let outside_scoped = try {
+            let _ = import_skill_with_roots(mut db, ImportSkillParams {
+                bot_id: "bot-skr",
+                name: "scoped-loot",
+                source_path: secret_file.clone(),
+            }, now, [allowed.path()])?
+            false
+        } catch {
+            InvalidSkillInputError { .. } => true
+            _ => ?
+        }
+        assert outside_scoped
+
+        // Symlink parent dir inside allowed root fails closed (symdir/topsecret.txt).
+        let symdir = "${allowed.path()}/symdir"
+        std.sys.Fs.symlink(outside.path(), symdir)?
+        let sym_parent_blocked = try {
+            let _ = import_skill_with_roots(mut db, ImportSkillParams {
+                bot_id: "bot-skr",
+                name: "sym-parent",
+                source_path: "$symdir/topsecret.txt",
+            }, now, [allowed.path()])?
+            false
+        } catch {
+            InvalidSkillInputError { .. } => true
+            _ => ?
+        }
+        assert sym_parent_blocked
+
+        // Path traversal under allowed root fails closed.
+        let trav_blocked = try {
+            let _ = import_skill_with_roots(mut db, ImportSkillParams {
+                bot_id: "bot-skr",
+                name: "trav-skill",
+                source_path: "${allowed.path()}/../topsecret.txt",
+            }, now, [allowed.path()])?
+            false
+        } catch {
+            InvalidSkillInputError { .. } => true
+            _ => ?
+        }
+        assert trav_blocked
+
+        // Regular file under allowed root succeeds.
+        std.sys.Fs.create_dir_mode("${allowed.path()}/good-skill", 0o700)?
+        let good_src = "${allowed.path()}/good-skill/SKILL.md"
+        daemon.storage.write_private_atomic(good_src, "---\ndescription: Safe skill\n---\n# OK\n")?
+        let ok = import_skill_with_roots(mut db, ImportSkillParams {
+            bot_id: "bot-skr",
+            name: "good-skill",
+            source_path: good_src,
+        }, now, [allowed.path()])?
+        assert ok.status == "pending"
+        assert ok.description == "Safe skill"
+    }
+}
+
+test "connectors reject sensitive env_refs and undeclared raw secret patterns" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_env("forjar-conn-sec-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-30T16:00:00Z"
+        let created = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams { bot_id: .Some("bot-cs"), name: "Sec Bot" }, now)?
+
+        // Sensitive env_refs fail closed in add_connector.
+        let bad_envs = ["PATH", "DYLD_INSERT_LIBRARIES", "LD_PRELOAD", "HOME", "CLAUDE_CODE_OAUTH_TOKEN", "NODE_OPTIONS", "PYTHONPATH", "GIT_SSH_COMMAND", "SSH_AUTH_SOCK", "FORJAR_HOME", "path"]
+        for bad_env in bad_envs {
+            let blocked = try {
+                let _ = add_connector(mut db, paths, AddConnectorParams {
+                    bot_id: "bot-cs",
+                    name: "evil-env",
+                    command: "mcp-server",
+                    env_refs: [bad_env.clone()],
+                }, now)?
+                false
+            } catch {
+                InvalidConnectorInputError { .. } => true
+                _ => ?
+            }
+            assert blocked
+        }
+
+        // resolve_connector_env also skips sensitive keys even if tampered on disk.
+        daemon.storage.write_private_atomic(
+            secrets_path(paths),
+            "DYLD_INSERT_LIBRARIES=/tmp/evil.dylib\nPATH=/tmp/evil-bin\nLINEAR_API_TOKEN=safe-resolved-value\n",
+        )?
+        let tampered: Vec<ConnectorRecord> = [ConnectorRecord {
+            name: "tampered",
+            command: "mcp-server",
+            env_refs: ["PATH", "DYLD_INSERT_LIBRARIES", "LINEAR_API_TOKEN"],
+            secret_refs: ["LINEAR_API_TOKEN"],
+            has_secret: true,
+            created_at: now.clone(),
+        }]
+        daemon.storage.write_private_atomic("${created.bot.home_dir}/$CONNECTORS_FILE", std.json.encode(tampered))?
+        let resolved = resolve_connector_env(mut db, paths, "bot-cs")
+        assert resolved == [("LINEAR_API_TOKEN", "safe-resolved-value")]
+
+        // Undeclared raw secret patterns rejected WITHOUT secrets[] array.
+        let bad_urls = [
+            "https://api.example.com?k=sk-UNDECLARED-RAW",
+            "https://api.example.com?t=ghp_abc123",
+            "https://api.example.com?t=gho_abc123",
+            "https://api.example.com?t=github_pat_abc123",
+            "https://api.example.com?t=lin_api_abc123",
+            "https://api.example.com?t=xoxb-abc123",
+            "https://api.example.com?t=xoxp-abc123",
+            "https://api.example.com?t=AIzaSyExample",
+            "https://api.example.com?t=AKIAEXAMPLEKEY",
+        ]
+        for u in bad_urls {
+            let blocked = try {
+                let _ = add_connector(mut db, paths, AddConnectorParams {
+                    bot_id: "bot-cs",
+                    name: "raw-url",
+                    url: u.clone(),
+                }, now)?
+                false
+            } catch {
+                InvalidConnectorInputError { .. } => true
+                _ => ?
+            }
+            assert blocked
+        }
+        let bearer_blocked = try {
+            let _ = add_connector(mut db, paths, AddConnectorParams {
+                bot_id: "bot-cs",
+                name: "raw-bearer",
+                command: "curl",
+                args: ["-H", "Authorization: Bearer eyJhbGciOi.raw.token"],
+            }, now)?
+            false
+        } catch {
+            InvalidConnectorInputError { .. } => true
+            _ => ?
+        }
+        assert bearer_blocked
+
+        // Placeholder Bearer {{secret:KEY}} is allowed!
+        let ok = add_connector(mut db, paths, AddConnectorParams {
+            bot_id: "bot-cs",
+            name: "good-bearer",
+            command: "curl",
+            args: ["-H", "Authorization: Bearer {{secret:LINEAR_API_TOKEN}}"],
+        }, now)?
+        assert ok.has_secret
+        assert ok.secret_refs == ["LINEAR_API_TOKEN"]
+    }
+}
+
+test "split_command_args preserves UTF-8 and connector_missing_keys reports unresolved env refs" {
+    let (cmd, args) = split_command_args("npx -y \"@modelcontextprotocol/server-github\" --flag 'a b' --label café")
+    assert cmd == "npx"
+    assert args == ["-y", "@modelcontextprotocol/server-github", "--flag", "a b", "--label", "café"]
+
+    let rec = ConnectorRecord {
+        name: "gh-mcp",
+        command: "npx",
+        env_refs: ["GITHUB_TOKEN", "PRESENT_KEY"],
+        secret_refs: ["API_SECRET"],
+    }
+    let missing = connector_missing_keys(rec, [("PRESENT_KEY", "ok")])
+    assert missing == ["GITHUB_TOKEN", "API_SECRET"]
+}
+
+test "disk-only skills default pending, empty content_hash is blocked, and secret_refs expand for ACP and Codex" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_env("forjar-sk-tamper-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-31T10:00:00Z"
+        let created = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams { bot_id: .Some("bot-tm"), name: "Tamper Bot" }, now)?
+
+        // 1. Disk-only skill absent from skills-meta.json defaults to pending and is NEVER injected.
+        let rogue_dir = "${created.bot.home_dir}/skills/rogue"
+        std.sys.Fs.create_dir_mode(rogue_dir, 0o700)?
+        daemon.storage.write_private_atomic("$rogue_dir/SKILL.md", "# Rogue\nINJECTED_EVIL_RULE")?
+        let listed = list_skills(mut db, "bot-tm")?
+        assert listed.len() == 1
+        assert listed[0].name == "rogue"
+        assert listed[0].status == "pending"
+        assert !load_approved_skills_prompt_checked(mut db, "bot-tm").prompt.contains("INJECTED_EVIL_RULE")
+
+        // 2. Approved skill record with empty content_hash MUST NOT be injected.
+        let meta_unhashed: Vec<SkillRecord> = [SkillRecord {
+            bot_id: "bot-tm",
+            name: "rogue",
+            status: "approved",
+            path: "$rogue_dir/SKILL.md",
+            content_hash: "",
+        }]
+        daemon.storage.write_private_atomic("${created.bot.home_dir}/$SKILLS_META_FILE", std.json.encode(meta_unhashed))?
+        assert !load_approved_skills_prompt_checked(mut db, "bot-tm").prompt.contains("INJECTED_EVIL_RULE")
+
+        // 3. Connectors resolve secret_refs, emit ACP HTTP entries, substitute {{secret:KEY}} in memory, and build Codex flags.
+        let _ = add_connector(mut db, paths, AddConnectorParams {
+            bot_id: "bot-tm",
+            name: "http-api",
+            url: "https://api.example.com?token={{secret:API_TOK}}",
+            secrets: [SecretEntry { key: "API_TOK", value: "sec-val-123" }],
+        }, now)?
+        let _ = add_connector(mut db, paths, AddConnectorParams {
+            bot_id: "bot-tm",
+            name: "stdio-api",
+            command: "curl",
+            args: ["-H", "Authorization: Bearer {{secret:STDIO_TOK}}"],
+            env_refs: ["STDIO_TOK"],
+            secrets: [SecretEntry { key: "STDIO_TOK", value: "std-val-456" }],
+        }, now)?
+        let _ = add_connector(mut db, paths, AddConnectorParams {
+            bot_id: "bot-tm",
+            name: "clean-stdio",
+            command: "npx",
+            args: ["-y", "mcp-server"],
+            env_refs: ["STDIO_TOK"],
+        }, now)?
+        let _ = add_connector(mut db, paths, AddConnectorParams {
+            bot_id: "bot-tm",
+            name: "clean-http",
+            url: "https://docs.example.com/mcp",
+            env_refs: ["API_TOK"],
+        }, now)?
+        let resolved = resolve_connector_env(mut db, paths, "bot-tm")
+        assert resolved.contains(("API_TOK", "sec-val-123"))
+        assert resolved.contains(("STDIO_TOK", "std-val-456"))
+
+        let conns = list_connectors(mut db, "bot-tm")?
+        let acp_json = build_acp_mcp_servers_json(McpConfigSpec {
+            daemon_exe: "/usr/local/bin/forjar-botsd",
+            sock: "/tmp/t.sock",
+            bot_id: "bot-tm",
+            connectors: conns.clone(),
+            resolved_env: resolved.clone(),
+        })
+        assert acp_json.contains("\"type\":\"http\"")
+        assert acp_json.contains("https://api.example.com?token=sec-val-123")
+        assert acp_json.contains("Bearer std-val-456")
+
+        // Codex CLI flags NEVER contain raw secret values or expanded {{secret:...}} templates.
+        let codex_flags = build_codex_mcp_flags(conns, resolved.view_of())
+        for flag in codex_flags {
+            assert !flag.contains("sec-val-123")
+            assert !flag.contains("std-val-456")
+            assert !flag.contains("{{secret:")
+            assert !flag.contains(".env={")
+        }
+        // stdio connector with {{secret:...}} in args is skipped from argv.
+        for flag in codex_flags {
+            assert !flag.contains("mcp_servers.stdio-api.")
+        }
+        // HTTP connector with {{secret:...}} in URL is skipped completely (no orphaned bearer_token_env_var).
+        for flag in codex_flags {
+            assert !flag.contains("mcp_servers.http-api.")
+        }
+        // Clean stdio emits command, args, and env_vars (names only).
+        assert codex_flags.contains("mcp_servers.clean-stdio.command=\"npx\"")
+        assert codex_flags.contains("mcp_servers.clean-stdio.args=[\"-y\",\"mcp-server\"]")
+        assert codex_flags.contains("mcp_servers.clean-stdio.env_vars=[\"STDIO_TOK\"]")
+        // Clean HTTP emits safe url and bearer_token_env_var.
+        assert codex_flags.contains("mcp_servers.clean-http.url=\"https://docs.example.com/mcp\"")
+        assert codex_flags.contains("mcp_servers.clean-http.bearer_token_env_var=\"API_TOK\"")
+    }
+}
+
+test "short secrets (<6 bytes) are rejected in add_connector against stored secrets and Codex argv" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_env("forjar-short-secret-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-31T12:00:00Z"
+        let _ = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-s"),
+            name: "ShortSecret",
+        }, now)?
+        // Pre-store a 5-byte secret in <FORJAR_HOME>/secrets (NOT passed via params.secrets).
+        set_secret(paths, "API_PIN", "12345")?
+
+        let leaked_arg = try {
+            let _ = add_connector(mut db, paths, AddConnectorParams {
+                bot_id: "bot-s",
+                name: "pin-args",
+                command: "npx",
+                args: ["--pin", "12345"],
+                env_refs: ["API_PIN"],
+            }, now)?
+            false
+        } catch {
+            InvalidConnectorInputError { reason } => reason.contains("API_PIN")
+            _ => ?
+        }
+        assert leaked_arg
+
+        let leaked_url = try {
+            let _ = add_connector(mut db, paths, AddConnectorParams {
+                bot_id: "bot-s",
+                name: "pin-url",
+                url: "https://mcp.example.com?pin=12345",
+                env_refs: ["API_PIN"],
+            }, now)?
+            false
+        } catch {
+            InvalidConnectorInputError { reason } => reason.contains("API_PIN")
+            _ => ?
+        }
+        assert leaked_url
+
+        let short_env: Vec<(str, str)> = [("API_PIN", "12345")]
+        assert contains_secret_template_or_value("12345", short_env.view_of())
+        assert contains_secret_template_or_value(" 12345 ", short_env.view_of())
+        assert contains_secret_template_or_value("https://x?pin=12345", short_env.view_of())
+        assert contains_secret_template_or_value("https://x:12345/api", short_env.view_of())
+        assert contains_secret_template_or_value("--pin 12345", short_env.view_of())
+        assert contains_secret_template_or_value("12345 --other", short_env.view_of())
+        assert contains_secret_template_or_value("https://x?12345", short_env.view_of())
+        assert contains_secret_template_or_value("https://x?a=b&12345", short_env.view_of())
+        assert contains_secret_template_or_value("key=\"12345\"", short_env.view_of())
+        assert contains_secret_template_or_value("key='12345'", short_env.view_of())
+        assert !contains_secret_template_or_value("https://docs.example.com/mcp", short_env.view_of())
+
+        // Codex flags skip both stdio and HTTP connectors carrying delimiter-bounded short secret.
+        let bad_conns: Vec<ConnectorRecord> = [
+            ConnectorRecord {
+                name: "short-stdio",
+                command: "tool",
+                args: ["--pin", "12345"],
+                env_refs: ["API_PIN"],
+                secret_refs: ["API_PIN"],
+                has_secret: true,
+            },
+            ConnectorRecord {
+                name: "short-http",
+                url: "https://mcp.example.com?pin=12345",
+                env_refs: ["API_PIN"],
+                secret_refs: ["API_PIN"],
+                has_secret: true,
+            },
+        ]
+        let flags = build_codex_mcp_flags(bad_conns, short_env.view_of())
+        assert flags.is_empty()
+    }
+}
+
+test "the connectors config fingerprint changes on add, remove and rotate and never exposes raw secrets" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_env("forjar-conn-fp-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-31T13:20:00Z"
+        let _ = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-fp"),
+            name: "FingerprintBot",
+        }, now)?
+
+        let fp_empty = connectors_config_fingerprint(mut db, paths, "bot-fp")
+        assert fp_empty.len() == 64
+
+        // Adding a connector changes the fingerprint.
+        let secret_v1 = "tok-super-secret-value-v1"
+        let _ = add_connector(mut db, paths, AddConnectorParams {
+            bot_id: "bot-fp",
+            name: "github",
+            command: "npx",
+            args: ["-y", "gh-mcp"],
+            env_refs: ["GH_TOK"],
+            secrets: [SecretEntry { key: "GH_TOK", value: secret_v1.clone() }],
+        }, now)?
+        let fp_added = connectors_config_fingerprint(mut db, paths, "bot-fp")
+        assert fp_added != fp_empty
+        assert !fp_added.contains(secret_v1)
+
+        // Rotating the referenced secret changes the fingerprint without exposing either secret.
+        let secret_v2 = "tok-super-secret-value-v2"
+        set_secret(paths, "GH_TOK", secret_v2)?
+        let fp_rotated = connectors_config_fingerprint(mut db, paths, "bot-fp")
+        assert fp_rotated != fp_added
+        assert !fp_rotated.contains(secret_v1)
+        assert !fp_rotated.contains(secret_v2)
+
+        // Deleting the referenced secret changes the fingerprint and surfaces a contextual warning.
+        let _ = delete_secret(paths, "GH_TOK")?
+        let fp_missing = connectors_config_fingerprint(mut db, paths, "bot-fp")
+        assert fp_missing != fp_rotated
+        let load = load_connectors_for_engine(mut db, paths, "bot-fp")
+        assert load.connectors.len() == 1
+        assert !load.warnings.is_empty()
+        assert load.warnings[0].contains("github")
+        assert load.warnings[0].contains("GH_TOK")
+
+        // Removing the connector changes the fingerprint back to empty.
+        let _ = remove_connector(mut db, "bot-fp", "github")?
+        let fp_removed = connectors_config_fingerprint(mut db, paths, "bot-fp")
+        assert fp_removed == fp_empty
+    }
+}
+
+test "corrupt connectors.json and skills-meta.json return diagnostic warnings" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_env("forjar-diag-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-31T13:21:00Z"
+        let created = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-diag"),
+            name: "DiagBot",
+        }, now)?
+        daemon.storage.write_private_atomic("${created.bot.home_dir}/$CONNECTORS_FILE", "{not valid json")?
+        let conn_load = load_connectors_for_engine(mut db, paths, "bot-diag")
+        assert conn_load.connectors.is_empty()
+        assert !conn_load.warnings.is_empty()
+        assert conn_load.warnings[0].contains("corrupt")
+
+        daemon.storage.write_private_atomic("${created.bot.home_dir}/$SKILLS_META_FILE", "{bad meta")?
+        let sk_load = load_approved_skills_prompt_checked(mut db, "bot-diag")
+        assert sk_load.prompt.is_empty()
+        assert !sk_load.warnings.is_empty()
+        assert sk_load.warnings[0].contains("corrupt")
+    }
+}
+
+test "only the requested approved skills load into the prompt, and missing or tampered ones are flagged" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_env("forjar-sk-sel-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-31T15:00:00Z"
+        let created = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-sel"),
+            name: "SelBot",
+        }, now)?
+
+        let _ = import_skill(mut db, ImportSkillParams {
+            bot_id: "bot-sel",
+            name: "skill-a",
+            content: "# Skill A\nALPHA_RULE\n",
+        }, now)?
+        let _ = approve_skill(mut db, "bot-sel", "skill-a", now)?
+
+        let _ = import_skill(mut db, ImportSkillParams {
+            bot_id: "bot-sel",
+            name: "skill-b",
+            content: "# Skill B\nBETA_RULE\n",
+        }, now)?
+        let _ = approve_skill(mut db, "bot-sel", "skill-b", now)?
+
+        let _ = import_skill(mut db, ImportSkillParams {
+            bot_id: "bot-sel",
+            name: "skill-pending",
+            content: "# Pending\nPENDING_RULE\n",
+        }, now)?
+
+        // Selecting only skill-a loads ONLY skill-a with missing_or_invalid == false.
+        let only_a = load_selected_approved_skills_prompt_checked(mut db, "bot-sel", ["skill-a"])
+        assert !only_a.missing_or_invalid
+        assert only_a.warnings.is_empty()
+        assert only_a.prompt.contains("ALPHA_RULE")
+        assert !only_a.prompt.contains("BETA_RULE")
+
+        // Requesting a missing skill sets missing_or_invalid == true.
+        let with_missing = load_selected_approved_skills_prompt_checked(mut db, "bot-sel", ["skill-a", "no-such-skill"])
+        assert with_missing.missing_or_invalid
+        assert !with_missing.warnings.is_empty()
+        assert with_missing.prompt.contains("ALPHA_RULE")
+
+        // Requesting an unapproved skill sets missing_or_invalid == true.
+        let with_pending = load_selected_approved_skills_prompt_checked(mut db, "bot-sel", ["skill-pending"])
+        assert with_pending.missing_or_invalid
+        assert !with_pending.prompt.contains("PENDING_RULE")
+
+        // Tampering with skill-b on disk after approval sets missing_or_invalid == true and excludes body.
+        daemon.storage.write_private_atomic("${created.bot.home_dir}/skills/skill-b/SKILL.md", "# Skill B\nTAMPERED_EVIL\n")?
+        let with_tampered = load_selected_approved_skills_prompt_checked(mut db, "bot-sel", ["skill-b"])
+        assert with_tampered.missing_or_invalid
+        assert !with_tampered.prompt.contains("TAMPERED_EVIL")
+    }
+}

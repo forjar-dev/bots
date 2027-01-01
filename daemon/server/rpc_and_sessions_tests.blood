@@ -1,0 +1,1469 @@
+/// Socket RPC surface and sessions: handshake and replay, framing, storage error isolation, bot and chat
+/// lifecycle, terminals and machine discovery.
+namespace daemon.server
+
+fn remove_tree_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn dispatch_rpc(
+    mut db: bsqlite.Database,
+    machine_name: str,
+    req: protocol.RpcRequest,
+) -> (protocol.RpcResponse, Vec<Vec<u8>>, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
+    let res = dispatch_rpc_at(mut db, daemon.storage.Paths.at("."), machine_name, req)?
+    (res.response, res.followups, res.should_stop)
+}
+
+test "hello accepts protocol v1 and returns welcome" {
+    provide { std.sys.Host } {
+        let (tmp, _paths, db) = open_test_db("forjar-srv-hello-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let hello = protocol.Hello {
+            protocol_version: protocol.PROTOCOL_VERSION,
+            client_id: "desktop-test",
+            since_seq: 0,
+        }
+        let req = protocol.RpcRequest {
+            id: "r1",
+            method: protocol.METHOD_SYSTEM_HELLO,
+            params_json: std.json.encode(hello),
+        }
+        let (resp, followups, stop) = dispatch_rpc(mut db, "test-mac", req)?
+        assert resp.ok
+        assert resp.id == "r1"
+        assert !stop
+        assert followups.len() == 1
+
+        let welcome = std.json.decode<protocol.Welcome>(resp.result_json)?
+        assert welcome.protocol_version == protocol.PROTOCOL_VERSION
+        assert welcome.daemon_version == daemon.storage.DAEMON_VERSION
+        assert welcome.machine_name == "test-mac"
+        assert welcome.current_seq == 0
+
+        let dec = protocol.FrameDecoder.new()
+        dec.push(followups[0].view_of())
+        let .Some(frame) = dec.next()? else {
+            assert false
+            return
+        }
+        let snap = protocol.decode_json_frame<protocol.Snapshot>(frame)?
+        assert snap.current_seq == 0
+    }
+}
+
+test "hello rejects mismatched protocol version" {
+    provide { std.sys.Host } {
+        let (tmp, _paths, db) = open_test_db("forjar-srv-mismatch-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let hello = protocol.Hello {
+            protocol_version: 99,
+            client_id: "old-client",
+            since_seq: 0,
+        }
+        let req = protocol.RpcRequest {
+            id: "r2",
+            method: protocol.METHOD_SYSTEM_HELLO,
+            params_json: std.json.encode(hello),
+        }
+        let (resp, _followups, stop) = dispatch_rpc(mut db, "test-mac", req)?
+        assert !resp.ok
+        assert !stop
+        assert resp.error_code == .Some(protocol.ERR_PROTOCOL_VERSION_MISMATCH)
+    }
+}
+
+test "hello replays missed events when since_seq in range" {
+    provide { std.sys.Host } {
+        let (tmp, _paths, db) = open_test_db("forjar-srv-replay-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let _ = daemon.storage.append_event(mut db, daemon.storage.NewEvent { event_type: protocol.EVENT_BOT_CREATED, entity_id: "b1", occurred_on: "2026-12-30T10:00:00Z", payload_json: "{}" })?
+        let _ = daemon.storage.append_event(mut db, daemon.storage.NewEvent { event_type: protocol.EVENT_BOT_UPDATED, entity_id: "b1", occurred_on: "2026-12-30T10:00:01Z", payload_json: "{}" })?
+        let _ = daemon.storage.append_event(mut db, daemon.storage.NewEvent { event_type: protocol.EVENT_CHAT_CREATED, entity_id: "c1", occurred_on: "2026-12-30T10:00:02Z", payload_json: "{}" })?
+
+        let hello = protocol.Hello {
+            protocol_version: protocol.PROTOCOL_VERSION,
+            client_id: "desktop-test",
+            since_seq: 1,
+        }
+        let req = protocol.RpcRequest {
+            id: "r3",
+            method: protocol.METHOD_SYSTEM_HELLO,
+            params_json: std.json.encode(hello),
+        }
+        let (resp, followups, _stop) = dispatch_rpc(mut db, "test-mac", req)?
+        assert resp.ok
+        assert followups.len() == 2
+
+        let dec = protocol.FrameDecoder.new()
+        dec.push(followups[0].view_of())
+        let .Some(f1) = dec.next()? else {
+            assert false
+            return
+        }
+        let e1 = protocol.decode_json_frame<protocol.EventEnvelope>(f1)?
+        assert e1.seq == 2
+        assert e1.event_type == protocol.EVENT_BOT_UPDATED
+    }
+}
+
+test "ping snapshot shutdown and unknown method" {
+    provide { std.sys.Host } {
+        let (tmp, _paths, db) = open_test_db("forjar-srv-rpcs-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let (ping_resp, _, ping_stop) = dispatch_rpc(
+            mut db,
+            "test-mac",
+            protocol.RpcRequest { id: "p1", method: protocol.METHOD_SYSTEM_PING, params_json: "{}" },
+        )?
+        assert ping_resp.ok
+        assert !ping_stop
+        assert ping_resp.result_json.contains("\"ok\":true")
+
+        let (snap_resp, _, snap_stop) = dispatch_rpc(
+            mut db,
+            "test-mac",
+            protocol.RpcRequest { id: "s1", method: protocol.METHOD_SYSTEM_SNAPSHOT, params_json: "{}" },
+        )?
+        assert snap_resp.ok
+        assert !snap_stop
+        let snap = std.json.decode<protocol.Snapshot>(snap_resp.result_json)?
+        assert snap.current_seq == 0
+
+        let (unk_resp, _, unk_stop) = dispatch_rpc(
+            mut db,
+            "test-mac",
+            protocol.RpcRequest { id: "u1", method: "nope.missing", params_json: "{}" },
+        )?
+        assert !unk_resp.ok
+        assert !unk_stop
+        assert unk_resp.error_code == .Some("UnknownMethodError")
+
+        let (stop_resp, _, should_stop) = dispatch_rpc(
+            mut db,
+            "test-mac",
+            protocol.RpcRequest { id: "q1", method: protocol.METHOD_SYSTEM_SHUTDOWN, params_json: "{}" },
+        )?
+        assert stop_resp.ok
+        assert should_stop
+    }
+}
+
+test "stale socket is removed and live socket fails already running" {
+    provide { std.sys.Host } {
+        // Use a short /tmp path so the Unix socket staging path stays well under macOS's 104-byte UNIX_PATH_MAX.
+        let dir = "/tmp/fb-s-${std.os.current_pid()}"
+        let _ = remove_tree_quiet(dir)
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        defer { let _ = remove_tree_quiet(dir) }
+        let sock = "$dir/daemon.sock"
+
+        let refused_live = false
+        let existed_while_live = false
+        {
+            let listener = std.sys.Unix.listen_with_mode(sock, 4, 0o600)?
+            defer std.sys.Net.close_quiet(move listener)
+            refused_live = try {
+                ensure_socket_available(sock)?
+                false
+            } catch {
+                AlreadyRunningError {} => true
+                _ => ?
+            }
+            existed_while_live = std.sys.Fs.exists(sock)?
+        }
+        assert refused_live
+        assert existed_while_live
+        ensure_socket_available(sock)?
+        assert !std.sys.Fs.exists(sock)?
+    }
+}
+
+test "frame decoder fails closed on unknown kind" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let (tmp, _paths, db) = open_test_db("forjar-srv-badframe-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let (srv_fd, cli_fd) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move cli_fd)
+        let raw_srv = std.os.into_raw(move srv_fd)
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+
+        std.sys.Poll.register(mut poll, raw_srv, std.sys.Token { raw: raw_srv.to_u64() + CLIENT_TOKENS }, std.sys.Interest.of(.Readable))?
+        let state = ServerState.new(daemon.storage.Paths.at(tmp.path()), "test-mac")?
+        state.clients.insert(raw_srv, Client { fd: raw_srv })
+        defer close_all_clients(mut state, mut poll)
+
+        let bad: [u8; 5] = [0xFF, 0, 0, 0, 0]
+        std.sys.Net.send(cli_fd, bad)?
+
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        let terminals: Vec<daemon.terminals.OwnerTerminal> = Vec.new_linear()
+        let ev = std.sys.PollEvent { token: std.sys.Token { raw: raw_srv.to_u64() + CLIENT_TOKENS }, readable: true, writable: false, hangup: false, error: false }
+        serve_client(mut state, mut children, mut terminals, mut db, mut poll, ev)
+        stop_all_terminals(mut state, move terminals, mut poll)
+        stop_all_engines(mut state, move children, mut poll)
+        let .Some(c) = state.clients.get_view(raw_srv) else {
+            assert false
+            return
+        }
+        assert c.gone
+    }
+}
+
+test "bots, chats, approvals and the live snapshot work over RPC" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-rpc-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        // 1. Create bot (auto-creates Home Chat)
+        let create_res = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "b1",
+            method: protocol.METHOD_BOT_CREATE,
+            params_json: "{\"bot_id\":\"bot-forge\",\"name\":\"Forge\",\"permission\":\"ask\"}",
+        })?
+        assert create_res.response.ok
+        assert create_res.broadcasts.len() == 2
+
+        let list_res = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "b2",
+            method: protocol.METHOD_BOT_LIST,
+            params_json: "{}",
+        })?
+        assert list_res.response.ok
+        assert list_res.response.result_json.contains("bot-forge")
+
+        // 2. Pause & resume
+        let pause_res = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "b3",
+            method: protocol.METHOD_BOT_PAUSE,
+            params_json: "{\"bot_id\":\"bot-forge\"}",
+        })?
+        assert pause_res.response.ok
+        assert pause_res.response.result_json.contains("\"paused\":true")
+
+        let resume_res = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "b3r",
+            method: protocol.METHOD_BOT_RESUME,
+            params_json: "{\"bot_id\":\"bot-forge\"}",
+        })?
+        assert resume_res.response.ok
+        assert resume_res.response.result_json.contains("\"paused\":false")
+
+        // 3. Memory traversal rejected
+        let bad_mem = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "m1",
+            method: protocol.METHOD_BOT_MEMORY_READ,
+            params_json: "{\"bot_id\":\"bot-forge\",\"file\":\"../escape.md\"}",
+        })?
+        assert !bad_mem.response.ok
+        assert bad_mem.response.error_code == .Some("InvalidMemoryPathError")
+
+        // 4. Create secondary chat & idempotent chat.send
+        let chat_res = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "c1",
+            method: protocol.METHOD_CHAT_CREATE,
+            params_json: "{\"chat_id\":\"chat-sec\",\"bot_id\":\"bot-forge\",\"title\":\"Side\"}",
+        })?
+        assert chat_res.response.ok
+
+        let send1 = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "s1",
+            method: protocol.METHOD_CHAT_SEND,
+            params_json: "{\"chat_id\":\"chat-sec\",\"message_id\":\"msg-1\",\"text\":\"hi\"}",
+        })?
+        assert send1.response.ok
+        assert send1.response.result_json.contains("\"duplicate\":false")
+        assert send1.action is .SendMessage { .. }
+
+        let send2 = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "s2",
+            method: protocol.METHOD_CHAT_SEND,
+            params_json: "{\"chat_id\":\"chat-sec\",\"message_id\":\"msg-1\",\"text\":\"hi\"}",
+        })?
+        assert send2.response.ok
+        assert send2.response.result_json.contains("\"duplicate\":true")
+        assert send2.action is .None
+
+        // 5. Approval atomic resolve race via RPC
+        let _ = daemon.approvals.request_approval(mut db, daemon.approvals.CreateApprovalParams {
+            approval_id: .Some("apr-forge"),
+            bot_id: "bot-forge",
+            chat_id: "chat-sec",
+            kind: "permission",
+            payload_json: "{\"tool\":\"Bash\"}",
+        }, "2026-12-30T14:00:00Z")?
+        let ar1 = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "a1",
+            method: protocol.METHOD_APPROVAL_RESOLVE,
+            params_json: "{\"approval_id\":\"apr-forge\",\"decision_json\":\"{\\\"decision\\\":\\\"allow\\\"}\"}",
+        })?
+        assert ar1.response.ok
+        assert ar1.action is .DeliverDecision { .. }
+        let ar2 = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "a2",
+            method: protocol.METHOD_APPROVAL_RESOLVE,
+            params_json: "{\"approval_id\":\"apr-forge\",\"decision_json\":\"{\\\"decision\\\":\\\"deny\\\"}\"}",
+        })?
+        assert !ar2.response.ok
+        assert ar2.response.error_code == .Some(protocol.ERR_APPROVAL_ALREADY_RESOLVED)
+        assert ar2.action is .None
+
+        // 6. Snapshot contains live DB records
+        let snap_res = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "sn1",
+            method: protocol.METHOD_SYSTEM_SNAPSHOT,
+            params_json: "{}",
+        })?
+        assert snap_res.response.ok
+        let snap = std.json.decode<protocol.Snapshot>(snap_res.response.result_json)?
+        assert snap.bots_json.contains("bot-forge")
+        assert snap.chats_json.contains("chat-sec")
+        assert snap.approvals_json.contains("apr-forge")
+    }
+}
+
+test "hello since_seq u64 MAX does not overflow" {
+    provide { std.sys.Host } {
+        let (tmp, _paths, db) = open_test_db("forjar-srv-maxseq-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let _ = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_BOT_CREATED,
+            entity_id: "b1",
+            occurred_on: "2026-12-30T10:00:00Z",
+            payload_json: "{}",
+        })?
+        let hello = protocol.Hello {
+            protocol_version: protocol.PROTOCOL_VERSION,
+            client_id: "desktop-test",
+            since_seq: std.u64.MAX,
+        }
+        let (resp, followups, stop) = dispatch_rpc(
+            mut db,
+            "test-mac",
+            protocol.RpcRequest { id: "r-max", method: protocol.METHOD_SYSTEM_HELLO, params_json: std.json.encode(hello) },
+        )?
+        assert resp.ok
+        assert !stop
+        assert followups.len() == 1
+
+        let dec = protocol.FrameDecoder.new()
+        dec.push(followups[0].view_of())
+        let .Some(frame) = dec.next()? else {
+            assert false
+            return
+        }
+        let snap = protocol.decode_json_frame<protocol.Snapshot>(frame)?
+        assert snap.current_seq == 1
+    }
+}
+
+test "detect_clis_in_path finds executables and symlinks while skipping dirs and non-executables" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-srv-cli-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let bin1 = "${tmp.path()}/bin1"
+        let bin2 = "${tmp.path()}/bin2"
+        let target_dir = "${tmp.path()}/targets"
+        std.sys.Fs.create_dir_mode(bin1, 0o700)?
+        std.sys.Fs.create_dir_mode(bin2, 0o700)?
+        std.sys.Fs.create_dir_mode(target_dir, 0o700)?
+
+        // Executable claude in bin1 (and duplicate in bin2)
+        let f_claude = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$bin1/claude"), std.sys.OpenHow.CreateNew, 0o755)?
+        std.sys.Fs.close_quiet(move f_claude)
+        let f_claude2 = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$bin2/claude"), std.sys.OpenHow.CreateNew, 0o755)?
+        std.sys.Fs.close_quiet(move f_claude2)
+
+        // Non-executable codex in bin1
+        let f_codex = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$bin1/codex"), std.sys.OpenHow.CreateNew, 0o644)?
+        std.sys.Fs.close_quiet(move f_codex)
+
+        // Directory named opencode in bin1
+        std.sys.Fs.create_dir_mode("$bin1/opencode", 0o755)?
+
+        // Symlink gh -> executable target
+        let target_gh = "$target_dir/gh-real"
+        let f_gh = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(target_gh), std.sys.OpenHow.CreateNew, 0o755)?
+        std.sys.Fs.close_quiet(move f_gh)
+        std.sys.Fs.symlink(target_gh, "$bin2/gh")?
+
+        assert detect_clis_in_path("") == []
+        assert detect_clis_in_path(":$bin1/:$bin2:") == ["claude", "gh"]
+        assert resolve_cli_executable_in_path("$bin1:$bin2", "gh") == .Some("$bin2/gh")
+        assert resolve_cli_executable_in_path("$bin1:$bin2", "codex") is .None
+    }
+}
+
+test "login-shell PATH helpers detect minimal macOS LaunchServices env and merge cleanly" {
+    assert path_needs_login_shell_probe("/usr/bin:/bin:/usr/sbin:/sbin", "/Users/alice")
+    assert path_needs_login_shell_probe("", "/Users/alice")
+    assert !path_needs_login_shell_probe("/Users/alice/.local/bin:/usr/bin:/bin", "/Users/alice")
+    assert !path_needs_login_shell_probe("/usr/bin:/bin", "")
+
+    assert extract_login_path_marker("banner noise\n__FP__/Users/alice/.local/bin:/opt/homebrew/bin\n__FE__\ntrailing") == .Some("/Users/alice/.local/bin:/opt/homebrew/bin")
+    assert extract_login_path_marker("no markers here") is .None
+    assert extract_login_path_marker("__FP__missing_end") is .None
+    assert extract_login_path_marker("__FP__  \n __FE__") is .None
+
+    assert merge_path_entries([
+        "/Users/alice/.local/bin:/usr/bin:",
+        "/usr/bin:/opt/homebrew/bin",
+        ":/Users/alice/.local/bin:/bad\0dir",
+    ]) == "/Users/alice/.local/bin:/usr/bin:/opt/homebrew/bin"
+}
+
+test "collect_nvm_bin_dirs prioritizes ~/.nvm/alias/default before descending remaining versions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-srv-nvm-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let h = tmp.path()
+        std.sys.Fs.make_dir_all("$h/.nvm/alias")?
+        std.sys.Fs.make_dir_all("$h/.nvm/versions/node/v20.19.4/bin")?
+        std.sys.Fs.make_dir_all("$h/.nvm/versions/node/v22.22.0/bin")?
+        std.sys.Fs.make_dir_all("$h/.nvm/versions/node/v24.22.1/bin")?
+        std.sys.Fs.write_atomic("$h/.nvm/alias/default", "22\n")?
+
+        let ordered = collect_nvm_bin_dirs(h)
+        assert ordered == [
+            "$h/.nvm/versions/node/v22.22.0/bin",
+            "$h/.nvm/versions/node/v24.22.1/bin",
+            "$h/.nvm/versions/node/v20.19.4/bin",
+        ]
+    }
+}
+
+test "machine.info returns expected schema metadata and live counts" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-minfo-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let created = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "b1",
+            method: protocol.METHOD_BOT_CREATE,
+            params_json: "{\"bot_id\":\"bot-m\",\"name\":\"Info Bot\"}",
+        })?
+        assert created.response.ok
+        let chat_id = daemon.bots.home_chat_id(mut db, "bot-m")?
+
+        // Seed 1 open ticket and 1 closed ticket.
+        let now = "2026-12-30T15:00:00Z"
+        let _ = db.exec_params(
+            "INSERT INTO tickets (ticket_id, number, bot_id, chat_id, title, status, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            [daemon.storage.text("t-open"), daemon.storage.int(1), daemon.storage.text("bot-m"), daemon.storage.text(chat_id), daemon.storage.text("Open"), daemon.storage.text("todo"), daemon.storage.text(now), daemon.storage.text(now)],
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO tickets (ticket_id, number, bot_id, chat_id, title, status, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            [daemon.storage.text("t-closed"), daemon.storage.int(2), daemon.storage.text("bot-m"), daemon.storage.text(chat_id), daemon.storage.text("Done"), daemon.storage.text("closed"), daemon.storage.text(now), daemon.storage.text(now)],
+        )?
+
+        // Seed 1 active worker and 1 stopped worker.
+        let _ = db.exec_params(
+            "INSERT INTO workers (worker_id, bot_id, chat_id, title, status, last_active_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            [daemon.storage.text("w-run"), daemon.storage.text("bot-m"), daemon.storage.text(chat_id), daemon.storage.text("Active"), daemon.storage.text("running"), daemon.storage.text(now), daemon.storage.text(now)],
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO workers (worker_id, bot_id, chat_id, title, status, last_active_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            [daemon.storage.text("w-stop"), daemon.storage.text("bot-m"), daemon.storage.text(chat_id), daemon.storage.text("Stopped"), daemon.storage.text("stopped"), daemon.storage.text(now), daemon.storage.text(now)],
+        )?
+
+        // Seed 1 pending approval and 1 resolved approval.
+        let _ = daemon.approvals.request_approval(mut db, daemon.approvals.CreateApprovalParams {
+            approval_id: .Some("apr-pend"),
+            bot_id: "bot-m",
+            chat_id: chat_id.clone(),
+            kind: "permission",
+            payload_json: "{\"tool\":\"Bash\"}",
+        }, now)?
+        let _ = daemon.approvals.request_approval(mut db, daemon.approvals.CreateApprovalParams {
+            approval_id: .Some("apr-done"),
+            bot_id: "bot-m",
+            chat_id: chat_id.clone(),
+            kind: "permission",
+            payload_json: "{\"tool\":\"Bash\"}",
+        }, now)?
+        let _ = daemon.approvals.resolve_approval_in_tx(mut db, "apr-done", "{\"decision\":\"allow\"}", now)?
+
+        let info_res = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "mi-1",
+            method: protocol.METHOD_MACHINE_INFO,
+            params_json: "{}",
+        })?
+        assert info_res.response.ok
+        let raw = info_res.response.result_json
+        assert raw.contains("\"daemon_version\"")
+        assert raw.contains("\"protocol_version\"")
+        assert raw.contains("\"machine_name\"")
+        assert raw.contains("\"os\"")
+        assert raw.contains("\"arch\"")
+        assert raw.contains("\"detected_clis\"")
+        assert raw.contains("\"current_seq\"")
+        assert raw.contains("\"counts\"")
+        assert raw.contains("\"open_tickets\"")
+        assert raw.contains("\"active_workers\"")
+        assert raw.contains("\"active_terminals\"")
+        assert raw.contains("\"pending_approvals\"")
+
+        let info = std.json.decode<protocol.MachineInfo>(raw)?
+        let expected_seq = daemon.storage.current_seq(mut db)?
+        assert info.daemon_version == "0.1.0"
+        assert info.protocol_version == 1
+        assert info.machine_name == "test-mac"
+        assert !info.os.is_empty()
+        assert !info.arch.is_empty()
+        assert info.current_seq == expected_seq
+        assert info.counts.bots == 1
+        assert info.counts.open_tickets == 1
+        assert info.counts.active_workers == 1
+        assert info.counts.active_terminals == 0
+        assert info.counts.pending_approvals == 1
+    }
+}
+
+test "hello replays exact events 3 4 5 with zero gaps or duplicates from seq 2" {
+    provide { std.sys.Host } {
+        let (tmp, _paths, db) = open_test_db("forjar-srv-gapless-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        for i in 1..6 {
+            let _ = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+                event_type: protocol.EVENT_BOT_UPDATED,
+                entity_id: "b-$i",
+                occurred_on: "2026-12-30T10:00:0${i}Z",
+                payload_json: "{\"n\":$i}",
+            })?
+        }
+        let hello = protocol.Hello {
+            protocol_version: protocol.PROTOCOL_VERSION,
+            client_id: "desktop-test",
+            since_seq: 2,
+        }
+        let (resp, followups, stop) = dispatch_rpc(
+            mut db,
+            "test-mac",
+            protocol.RpcRequest { id: "r-gap", method: protocol.METHOD_SYSTEM_HELLO, params_json: std.json.encode(hello) },
+        )?
+        assert resp.ok
+        assert !stop
+        let welcome = std.json.decode<protocol.Welcome>(resp.result_json)?
+        assert welcome.current_seq == 5
+        assert followups.len() == 3
+
+        let expected_seqs: [u64; 3] = [3, 4, 5]
+        for idx in 0..3 {
+            let dec = protocol.FrameDecoder.new()
+            dec.push(followups[idx].view_of())
+            let .Some(frame) = dec.next()? else {
+                assert false
+                return
+            }
+            let ev = protocol.decode_json_frame<protocol.EventEnvelope>(frame)?
+            assert ev.seq == expected_seqs[idx]
+            assert ev.entity_id == "b-${expected_seqs[idx]}"
+        }
+    }
+}
+
+test "hello falls back to snapshot when event_log is truncated below since_seq" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-trunc-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let created = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "b-t",
+            method: protocol.METHOD_BOT_CREATE,
+            params_json: "{\"bot_id\":\"bot-trunc\",\"name\":\"Trunc Bot\"}",
+        })?
+        assert created.response.ok
+        // bot.create emits 2 events (seq 1, 2); add 3 more so event_log has seq 1..5.
+        for i in 3..6 {
+            let _ = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+                event_type: protocol.EVENT_BOT_UPDATED,
+                entity_id: "bot-trunc",
+                occurred_on: "2026-12-30T11:00:0${i}Z",
+                payload_json: "{\"n\":$i}",
+            })?
+        }
+        // Truncate seq 1..2; earliest_seq is now 3.
+        let _ = db.exec("DELETE FROM event_log WHERE seq <= 2")?
+
+        // Reconnect from seq 2 (== earliest - 1): still gapless, replays 3, 4, 5.
+        let edge_hello = protocol.Hello {
+            protocol_version: protocol.PROTOCOL_VERSION,
+            client_id: "desktop-edge",
+            since_seq: 2,
+        }
+        let (edge_resp, edge_followups, _) = dispatch_rpc(
+            mut db,
+            "test-mac",
+            protocol.RpcRequest { id: "r-edge", method: protocol.METHOD_SYSTEM_HELLO, params_json: std.json.encode(edge_hello) },
+        )?
+        assert edge_resp.ok
+        assert edge_followups.len() == 3
+
+        // Reconnect from seq 1 (< earliest - 1): gap detected, falls back to Snapshot.
+        let trunc_hello = protocol.Hello {
+            protocol_version: protocol.PROTOCOL_VERSION,
+            client_id: "desktop-stale",
+            since_seq: 1,
+        }
+        let (resp, followups, stop) = dispatch_rpc(
+            mut db,
+            "test-mac",
+            protocol.RpcRequest { id: "r-trunc", method: protocol.METHOD_SYSTEM_HELLO, params_json: std.json.encode(trunc_hello) },
+        )?
+        assert resp.ok
+        assert !stop
+        assert followups.len() == 1
+
+        let dec = protocol.FrameDecoder.new()
+        dec.push(followups[0].view_of())
+        let .Some(frame) = dec.next()? else {
+            assert false
+            return
+        }
+        let snap = protocol.decode_json_frame<protocol.Snapshot>(frame)?
+        assert snap.current_seq == 5
+        assert snap.bots_json.contains("bot-trunc")
+    }
+}
+
+test "hello falls back to snapshot when since_seq exceeds current_seq" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-ahead-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let created = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "b-a",
+            method: protocol.METHOD_BOT_CREATE,
+            params_json: "{\"bot_id\":\"bot-ahead\",\"name\":\"Ahead Bot\"}",
+        })?
+        assert created.response.ok
+
+        let ahead_hello = protocol.Hello {
+            protocol_version: protocol.PROTOCOL_VERSION,
+            client_id: "desktop-ahead",
+            since_seq: 99,
+        }
+        let (resp, followups, stop) = dispatch_rpc(
+            mut db,
+            "test-mac",
+            protocol.RpcRequest { id: "r-ahead", method: protocol.METHOD_SYSTEM_HELLO, params_json: std.json.encode(ahead_hello) },
+        )?
+        assert resp.ok
+        assert !stop
+        assert followups.len() == 1
+
+        let welcome = std.json.decode<protocol.Welcome>(resp.result_json)?
+        assert welcome.current_seq == 2
+
+        let dec = protocol.FrameDecoder.new()
+        dec.push(followups[0].view_of())
+        let .Some(frame) = dec.next()? else {
+            assert false
+            return
+        }
+        let snap = protocol.decode_json_frame<protocol.Snapshot>(frame)?
+        assert snap.current_seq == 2
+        assert snap.bots_json.contains("bot-ahead")
+    }
+}
+
+test "hello falls back to snapshot when event_log is empty and since_seq is nonzero" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-wiped-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let created = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "b-w",
+            method: protocol.METHOD_BOT_CREATE,
+            params_json: "{\"bot_id\":\"bot-wiped\",\"name\":\"Wiped Log Bot\"}",
+        })?
+        assert created.response.ok
+        let _ = db.exec("DELETE FROM event_log")?
+
+        let hello = protocol.Hello {
+            protocol_version: protocol.PROTOCOL_VERSION,
+            client_id: "desktop-wiped",
+            since_seq: 5,
+        }
+        let (resp, followups, stop) = dispatch_rpc(
+            mut db,
+            "test-mac",
+            protocol.RpcRequest { id: "r-wiped", method: protocol.METHOD_SYSTEM_HELLO, params_json: std.json.encode(hello) },
+        )?
+        assert resp.ok
+        assert !stop
+        assert followups.len() == 1
+
+        let welcome = std.json.decode<protocol.Welcome>(resp.result_json)?
+        assert welcome.current_seq == 0
+
+        let dec = protocol.FrameDecoder.new()
+        dec.push(followups[0].view_of())
+        let .Some(frame) = dec.next()? else {
+            assert false
+            return
+        }
+        let snap = protocol.decode_json_frame<protocol.Snapshot>(frame)?
+        assert snap.current_seq == 0
+        assert snap.bots_json.contains("bot-wiped")
+    }
+}
+
+test "hello sends no followups when since_seq equals current_seq" {
+    provide { std.sys.Host } {
+        let (tmp, _paths, db) = open_test_db("forjar-srv-caughtup-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let _ = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_BOT_CREATED,
+            entity_id: "b1",
+            occurred_on: "2026-12-30T10:00:00Z",
+            payload_json: "{}",
+        })?
+        let _ = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_BOT_UPDATED,
+            entity_id: "b1",
+            occurred_on: "2026-12-30T10:00:01Z",
+            payload_json: "{}",
+        })?
+        let hello = protocol.Hello {
+            protocol_version: protocol.PROTOCOL_VERSION,
+            client_id: "desktop-caughtup",
+            since_seq: 2,
+        }
+        let (resp, followups, stop) = dispatch_rpc(
+            mut db,
+            "test-mac",
+            protocol.RpcRequest { id: "r-caughtup", method: protocol.METHOD_SYSTEM_HELLO, params_json: std.json.encode(hello) },
+        )?
+        assert resp.ok
+        assert !stop
+        assert followups.len() == 0
+    }
+}
+
+test "resolve_bot_working_dir ignores sidebar labels and prefers valid absolute directories" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-cwd-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let home_dir = "$root/home"
+        let proj_dir = "$root/project"
+        let extra_dir = "$root/extra"
+        let explicit_dir = "$root/explicit"
+        std.sys.Fs.make_dir_all(home_dir)?
+        std.sys.Fs.make_dir_all(proj_dir)?
+        std.sys.Fs.make_dir_all(extra_dir)?
+        std.sys.Fs.make_dir_all(explicit_dir)?
+
+        // Sidebar label "Personal" must NOT be returned; falls back to home_dir.
+        let bot_label = daemon.bots.Bot {
+            bot_id: "b1",
+            name: "Forge",
+            folder: "Personal",
+            home_dir: home_dir.clone(),
+            projects_json: "[]",
+            folders_json: "[]",
+        }
+        assert resolve_bot_working_dir(bot_label) == home_dir
+
+        let projects_vec: Vec<str> = ["/nonexistent/forjar-missing", proj_dir.clone()]
+        let extra_vec: Vec<str> = [extra_dir.clone()]
+        let proj_only_vec: Vec<str> = [proj_dir.clone()]
+
+        // Existing absolute project dir wins over sidebar label.
+        let bot_proj = daemon.bots.Bot {
+            bot_id: "b2",
+            name: "Forge",
+            folder: "Personal",
+            home_dir: home_dir.clone(),
+            projects_json: std.json.encode(projects_vec),
+            folders_json: std.json.encode(extra_vec),
+        }
+        assert resolve_bot_working_dir(bot_proj) == proj_dir
+
+        // Existing absolute folder in folders_json wins when projects_json has none.
+        let bot_extra = daemon.bots.Bot {
+            bot_id: "b3",
+            name: "Forge",
+            folder: "Work",
+            home_dir: home_dir.clone(),
+            projects_json: "[]",
+            folders_json: std.json.encode(extra_vec),
+        }
+        assert resolve_bot_working_dir(bot_extra) == extra_dir
+
+        // Existing absolute bot.folder wins over everything.
+        let bot_explicit = daemon.bots.Bot {
+            bot_id: "b4",
+            name: "Forge",
+            folder: explicit_dir.clone(),
+            home_dir: home_dir.clone(),
+            projects_json: std.json.encode(proj_only_vec),
+            folders_json: std.json.encode(extra_vec),
+        }
+        assert resolve_bot_working_dir(bot_explicit) == explicit_dir
+    }
+}
+
+test "wake.create on a missing ticket answers an error and the daemon keeps serving" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-wakefk-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let replies = serve_requests(mut db, paths, [
+            rpc_request("bot", protocol.METHOD_BOT_CREATE, "{\"bot_id\":\"bot-fk\",\"name\":\"FK\"}"),
+            rpc_request("bad", protocol.METHOD_WAKE_CREATE, "{\"bot_id\":\"bot-fk\",\"ticket_id\":\"tkt-none\",\"name\":\"W\",\"kind\":\"cron\",\"config_json\":\"{\\\"expr\\\":\\\"0 9 * * *\\\"}\"}"),
+            rpc_request("good", protocol.METHOD_WAKE_CREATE, "{\"bot_id\":\"bot-fk\",\"name\":\"W\",\"kind\":\"cron\",\"config_json\":\"{\\\"expr\\\":\\\"0 9 * * *\\\"}\"}"),
+        ])?
+        assert replies.len() == 3
+        assert !replies[1].ok
+        assert replies[1].error_code == .Some(protocol.ERR_TICKET_NOT_FOUND)
+        assert replies[2].ok
+    }
+}
+
+test "a storage failure inside one RPC is answered and logged, and the next RPCs still work" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-sqlerr-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let _ = serve_requests(mut db, paths, [
+            rpc_request("bot", protocol.METHOD_BOT_CREATE, "{\"bot_id\":\"bot-sq\",\"name\":\"SQ\"}"),
+            rpc_request("tkt", protocol.METHOD_TICKET_CREATE, "{\"ticket_id\":\"tkt-sq\",\"bot_id\":\"bot-sq\",\"title\":\"T\"}"),
+        ])?
+        let _ = db.exec("DROP TABLE ticket_comments;")?
+
+        let replies = serve_requests(mut db, paths, [
+            rpc_request("boom", protocol.METHOD_TICKET_COMMENT, "{\"ticket_id\":\"tkt-sq\",\"body\":\"hi\"}"),
+            rpc_request("after", protocol.METHOD_TICKET_CREATE, "{\"ticket_id\":\"tkt-sq2\",\"bot_id\":\"bot-sq\",\"title\":\"T2\"}"),
+            rpc_request("ping", protocol.METHOD_SYSTEM_PING, "{}"),
+        ])?
+        assert replies.len() == 3
+        assert !replies[0].ok
+        assert replies[0].error_code == .Some(protocol.ERR_DATABASE)
+        assert replies[1].ok
+        assert replies[2].ok
+        assert !db.is_in_transaction()
+        assert std.sys.Fs.read_text(paths.log_file())?.contains("storage failure isolated stage=[rpc method=ticket.comment]")
+    }
+}
+
+test "skills, connectors, secret isolation and terminal counts work over RPC" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-skl-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let b = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "b1",
+            method: protocol.METHOD_BOT_CREATE,
+            params_json: "{\"bot_id\":\"bot-skl\",\"name\":\"Forge Skills\"}",
+        })?
+        assert b.response.ok
+
+        // skills.import -> skills.list -> skills.approve -> skills.reject -> skills.remove
+        let imp = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "s1",
+            method: protocol.METHOD_SKILLS_IMPORT,
+            params_json: "{\"bot_id\":\"bot-skl\",\"name\":\"lint-gate\",\"content\":\"---\\ndescription: Run lint\\n---\\n# lint\"}",
+        })?
+        assert imp.response.ok
+        assert imp.response.result_json.contains("\"status\":\"pending\"")
+
+        let app = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "s2",
+            method: protocol.METHOD_SKILLS_APPROVE,
+            params_json: "{\"bot_id\":\"bot-skl\",\"name\":\"lint-gate\",\"expected_content_hash\":\"${daemon.storage.sha256_hex("---\ndescription: Run lint\n---\n# lint")}\"}",
+        })?
+        assert app.response.ok
+        assert app.response.result_json.contains("\"status\":\"approved\"")
+
+        let rej = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "s3",
+            method: protocol.METHOD_SKILLS_REJECT,
+            params_json: "{\"bot_id\":\"bot-skl\",\"name\":\"lint-gate\"}",
+        })?
+        assert rej.response.ok
+        assert rej.response.result_json.contains("\"status\":\"rejected\"")
+
+        let sl = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "s4",
+            method: protocol.METHOD_SKILLS_LIST,
+            params_json: "{\"bot_id\":\"bot-skl\"}",
+        })?
+        assert sl.response.ok
+        assert sl.response.result_json.contains("lint-gate")
+
+        let sd = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "s5",
+            method: protocol.METHOD_SKILLS_DISCOVER_MAC,
+            params_json: "{\"extra_dirs\":[]}",
+        })?
+        assert sd.response.ok
+
+        let sr = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "s6",
+            method: protocol.METHOD_SKILLS_REMOVE,
+            params_json: "{\"bot_id\":\"bot-skl\",\"name\":\"lint-gate\"}",
+        })?
+        assert sr.response.ok
+        assert sr.response.result_json.contains("\"removed\":true")
+
+        // connectors.add -> connectors.list -> connectors.remove (secret NEVER in response/DB/event_log)
+        let canary = "sk-RPC-CANARY-7711"
+        let ca = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "c1",
+            method: protocol.METHOD_CONNECTORS_ADD,
+            params_json: "{\"bot_id\":\"bot-skl\",\"name\":\"linear\",\"url\":\"https://api.linear.app?k={{secret:LINEAR_TOKEN}}\",\"secrets\":[{\"key\":\"LINEAR_TOKEN\",\"value\":\"$canary\"}]}",
+        })?
+        assert ca.response.ok
+        assert !ca.response.result_json.contains(canary)
+        assert ca.response.result_json.contains("\"has_secret\":true")
+        assert ca.response.result_json.contains("LINEAR_TOKEN")
+
+        let cl = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "c2",
+            method: protocol.METHOD_CONNECTORS_LIST,
+            params_json: "{\"bot_id\":\"bot-skl\"}",
+        })?
+        assert cl.response.ok
+        assert !cl.response.result_json.contains(canary)
+        assert cl.response.result_json.contains("LINEAR_TOKEN")
+
+        let db_bytes = std.sys.Fs.read(paths.database())?
+        assert !std.text.from_utf8_lossy(db_bytes.view_of()).contains(canary)
+
+        let cr = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "c3",
+            method: protocol.METHOD_CONNECTORS_REMOVE,
+            params_json: "{\"bot_id\":\"bot-skl\",\"name\":\"linear\"}",
+        })?
+        assert cr.response.ok
+        assert cr.response.result_json.contains("\"removed\":true")
+
+        // machine_info reflects supplied active_terminals count accurately.
+        let mi = build_machine_info_with_terminals_in_path(mut db, "test-mac", 3, std.sys.Env.var("PATH") ?? "")?
+        assert mi.counts.active_terminals == 3
+    }
+}
+
+test "terminal RPC lifecycle streams raw TerminalBytes and updates live counts" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-pty-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let (srv_fd, cli_fd) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move cli_fd)
+        let raw_srv = std.os.into_raw(move srv_fd)
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        std.sys.Poll.register(mut poll, raw_srv, std.sys.Token { raw: raw_srv.to_u64() + CLIENT_TOKENS }, std.sys.Interest.of(.Readable))?
+
+        let state = ServerState.new(paths, "test-mac")?
+        state.clients.insert(raw_srv, Client { fd: raw_srv, greeted: true, wants_terminal_bytes: true })
+        defer close_all_clients(mut state, mut poll)
+
+        let terminals: Vec<daemon.terminals.OwnerTerminal> = Vec.new_linear()
+        let test_err: Option<bsqlite.Error> = try {
+            // Open owner PTY shell.
+            let opened = handle_terminal_rpc(mut state, mut terminals, mut db, mut poll, protocol.RpcRequest {
+                id: "to1",
+                method: protocol.METHOD_TERMINAL_OPEN,
+                params_json: "{\"cwd\":${std.json.encode(tmp.path())},\"rows\":24,\"cols\":80,\"shell\":\"/bin/sh\"}",
+            })?
+            assert opened.response.ok
+            assert opened.broadcasts.len() == 1
+            assert opened.broadcasts[0].event_type == protocol.EVENT_TERMINAL_OPENED
+            let info_opt: Option<daemon.terminals.TerminalInfo> = try {
+                .Some(std.json.decode<daemon.terminals.TerminalInfo>(opened.response.result_json)?)
+            } catch {
+                std.json.Bad { .. } => .None
+            }
+            assert info_opt.is_some()
+            let id_opt: Option<[u8; 16]> = match info_opt {
+                .Some(info) => try {
+                    .Some(daemon.terminals.parse_terminal_id(info.terminal_id)?)
+                } catch {
+                    daemon.terminals.InvalidTerminalInputError { .. } => .None
+                }
+                .None => .None
+            }
+            assert id_opt.is_some()
+            if info_opt is .Some(info) && id_opt is .Some(id_bytes) {
+                let tid = info.terminal_id.clone()
+
+                // Active count is 1 and terminal.list includes only owner PTY.
+                let listed = handle_terminal_rpc(mut state, mut terminals, mut db, mut poll, protocol.RpcRequest {
+                    id: "tl1",
+                    method: protocol.METHOD_TERMINAL_LIST,
+                    params_json: "{}",
+                })?
+                assert listed.response.ok
+                assert listed.response.result_json.contains(tid)
+                let mi1 = build_machine_info_with_terminals_in_path(mut db, "test-mac", state.terminal_info.len(), std.sys.Env.var("PATH") ?? "")?
+                assert mi1.counts.active_terminals == 1
+
+                // Send raw bytes over FrameKind.TerminalBytes payload path.
+                let in_payload = std.bytes.Bytes.new()
+                in_payload.push_bytes(id_bytes)
+                in_payload.push_str("echo WIRE_PTY_OK\n")
+                handle_terminal_bytes_frame(mut state, mut terminals, mut poll, raw_srv, in_payload.view_of())
+
+                // Pump PTY readability via Poller and verify raw FrameKind.TerminalBytes frame arrives at client.
+                let token_opt: Option<u64> = .None
+                for tok in state.terminal_by_token.keys_view() {
+                    token_opt = .Some(tok)
+                    break
+                }
+                assert token_opt.is_some()
+                if token_opt is .Some(pty_token) {
+                    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+                    let dec = protocol.FrameDecoder.new()
+                    let recv_buf = std.bytes.Bytes.with_capacity(8192)
+                    let out_bytes = std.bytes.Bytes.new()
+                    let saw_marker = false
+                    for _ in 0..20 {
+                        let _ = try {
+                            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(150_000_000))?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false
+                        }
+                        serve_terminal(mut state, mut terminals, mut db, mut poll, std.sys.PollEvent { token: std.sys.Token { raw: pty_token }, readable: true, writable: false, hangup: false, error: false })?
+                        recv_buf.clear()
+                        let _ = try {
+                            let n = std.sys.Net.recv_upto(cli_fd, mut recv_buf, 8192)?
+                            if n > 0 { dec.push(recv_buf.view_of()) }
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false
+                        }
+                        while true {
+                            let f_opt = dec.next() catch { protocol.InvalidFrameError { .. } => .None }
+                            let .Some(frame) = f_opt else { break }
+                            if frame.kind == .TerminalBytes {
+                                let chunk = protocol.decode_terminal_bytes(frame.payload.view_of()) catch {
+                                    protocol.InvalidFrameError { .. } => continue
+                                }
+                                if chunk.terminal_id == id_bytes {
+                                    out_bytes.push_bytes(chunk.data.view_of())
+                                }
+                            }
+                        }
+                        if std.text.from_utf8_lossy(out_bytes.view_of()).contains("WIRE_PTY_OK") {
+                            saw_marker = true
+                            break
+                        }
+                    }
+                    assert saw_marker
+                }
+
+                // Resize rejects out-of-range dims and accepts valid dims.
+                let bad_resize = handle_terminal_rpc(mut state, mut terminals, mut db, mut poll, protocol.RpcRequest {
+                    id: "tr-bad",
+                    method: protocol.METHOD_TERMINAL_RESIZE,
+                    params_json: "{\"terminal_id\":\"$tid\",\"rows\":999,\"cols\":80}",
+                })?
+                assert !bad_resize.response.ok
+                let ok_resize = handle_terminal_rpc(mut state, mut terminals, mut db, mut poll, protocol.RpcRequest {
+                    id: "tr-ok",
+                    method: protocol.METHOD_TERMINAL_RESIZE,
+                    params_json: "{\"terminal_id\":\"$tid\",\"rows\":40,\"cols\":120}",
+                })?
+                assert ok_resize.response.ok
+                assert ok_resize.response.result_json.contains("\"rows\":40")
+
+                // Close terminal and verify active_terminals drops back to 0.
+                let closed = handle_terminal_rpc(mut state, mut terminals, mut db, mut poll, protocol.RpcRequest {
+                    id: "tc1",
+                    method: protocol.METHOD_TERMINAL_CLOSE,
+                    params_json: "{\"terminal_id\":\"$tid\"}",
+                })?
+                assert closed.response.ok
+                assert closed.broadcasts.len() == 1
+                assert closed.broadcasts[0].event_type == protocol.EVENT_TERMINAL_CLOSED
+                let mi2 = build_machine_info_with_terminals_in_path(mut db, "test-mac", state.terminal_info.len(), std.sys.Env.var("PATH") ?? "")?
+                assert mi2.counts.active_terminals == 0
+            }
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        stop_all_terminals(mut state, move terminals, mut poll)
+        if test_err is .Some(e) { fail e }
+    }
+}
+
+test "ungreeted socket client cannot inject TerminalBytes into live owner PTY" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-ug-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let (srv1_fd, cli1_fd) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move cli1_fd)
+        let raw_srv1 = std.os.into_raw(move srv1_fd)
+        let (srv2_fd, cli2_fd) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move cli2_fd)
+        let raw_srv2 = std.os.into_raw(move srv2_fd)
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        std.sys.Poll.register(mut poll, raw_srv1, std.sys.Token { raw: raw_srv1.to_u64() + CLIENT_TOKENS }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register(mut poll, raw_srv2, std.sys.Token { raw: raw_srv2.to_u64() + CLIENT_TOKENS }, std.sys.Interest.of(.Readable))?
+
+        let state = ServerState.new(paths, "test-mac")?
+        state.clients.insert(raw_srv1, Client { fd: raw_srv1, greeted: true, wants_terminal_bytes: true })
+        state.clients.insert(raw_srv2, Client { fd: raw_srv2, greeted: false })
+        defer close_all_clients(mut state, mut poll)
+
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer stop_all_engines(mut state, move children, mut poll)
+        let terminals: Vec<daemon.terminals.OwnerTerminal> = Vec.new_linear()
+
+        let test_err: Option<bsqlite.Error> = try {
+            let opened = handle_terminal_rpc(mut state, mut terminals, mut db, mut poll, protocol.RpcRequest {
+                id: "to-ug",
+                method: protocol.METHOD_TERMINAL_OPEN,
+                params_json: "{\"cwd\":${std.json.encode(tmp.path())},\"rows\":24,\"cols\":80,\"shell\":\"/bin/sh\"}",
+            })?
+            assert opened.response.ok
+            let info = std.json.decode<daemon.terminals.TerminalInfo>(opened.response.result_json) catch {
+                std.json.Bad { .. } => fail bsqlite.Error.Usage
+            }
+            let id_bytes = daemon.terminals.parse_terminal_id(info.terminal_id) catch {
+                daemon.terminals.InvalidTerminalInputError { .. } => fail bsqlite.Error.Usage
+            }
+
+            // Ungreeted client sends TerminalBytes directly through handle_frame.
+            let evil_bytes = std.bytes.Bytes.new()
+            evil_bytes.push_bytes(id_bytes)
+            evil_bytes.push_str("echo UNGREETED_INJECTED_BAD\n")
+            let evil_frame = protocol.Frame { kind: .TerminalBytes, payload: evil_bytes.view_of().to_vec() }
+            let _ = handle_frame(mut state, mut children, mut terminals, mut db, mut poll, raw_srv2, evil_frame)
+
+            // Ungreeted client must be marked gone and receive InvalidFrameError.
+            let ug_gone = match state.clients.get_view(raw_srv2) {
+                .Some(c) => c.gone
+                .None => true
+            }
+            assert ug_gone
+            let err_buf = std.bytes.Bytes.with_capacity(4096)
+            let _ = try { std.sys.Net.recv_upto(cli2_fd, mut err_buf, 4096)? } catch { std.sys.IoError { .. } => 0 }
+            let err_dec = protocol.FrameDecoder.new()
+            if !err_buf.is_empty() {
+                err_dec.push(err_buf.view_of())
+            } else if state.clients.get_view(raw_srv2) is .Some(c) {
+                err_dec.push(c.outbox.view_of())
+            }
+            let rej_frame = err_dec.next() catch { protocol.InvalidFrameError { .. } => .None }
+            assert rej_frame is .Some(_)
+            if rej_frame is .Some(rf) {
+                let txt = std.text.from_utf8_lossy(rf.payload.view_of())
+                assert txt.contains(protocol.ERR_INVALID_FRAME)
+            }
+
+            // Greeted client sends benign marker and verifies ONLY greeted marker appears in PTY output.
+            let good_bytes = std.bytes.Bytes.new()
+            good_bytes.push_bytes(id_bytes)
+            good_bytes.push_str("echo GREETED_ONLY_OK\n")
+            let _ = handle_frame(mut state, mut children, mut terminals, mut db, mut poll, raw_srv1, protocol.Frame { kind: .TerminalBytes, payload: good_bytes.view_of().to_vec() })
+
+            let token_opt: Option<u64> = .None
+            for tok in state.terminal_by_token.keys_view() {
+                token_opt = .Some(tok)
+                break
+            }
+            if token_opt is .Some(pty_token) {
+                let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+                let dec = protocol.FrameDecoder.new()
+                let recv_buf = std.bytes.Bytes.with_capacity(8192)
+                let out_bytes = std.bytes.Bytes.new()
+                let saw_ok = false
+                for _ in 0..20 {
+                    let _ = try {
+                        let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(150_000_000))?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    serve_terminal(mut state, mut terminals, mut db, mut poll, std.sys.PollEvent { token: std.sys.Token { raw: pty_token }, readable: true, writable: false, hangup: false, error: false })?
+                    recv_buf.clear()
+                    let _ = try {
+                        let n = std.sys.Net.recv_upto(cli1_fd, mut recv_buf, 8192)?
+                        if n > 0 { dec.push(recv_buf.view_of()) }
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    while true {
+                        let f_opt = dec.next() catch { protocol.InvalidFrameError { .. } => .None }
+                        let .Some(frame) = f_opt else { break }
+                        if frame.kind == .TerminalBytes {
+                            let chunk = protocol.decode_terminal_bytes(frame.payload.view_of()) catch {
+                                protocol.InvalidFrameError { .. } => continue
+                            }
+                            if chunk.terminal_id == id_bytes {
+                                out_bytes.push_bytes(chunk.data.view_of())
+                            }
+                        }
+                    }
+                    if std.text.from_utf8_lossy(out_bytes.view_of()).contains("GREETED_ONLY_OK") {
+                        saw_ok = true
+                        break
+                    }
+                }
+                let captured = std.text.from_utf8_lossy(out_bytes.view_of())
+                assert saw_ok
+                assert !captured.contains("UNGREETED_INJECTED_BAD")
+            }
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        stop_all_terminals(mut state, move terminals, mut poll)
+        if test_err is .Some(e) { fail e }
+    }
+}
+
+test "terminal.open checks duplicate terminal_id before MAX_TERMINALS cap" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-cap-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+
+        let state = ServerState.new(paths, "test-mac")?
+        let terminals: Vec<daemon.terminals.OwnerTerminal> = Vec.new_linear()
+        let dup_id = "00000000000000000000000000000001"
+        for i in 0..daemon.terminals.MAX_TERMINALS {
+            let hex = if i == 1 { dup_id.clone() } else { "000000000000000000000000000000${if i < 10 { "0$i" } else { "$i" }}" }
+            state.terminal_info.insert(hex.clone(), daemon.terminals.TerminalInfo {
+                terminal_id: hex,
+                shell: "/bin/sh",
+                cwd: tmp.path(),
+                rows: 24,
+                cols: 80,
+                pid: 100u32 + i.to_u32(),
+                owner_only: true,
+                created_at: "2026-12-30T16:00:00Z",
+            })
+        }
+
+        let test_err: Option<bsqlite.Error> = try {
+            let dup = handle_terminal_rpc(mut state, mut terminals, mut db, mut poll, protocol.RpcRequest {
+                id: "dup-1",
+                method: protocol.METHOD_TERMINAL_OPEN,
+                params_json: "{\"terminal_id\":\"$dup_id\",\"cwd\":${std.json.encode(tmp.path())}}",
+            })?
+            assert !dup.response.ok
+            assert dup.response.error_code == .Some("TerminalAlreadyExistsError")
+
+            let full = handle_terminal_rpc(mut state, mut terminals, mut db, mut poll, protocol.RpcRequest {
+                id: "full-1",
+                method: protocol.METHOD_TERMINAL_OPEN,
+                params_json: "{\"terminal_id\":\"ffffffffffffffffffffffffffffffff\",\"cwd\":${std.json.encode(tmp.path())}}",
+            })?
+            assert !full.response.ok
+            assert full.response.error_code == .Some("TerminalLimitReachedError")
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        stop_all_terminals(mut state, move terminals, mut poll)
+        if test_err is .Some(e) { fail e }
+    }
+}
+
+test "bot.delete enforces guards and transfers open work atomically" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-del-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-05-01T10:00:00Z"
+        let b1 = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-only"),
+            name: "OnlyBot",
+            permission: "full",
+        }, now)?
+        let _ = daemon.tickets.create_ticket(mut db, daemon.tickets.CreateTicketParams {
+            ticket_id: .Some("tkt-open"),
+            bot_id: b1.bot.bot_id.clone(),
+            title: "Still open",
+            status: "todo",
+        }, now)?
+
+        // Last bot with open ticket -> CannotDeleteLastBotWithOpenTicketsError.
+        let last_err = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "d1",
+            method: protocol.METHOD_BOT_DELETE,
+            params_json: "{\"bot_id\":\"bot-only\"}",
+        })?
+        assert !last_err.response.ok
+        assert (last_err.response.error_code ?? "") == protocol.ERR_CANNOT_DELETE_LAST_BOT_WITH_OPEN_TICKETS
+
+        // Add second bot; deleting without transfer_to_bot_id -> BotHasOpenWorkError.
+        let b2 = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-keep"),
+            name: "KeepBot",
+            permission: "full",
+        }, now)?
+        let _ = daemon.workers.launch_worker(mut db, paths, daemon.workers.LaunchWorkerParams {
+            worker_id: .Some("wrk-del"),
+            bot_id: b1.bot.bot_id.clone(),
+            chat_id: b1.home_chat_id.clone(),
+            ticket_id: .Some("tkt-open"),
+            title: "Worker on deleted bot",
+        }, now)?
+        let _ = daemon.wakes.create_wake(mut db, daemon.wakes.CreateWakeParams {
+            wake_id: .Some("wk-del"),
+            bot_id: b1.bot.bot_id.clone(),
+            ticket_id: .Some("tkt-open"),
+            name: "Wake on deleted bot",
+            kind: "cron",
+            config_json: "{\"expr\":\"0 * * * *\"}",
+        }, now)?
+
+        let open_err = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "d2",
+            method: protocol.METHOD_BOT_DELETE,
+            params_json: "{\"bot_id\":\"bot-only\"}",
+        })?
+        assert !open_err.response.ok
+        assert (open_err.response.error_code ?? "") == protocol.ERR_BOT_HAS_OPEN_WORK
+
+        // Deleting with transfer_to_bot_id moves ticket, worker, and wake atomically.
+        let ok_del = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "d3",
+            method: protocol.METHOD_BOT_DELETE,
+            params_json: "{\"bot_id\":\"bot-only\",\"transfer_to_bot_id\":\"bot-keep\"}",
+        })?
+        assert ok_del.response.ok
+        assert (daemon.tickets.get_ticket(mut db, "tkt-open")?).bot_id == "bot-keep"
+        assert (daemon.workers.get_worker(mut db, "wrk-del")?).bot_id == "bot-keep"
+        assert (daemon.wakes.get_wake(mut db, "wk-del")?).bot_id == "bot-keep"
+        assert (daemon.wakes.get_wake(mut db, "wk-del")?).chat_id == .Some(b2.home_chat_id)
+    }
+}
+
+test "bot.delete removes closed tickets and their child rows without a foreign key failure" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-del-child-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-05-01T10:00:00Z"
+        let b = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("ask-bot-del"),
+            name: "AskBotDel",
+            permission: "ask",
+        }, now)?
+        let t = daemon.tickets.create_ticket(mut db, daemon.tickets.CreateTicketParams {
+            ticket_id: .Some("t-ask-closed"),
+            bot_id: b.bot.bot_id.clone(),
+            title: "Will close",
+            status: "working",
+        }, now)?
+        let _ = daemon.tickets.comment_ticket(mut db, daemon.tickets.CommentTicketParams {
+            ticket_id: t.ticket.ticket_id.clone(),
+            author_kind: "owner",
+            author_name: "Owner",
+            body: "comment",
+        }, now)?
+        let _ = daemon.wakes.create_wake(mut db, daemon.wakes.CreateWakeParams {
+            wake_id: .Some("wk-del-closed"),
+            bot_id: b.bot.bot_id.clone(),
+            ticket_id: .Some(t.ticket.ticket_id.clone()),
+            name: "Wake",
+            kind: "cron",
+            config_json: "{\"expr\":\"0 * * * *\"}",
+        }, now)?
+        let apr_answered = daemon.approvals.request_approval(mut db, daemon.approvals.CreateApprovalParams {
+            bot_id: b.bot.bot_id.clone(),
+            chat_id: b.home_chat_id.clone(),
+            ticket_id: .Some(t.ticket.ticket_id.clone()),
+            kind: "permission",
+            payload_json: "{\"tool\":\"Bash\"}",
+        }, now)?
+        let _ = daemon.approvals.resolve_approval_in_tx(mut db, apr_answered.approval.approval_id, "{\"decision\":\"allow\"}", now)?
+        let _ = daemon.workers.launch_worker(mut db, paths, daemon.workers.LaunchWorkerParams {
+            worker_id: .Some("wrk-del-closed"),
+            bot_id: b.bot.bot_id.clone(),
+            chat_id: b.home_chat_id.clone(),
+            ticket_id: .Some(t.ticket.ticket_id.clone()),
+            title: "Closed ticket worker",
+        }, now)?
+        let _ = daemon.workers.complete_worker(mut db, daemon.workers.CompleteWorkerParams {
+            worker_id: "wrk-del-closed",
+            status: "done",
+            summary: "finished",
+            now: now.clone(),
+        })?
+        let (_closed, _stopped, _kills) = daemon.tickets.close_ticket_nonblocking(mut db, paths, daemon.tickets.CloseTicketParams {
+            ticket_id: t.ticket.ticket_id.clone(),
+            close_note: "done",
+        }, now)?
+
+        // 0 open tickets, no transfer_to_bot_id -> MUST succeed cleanly without FK crash.
+        let del = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "del-1",
+            method: protocol.METHOD_BOT_DELETE,
+            params_json: "{\"bot_id\":\"ask-bot-del\"}",
+        })?
+        assert del.response.ok
+        assert (daemon.bots.list_bots(mut db)?).len() == 0
+    }
+}

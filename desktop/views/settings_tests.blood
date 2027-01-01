@@ -1,0 +1,801 @@
+namespace desktop.views
+
+priv fn memory_control_exists(s: desktop.state.AppState, keys: Vec<str>) -> bool {
+    let scene = ui.Scene.open<Msg>(4096, 1280.0, 900.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+    let id = ui.key("root_stack").child("app_shell").child("frame_outer").child("app_frame")
+        .child("bot_settings_pane").child("bs_scroll").child("bs_center_col").child("bs_body_col")
+    for k in keys {
+        id = id.child(k)
+    }
+    scene.control(id) is .Some(_)
+}
+
+test "offline machine blocks mutating actions with error banner and renders Machines UI" {
+    let s = desktop.state.AppState.new()
+    let cmds = ui.Cmds<Msg>.new()
+    let t0: u64 = 10_000_000_000u64
+
+    s.upsert_machine(desktop.state.MachineEntry {
+        machine_id: "vm-off",
+        name: "Offline VM",
+        kind: "ssh",
+        ssh_target: "alice@vm-off.local",
+        status: .Offline,
+        offline_since: .Some("2026-12-30T15:55:00Z"),
+    })
+    s.upsert_bot(desktop.state.BotItem { bot_id: "b-off", machine_id: "vm-off", name: "Atlas" })
+    s.select_bot("b-off")
+    let cid = s.sidebar.chats[0].chat_id.clone()
+    s.append_block_at(desktop.state.StreamBlock {
+        block_id: "blk-off-apr",
+        chat_id: cid.clone(),
+        kind: .Permission,
+        text: "ls -la",
+        approval_id: .Some("apr-off"),
+    }, t0)
+
+    // 1. SendChat blocked on offline machine
+    s.chat.composer.set_text("hello offline")
+    on_msg_at(mut s, .SendChat, mut cmds, t0 + 600_000_000u64)
+    assert s.chat_block_count(cid) == 1u64
+    assert s.chat.error_banner is .Some(_)
+
+    // 2. Dismiss clears banner
+    on_msg_at(mut s, .DismissErrorBanner, mut cmds, t0 + 610_000_000u64)
+    assert s.chat.error_banner is .None
+
+    // 3. SubmitAvatarModal blocked on offline machine
+    s.active_modal = .EditAvatar { bot_id: "b-off" }
+    s.avatar_draft.name = "Renamed"
+    on_msg_at(mut s, .SubmitAvatarModal, mut cmds, t0 + 620_000_000u64)
+    assert s.sidebar.bots[0].name == "Atlas"
+    assert s.chat.error_banner is .Some(_)
+    on_msg_at(mut s, .DismissErrorBanner, mut cmds, t0 + 630_000_000u64)
+
+    // 4. ConfirmDeleteBot blocked on offline machine
+    on_msg_at(mut s, .ConfirmDeleteBot { bot_id: "b-off" }, mut cmds, t0 + 640_000_000u64)
+    assert s.sidebar.bots.len() == 1u64
+    assert s.chat.error_banner is .Some(_)
+    on_msg_at(mut s, .DismissErrorBanner, mut cmds, t0 + 650_000_000u64)
+
+    // 5. ResolveApproval blocked on offline machine even after settle timer
+    on_msg_at(mut s, .ResolveApproval { approval_id: "apr-off", allow: true }, mut cmds, t0 + 700_000_000u64)
+    assert !test_block_at(s, cid, 0u64).answered
+    assert s.chat.error_banner is .Some(_)
+    on_msg_at(mut s, .DismissErrorBanner, mut cmds, t0 + 705_000_000u64)
+
+    // 5b. All 10 remaining mutating UI actions must be blocked on offline machine
+    on_msg_at(mut s, .ToggleBotPaused { bot_id: "b-off" }, mut cmds, t0 + 710_000_000u64)
+    assert !s.sidebar.bots[0].paused
+    assert s.chat.error_banner is .Some(_)
+    on_msg_at(mut s, .DismissErrorBanner, mut cmds, t0 + 711_000_000u64)
+
+    on_msg_at(mut s, .ToggleBotPinned { bot_id: "b-off" }, mut cmds, t0 + 712_000_000u64)
+    assert !s.sidebar.bots[0].pinned
+    assert s.chat.error_banner is .Some(_)
+    on_msg_at(mut s, .DismissErrorBanner, mut cmds, t0 + 713_000_000u64)
+
+    on_msg_at(mut s, .NewChat { bot_id: "b-off" }, mut cmds, t0 + 718_000_000u64)
+    assert s.sidebar.chats.len() == 1u64
+    assert s.chat.error_banner is .Some(_)
+    on_msg_at(mut s, .DismissErrorBanner, mut cmds, t0 + 719_000_000u64)
+
+    s.rename_draft = "Should Fail"
+    on_msg_at(mut s, .SubmitRenameChat { chat_id: cid.clone() }, mut cmds, t0 + 720_000_000u64)
+    assert s.sidebar.chats[0].title == "Home Chat"
+    assert s.chat.error_banner is .Some(_)
+    on_msg_at(mut s, .DismissErrorBanner, mut cmds, t0 + 721_000_000u64)
+
+    s.sidebar.chats.push(desktop.state.ChatItem { chat_id: "c-extra", bot_id: "b-off", title: "Extra", is_home: false })
+    on_msg_at(mut s, .ConfirmDeleteChat { chat_id: "c-extra" }, mut cmds, t0 + 722_000_000u64)
+    assert s.sidebar.chats.len() == 2u64
+    assert s.chat.error_banner is .Some(_)
+    on_msg_at(mut s, .DismissErrorBanner, mut cmds, t0 + 723_000_000u64)
+
+    on_msg_at(mut s, .ToggleActiveBotPermission, mut cmds, t0 + 724_000_000u64)
+    assert s.sidebar.bots[0].permission == "full"
+    assert s.chat.error_banner is .Some(_)
+    on_msg_at(mut s, .DismissErrorBanner, mut cmds, t0 + 725_000_000u64)
+
+    on_msg_at(mut s, .SetActiveBotModel { model: "sonnet", effort: "high" }, mut cmds, t0 + 726_000_000u64)
+    assert s.sidebar.bots[0].model == ""
+    assert s.chat.error_banner is .Some(_)
+    on_msg_at(mut s, .DismissErrorBanner, mut cmds, t0 + 727_000_000u64)
+
+    s.chat.is_streaming = true
+    on_msg_at(mut s, .InterruptChat, mut cmds, t0 + 728_000_000u64)
+    assert s.chat.is_streaming
+    assert s.chat.error_banner is .Some(_)
+    on_msg_at(mut s, .DismissErrorBanner, mut cmds, t0 + 729_000_000u64)
+
+    // 6. Add SSH machine validates target (rejects option injection and '~/' remote_sock, accepts safe target)
+    on_msg_at(mut s, .SetAddMachineName { value: "Evil" }, mut cmds, t0)
+    on_msg_at(mut s, .SetAddMachineTarget { value: "-oProxyCommand=id" }, mut cmds, t0)
+    on_msg_at(mut s, .SubmitAddMachine, mut cmds, t0)
+    assert s.settings.machine_form_error is .Some(_)
+    assert s.sidebar.machines.len() == 2u64
+
+    on_msg_at(mut s, .SetAddMachineName { value: "Tilde" }, mut cmds, t0)
+    on_msg_at(mut s, .SetAddMachineTarget { value: "alice@staging.local" }, mut cmds, t0)
+    on_msg_at(mut s, .SetAddMachineRemoteSock { value: "~/.forjar-bots/daemon.sock" }, mut cmds, t0)
+    on_msg_at(mut s, .SubmitAddMachine, mut cmds, t0)
+    assert s.settings.machine_form_error is .Some(_)
+    assert s.sidebar.machines.len() == 2u64
+
+    s.run_dir = "/tmp/forjar-test-run"
+    on_msg_at(mut s, .SetAddMachineName { value: "Staging VM" }, mut cmds, t0)
+    on_msg_at(mut s, .SetAddMachineTarget { value: "alice@staging.local" }, mut cmds, t0)
+    on_msg_at(mut s, .SetAddMachineRemoteSock { value: "" }, mut cmds, t0)
+    on_msg_at(mut s, .SubmitAddMachine, mut cmds, t0)
+    assert s.settings.machine_form_error is .None
+    assert s.sidebar.machines.len() == 3u64
+    assert s.sidebar.machines[2].local_sock == "/tmp/forjar-test-run/remote-staging-vm.sock"
+
+    on_msg_at(mut s, .PreviewDeployDaemon { machine_id: "staging-vm" }, mut cmds, t0)
+    assert s.settings.deploy_preview is .Some(_)
+
+    // 7. Render offline chat banner, machine filter dropdown, and App Settings -> Machines
+    let scene = ui.Scene.open<Msg>(2048, 1280.0, 820.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    s.active_modal = .None
+    s.sidebar.machine_menu_open = true
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+
+    on_msg_at(mut s, .SelectSettings, mut cmds, t0)
+    on_msg_at(mut s, .SetAppSettingsSection { section: .Machines }, mut cmds, t0)
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+}
+
+test "closing a terminal tab or removing a secret waits for the machine to be connected" {
+    let s = desktop.state.AppState.new()
+    let cmds = ui.Cmds<Msg>.new()
+    s.conn_status = .Connecting
+    s.sidebar.machines[0].status = .Connecting
+    s.terminals.tabs.push(desktop.state.TerminalTabItem { tab_id: "term-1", machine_id: "local" })
+
+    on_msg_at(mut s, .CloseTerminalTab { tab_id: "term-1" }, mut cmds, 1_000_000_000u64)
+    on_msg_at(mut s, .DeleteConnectorSecret { secret_ref: "{{secret:GH_TOKEN}}" }, mut cmds, 2_000_000_000u64)
+
+    assert s.terminals.tabs.len() == 1u64
+    assert s.settings.pending_secret_delete is .None
+    assert s.pending_rpcs.is_empty()
+}
+
+test "a permission change while the machine is still connecting is refused, not painted" {
+    let s = desktop.state.AppState.new()
+    let cmds = ui.Cmds<Msg>.new()
+    s.upsert_bot(desktop.state.BotItem { bot_id: "b-1", name: "Forge" })
+    s.select_bot("b-1")
+    s.conn_status = .Connecting
+    s.sidebar.machines[0].status = .Connecting
+
+    on_msg_at(mut s, .ToggleActiveBotPermission, mut cmds, 10_000_000_000u64)
+
+    assert s.sidebar.bots[0].permission == "full"
+    assert s.pending_rpcs.is_empty()
+    assert s.offline_banner_text() == .Some("Connecting to machine…")
+    assert !s.toasts.is_empty()
+
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    on_msg_at(mut s, .ToggleActiveBotPermission, mut cmds, 11_000_000_000u64)
+
+    assert s.sidebar.bots[0].permission == "ask"
+    assert s.pending_rpcs.len() == 1u64
+}
+
+test "TerminalBytes frame encode/decode round-trips, validates 32-hex ids, and buffers separately" {
+    let hex_id = desktop.hosts.format_terminal_id_hex(42u64)
+    assert hex_id.len() == 32u64
+    let tid = protocol.parse_terminal_id(hex_id)?
+    let payload = std.bytes.of_str("echo ok\n")
+    let encoded = protocol.encode_terminal_bytes(tid, payload)?
+    let dec = protocol.FrameDecoder.new()
+    dec.push(encoded.view_of())
+    let .Some(frame) = dec.next()? else {
+        assert false
+        return
+    }
+    assert frame.kind == .TerminalBytes
+    let chunk = desktop.hosts.decode_terminal_frame(frame)?
+    assert chunk.terminal_id == tid
+    assert chunk.data.view_of() == payload
+
+    // Non-32-char and non-hex ids must fail closed
+    let bad_len = try protocol.parse_terminal_id("term-web-1")
+    assert bad_len is .Err(_)
+    let bad_hex = try protocol.parse_terminal_id("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")
+    assert bad_hex is .Err(_)
+
+    // Non-terminal frame kind must fail closed
+    let bad = protocol.Frame { kind: .ControlJson, payload: std.bytes.of_str("{}") }
+    let rejected = try desktop.hosts.decode_terminal_frame(bad)
+    assert rejected is .Err(_)
+
+    // drain_buffered_frames keeps ControlJson events and TerminalBytes chunks separated
+    let ev = protocol.EventEnvelope {
+        seq: 7u64,
+        event_type: protocol.EVENT_TERMINAL_OPENED,
+        entity_id: hex_id.clone(),
+        occurred_on: "2026-12-30T00:00:00Z",
+        payload_json: "{}",
+    }
+    let ev_frame = protocol.encode_json_frame(ev)?
+    let dec2 = protocol.FrameDecoder.new()
+    dec2.push(ev_frame.view_of())
+    dec2.push(encoded.view_of())
+    let out_events: Vec<protocol.EventEnvelope> = []
+    let out_snaps: Vec<protocol.Snapshot> = []
+    let out_terms: Vec<protocol.TerminalChunk> = []
+    let drained = desktop.hosts.drain_buffered_frames(mut dec2, mut out_events, mut out_snaps, mut out_terms)
+    assert drained == 2u64
+    assert out_events.len() == 1u64
+    assert out_events[0].event_type == protocol.EVENT_TERMINAL_OPENED
+    assert out_terms.len() == 1u64
+    assert out_terms[0].terminal_id == tid
+    assert out_terms[0].data.view_of() == payload
+}
+
+test "terminal-tabs.json persists atomically with mode 0600 and rejects symlinks via nofollow" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-bots-ttabs-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let tabs_path = "$root/terminal-tabs.json"
+
+        let tabs: Vec<desktop.hosts.TerminalTabRecord> = [
+            desktop.hosts.TerminalTabRecord { tab_id: "t-1", machine_id: "local", title: "web · pnpm dev", cwd: "~/repos/web", command: "pnpm dev" },
+            desktop.hosts.TerminalTabRecord { tab_id: "t-2", machine_id: "vm-1", title: "infra", cwd: "~/repos/infra", command: "" },
+        ]
+        assert desktop.hosts.save_terminal_tabs(tabs_path, tabs)
+        let st = std.sys.Fs.lstat(tabs_path)?
+        assert (st.mode & 0o777u16) == 0o600u16
+
+        let loaded = desktop.hosts.load_terminal_tabs(tabs_path)
+        assert loaded.len() == 2u64
+        assert loaded[0].tab_id == "t-1"
+        assert loaded[0].machine_id == "local"
+        assert loaded[0].title == "web · pnpm dev"
+        assert loaded[1].tab_id == "t-2"
+        assert loaded[1].machine_id == "vm-1"
+
+        // Symlink must be rejected by read_regular_bounded_nofollow
+        let link_path = "$root/symlink-tabs.json"
+        let ln_cmd = std.sys.command("ln")
+        std.sys.arg(mut ln_cmd, "-s")
+        std.sys.arg(mut ln_cmd, tabs_path)
+        std.sys.arg(mut ln_cmd, link_path)
+        let _ = std.sys.Process.run(ln_cmd)?
+        let symlink_loaded = desktop.hosts.load_terminal_tabs(link_path)
+        assert symlink_loaded.is_empty()
+    }
+}
+
+test "AppSettings includes all MVP sections and strictly omits legacy IDE tabs" {
+    let sections = desktop.state.app_settings_sections()
+    assert sections.len() == 10u64
+    let labels: Vec<str> = []
+    for sec in sections {
+        labels.push(sec.label())
+    }
+    assert labels.contains("Appearance")
+    assert labels.contains("Notifications & Sounds")
+    assert labels.contains("Keyboard")
+    assert labels.contains("CLIs")
+    assert labels.contains("Accounts")
+    assert labels.contains("Automations")
+    assert labels.contains("Machines")
+    assert labels.contains("Projects")
+    assert labels.contains("Terminal")
+    assert labels.contains("Sidebar & Inbox")
+    // `General` and `Git & GitHub` only held switches that did nothing.
+    assert !labels.contains("General")
+    assert !labels.contains("Git & GitHub")
+
+    // Strictly omitted legacy IDE tabs (ui-spec §1 delta #3)
+    assert !labels.contains("Files & Editor")
+    assert !labels.contains("Diff & Graph")
+    assert !labels.contains("Browser")
+}
+
+test "connector secret reference validation accepts {{secret:KEY}} only and rejects raw secrets" {
+    assert desktop.hosts.validate_secret_ref("{{secret:LINEAR_API_KEY}}")
+    assert desktop.hosts.validate_secret_ref("{{secret:GH_TOKEN_2}}")
+    assert desktop.hosts.validate_secret_ref("{{secret:_PRIVATE_KEY}}")
+    assert desktop.hosts.extract_secret_key("{{secret:LINEAR_API_KEY}}") == .Some("LINEAR_API_KEY")
+
+    assert !desktop.hosts.validate_secret_ref("")
+    assert !desktop.hosts.validate_secret_ref("{{secret:lowercase}}")
+    assert !desktop.hosts.validate_secret_ref("{{secret:}}")
+    assert !desktop.hosts.validate_secret_ref("{{secret:123_KEY}}")
+    assert !desktop.hosts.validate_secret_ref("{{secret:PATH}}")
+    assert !desktop.hosts.validate_secret_ref("{{secret:HOME}}")
+    assert !desktop.hosts.validate_secret_ref("{{secret:DYLD_INSERT_LIBRARIES}}")
+    assert !desktop.hosts.validate_secret_ref("{{secret:LD_PRELOAD}}")
+    assert !desktop.hosts.validate_secret_ref("{{secret:FORJAR_HOME}}")
+    assert !desktop.hosts.validate_secret_ref("{{secret:SSH_AUTH_SOCK}}")
+    assert !desktop.hosts.validate_secret_ref("sk-live-1234567890")
+    assert !desktop.hosts.validate_secret_ref("ghp_1234567890abcdef")
+    assert !desktop.hosts.validate_secret_ref("Bearer secret")
+
+    assert desktop.hosts.validate_connector_spec(desktop.hosts.ConnectorSpec {
+        name: "Linear",
+        transport: "url",
+        target: "https://mcp.linear.app/sse",
+        secret_ref: "{{secret:LINEAR_API_KEY}}",
+    }) == .None
+    assert desktop.hosts.validate_connector_spec(desktop.hosts.ConnectorSpec {
+        name: "LocalMCP",
+        transport: "command",
+        target: "npx -y mcp-server",
+        secret_ref: "",
+    }) == .None
+    assert desktop.hosts.validate_connector_spec(desktop.hosts.ConnectorSpec {
+        name: "BadSecret",
+        transport: "url",
+        target: "https://mcp.example.com",
+        secret_ref: "sk-raw-secret",
+    }) is .Some(_)
+    assert desktop.hosts.validate_connector_spec(desktop.hosts.ConnectorSpec {
+        name: "BadUrl",
+        transport: "url",
+        target: "https://mcp.example.com?token=ghp_abc",
+        secret_ref: "",
+    }) is .Some(_)
+    assert desktop.hosts.validate_connector_spec(desktop.hosts.ConnectorSpec {
+        name: "BadScheme",
+        transport: "url",
+        target: "ftp://example.com",
+        secret_ref: "",
+    }) is .Some(_)
+
+    // All 10 daemon secret patterns must be rejected in target
+    let leaked_targets: Vec<str> = [
+        "https://mcp.example.com?k=sk-abc123",
+        "https://mcp.example.com?k=ghp_abc123",
+        "https://mcp.example.com?k=gho_abc123",
+        "https://mcp.example.com?k=github_pat_abc123",
+        "https://mcp.example.com?k=lin_api_abc123",
+        "https://mcp.example.com?k=xoxb-abc123",
+        "https://mcp.example.com?k=xoxp-abc123",
+        "https://mcp.example.com?k=AIzaSyDummy",
+        "https://mcp.example.com?k=AKIAIOSFODNN7EXAMPLE",
+        "npx server --auth 'Bearer secret123'",
+    ]
+    for tgt in leaked_targets {
+        let tr = if tgt.starts_with("http") { "url" } else { "command" }
+        assert desktop.hosts.validate_connector_spec(desktop.hosts.ConnectorSpec {
+            name: "Leaked",
+            transport: tr,
+            target: tgt.clone(),
+            secret_ref: "",
+        }) is .Some(_)
+    }
+
+    // ui.desktop Notification helper via Memory layer
+    provide { ui.desktop.Host.Memory } {
+        desktop.hosts.send_desktop_notification("Forjar Bots", "Approval needed", .None, .Some("apr-1"))?
+    }
+}
+
+test "terminal, skill and connector actions send payloads that match the daemon schema verbatim" {
+    let s = make_workspace_state()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    let cmds = ui.Cmds<Msg>.new()
+
+    // 1. terminal.open: 32-hex terminal_id, no command field, ~ -> "", connected stays false until confirmed
+    on_msg(mut s, .SetTerminalPickerFolder { value: "~" }, mut cmds)
+    on_msg(mut s, .SetTerminalPickerCommand { value: "pnpm dev" }, mut cmds)
+    on_msg(mut s, .SubmitNewTerminalTab, mut cmds)
+    assert s.terminals.tabs.len() == 1u64
+    let tab_id = s.terminals.tabs[0].tab_id.clone()
+    assert tab_id.len() == 32u64
+    assert !s.terminals.tabs[0].connected
+    assert s.terminals.tabs[0].command == "pnpm dev"
+    let term_open_rpc = s.pending_rpcs[0]
+    assert term_open_rpc.method == protocol.METHOD_TERMINAL_OPEN
+    assert term_open_rpc.params_json.contains("\"terminal_id\":\"$tab_id\"")
+    assert term_open_rpc.params_json.contains("\"cwd\":\"\"")
+    assert !term_open_rpc.params_json.contains("\"command\"")
+    let decoded_open = std.json.decode<protocol.OpenTerminalParams>(term_open_rpc.params_json)?
+    assert decoded_open.terminal_id == .Some(tab_id.clone())
+    assert decoded_open.cwd == ""
+
+    // Confirming open marks tab connected; incoming TerminalBytes feed persistent PaneState without storing ansi_output
+    s.set_terminal_connected(tab_id, true)
+    assert s.terminals.tabs[0].connected
+    let tid_bytes = protocol.parse_terminal_id(tab_id)?
+    s.append_terminal_bytes_for_id_at(tid_bytes, std.bytes.of_str("ready\r\n"), 0u64)
+    assert s.terminals.panes.len() == 1u64
+    assert s.terminals.panes[0].fed_bytes == 7u64
+
+    // terminal.resize only enqueues when dims change
+    on_msg(mut s, .ResizeTerminalTab { tab_id: tab_id.clone(), rows: 28u16, cols: 108u16 }, mut cmds)
+    assert s.pending_rpcs.len() == 1u64
+    on_msg(mut s, .ResizeTerminalTab { tab_id: tab_id.clone(), rows: 40u16, cols: 120u16 }, mut cmds)
+    assert s.pending_rpcs.len() == 2u64
+    assert s.pending_rpcs[1].method == protocol.METHOD_TERMINAL_RESIZE
+    let decoded_resize = std.json.decode<protocol.ResizeTerminalParams>(s.pending_rpcs[1].params_json)?
+    assert decoded_resize.rows == 40u16
+    assert decoded_resize.cols == 120u16
+
+    // 2. skills.import: always sends non-empty content and refreshes skills.list
+    s.pending_rpcs = []
+    on_msg(mut s, .ImportBotSkill { bot_id: "anvil", name: "deploy-check" }, mut cmds)
+    assert s.pending_rpcs.len() == 2u64
+    assert s.pending_rpcs[0].method == protocol.METHOD_SKILLS_IMPORT
+    assert s.pending_rpcs[1].method == protocol.METHOD_SKILLS_LIST
+    let decoded_imp = std.json.decode<protocol.SkillImportParams>(s.pending_rpcs[0].params_json)?
+    assert decoded_imp.bot_id == "anvil"
+    assert decoded_imp.name == "deploy-check"
+    assert !decoded_imp.content.is_empty()
+
+    // 3. skills.approve / skills.reject (proposed) / skills.remove (approved): uses name, NOT skill_id
+    s.pending_rpcs = []
+    on_msg(mut s, .ApproveSkill { bot_id: "anvil", skill_id: "sk-2", content_hash: "hash-reviewed" }, mut cmds)
+    assert s.pending_rpcs[0].method == protocol.METHOD_SKILLS_APPROVE
+    assert s.pending_rpcs[0].params_json.contains("\"name\":\"Check checkout\"")
+    assert s.pending_rpcs[0].params_json.contains("\"expected_content_hash\":\"hash-reviewed\"")
+    assert !s.pending_rpcs[0].params_json.contains("\"skill_id\"")
+    assert s.pending_rpcs[1].method == protocol.METHOD_SKILLS_LIST
+
+    s.pending_rpcs = []
+    on_msg(mut s, .RejectOrRemoveSkill { bot_id: "anvil", skill_id: "sk-2" }, mut cmds)
+    assert s.pending_rpcs[0].method == protocol.METHOD_SKILLS_REMOVE
+    assert s.pending_rpcs[0].params_json.contains("\"name\":\"Check checkout\"")
+    assert !s.pending_rpcs[0].params_json.contains("\"skill_id\"")
+    assert s.pending_rpcs[1].method == protocol.METHOD_SKILLS_LIST
+
+    // Proposed skill routes to skills.reject
+    s.pending_rpcs = []
+    s.sidebar.bots[0].skills.push(desktop.state.SkillItem { skill_id: "sk-prop", bot_id: "anvil", name: "DraftSkill", proposed: true })
+    on_msg(mut s, .RejectOrRemoveSkill { bot_id: "anvil", skill_id: "sk-prop" }, mut cmds)
+    assert s.pending_rpcs[0].method == protocol.METHOD_SKILLS_REJECT
+    assert s.pending_rpcs[0].params_json.contains("\"name\":\"DraftSkill\"")
+    assert s.pending_rpcs[1].method == protocol.METHOD_SKILLS_LIST
+
+    // 4. connectors.add (url and command): uses url/command/env_refs/secrets, NOT connector_id/transport/target/secret_ref
+    s.pending_rpcs = []
+    on_msg(mut s, .SetConnectorTransport { transport: "url" }, mut cmds)
+    on_msg(mut s, .SetConnectorName { value: "Stripe" }, mut cmds)
+    on_msg(mut s, .SetConnectorTarget { value: "https://mcp.stripe.com" }, mut cmds)
+    on_msg(mut s, .SetConnectorSecretRef { value: "{{secret:STRIPE_KEY}}" }, mut cmds)
+    on_msg(mut s, .SubmitAddConnector { bot_id: "anvil" }, mut cmds)
+    let add_url_json = s.pending_rpcs[0].params_json.clone()
+    assert s.pending_rpcs[0].method == protocol.METHOD_CONNECTORS_ADD
+    assert s.pending_rpcs[1].method == protocol.METHOD_CONNECTORS_LIST
+    assert !add_url_json.contains("\"connector_id\"")
+    assert !add_url_json.contains("\"transport\"")
+    assert !add_url_json.contains("\"target\"")
+    assert !add_url_json.contains("\"secret_ref\"")
+    let decoded_url_conn = std.json.decode<protocol.AddConnectorParams>(add_url_json)?
+    assert decoded_url_conn.bot_id == "anvil"
+    assert decoded_url_conn.name == "Stripe"
+    assert decoded_url_conn.url == "https://mcp.stripe.com"
+    assert decoded_url_conn.command == ""
+    assert decoded_url_conn.env_refs == ["STRIPE_KEY"]
+
+    s.pending_rpcs = []
+    on_msg(mut s, .SetConnectorTransport { transport: "command" }, mut cmds)
+    on_msg(mut s, .SetConnectorName { value: "LocalMCP" }, mut cmds)
+    on_msg(mut s, .SetConnectorTarget { value: "npx" }, mut cmds)
+    on_msg(mut s, .SetConnectorSecretRef { value: "" }, mut cmds)
+    on_msg(mut s, .SubmitAddConnector { bot_id: "anvil" }, mut cmds)
+    assert s.pending_rpcs[0].method == protocol.METHOD_CONNECTORS_ADD
+    assert s.pending_rpcs[1].method == protocol.METHOD_CONNECTORS_LIST
+    let decoded_cmd_conn = std.json.decode<protocol.AddConnectorParams>(s.pending_rpcs[0].params_json)?
+    assert decoded_cmd_conn.command == "npx"
+    assert decoded_cmd_conn.url == ""
+    assert decoded_cmd_conn.env_refs.is_empty()
+
+    // 5. connectors.remove: uses name, NOT connector_id
+    s.pending_rpcs = []
+    on_msg(mut s, .RemoveBotConnector { bot_id: "anvil", connector_id: "cn-1" }, mut cmds)
+    assert s.pending_rpcs[0].method == protocol.METHOD_CONNECTORS_REMOVE
+    assert s.pending_rpcs[0].params_json.contains("\"name\":\"Linear\"")
+    assert !s.pending_rpcs[0].params_json.contains("\"connector_id\"")
+    assert s.pending_rpcs[1].method == protocol.METHOD_CONNECTORS_LIST
+}
+
+test "Bot Settings changes enqueue bot.update with engine, worker_clis_json, projects_json, and folders_json" {
+    let s = make_workspace_state()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    let cmds = ui.Cmds<Msg>.new()
+
+    on_msg(mut s, .SetBotEngine { bot_id: "anvil", engine: "codex" }, mut cmds)
+    on_msg(mut s, .ToggleBotWorkerCli { bot_id: "anvil", cli_id: "opencode" }, mut cmds)
+    on_msg(mut s, .SetAddProjectDraft { value: "Payments" }, mut cmds)
+    on_msg(mut s, .AddBotProject { bot_id: "anvil" }, mut cmds)
+    on_msg(mut s, .SetAddFolderDraft { value: "/tmp/repo" }, mut cmds)
+    on_msg(mut s, .AddBotFolder { bot_id: "anvil" }, mut cmds)
+
+    assert s.pending_rpcs.len() == 5u64
+    assert s.pending_rpcs[0].method == protocol.METHOD_BOT_UPDATE
+    assert s.pending_rpcs[1].method == protocol.METHOD_ENGINE_CATALOG
+    assert s.pending_rpcs[2].method == protocol.METHOD_BOT_UPDATE
+    assert s.pending_rpcs[3].method == protocol.METHOD_BOT_UPDATE
+    assert s.pending_rpcs[4].method == protocol.METHOD_BOT_UPDATE
+    let last_json = s.pending_rpcs[4].params_json.clone()
+    let decoded = std.json.decode<protocol.UpdateBotParams>(last_json)?
+    assert decoded.bot_id == "anvil"
+    assert decoded.engine == .Some("codex")
+    assert decoded.worker_clis_json == .Some("[\"claude\",\"codex\",\"opencode\"]")
+    assert decoded.projects_json == .Some("[\"Atlas\",\"Payments\"]")
+    assert decoded.folders_json == .Some("[\"/tmp/repo\"]")
+}
+
+test "BotSettings How it works, Projects & GitHub, and Skills & connectors actions update state cleanly" {
+    let s = make_workspace_state()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    let cmds = ui.Cmds<Msg>.new()
+
+    // Toggle worker_clis
+    on_msg(mut s, .ToggleBotWorkerCli { bot_id: "anvil", cli_id: "opencode" }, mut cmds)
+    assert s.sidebar.bots[0].worker_clis.contains("opencode")
+    on_msg(mut s, .ToggleBotWorkerCli { bot_id: "anvil", cli_id: "codex" }, mut cmds)
+    assert !s.sidebar.bots[0].worker_clis.contains("codex")
+
+    // Approve proposed skill
+    assert s.sidebar.bots[0].skills[1].proposed
+    on_msg(mut s, .ApproveSkill { bot_id: "anvil", skill_id: "sk-2", content_hash: "hash-reviewed" }, mut cmds)
+    assert !s.sidebar.bots[0].skills[1].proposed
+
+    // Reject/remove skill
+    on_msg(mut s, .RejectOrRemoveSkill { bot_id: "anvil", skill_id: "sk-1" }, mut cmds)
+    assert s.sidebar.bots[0].skills.len() == 1u64
+
+    // Reject plaintext secret when adding connector
+    on_msg(mut s, .SetConnectorTransport { transport: "url" }, mut cmds)
+    on_msg(mut s, .SetConnectorName { value: "Stripe" }, mut cmds)
+    on_msg(mut s, .SetConnectorTarget { value: "https://mcp.stripe.com" }, mut cmds)
+    on_msg(mut s, .SetConnectorSecretRef { value: "sk_live_plaintext" }, mut cmds)
+    on_msg(mut s, .SubmitAddConnector { bot_id: "anvil" }, mut cmds)
+    assert s.settings.connector_error is .Some(_)
+    assert s.sidebar.bots[0].connectors.len() == 1u64
+
+    // Accept valid Keychain reference
+    on_msg(mut s, .SetConnectorSecretRef { value: "{{secret:STRIPE_KEY}}" }, mut cmds)
+    on_msg(mut s, .SubmitAddConnector { bot_id: "anvil" }, mut cmds)
+    assert s.settings.connector_error is .None
+    assert s.sidebar.bots[0].connectors.len() == 2u64
+    assert s.sidebar.bots[0].connectors[1].secret_ref == "{{secret:STRIPE_KEY}}"
+}
+
+test "terminals, palette, settings, skills, projects and work views render headlessly" {
+    let s = make_workspace_state()
+    let _ = s.open_terminal_tab(desktop.state.TerminalTabItem {
+        tab_id: "term-web",
+        machine_id: "local",
+        title: "web · pnpm dev",
+        cwd: "~/repos/web",
+        command: "pnpm dev",
+        connected: true,
+    })
+    s.seed_terminal_pane_text("term-web", "ready in 412 ms\r\n")
+    let scene = ui.Scene.open<Msg>(4096, 1280.0, 820.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+
+    s.active_view = .Terminals
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+    assert scene.node_count() > 0u64
+
+    s.active_view = .Chat
+    s.active_modal = .CommandPalette
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+    assert scene.node_count() > 0u64
+
+    s.active_modal = .None
+    s.active_view = .Settings
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+    assert scene.node_count() > 0u64
+
+    s.active_view = .Chat
+    s.active_modal = .BotSettings { bot_id: "anvil", tab: .ProjectsAndGitHub }
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+    assert scene.node_count() > 0u64
+
+    s.active_modal = .BotSettings { bot_id: "anvil", tab: .SkillsAndConnectors }
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+    assert scene.node_count() > 0u64
+
+    s.active_modal = .BotSettings { bot_id: "anvil", tab: .HowItWorks }
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+    assert scene.node_count() > 0u64
+}
+
+test "incremental engine catalog probes prioritize active bot, deduplicate, and send one engine per tick" {
+    let s = make_workspace_state()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    s.sidebar.selected_bot = .Some("anvil")
+    s.sidebar.bots[0].engine = "agy"
+    let cmds = ui.Cmds<Msg>.new()
+
+    s.queue_initial_engine_catalog_probes("local")
+    s.queue_initial_engine_catalog_probes("local")
+    assert s.pending_catalog_probes.len() == 6u64
+    assert s.pending_catalog_probes[0].engine == "agy"
+    assert !s.pending_catalog_probes[0].force_refresh
+
+    // Refresh marks existing queued probes as force_refresh without duplicating or issuing a blocking RPC.
+    let rpcs_before = s.pending_rpcs.len()
+    on_msg(mut s, .RefreshEngineCatalogs, mut cmds)
+    assert s.pending_rpcs.len() == rpcs_before
+    assert s.pending_catalog_probes.len() == 6u64
+    assert s.pending_catalog_probes[0].force_refresh
+
+    // Each CatalogProbeTick pops exactly one engine and enqueues a single-engine engine.catalog RPC.
+    on_msg(mut s, .CatalogProbeTick, mut cmds)
+    assert s.pending_catalog_probes.len() == 5u64
+    assert s.pending_rpcs.len() == rpcs_before + 1u64
+    assert s.pending_rpcs[rpcs_before].method == protocol.METHOD_ENGINE_CATALOG
+    let req = std.json.decode<protocol.EngineCatalogParams>(s.pending_rpcs[rpcs_before].params_json)?
+    assert req.engine == "agy"
+    assert req.force_refresh
+}
+
+test "RefreshEngineCatalogs in AppSettings targets sidebar machine_filter with fallback to active bot machine" {
+    let s = make_workspace_state()
+    s.sidebar.selected_bot = .Some("anvil")
+    s.sidebar.machines.push(desktop.state.MachineEntry {
+        machine_id: "vm-remote",
+        name: "Remote VM",
+        status: .Connected,
+    })
+    s.active_view = .Settings
+    s.active_modal = .None
+    s.sidebar.machine_filter = .Some("vm-remote")
+    let cmds = ui.Cmds<Msg>.new()
+
+    on_msg(mut s, .RefreshEngineCatalogs, mut cmds)
+    assert !s.pending_catalog_probes.is_empty()
+    for p in s.pending_catalog_probes {
+        assert p.machine_id == "vm-remote"
+        assert p.force_refresh
+    }
+
+    // Without machine_filter, Settings falls back to active bot's machine ("local").
+    s.pending_catalog_probes.clear()
+    s.sidebar.machine_filter = .None
+    on_msg(mut s, .RefreshEngineCatalogs, mut cmds)
+    assert !s.pending_catalog_probes.is_empty()
+    for p in s.pending_catalog_probes {
+        assert p.machine_id == "local"
+    }
+
+    // Open BotSettings modal still wins over Settings machine_filter.
+    s.pending_catalog_probes.clear()
+    s.sidebar.machine_filter = .Some("vm-remote")
+    s.active_modal = .BotSettings { bot_id: "anvil", tab: .Profile }
+    on_msg(mut s, .RefreshEngineCatalogs, mut cmds)
+    assert !s.pending_catalog_probes.is_empty()
+    for p in s.pending_catalog_probes {
+        assert p.machine_id == "local"
+    }
+}
+
+test "opening Bot Settings Memory asks for proposals, offers the three reviews and reverts only applied changes" {
+    let s = make_workspace_state()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    let cmds = ui.Cmds<Msg>.new()
+    on_msg(mut s, .SetBotSettingsTab { bot_id: "anvil", tab: .Memory }, mut cmds)
+    let lists = pending_params(s, protocol.METHOD_KNOWLEDGE_CHANGE_LIST)
+    assert lists.len() == 1u64
+    let list = std.json.decode<protocol.KnowledgeChangeListParams>(lists[0])?
+    assert list.bot_id == "anvil"
+
+    for button in ["bs_review_reflect", "bs_review_meditate", "bs_review_ruminate"] {
+        assert memory_control_exists(s, ["bs_review_card", "bs_review_actions", button.clone()])
+    }
+
+    s.apply_knowledge_change_result("local", std.json.encode(protocol.KnowledgeChangeDto { change_id: "kc-p", bot_id: "anvil", target: "SOUL.md", status: "proposed", review_kind: "reflect", diff: "+a" }))
+    s.apply_knowledge_change_result("local", std.json.encode(protocol.KnowledgeChangeDto { change_id: "kc-a", bot_id: "anvil", target: "MEMORY.md", status: "applied", review_kind: "reflect", diff: "+b" }))
+    assert memory_control_exists(s, ["bs_proposals_card", "bs_kc_kc-a_item", "bs_kc_kc-a_actions", "bs_kc_kc-a_revert"])
+    assert memory_control_exists(s, ["bs_proposals_card", "bs_kc_kc-p_item", "bs_kc_kc-p_actions", "bs_kc_kc-p_toggle"])
+    assert !memory_control_exists(s, ["bs_proposals_card", "bs_kc_kc-p_item", "bs_kc_kc-p_actions", "bs_kc_kc-p_revert"])
+
+    let collapsed = rendered_nodes(s)
+    on_msg(mut s, .ToggleKnowledgeChange { change_id: "kc-a" }, mut cmds)
+    assert rendered_nodes(s) > collapsed
+
+    s.pending_rpcs = []
+    on_msg(mut s, .RevertKnowledgeChange { change_id: "kc-a" }, mut cmds)
+    on_msg(mut s, .RunKnowledgeReview { bot_id: "anvil", kind: "meditate" }, mut cmds)
+    assert pending_params(s, protocol.METHOD_KNOWLEDGE_CHANGE_REVERT).len() == 1u64
+    let reviews = pending_params(s, protocol.METHOD_KNOWLEDGE_REVIEW_RUN)
+    assert reviews.len() == 1u64
+    let review = std.json.decode<protocol.KnowledgeReviewRunParams>(reviews[0])?
+    assert review.bot_id == "anvil" && review.kind == "meditate"
+}
+
+test "the nightly review toggle saves the bot setting" {
+    let s = make_workspace_state()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    let ix = s.bot_index("anvil") ?? 0u64
+    let before = s.sidebar.bots[ix].nightly_memory_review
+    let cmds = ui.Cmds<Msg>.new()
+    on_msg(mut s, .ToggleBotNightlyReview { bot_id: "anvil" }, mut cmds)
+    assert s.sidebar.bots[ix].nightly_memory_review == !before
+    assert pending_params(s, protocol.METHOD_BOT_UPDATE).len() == 1u64
+}
+
+test "DeleteBot guard blocks deleting last bot with open tickets and transfers otherwise" {
+    let s = desktop.state.AppState.new()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    let cmds = ui.Cmds<Msg>.new()
+
+    // Case 1: last bot with open ticket -> blocked with explicit message
+    s.upsert_bot(desktop.state.BotItem { bot_id: "solo", name: "Solo" })
+    s.upsert_ticket(desktop.state.TicketItem {
+        ticket_id: "t-open",
+        number: 1u64,
+        bot_id: "solo",
+        title: "Open work",
+        status: "working",
+    })
+    on_msg(mut s, .OpenDeleteBot { bot_id: "solo" }, mut cmds)
+    let (ok_solo, msg_solo) = s.can_confirm_delete_bot("solo")
+    assert !ok_solo
+    assert msg_solo == .Some("Close all open tickets before deleting the last bot.")
+    on_msg(mut s, .ConfirmDeleteBot { bot_id: "solo" }, mut cmds)
+    assert s.sidebar.bots.len() == 1u64
+    assert s.active_modal == .DeleteBot { bot_id: "solo" }
+
+    // Render blocked DeleteBot modal cleanly
+    let scene = ui.Scene.open<Msg>(2048, 1280.0, 820.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+
+    // Case 2: add second bot -> requires picking destination, then transfers & deletes
+    s.upsert_bot(desktop.state.BotItem { bot_id: "mate", name: "Mate" })
+    let (ok_no_dest, _) = s.can_confirm_delete_bot("solo")
+    assert !ok_no_dest
+    on_msg(mut s, .ConfirmDeleteBot { bot_id: "solo" }, mut cmds)
+    assert s.sidebar.bots.len() == 2u64
+
+    on_msg(mut s, .SetDeleteBotTransfer { bot_id: "mate" }, mut cmds)
+    let (ok_with_dest, _) = s.can_confirm_delete_bot("solo")
+    assert ok_with_dest
+    on_msg(mut s, .ConfirmDeleteBot { bot_id: "solo" }, mut cmds)
+    assert s.sidebar.bots.len() == 1u64
+    assert s.sidebar.bots[0].bot_id == "mate"
+    assert s.board.tickets[0].bot_id == "mate"
+    assert s.active_modal == .None
+    let last_rpc = s.pending_rpcs[s.pending_rpcs.len() - 1u64]
+    assert last_rpc.method == protocol.METHOD_BOT_DELETE
+    let del_dec = std.json.decode<protocol.DeleteBotParams>(last_rpc.params_json)?
+    assert del_dec.bot_id == "solo"
+    assert del_dec.transfer_to_bot_id == .Some("mate")
+}
+
+// `scripts/check` rejects the other removed labels and hardcoded colours in views.
+test "views never show the removed Browser tab" {
+    provide { std.sys.SystemFs } {
+        for name in ["automations", "bot_settings", "cards", "chat_blocks", "inbox", "knowledge_diff", "knowledge_review", "storybook", "update_knowledge"] {
+            let source = view_source(name)
+            assert !source.is_empty()
+            for line in std.text.split(source, "\n") {
+                assert line.trim().starts_with("//") || !line.contains("Browser")
+            }
+        }
+    }
+}

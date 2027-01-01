@@ -1,0 +1,162 @@
+namespace desktop.views
+
+test "worker profiles section and worker detail blind review metadata render and enqueue RPCs" {
+    let s = make_workspace_state()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    s.sidebar.selected_bot = .Some("anvil")
+    s.sidebar.bots[0].permission = "ask"
+    s.sidebar.bots[0].worker_clis = ["claude"]
+    s.sidebar.bots[0].worker_clis_explicit = true
+    s.upsert_worker_profile(desktop.state.WorkerProfileItem {
+        profile_id: "prof-impl",
+        bot_id: "anvil",
+        name: "Implementer",
+        engine: "claude",
+        model: "sonnet",
+        effort: "medium",
+        permission: "full",
+        skill_refs: ["testing"],
+        revision: 1u64,
+    })
+    s.upsert_worker_profile(desktop.state.WorkerProfileItem {
+        profile_id: "prof-incompat",
+        bot_id: "anvil",
+        name: "Legacy",
+        engine: "opencode",
+        effort: "low",
+        permission: "ask",
+        revision: 1u64,
+    })
+
+    let cmds = ui.Cmds<Msg>.new()
+    s.pending_rpcs = []
+    on_msg(mut s, .OpenActiveBotSettings { tab: .HowItWorks }, mut cmds)
+    assert s.pending_rpcs.len() == 1u64
+    assert s.pending_rpcs[0].method == protocol.METHOD_WORKER_PROFILE_LIST
+
+    // Preset draft opens cleanly and SaveWorkerProfile enqueues create RPC.
+    s.pending_rpcs = []
+    on_msg(mut s, .OpenNewWorkerProfilePreset { bot_id: "anvil", preset: "reviewer" }, mut cmds)
+    assert s.settings.profile_draft.open
+    assert s.settings.profile_draft.name == "Reviewer"
+    assert s.settings.profile_draft.permission == "ask"
+    on_msg(mut s, .SaveWorkerProfile, mut cmds)
+    assert !s.settings.profile_draft.open
+    assert s.pending_rpcs.len() == 1u64
+    assert s.pending_rpcs[0].method == protocol.METHOD_WORKER_PROFILE_CREATE
+
+    // Render Bot Settings How It Works (including Worker Profiles section + inline drawer) in Light & Dark.
+    on_msg(mut s, .OpenNewWorkerProfilePreset { bot_id: "anvil", preset: "implementer" }, mut cmds)
+    let scene = ui.Scene.open<Msg>(2048, 1280.0, 900.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+    assert scene.node_count() > 0u64
+
+    s.settings.theme_mode = .Dark
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+    assert scene.node_count() > 0u64
+
+    // Render Worker Detail with expanded brief containing blind review & revision metadata.
+    s.active_modal = .None
+    s.upsert_worker(desktop.state.WorkerItem {
+        worker_id: "wk-br",
+        bot_id: "anvil",
+        chat_id: "anvil-home",
+        title: "Review patch",
+        engine: "claude",
+        model: "sonnet",
+        status: "done",
+        brief: "Check invariants.",
+        brief_expanded: true,
+        profile_id: "prof-rev",
+        profile_snapshot_json: "{\"profile_id\":\"prof-rev\",\"name\":\"Reviewer\"}",
+        retry_of_worker_id: "wk-orig-99887766",
+        base_sha: "deadbeef12345678",
+        subject_sha: "cafebabe87654321",
+        effective_permission: "ask",
+        context_mode: "blind_review",
+    })
+    s.open_worker("wk-br")
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+    assert scene.node_count() > 0u64
+
+    // Render Storybook including Section 6 Worker Profile Rows.
+    s.active_view = .Storybook
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+    assert scene.node_count() > 0u64
+}
+
+test "a template previews and applies with full permission and automations off until the owner enables them" {
+    let s = make_workspace_state()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    let cmds = ui.Cmds<Msg>.new()
+    on_msg(mut s, .OpenCreateBot, mut cmds)
+    assert s.templates.mode == .Blank
+    s.pending_rpcs = []
+    on_msg(mut s, .SetCreateBotMode { mode: .Template }, mut cmds)
+
+    let previews = pending_params(s, protocol.METHOD_TEAM_TEMPLATE_PREVIEW)
+    assert previews.len() == 1u64
+    let preview = std.json.decode<protocol.TeamTemplatePreviewParams>(previews[0])?
+    assert preview.permission == "full" && !preview.enable_automations && !preview.bot_id.is_empty()
+    let without_review = rendered_nodes(s)
+    s.apply_team_template_preview(protocol.TeamTemplatePreviewResult {
+        template_id: "builder-reviewer",
+        bot: protocol.TeamTemplateBotPreviewDto { bot_name: "Forge", engine: "claude", permission: "full" },
+        conflicts: ["bot name 'Forge' is already used"],
+    })
+    assert rendered_nodes(s) > without_review
+
+    s.pending_rpcs = []
+    on_msg(mut s, .SubmitAvatarModal, mut cmds)
+    on_msg(mut s, .SubmitAvatarModal, mut cmds)
+    let applies = pending_params(s, protocol.METHOD_TEAM_TEMPLATE_APPLY)
+    assert applies.len() == 1u64
+    let applied = std.json.decode<protocol.TeamTemplateApplyParams>(applies[0])?
+    assert applied.permission == "full" && !applied.enable_automations && applied.bot_id == preview.bot_id
+    assert pending_params(s, protocol.METHOD_BOT_CREATE).is_empty()
+
+    s.pending_rpcs = []
+    on_msg(mut s, .ToggleTeamTemplateAutomations, mut cmds)
+    on_msg(mut s, .SetAvatarPermission { permission: "ask" }, mut cmds)
+    let changed = pending_params(s, protocol.METHOD_TEAM_TEMPLATE_PREVIEW)
+    let last = std.json.decode<protocol.TeamTemplatePreviewParams>(changed[changed.len() - 1u64])?
+    assert last.permission == "ask" && last.enable_automations
+}
+
+test "Storybook renders the Factory sections in light and dark" {
+    provide { std.sys.SystemFs } {
+        let s = make_workspace_state()
+        s.active_view = .Storybook
+        s.settings.theme_mode = .Light
+        let light = rendered_nodes(s)
+        s.settings.theme_mode = .Dark
+        assert light > 0u64 && rendered_nodes(s) == light
+
+        let source = view_source("storybook")
+        for section in ["draw_stage_rail_storybook_row(", "draw_profile_row(", "draw_knowledge_diff_card(", "draw_template_card(", "draw_wake_run_timeline("] {
+            assert source.contains(section)
+        }
+    }
+}
+
+test "PR proof and team templates never load forever while the machine is unreachable" {
+    let s = make_handoff_state()
+    s.conn_status = .Connecting
+    s.sidebar.machines[0].status = .Connecting
+    let cmds = ui.Cmds<Msg>.new()
+
+    on_msg(mut s, .OpenPrProof { ticket_id: "t-42", repo: "Atlas", number: 811u64 }, mut cmds)
+    assert s.pr_proof is .Some(pr) && !pr.loading
+
+    on_msg(mut s, .OpenCreateBot, mut cmds)
+    on_msg(mut s, .SetCreateBotMode { mode: .Template }, mut cmds)
+    assert !s.templates.loading && !s.templates.preview_loading
+    assert s.templates.error is .Some(_)
+}

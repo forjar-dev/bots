@@ -1,0 +1,431 @@
+namespace daemon.engines
+
+test "claude env sanitizer strips nesting guards and preserves CLAUDE_CODE_OAUTH_TOKEN" {
+    let vars: [(str, str)] = [
+        ("PATH", "/usr/bin:/bin"),
+        ("CLAUDECODE", "1"),
+        ("CLAUDE_CODE_ENTRYPOINT", "cli"),
+        ("CLAUDE_CODE_OAUTH_TOKEN", "oauth-secret-keep-me"),
+        ("HOME", "/Users/test"),
+    ]
+    let sanitized = sanitize_claude_env(vars, [("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")])
+    assert !sanitized.contains("CLAUDECODE=1")
+    assert !sanitized.contains("CLAUDE_CODE_ENTRYPOINT=cli")
+    assert sanitized.contains("CLAUDE_CODE_OAUTH_TOKEN=oauth-secret-keep-me")
+    assert sanitized.contains("PATH=/usr/bin:/bin")
+    assert sanitized.contains("CLAUDE_CODE_DISABLE_AUTO_MEMORY=1")
+}
+
+test "claude stream-json parser handles recorded session events" {
+    // 1. system/init
+    let init_evs = parse_claude_line("{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-99\"}")
+    assert init_evs == [EngineEvent.TurnStarted { session_id: "sess-99" }]
+
+    // 2. stream_event text delta + thinking delta
+    let delta_evs = parse_claude_line("{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hel\"}}}")
+    assert delta_evs == [EngineEvent.Delta { text: "hel" }]
+    let tdelta_evs = parse_claude_line("{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hmm\"}}}")
+    assert tdelta_evs == [EngineEvent.ThinkingDelta { text: "hmm" }]
+
+    // 3. assistant text + thinking + tool_use
+    let asst = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"thinking\",\"thinking\":\"hmm\"},{\"type\":\"text\",\"text\":\"hello\"},{\"type\":\"tool_use\",\"id\":\"tu-1\",\"name\":\"Bash\",\"input\":{\"command\":\"ls -la\",\"description\":\"list files\"}}]}}"
+    let asst_evs = parse_claude_line(asst)
+    assert asst_evs.len() == 3
+    assert asst_evs[0] == EngineEvent.ThinkingBlock { text: "hmm" }
+    assert asst_evs[1] == EngineEvent.AssistantBlock { text: "hello" }
+    assert asst_evs[2] == EngineEvent.ToolCallBlock { id: "tu-1", name: "Bash", detail: "ls -la", failed: false, finished: false }
+
+    // 4. tool_result
+    let res_evs = parse_claude_line("{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu-1\",\"is_error\":true}]}}")
+    assert res_evs == [EngineEvent.ToolCallBlock { id: "tu-1", name: "", detail: "", failed: true, finished: true }]
+
+    // 5. rate_limit_event carries raw epoch seconds (no macOS date -r)
+    let rl_evs = parse_claude_line("{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"rejected\",\"resetsAt\":1767100800}}")
+    assert rl_evs == [EngineEvent.RateLimit { resets_at_epoch_s: 1767100800 }]
+
+    // 6. authentication_failed -> SignedOut
+    let auth_evs = parse_claude_line("{\"type\":\"assistant\",\"error\":\"authentication_failed\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Please login\"}]}}")
+    assert auth_evs == [EngineEvent.SignedOut { message: "Please login" }]
+
+    // 7. result error & interrupted
+    let err_evs = parse_claude_line("{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"result\":\"boom\"}")
+    assert err_evs == [EngineEvent.TurnDone { failed: true, interrupted: false, message: "boom" }]
+    let int_evs = parse_claude_line("{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"terminal_reason\":\"aborted_by_user\"}")
+    assert int_evs == [EngineEvent.TurnDone { failed: false, interrupted: true, message: "" }]
+
+    // 8. subagent text ignored
+    let sub_evs = parse_claude_line("{\"type\":\"assistant\",\"parent_tool_use_id\":\"parent-1\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"hidden\"}]}}")
+    assert sub_evs.is_empty()
+}
+
+test "claude parser handles permission control_request and AskUserQuestion" {
+    let perm_line = "{\"type\":\"control_request\",\"request_id\":\"req-1\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Bash\",\"tool_use_id\":\"tu-7\",\"input\":{\"command\":\"rm -rf /tmp/x\",\"description\":\"ignore narration\"}}}"
+    let perm_evs = parse_claude_line(perm_line)
+    assert perm_evs.len() == 1
+    let .PermissionRequest { request } = perm_evs[0].clone() else {
+        assert false
+        return
+    }
+    assert request.request_id == "req-1"
+    assert request.tool == "Bash"
+    let sheet = sheet_of(request)
+    assert sheet.len() == 1
+    assert sheet[0].key == "command"
+    assert sheet[0].value == "rm -rf /tmp/x"
+
+    // Allow preserves input_json byte-for-byte.
+    let allow_line = decision_line(request, .Allow)
+    assert allow_line.contains("\"updatedInput\":{\"command\":\"rm -rf /tmp/x\",\"description\":\"ignore narration\"}")
+    assert allow_line.contains("\"behavior\":\"allow\"")
+    assert should_auto_approve("full", false)
+    assert !should_auto_approve("ask", false)
+    assert !should_auto_approve("full", true)
+
+    // AskUserQuestion parses into QuestionRequest and formats answers keyed by exact question text.
+    let q_line = "{\"type\":\"control_request\",\"request_id\":\"req-q\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"AskUserQuestion\",\"tool_use_id\":\"tu-q\",\"input\":{\"questions\":[{\"question\":\"Which branch?\",\"header\":\"Branch\",\"multiSelect\":false,\"options\":[{\"label\":\"main\",\"description\":\"default\"}]}]}}}"
+    let q_evs = parse_claude_line(q_line)
+    assert q_evs.len() == 1
+    let .QuestionRequest { request: qreq, questions_json } = q_evs[0].clone() else {
+        assert false
+        return
+    }
+    assert qreq.is_question
+    assert questions_json.contains("Which branch?")
+    let ans = answer_line(qreq, ["main"])
+    assert ans.contains("\"answers\":{\"Which branch?\":\"main\"}")
+
+    // Malformed control_request fails closed with Unsupported.
+    let bad = parse_claude_line("{\"type\":\"control_request\",\"request_id\":\"req-bad\",\"request\":{\"broken")
+    assert bad == [EngineEvent.Unsupported { request_id: "req-bad" }]
+
+    // Whitespace-spaced malformed control_request also fails closed.
+    let bad_sp = parse_claude_line("{\"type\": \"control_request\", \"request_id\": \"req-sp\", \"request\": {\"broken")
+    assert bad_sp == [EngineEvent.Unsupported { request_id: "req-sp" }]
+
+    // Missing request_id fails closed with EngineError.
+    let missing_id = parse_claude_line("{\"type\": \"control_request\", \"request\": {\"subtype\": \"can_use_tool\"}}")
+    assert missing_id.len() == 1
+    assert missing_id[0] is .EngineError { .. }
+
+    // Invalid input JSON object fails closed in both parser and response formatters.
+    let bad_input_line = "{\"type\":\"control_request\",\"request_id\":\"req-bi\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Bash\",\"tool_use_id\":\"tu-bi\",\"input\":{not-json}}}"
+    let bi_evs = parse_claude_line(bad_input_line)
+    assert bi_evs == [EngineEvent.Unsupported { request_id: "req-bi" }]
+
+    let non_obj_input = "{\"type\":\"control_request\",\"request_id\":\"req-arr\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Bash\",\"tool_use_id\":\"tu-arr\",\"input\":[1,2]}}"
+    assert parse_claude_line(non_obj_input) == [EngineEvent.Unsupported { request_id: "req-arr" }]
+
+    let corrupt_req = PendingRequest {
+        request_id: "req-corrupt",
+        tool_use_id: "tu-c",
+        tool: "Bash",
+        input_json: "{not-valid",
+        is_question: false,
+    }
+    assert decision_line(corrupt_req, .Allow) == refusal_line("req-corrupt")
+    assert answer_line(corrupt_req, ["yes"]) == refusal_line("req-corrupt")
+}
+
+test "fake engine records turns decisions and interrupts deterministically" {
+    let fake = FakeEngine.with_echo_reply("pong")
+    let out = fake.handle_turn(TurnInput {
+        chat_id: "c1",
+        message_id: "m1",
+        text: "ping",
+        config: EngineConfig {},
+    })?
+    assert fake.turns.len() == 1
+    assert out.len() == 3
+    assert out[0] == EngineEvent.Delta { text: "pong" }
+
+    let req = PendingRequest { request_id: "r1", tool_use_id: "t1", tool: "Bash", input_json: "{}" }
+    let _ = fake.handle_decision("apr-1", req, .Allow)
+    assert fake.delivered.len() == 1
+    assert fake.delivered[0].approval_id == "apr-1"
+
+    let int_out = fake.handle_interrupt("c1")
+    assert fake.interrupts == ["c1"]
+    assert int_out == [EngineEvent.TurnDone { failed: false, interrupted: true, message: "" }]
+}
+
+test "process fifo helper spawns drains and cleans up child and fifo" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-proc-")?
+        defer {
+            let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = try { std.sys.Poll.close(mut poll)?; true } catch { std.sys.IoError { .. } => false } }
+
+        let fifo = "${tmp.path()}/out.fifo"
+        let cmd = std.sys.command("sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "echo stderr-msg >&2; read line; echo \"echo:$$line\"")
+        let proc = spawn_child(mut poll, "c1", 500, cmd, fifo)?
+        let wrote = say(mut proc, "hello")
+        assert wrote
+
+        let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+        let wait_err: Option<std.sys.IoError> = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(2_000_000_000))?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        let got = ""
+        let err_mode: u16 = 0
+        if wait_err is .None {
+            for _ in 0..10 {
+                let drained = drain_ready(mut proc)
+                for i in 0..drained.lines.len() {
+                    got = drained.lines[i].clone()
+                }
+                if !got.is_empty() || drained.ended {
+                    break
+                }
+                let _ = try {
+                    let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(200_000_000))?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+            }
+            err_mode = try {
+                if std.sys.Fs.exists("$fifo.err")? {
+                    std.sys.Fs.lstat("$fifo.err")?.mode & 0o777
+                } else {
+                    0
+                }
+            } catch {
+                std.sys.IoError { .. } => 0
+            }
+        }
+        close_child(move proc, mut poll)
+        if wait_err is .Some(e) {
+            fail e
+        }
+        assert got == "echo:hello"
+        assert err_mode == 0o600
+        assert !std.sys.Fs.exists(fifo)?
+        assert !std.sys.Fs.exists("$fifo.err")?
+    }
+}
+
+test "process fifo open does not hang when child exits before opening stdout" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-proc-nonblock-")?
+        defer {
+            let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = try { std.sys.Poll.close(mut poll)?; true } catch { std.sys.IoError { .. } => false } }
+
+        let fifo = "${tmp.path()}/dead.fifo"
+        let cmd = std.sys.command("nonexistent-forjar-binary-xyz")
+        let proc = spawn_child(mut poll, "c-dead", 501, cmd, fifo)?
+        close_child(move proc, mut poll)
+        assert !std.sys.Fs.exists(fifo)?
+    }
+}
+
+test "read_stderr_tail returns bounded utf8-safe excerpt and ignores missing empty or symlink files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-stderr-")?
+        defer {
+            let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let dir = tmp.path()
+
+        // Missing file -> empty string.
+        assert read_stderr_tail("$dir/missing.err", STDERR_TAIL_MAX_BYTES) == ""
+
+        // Empty file -> empty string.
+        let empty = "$dir/empty.err"
+        daemon.storage.write_private_atomic(empty, "")?
+        assert read_stderr_tail(empty, STDERR_TAIL_MAX_BYTES) == ""
+
+        // Large file with multi-byte UTF-8 -> bounded tail keeping end of error output.
+        let big = "$dir/big.err"
+        let payload = ""
+        for _ in 0..1200 {
+            payload.push("x")
+        }
+        payload.push("€€€-auth-failed")
+        daemon.storage.write_private_atomic(big, payload)?
+        let tail = read_stderr_tail(big, STDERR_TAIL_MAX_BYTES)
+        assert !tail.is_empty()
+        assert tail.len() <= STDERR_TAIL_MAX_BYTES
+        assert tail.ends_with("auth-failed")
+
+        // Symlink -> ignored (returns empty string).
+        let link = "$dir/link.err"
+        std.sys.Fs.symlink(big, link)?
+        assert read_stderr_tail(link, STDERR_TAIL_MAX_BYTES) == ""
+    }
+}
+
+test "build_claude_command omits --effort when empty or default" {
+    provide { std.sys.Host } {
+        let cmd_empty = build_claude_command(EngineConfig { effort: "" })
+        assert !cmd_empty.args.contains("--effort")
+
+        let cmd_default = build_claude_command(EngineConfig { effort: "default" })
+        assert !cmd_default.args.contains("--effort")
+
+        let cmd_def_model = build_claude_command(EngineConfig { model: "Default" })
+        assert !cmd_def_model.args.contains("--model")
+
+        let cmd_title = build_claude_command(EngineConfig { effort: "Default" })
+        assert !cmd_title.args.contains("--effort")
+
+        let cmd_upper = build_claude_command(EngineConfig { effort: "DEFAULT" })
+        assert !cmd_upper.args.contains("--effort")
+
+        let cmd_high = build_claude_command(EngineConfig { effort: "High" })
+        assert cmd_high.args.contains("--effort")
+        assert cmd_high.args.contains("high")
+
+        let cmd_sonnet = build_claude_command(EngineConfig { model: "Sonnet" })
+        assert cmd_sonnet.args.contains("--model")
+        assert cmd_sonnet.args.contains("sonnet")
+        assert !cmd_sonnet.args.contains("Sonnet")
+
+        let cmd_full_model = build_claude_command(EngineConfig { model: "claude-sonnet-4-6" })
+        assert cmd_full_model.args.contains("claude-sonnet-4-6")
+    }
+}
+
+test "codex_thread_start_line omits Claude and default model names and appends codex_mcp_flags" {
+    let sonnet_line = codex_thread_start_line(2, EngineConfig { engine: "codex", model: "Sonnet" })
+    assert !sonnet_line.contains("\"model\":")
+
+    let default_line = codex_thread_start_line(2, EngineConfig { engine: "codex", model: "Default" })
+    assert !default_line.contains("\"model\":")
+
+    let opus_line = codex_thread_start_line(2, EngineConfig { engine: "codex", model: "opus" })
+    assert !opus_line.contains("\"model\":")
+
+    let full_claude_line = codex_thread_start_line(2, EngineConfig { engine: "codex", model: "claude-opus-4-6" })
+    assert !full_claude_line.contains("\"model\":")
+
+    let codex_line = codex_thread_start_line(2, EngineConfig { engine: "codex", model: "gpt-5.4" })
+    assert codex_line.contains("\"model\":\"gpt-5.4\"")
+
+    provide { std.sys.Host } {
+        let cmd = build_codex_command(EngineConfig {
+            engine: "codex",
+            codex_mcp_flags: ["-c", "mcp_servers.docs.url=\"https://example.com\""],
+        })
+        assert cmd.args.contains("-c")
+        assert cmd.args.contains("mcp_servers.docs.url=\"https://example.com\"")
+    }
+}
+
+test "engine capabilities and the effective model normalize incompatible models" {
+    let claude_caps = capabilities_for_engine("claude")
+    assert claude_caps.mcp_http
+    assert claude_caps.effort
+    assert !claude_caps.thought_level
+
+    let codex_caps = capabilities_for_engine("codex")
+    assert !codex_caps.mcp_http
+    assert codex_caps.effort
+
+    let agy_caps = capabilities_for_engine("agy")
+    assert agy_caps.thought_level
+    assert !agy_caps.effort
+
+    assert effective_model_for("claude", "Opus") == "opus"
+    assert effective_model_for("claude", "Default") == ""
+    assert effective_model_for("claude", "claude-sonnet-4-6") == "claude-sonnet-4-6"
+    assert effective_model_for("codex", "opus") == ""
+    assert effective_model_for("codex", "Sonnet") == ""
+    assert effective_model_for("codex", "claude-opus-4-6") == ""
+    assert effective_model_for("codex", "gpt-5.4") == "gpt-5.4"
+    assert effective_model_for("agy", "haiku") == ""
+    assert effective_model_for("agy", "gemini-4-neon-high") == "gemini-4-neon-high"
+    assert effective_model_for("unknown", "gpt-5.4") == ""
+}
+
+test "take_lines preserves multibyte UTF-8 split across chunk boundaries" {
+    let sample = "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"café € ñ 🚀\"}}}\n"
+    let raw = std.bytes.of_str(sample)
+    let buf = std.bytes.Bytes.new()
+    let lines: Vec<str> = []
+    // Feed in 3-byte chunks (guaranteed to split 2-, 3-, and 4-byte UTF-8 codepoints).
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let end = std.num.min(pos + 3u64, raw.len())
+        buf.push_bytes(raw[pos..end])
+        for line in take_lines(mut buf) {
+            lines.push(line.clone())
+        }
+        pos = end
+    }
+    assert lines.len() == 1
+    assert buf.view_of().is_empty()
+    let evs = parse_engine_line("claude", lines[0])
+    assert evs == [EngineEvent.Delta { text: "café € ñ 🚀" }]
+    assert !lines[0].contains("\u{FFFD}")
+}
+
+/// Deterministic in-memory engine for fast daemon tests without spawning external CLIs.
+pub struct TurnInput {
+    pub chat_id: str
+    pub message_id: str
+    pub text: str
+    pub config: EngineConfig
+}
+
+@derive(std.Eq, std.Show)
+pub struct DeliveredDecision {
+    pub approval_id: str
+    pub request_id: str
+    pub decision: ApprovalDecision
+}
+
+pub struct FakeEngine {
+    pub turns: Vec<TurnInput> = []
+    pub delivered: Vec<DeliveredDecision> = []
+    pub interrupts: Vec<str> = []
+    pub next_turn_events: Vec<EngineEvent> = []
+    pub next_decision_events: Vec<EngineEvent> = []
+    pub fail_next_turn: Option<str> = .None
+}
+
+pub fn FakeEngine.with_echo_reply(reply: str) -> FakeEngine {
+    FakeEngine {
+        next_turn_events: [
+            EngineEvent.Delta { text: reply.clone() },
+            EngineEvent.AssistantBlock { text: reply.clone() },
+            EngineEvent.TurnDone { failed: false, interrupted: false, message: "" },
+        ],
+    }
+}
+
+pub fn FakeEngine.handle_turn(mut f: FakeEngine, move input: TurnInput) -> Vec<EngineEvent> fails { EngineFailure } {
+    f.turns.push(move input)
+    if move std.mem.replace(mut f.fail_next_turn, .None) is .Some(msg) {
+        fail EngineFailure { message: msg }
+    }
+    std.mem.replace(mut f.next_turn_events, [])
+}
+
+pub fn FakeEngine.handle_decision(
+    mut f: FakeEngine,
+    approval_id: str,
+    request: PendingRequest,
+    move decision: ApprovalDecision,
+) -> Vec<EngineEvent> {
+    f.delivered.push(DeliveredDecision {
+        approval_id: approval_id.clone(),
+        request_id: request.request_id.clone(),
+        decision: move decision,
+    })
+    std.mem.replace(mut f.next_decision_events, [])
+}
+
+pub fn FakeEngine.handle_interrupt(mut f: FakeEngine, chat_id: str) -> Vec<EngineEvent> {
+    f.interrupts.push(chat_id.clone())
+    [EngineEvent.TurnDone { failed: false, interrupted: true, message: "" }]
+}

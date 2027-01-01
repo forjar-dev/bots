@@ -1,0 +1,764 @@
+namespace desktop.state
+
+priv fn set_inbox_counts(mut s: AppState, needs_you: u64, updates: u64) {
+    s.inbox.needs_you_count = needs_you
+    s.inbox.updates_count = updates
+    s.inbox.rev += 1
+}
+
+priv fn set_terminals_count(mut s: AppState, count: u64) {
+    s.terminals.tab_count = count
+    s.terminals.rev += 1
+}
+
+test "updating each slice increments only its own revision" {
+    let s = AppState.new()
+    assert s.sidebar.rev == 0 && s.chat.rev == 0 && s.right_panel.rev == 0 && s.board.rev == 0 && s.inbox.rev == 0 && s.terminals.rev == 0 && s.settings.rev == 0
+
+    s.toggle_sidebar()
+    assert s.sidebar.rev == 1 && s.sidebar.collapsed
+    assert s.chat.rev == 0 && s.right_panel.rev == 0 && s.board.rev == 0 && s.inbox.rev == 0 && s.terminals.rev == 0 && s.settings.rev == 0
+
+    s.set_chat_draft("hello")
+    assert s.chat.rev == 1 && s.chat.draft == "hello"
+    assert s.sidebar.rev == 1 && s.right_panel.rev == 0 && s.board.rev == 0 && s.inbox.rev == 0 && s.terminals.rev == 0 && s.settings.rev == 0
+
+    s.toggle_right_panel()
+    assert s.right_panel.rev == 1 && !s.right_panel.open
+    assert s.sidebar.rev == 1 && s.chat.rev == 1 && s.board.rev == 0 && s.inbox.rev == 0 && s.terminals.rev == 0 && s.settings.rev == 0
+
+    s.set_board_display_mode(.List)
+    assert s.board.rev == 1 && s.board.display_list
+    assert s.sidebar.rev == 1 && s.chat.rev == 1 && s.right_panel.rev == 1 && s.inbox.rev == 0 && s.terminals.rev == 0 && s.settings.rev == 0
+
+    set_inbox_counts(mut s, 2, 5)
+    assert s.inbox.rev == 1 && s.inbox.needs_you_count == 2 && s.inbox.updates_count == 5
+    assert s.sidebar.rev == 1 && s.chat.rev == 1 && s.right_panel.rev == 1 && s.board.rev == 1 && s.terminals.rev == 0 && s.settings.rev == 0
+
+    set_terminals_count(mut s, 3)
+    assert s.terminals.rev == 1 && s.terminals.tab_count == 3
+    assert s.sidebar.rev == 1 && s.chat.rev == 1 && s.right_panel.rev == 1 && s.board.rev == 1 && s.inbox.rev == 1 && s.settings.rev == 0
+
+    s.toggle_theme()
+    assert s.settings.rev == 1 && s.settings.theme_mode == .Dark
+    assert s.sidebar.rev == 1 && s.chat.rev == 1 && s.right_panel.rev == 1 && s.board.rev == 1 && s.inbox.rev == 1 && s.terminals.rev == 1
+}
+
+test "streaming chat delta event increments only chat.rev" {
+    let s = AppState.new()
+    let side_rev = s.sidebar.rev
+    let rp_rev = s.right_panel.rev
+    let chat_rev = s.chat.rev
+
+    s.apply_event(protocol.EventEnvelope {
+        seq: 10u64,
+        event_type: protocol.EVENT_CHAT_DELTA_EMITTED,
+        entity_id: "chat-1",
+        occurred_on: "2026-12-30T15:00:00Z",
+        payload_json: "{\"chat_id\":\"chat-1\",\"block_id\":\"blk-s1\",\"text\":\"Hello \"}",
+    })
+    s.apply_event(protocol.EventEnvelope {
+        seq: 11u64,
+        event_type: protocol.EVENT_CHAT_DELTA_EMITTED,
+        entity_id: "chat-1",
+        occurred_on: "2026-12-30T15:00:01Z",
+        payload_json: "{\"chat_id\":\"chat-1\",\"block_id\":\"blk-s1\",\"text\":\"world!\"}",
+    })
+
+    assert s.chat.rev == chat_rev + 2
+    assert s.sidebar.rev == side_rev
+    assert s.right_panel.rev == rp_rev
+    let b0 = test_chat_block_at(s, "chat-1", 0u64)
+    assert s.chat_block_count("chat-1") == 1u64
+    assert b0.block_id == "blk-s1"
+    assert b0.text == "Hello world!"
+    assert b0.streaming
+}
+
+test "apply_event decodes every block kind and ignores malformed payloads without raw JSON leak" {
+    let s = AppState.new()
+    let now_ns: u64 = 1_000_000_000u64
+
+    // Malformed delta and block payloads must NOT dump raw JSON into stream text.
+    s.apply_event_for_machine_at("local", protocol.EventEnvelope {
+        seq: 1u64,
+        event_type: protocol.EVENT_CHAT_DELTA_EMITTED,
+        entity_id: "chat-1",
+        occurred_on: "2026-12-30T15:00:00Z",
+        payload_json: "{not valid json",
+    }, now_ns)
+    s.apply_event_for_machine_at("local", protocol.EventEnvelope {
+        seq: 2u64,
+        event_type: protocol.EVENT_CHAT_BLOCK_APPENDED,
+        entity_id: "chat-1",
+        occurred_on: "2026-12-30T15:00:00Z",
+        payload_json: "{broken",
+    }, now_ns)
+    assert s.chat_block_count("chat-1") == 0u64
+
+    // UserText (daemon PascalCase)
+    s.apply_event_for_machine_at("local", protocol.EventEnvelope {
+        seq: 3u64,
+        event_type: protocol.EVENT_CHAT_BLOCK_APPENDED,
+        entity_id: "chat-1",
+        occurred_on: "2026-12-30T15:00:00Z",
+        payload_json: "{\"chat_id\":\"chat-1\",\"seq\":1,\"block_id\":\"b-user\",\"kind\":\"UserText\",\"payload_json\":\"{\\\"text\\\":\\\"hello bot\\\"}\",\"created_at\":\"\"}",
+    }, now_ns)
+    let blocks = test_chat_blocks_for(s, "chat-1")
+    assert blocks[0].kind == .UserText
+    assert blocks[0].text == "hello bot"
+
+    // AssistantText
+    s.apply_event_for_machine_at("local", protocol.EventEnvelope {
+        seq: 4u64,
+        event_type: protocol.EVENT_CHAT_BLOCK_APPENDED,
+        entity_id: "chat-1",
+        occurred_on: "2026-12-30T15:00:00Z",
+        payload_json: "{\"chat_id\":\"chat-1\",\"seq\":2,\"block_id\":\"b-asst\",\"kind\":\"assistant_text\",\"payload_json\":\"{\\\"text\\\":\\\"hi owner\\\"}\",\"created_at\":\"\"}",
+    }, now_ns)
+    let blocks = test_chat_blocks_for(s, "chat-1")
+    assert blocks[1].kind == .AssistantText
+    assert blocks[1].text == "hi owner"
+
+    // Thinking
+    s.apply_event_for_machine_at("local", protocol.EventEnvelope {
+        seq: 5u64,
+        event_type: protocol.EVENT_CHAT_BLOCK_APPENDED,
+        entity_id: "chat-1",
+        occurred_on: "2026-12-30T15:00:00Z",
+        payload_json: "{\"chat_id\":\"chat-1\",\"seq\":3,\"block_id\":\"b-think\",\"kind\":\"thinking\",\"payload_json\":\"{\\\"text\\\":\\\"considering\\\"}\",\"created_at\":\"\"}",
+    }, now_ns)
+    let blocks = test_chat_blocks_for(s, "chat-1")
+    assert blocks[2].kind == .Thinking
+    assert blocks[2].text == "considering"
+
+    // ToolCall
+    s.apply_event_for_machine_at("local", protocol.EventEnvelope {
+        seq: 6u64,
+        event_type: protocol.EVENT_CHAT_BLOCK_APPENDED,
+        entity_id: "chat-1",
+        occurred_on: "2026-12-30T15:00:00Z",
+        payload_json: "{\"chat_id\":\"chat-1\",\"seq\":4,\"block_id\":\"b-tool\",\"kind\":\"ToolCall\",\"payload_json\":\"{\\\"tool_use_id\\\":\\\"t1\\\",\\\"name\\\":\\\"Bash\\\",\\\"detail\\\":\\\"ls\\\",\\\"failed\\\":false,\\\"finished\\\":true}\",\"created_at\":\"\"}",
+    }, now_ns)
+    let blocks = test_chat_blocks_for(s, "chat-1")
+    assert blocks[3].kind == .ToolCall
+    assert blocks[3].text == "✓ Bash: ls"
+
+    // Diff, worker_summary, ticket_card, helper_reply, ticket_event, system_notice
+    s.apply_event_for_machine_at("local", protocol.EventEnvelope { seq: 7u64, event_type: protocol.EVENT_CHAT_BLOCK_APPENDED, entity_id: "chat-1", occurred_on: "", payload_json: "{\"chat_id\":\"chat-1\",\"seq\":5,\"block_id\":\"b-diff\",\"kind\":\"diff\",\"payload_json\":\"{\\\"text\\\":\\\"+line\\\"}\",\"created_at\":\"\"}" }, now_ns)
+    s.apply_event_for_machine_at("local", protocol.EventEnvelope { seq: 8u64, event_type: protocol.EVENT_CHAT_BLOCK_APPENDED, entity_id: "chat-1", occurred_on: "", payload_json: "{\"chat_id\":\"chat-1\",\"seq\":6,\"block_id\":\"b-ws\",\"kind\":\"worker_summary\",\"payload_json\":\"{\\\"text\\\":\\\"done\\\"}\",\"created_at\":\"\"}" }, now_ns)
+    s.apply_event_for_machine_at("local", protocol.EventEnvelope { seq: 9u64, event_type: protocol.EVENT_CHAT_BLOCK_APPENDED, entity_id: "chat-1", occurred_on: "", payload_json: "{\"chat_id\":\"chat-1\",\"seq\":7,\"block_id\":\"b-tc\",\"kind\":\"ticket_card\",\"payload_json\":\"{\\\"text\\\":\\\"T-1\\\"}\",\"created_at\":\"\"}" }, now_ns)
+    s.apply_event_for_machine_at("local", protocol.EventEnvelope { seq: 10u64, event_type: protocol.EVENT_CHAT_BLOCK_APPENDED, entity_id: "chat-1", occurred_on: "", payload_json: "{\"chat_id\":\"chat-1\",\"seq\":8,\"block_id\":\"b-hr\",\"kind\":\"helper_reply\",\"payload_json\":\"{\\\"text\\\":\\\"ack\\\"}\",\"created_at\":\"\"}" }, now_ns)
+    s.apply_event_for_machine_at("local", protocol.EventEnvelope { seq: 11u64, event_type: protocol.EVENT_CHAT_BLOCK_APPENDED, entity_id: "chat-1", occurred_on: "", payload_json: "{\"chat_id\":\"chat-1\",\"seq\":9,\"block_id\":\"b-te\",\"kind\":\"ticket_event\",\"payload_json\":\"{\\\"text\\\":\\\"closed\\\"}\",\"created_at\":\"\"}" }, now_ns)
+    s.apply_event_for_machine_at("local", protocol.EventEnvelope { seq: 12u64, event_type: protocol.EVENT_CHAT_BLOCK_APPENDED, entity_id: "chat-1", occurred_on: "", payload_json: "{\"chat_id\":\"chat-1\",\"seq\":10,\"block_id\":\"b-sn\",\"kind\":\"system_notice\",\"payload_json\":\"{\\\"text\\\":\\\"restarted\\\"}\",\"created_at\":\"\"}" }, now_ns)
+    let blocks = test_chat_blocks_for(s, "chat-1")
+    assert blocks[4].kind == .Diff && blocks[4].text == "+line"
+    assert blocks[5].kind == .WorkerSummary && blocks[5].text == "done"
+    assert blocks[6].kind == .TicketCard && blocks[6].text == "T-1"
+    assert blocks[7].kind == .HelperReply && blocks[7].text == "ack"
+    assert blocks[8].kind == .TicketEvent && blocks[8].text == "closed"
+    assert blocks[9].kind == .SystemNotice && blocks[9].text == "restarted"
+
+    // Approval block with nested daemon payload (encoded with std.json.encode just like daemon)
+    let apr_inner = "{\"tool\":\"Bash\",\"tool_use_id\":\"tu1\",\"input_json\":\"{}\",\"fields\":[{\"key\":\"command\",\"value\":\"rm -rf build\"}]}"
+    let apr_payload = "{\"approval_id\":\"apr-42\",\"bot_id\":\"b1\",\"chat_id\":\"chat-1\",\"kind\":\"permission\",\"payload_json\":${std.json.encode(apr_inner)},\"status\":\"pending\",\"decision_json\":\"{}\"}"
+    let apr_block_json = "{\"chat_id\":\"chat-1\",\"seq\":11,\"block_id\":\"b-apr\",\"kind\":\"Approval\",\"payload_json\":${std.json.encode(apr_payload)},\"created_at\":\"\"}"
+    s.apply_event_for_machine_at("local", protocol.EventEnvelope {
+        seq: 13u64,
+        event_type: protocol.EVENT_CHAT_BLOCK_APPENDED,
+        entity_id: "chat-1",
+        occurred_on: "",
+        payload_json: apr_block_json,
+    }, now_ns)
+    let blocks = test_chat_blocks_for(s, "chat-1")
+    assert blocks[10].kind == .Permission
+    assert blocks[10].approval_id == .Some("apr-42")
+    assert blocks[10].text == "rm -rf build"
+    assert !blocks[10].answered
+    // Newly appended approval starts settle timer (not settled at now_ns)
+    assert !s.guards.is_settled("apr-42", now_ns)
+    assert s.guards.is_settled("apr-42", now_ns + SETTLE_NS)
+
+    // Question block with options
+    let q_inner = "{\"tool\":\"AskUserQuestion\",\"tool_use_id\":\"tu2\",\"questions\":[{\"question\":\"Which branch?\",\"header\":\"Branch\",\"options\":[{\"label\":\"main\",\"description\":\"\"},{\"label\":\"dev\",\"description\":\"\"}]}]}"
+    let q_payload = "{\"approval_id\":\"apr-q1\",\"bot_id\":\"b1\",\"chat_id\":\"chat-1\",\"kind\":\"question\",\"payload_json\":${std.json.encode(q_inner)},\"status\":\"pending\",\"decision_json\":\"{}\"}"
+    let q_block_json = "{\"chat_id\":\"chat-1\",\"seq\":12,\"block_id\":\"b-q\",\"kind\":\"question\",\"payload_json\":${std.json.encode(q_payload)},\"created_at\":\"\"}"
+    s.apply_event_for_machine_at("local", protocol.EventEnvelope {
+        seq: 14u64,
+        event_type: protocol.EVENT_CHAT_BLOCK_APPENDED,
+        entity_id: "chat-1",
+        occurred_on: "",
+        payload_json: q_block_json,
+    }, now_ns)
+    let blocks = test_chat_blocks_for(s, "chat-1")
+    assert blocks[11].kind == .Question
+    assert blocks[11].approval_id == .Some("apr-q1")
+    assert blocks[11].text == "Which branch?"
+    assert blocks[11].options == ["main", "dev"]
+
+    // Approval resolved event marks matching block answered with decoded label
+    s.apply_event_for_machine_at("local", protocol.EventEnvelope {
+        seq: 15u64,
+        event_type: protocol.EVENT_APPROVAL_RESOLVED,
+        entity_id: "apr-42",
+        occurred_on: "",
+        payload_json: "{\"approval_id\":\"apr-42\",\"bot_id\":\"b1\",\"chat_id\":\"c1\",\"kind\":\"permission\",\"status\":\"answered\",\"decision_json\":\"{\\\"decision\\\":\\\"allow\\\"}\"}",
+    }, now_ns)
+    let blocks = test_chat_blocks_for(s, "chat-1")
+    assert blocks[10].answered
+    assert blocks[10].decision_label == "Allowed"
+}
+
+test "apply_event decodes bot and chat lifecycle events with lowercase wire values" {
+    let s = AppState.new()
+    s.apply_event(protocol.EventEnvelope {
+        seq: 1u64,
+        event_type: protocol.EVENT_BOT_CREATED,
+        entity_id: "bot-1",
+        occurred_on: "",
+        payload_json: "{\"bot_id\":\"bot-1\",\"name\":\"Forge\",\"folder\":\"Work\",\"avatar_color\":\"moss\",\"avatar_pose\":\"working\",\"engine\":\"claude\",\"permission\":\"full\"}",
+    })
+    assert s.sidebar.bots.len() == 1
+    assert s.sidebar.bots[0].name == "Forge"
+    assert s.sidebar.bots[0].avatar_color == .Moss
+    assert s.sidebar.bots[0].pinned_pose == .Some(.Working)
+    assert s.sidebar.bots[0].engine == "claude"
+    assert s.sidebar.bots[0].permission == "full"
+
+    let c_json = std.json.encode(bot_to_create_params(s.sidebar.bots[0]))
+    assert c_json.contains("\"permission\":\"full\"")
+    assert c_json.contains("\"engine\":\"claude\"")
+    assert !c_json.contains("\"Full\"")
+    assert !c_json.contains("\"Claude Code\"")
+
+    s.toggle_bot_permission("bot-1")
+    assert s.sidebar.bots[0].permission == "ask"
+    let u_json = std.json.encode(bot_to_update_params(s.sidebar.bots[0]))
+    assert u_json.contains("\"permission\":\"ask\"")
+
+    s.apply_event(protocol.EventEnvelope {
+        seq: 2u64,
+        event_type: protocol.EVENT_CHAT_CREATED,
+        entity_id: "chat-home-1",
+        occurred_on: "",
+        payload_json: "{\"chat_id\":\"chat-home-1\",\"bot_id\":\"bot-1\",\"title\":\"Home Chat\",\"is_home\":true}",
+    })
+    s.apply_event(protocol.EventEnvelope {
+        seq: 3u64,
+        event_type: protocol.EVENT_CHAT_CREATED,
+        entity_id: "chat-2",
+        occurred_on: "",
+        payload_json: "{\"chat_id\":\"chat-2\",\"bot_id\":\"bot-1\",\"title\":\"Plan\",\"is_home\":false}",
+    })
+    assert s.sidebar.chats.len() == 2
+
+    s.apply_event(protocol.EventEnvelope {
+        seq: 4u64,
+        event_type: protocol.EVENT_CHAT_RENAMED,
+        entity_id: "chat-2",
+        occurred_on: "",
+        payload_json: "{\"chat_id\":\"chat-2\",\"bot_id\":\"bot-1\",\"title\":\"Renamed Plan\",\"is_home\":false}",
+    })
+    assert s.sidebar.chats[1].title == "Renamed Plan"
+
+    s.apply_event(protocol.EventEnvelope {
+        seq: 5u64,
+        event_type: protocol.EVENT_CHAT_DELETED,
+        entity_id: "chat-2",
+        occurred_on: "",
+        payload_json: "{\"chat_id\":\"chat-2\"}",
+    })
+    assert s.sidebar.chats.len() == 1
+
+    s.apply_event(protocol.EventEnvelope {
+        seq: 6u64,
+        event_type: protocol.EVENT_BOT_DELETED,
+        entity_id: "bot-1",
+        occurred_on: "",
+        payload_json: "{\"bot_id\":\"bot-1\"}",
+    })
+    assert s.sidebar.bots.is_empty()
+}
+
+test "bot upsert and seq deduplication are scoped per machine" {
+    let s = AppState.new()
+    s.upsert_machine(MachineEntry {
+        machine_id: "vm-1",
+        name: "Linux VM",
+        kind: "ssh",
+        ssh_target: "alice@vm-1.local",
+        status: .Connected,
+    })
+
+    // Same bot_id on two different machines must coexist without overwriting.
+    s.apply_event_for_machine("local", protocol.EventEnvelope {
+        seq: 10u64,
+        event_type: protocol.EVENT_BOT_CREATED,
+        entity_id: "shared-id",
+        occurred_on: "",
+        payload_json: "{\"bot_id\":\"shared-id\",\"name\":\"LocalForge\",\"folder\":\"Personal\"}",
+    })
+    s.apply_event_for_machine("vm-1", protocol.EventEnvelope {
+        seq: 1u64,
+        event_type: protocol.EVENT_BOT_CREATED,
+        entity_id: "shared-id",
+        occurred_on: "",
+        payload_json: "{\"bot_id\":\"shared-id\",\"name\":\"RemoteAtlas\",\"folder\":\"Infra\"}",
+    })
+    assert s.sidebar.bots.len() == 2u64
+    let local_ix = s.bot_index_for_machine("local", "shared-id")
+    let vm_ix = s.bot_index_for_machine("vm-1", "shared-id")
+    assert local_ix is .Some(_) && vm_ix is .Some(_)
+    if local_ix is .Some(i) { assert s.sidebar.bots[i].name == "LocalForge" }
+    if vm_ix is .Some(i) { assert s.sidebar.bots[i].name == "RemoteAtlas" }
+
+    // Duplicate/older seq on vm-1 is ignored; vm-1 seq=1 does not overwrite RemoteAtlas.
+    s.apply_event_for_machine("vm-1", protocol.EventEnvelope {
+        seq: 1u64,
+        event_type: protocol.EVENT_BOT_UPDATED,
+        entity_id: "shared-id",
+        occurred_on: "",
+        payload_json: "{\"bot_id\":\"shared-id\",\"name\":\"StaleName\",\"folder\":\"Infra\"}",
+    })
+    if s.bot_index_for_machine("vm-1", "shared-id") is .Some(i) {
+        assert s.sidebar.bots[i].name == "RemoteAtlas"
+    } else {
+        assert false
+    }
+
+    // Deleting on vm-1 must NOT delete the same bot_id on local.
+    s.apply_event_for_machine("vm-1", protocol.EventEnvelope {
+        seq: 2u64,
+        event_type: protocol.EVENT_BOT_DELETED,
+        entity_id: "shared-id",
+        occurred_on: "",
+        payload_json: "{\"bot_id\":\"shared-id\"}",
+    })
+    assert s.sidebar.bots.len() == 1u64
+    assert s.bot_index_for_machine("local", "shared-id") is .Some(_)
+    assert s.bot_index_for_machine("vm-1", "shared-id") is .None
+}
+
+test "apply_snapshot hydrates all slices and builds a real offline cache" {
+    let s = AppState.new()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    s.sidebar.machines[0].daemon_version = "0.1.0"
+    s.sidebar.machines[0].detected_clis = ["claude"]
+
+    let snap = protocol.Snapshot {
+        current_seq: 17u64,
+        bots_json: "[{\"bot_id\":\"b-1\",\"name\":\"Forge\",\"folder\":\"Personal\"}]",
+        chats_json: "[{\"chat_id\":\"c-1\",\"bot_id\":\"b-1\",\"title\":\"Home Chat\",\"is_home\":true}]",
+        tickets_json: "[{\"ticket_id\":\"t-1\",\"number\":1,\"key_prefix\":\"FB\",\"bot_id\":\"b-1\",\"chat_id\":\"c-1\",\"title\":\"Wire snapshot\",\"status\":\"todo\",\"priority\":\"high\"}]",
+        workers_json: "[{\"worker_id\":\"w-1\",\"bot_id\":\"b-1\",\"chat_id\":\"c-1\",\"ticket_id\":\"t-1\",\"title\":\"Worker A\",\"status\":\"working\"}]",
+        approvals_json: "[{\"approval_id\":\"apr-1\",\"bot_id\":\"b-1\",\"chat_id\":\"c-1\",\"kind\":\"permission\",\"payload_json\":\"{\\\"text\\\":\\\"git status\\\"}\",\"status\":\"pending\"}]",
+        wakes_json: "[{\"wake_id\":\"wk-1\",\"bot_id\":\"b-1\",\"chat_id\":\"c-1\",\"name\":\"Morning\",\"kind\":\"cron\",\"config_json\":\"{\\\"schedule\\\":\\\"0 9 * * *\\\"}\",\"prompt\":\"Hi\",\"enabled\":true,\"status\":\"active\"}]",
+        terminals_json: "[]",
+    }
+    let t0: u64 = 1_000_000_000u64
+    s.apply_snapshot("local", snap, t0)
+
+    assert s.current_seq == 17u64
+    assert s.sidebar.bots.len() == 1u64
+    assert s.sidebar.chats.len() == 1u64
+    assert s.board.tickets.len() == 1u64
+    assert s.board.workers.len() == 1u64
+    assert s.inbox.needs_you.len() == 1u64
+    assert s.automations.wakes.len() == 1u64
+    assert s.sidebar.selected_chat == .Some("c-1")
+    // Enqueues chat.blocks for the hydrated selected chat
+    assert s.pending_rpcs.len() == 1u64
+    assert s.pending_rpcs[0].method == protocol.METHOD_CHAT_BLOCKS
+
+    // next_settle_deadline_ns wakes once at t0 + 500ms, then returns None once settled or resolved
+    assert s.guards.next_settle_deadline_ns(t0 + 100_000_000u64) == .Some(t0 + SETTLE_NS)
+    assert s.guards.next_settle_deadline_ns(t0 + SETTLE_NS) is .None
+    s.mark_approval_answered("apr-1", "Allowed")
+    assert s.guards.next_settle_deadline_ns(t0 + 100_000_000u64) is .None
+
+    let cache = s.build_snapshot_cache("local", "2026-12-30T17:00:00Z")
+    assert cache.last_seq == 17u64
+    assert cache.cached_at_iso == "2026-12-30T17:00:00Z"
+    assert cache.bots_json.contains("\"bot_id\":\"b-1\"")
+    assert cache.chats_json.contains("\"chat_id\":\"c-1\"")
+}
+
+test "apply_snapshot reconciles renamed chats and prunes deleted entities and resolved approvals" {
+    let s = AppState.new()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    let t0: u64 = 1_000_000_000u64
+
+    s.apply_snapshot("local", protocol.Snapshot {
+        current_seq: 5u64,
+        bots_json: "[{\"bot_id\":\"b-keep\",\"name\":\"Keep\"},{\"bot_id\":\"b-del\",\"name\":\"Del\"}]",
+        chats_json: "[{\"chat_id\":\"c-keep\",\"bot_id\":\"b-keep\",\"title\":\"Old Title\",\"is_home\":true},{\"chat_id\":\"c-del\",\"bot_id\":\"b-del\",\"title\":\"Gone\",\"is_home\":true}]",
+        tickets_json: "[{\"ticket_id\":\"t-keep\",\"number\":1,\"key_prefix\":\"FB\",\"bot_id\":\"b-keep\",\"chat_id\":\"c-keep\",\"title\":\"Keep\",\"status\":\"todo\"},{\"ticket_id\":\"t-del\",\"number\":2,\"key_prefix\":\"FB\",\"bot_id\":\"b-del\",\"chat_id\":\"c-del\",\"title\":\"Gone\",\"status\":\"todo\"}]",
+        workers_json: "[]",
+        approvals_json: "[{\"approval_id\":\"apr-stale\",\"bot_id\":\"b-keep\",\"chat_id\":\"c-keep\",\"kind\":\"permission\",\"payload_json\":\"{\\\"text\\\":\\\"ls\\\"}\",\"status\":\"pending\"}]",
+        wakes_json: "[]",
+        terminals_json: "[]",
+    }, t0)
+    assert s.sidebar.bots.len() == 2u64
+    assert s.sidebar.chats.len() == 2u64
+    assert s.board.tickets.len() == 2u64
+    assert s.inbox.needs_you.len() == 1u64
+    assert s.guards.next_settle_deadline_ns(t0 + 100_000_000u64) is .Some(_)
+
+    s.apply_snapshot("local", protocol.Snapshot {
+        current_seq: 9u64,
+        bots_json: "[{\"bot_id\":\"b-keep\",\"name\":\"Keep\"}]",
+        chats_json: "[{\"chat_id\":\"c-keep\",\"bot_id\":\"b-keep\",\"title\":\"Renamed Online\",\"is_home\":true}]",
+        tickets_json: "[{\"ticket_id\":\"t-keep\",\"number\":1,\"key_prefix\":\"FB\",\"bot_id\":\"b-keep\",\"chat_id\":\"c-keep\",\"title\":\"Keep\",\"status\":\"todo\"}]",
+        workers_json: "[]",
+        approvals_json: "[]",
+        wakes_json: "[]",
+        terminals_json: "[]",
+    }, t0 + 200_000_000u64)
+    assert s.sidebar.bots.len() == 1u64 && s.sidebar.bots[0].bot_id == "b-keep"
+    assert s.sidebar.chats.len() == 1u64 && s.sidebar.chats[0].title == "Renamed Online"
+    assert s.board.tickets.len() == 1u64 && s.board.tickets[0].ticket_id == "t-keep"
+    assert s.inbox.needs_you.is_empty()
+    assert s.inbox.needs_you_count == 0u64
+    assert s.guards.next_settle_deadline_ns(t0 + 200_000_000u64) is .None
+}
+
+test "append_block_at upserts by block_id without clearing is_streaming mid-turn; comment event deduplicates" {
+    let s = AppState.new()
+    s.append_chat_delta_for_block("c-1", "blk-a", "Hel")
+    assert s.chat.is_streaming
+    assert s.chat_block_count("c-1") == 1u64
+
+    s.append_block_at(StreamBlock {
+        block_id: "blk-a",
+        chat_id: "c-1",
+        kind: .AssistantText,
+        text: "Hello world",
+        streaming: false,
+    }, 100u64)
+    assert s.chat_block_count("c-1") == 1u64
+    let b0 = test_chat_block_at(s, "c-1", 0u64)
+    assert b0.text == "Hello world"
+    assert !b0.streaming
+    // Ordinary non-streaming AssistantText must NOT clear turn-level is_streaming mid-turn.
+    assert s.chat.is_streaming
+    // Explicit turn_done block completes the turn and clears is_streaming.
+    s.apply_event_for_machine("local", protocol.EventEnvelope {
+        seq: 1u64,
+        event_type: protocol.EVENT_CHAT_BLOCK_APPENDED,
+        entity_id: "c-1",
+        occurred_on: "2026-12-30T18:00:00Z",
+        payload_json: "{\"chat_id\":\"c-1\",\"seq\":1,\"block_id\":\"blk-done\",\"kind\":\"turn_done\",\"payload_json\":\"{}\"}",
+    })
+    assert !s.chat.is_streaming
+    assert s.chat_block_count("c-1") == 1u64
+
+    s.upsert_ticket(TicketItem {
+        ticket_id: "t-1",
+        machine_id: "local",
+        number: 1u64,
+        key_prefix: "FB",
+        bot_id: "b-1",
+        chat_id: "c-1",
+        title: "Dedup comments",
+        comments: [TicketCommentItem { comment_id: "cmt-1", ticket_id: "t-1", author_name: "You", body: "Initial" }],
+    })
+    s.apply_event_for_machine("local", protocol.EventEnvelope {
+        seq: 2u64,
+        event_type: protocol.EVENT_TICKET_COMMENTED,
+        entity_id: "t-1",
+        occurred_on: "2026-12-30T18:00:00Z",
+        payload_json: "{\"comment_id\":\"cmt-1\",\"ticket_id\":\"t-1\",\"author_kind\":\"owner\",\"author_name\":\"You\",\"body\":\"Initial\"}",
+    })
+    assert s.board.tickets[0].comments.len() == 1u64
+}
+
+test "LoadState defaults to Ready and setters bump only their own slice rev" {
+    let s = AppState.new()
+    assert s.chat.load_state == .Ready
+    assert s.board.load_state == .Ready
+    assert s.inbox.load_state == .Ready
+    assert s.automations.load_state == .Ready
+    assert s.settings.load_state == .Ready
+
+    let cr = s.chat.rev
+    let br = s.board.rev
+    s.set_chat_load_state(.Loading)
+    assert s.chat.load_state == .Loading
+    assert s.chat.rev == cr + 1u64
+    assert s.board.rev == br
+
+    s.set_board_load_state(.Error { message: "offline" })
+    assert s.board.load_state == .Error { message: "offline" }
+    assert s.board.rev == br + 1u64
+    s.set_inbox_load_state(.Initial)
+    s.set_automations_load_state(.Loading)
+    s.set_settings_load_state(.Ready)
+    assert s.inbox.load_state == .Initial
+    assert s.automations.load_state == .Loading
+    assert s.settings.load_state == .Ready
+}
+
+test "tool call dedups identical detail preserves expanded flag and worker complete does not archive" {
+    let s = AppState.new()
+    s.upsert_bot(BotItem { bot_id: "b-1", name: "Forge" })
+    let cid = s.sidebar.chats[0].chat_id.clone()
+    s.select_chat(cid)
+    s.apply_event_for_machine("local", protocol.EventEnvelope {
+        seq: 1u64,
+        event_type: protocol.EVENT_CHAT_BLOCK_APPENDED,
+        entity_id: cid.clone(),
+        occurred_on: "2026-12-30T18:00:00Z",
+        payload_json: "{\"chat_id\":\"$cid\",\"seq\":1,\"block_id\":\"tc-1\",\"kind\":\"tool_call\",\"payload_json\":\"{\\\"name\\\":\\\"Run ask_question\\\",\\\"detail\\\":\\\"Run ask_question\\\",\\\"failed\\\":true,\\\"finished\\\":true}\"}",
+    })
+    assert s.chat_block_count(cid) == 1u64
+    let b0 = test_chat_block_at(s, cid, 0u64)
+    assert b0.text == "✗ Run ask_question"
+    assert b0.failed && b0.finished && b0.tool_detail.is_empty()
+    s.toggle_block_expanded("tc-1")
+    assert test_chat_block_at(s, cid, 0u64).expanded
+
+    // Re-emitting same block_id updates in place and keeps expanded state.
+    s.apply_event_for_machine("local", protocol.EventEnvelope {
+        seq: 2u64,
+        event_type: protocol.EVENT_CHAT_BLOCK_APPENDED,
+        entity_id: cid.clone(),
+        occurred_on: "2026-12-30T18:00:01Z",
+        payload_json: "{\"chat_id\":\"$cid\",\"seq\":2,\"block_id\":\"tc-1\",\"kind\":\"tool_call\",\"payload_json\":\"{\\\"name\\\":\\\"Run ask_question\\\",\\\"detail\\\":\\\"ok\\\",\\\"failed\\\":false,\\\"finished\\\":true}\"}",
+    })
+    assert s.chat_block_count(cid) == 1u64
+    let b0u = test_chat_block_at(s, cid, 0u64)
+    assert b0u.text == "✓ Run ask_question: ok"
+    assert b0u.expanded && !b0u.failed
+
+    // Worker completion leaves archived = false so owner can inspect/archive explicitly.
+    s.apply_event_for_machine("local", protocol.EventEnvelope {
+        seq: 3u64,
+        event_type: protocol.EVENT_WORKER_COMPLETED,
+        entity_id: "w-1",
+        occurred_on: "2026-12-30T18:00:02Z",
+        payload_json: "{\"worker_id\":\"w-1\",\"bot_id\":\"b-1\",\"chat_id\":\"$cid\",\"title\":\"Fix bug\",\"status\":\"done\"}",
+    })
+    assert s.board.workers.len() == 1u64
+    assert !s.board.workers[0].archived
+}
+
+test "select_view bumps sidebar.rev toggle_inbox_at observes approvals and local reconnect schedules" {
+    let s = AppState.new()
+    let sb0 = s.sidebar.rev
+    s.select_view(.Board)
+    assert s.sidebar.rev == sb0 + 1u64
+
+    s.chat.attach_menu_open = true
+    s.inbox.needs_you.push(InboxApprovalItem { approval_id: "apr-x", kind: "permission", command: "ls" })
+    let ir0 = s.inbox.rev
+    s.toggle_inbox_at(1000u64)
+    assert !s.chat.attach_menu_open
+    assert s.inbox.open
+    assert s.inbox.rev == ir0 + 1u64
+    assert s.guards.is_settled("apr-x", 1000u64 + SETTLE_NS)
+
+    // Local machine participates in reconnect scheduling when offline (and skips when disabled).
+    s.set_machine_status(desktop.hosts.LOCAL_MACHINE_ID, .Offline, .Some(""))
+    assert s.next_ssh_reconnect_deadline_ns(5000u64) is .Some(_)
+    assert s.due_ssh_reconnect_machines(5000u64) == [desktop.hosts.LOCAL_MACHINE_ID]
+    s.auto_reconnect_enabled = false
+    assert s.next_ssh_reconnect_deadline_ns(5000u64) is .None
+}
+
+test "welcome and machine info announce the latest seq without advancing the applied last_seq" {
+    let s = AppState.new()
+    s.apply_welcome(protocol.Welcome {
+        protocol_version: protocol.PROTOCOL_VERSION,
+        daemon_version: "0.1.0",
+        machine_name: "mac-local",
+        detected_clis: ["claude"],
+        current_seq: 42u64,
+    })
+    assert s.announced_seq == 42u64
+    assert s.current_seq == 0u64
+    assert s.sidebar.machines[0].announced_seq == 42u64
+    assert s.sidebar.machines[0].last_seq == 0u64
+
+    s.apply_machine_info("local", protocol.MachineInfo {
+        daemon_version: "0.1.0",
+        protocol_version: protocol.PROTOCOL_VERSION,
+        machine_name: "mac-local",
+        os: "macos",
+        arch: "arm64",
+        detected_clis: ["claude"],
+        current_seq: 55u64,
+        counts: protocol.MachineCounts {},
+    })
+    assert s.sidebar.machines[0].announced_seq == 55u64
+    assert s.sidebar.machines[0].last_seq == 0u64
+
+    // Applying an event actually advances last_seq / current_seq.
+    s.apply_event(protocol.EventEnvelope {
+        seq: 12u64,
+        event_type: protocol.EVENT_BOT_CREATED,
+        entity_id: "b-seq",
+        occurred_on: "",
+        payload_json: "{\"bot_id\":\"b-seq\",\"name\":\"SeqBot\",\"folder\":\"Personal\"}",
+    })
+    assert s.sidebar.machines[0].last_seq == 12u64
+    assert s.current_seq == 12u64
+    assert s.sidebar.machines[0].announced_seq == 55u64
+}
+
+test "a snapshot after a daemon database reset moves last_seq and current_seq downward" {
+    let s = AppState.new()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    s.sidebar.machines[0].last_seq = 50u64
+    s.current_seq = 50u64
+
+    let snap = protocol.Snapshot {
+        current_seq: 0u64,
+        bots_json: "[]",
+        chats_json: "[]",
+        tickets_json: "[]",
+        workers_json: "[]",
+        approvals_json: "[]",
+        wakes_json: "[]",
+        terminals_json: "[]",
+    }
+    s.apply_snapshot("local", snap, 1_000_000_000u64)
+
+    assert s.sidebar.machines[0].last_seq == 0u64
+    assert s.current_seq == 0u64
+
+    // Subsequent event with seq = 1 after DB reset is applied instead of dropped.
+    let ev = protocol.EventEnvelope {
+        seq: 1u64,
+        event_type: protocol.EVENT_BOT_CREATED,
+        entity_id: "b-after-reset",
+        occurred_on: "2026-12-31T13:00:00Z",
+        payload_json: std.json.encode(protocol.BotDto { bot_id: "b-after-reset", name: "ResetBot" }),
+    }
+    s.apply_event_for_machine_at("local", ev, 1_100_000_000u64)
+    assert s.sidebar.machines[0].last_seq == 1u64
+    assert s.current_seq == 1u64
+    assert s.bot_index("b-after-reset") is .Some(_)
+}
+
+test "a partial needs_you worker event updates the card live, and an unreadable event does not advance last_seq" {
+    let s = make_connected_state()
+    s.upsert_worker(WorkerItem { worker_id: "w1", bot_id: "b1", title: "Task", status: "working" })
+
+    s.apply_event_for_machine_at("local", domain_event(1u64, protocol.EVENT_WORKER_UPDATED, "w1", "{\"worker_id\":\"w1\",\"status\":\"needs_you\",\"needs_you\":true}"), 1u64)
+    assert s.board.workers[0].status == "needs_you"
+    assert s.board.workers[0].title == "Task"
+    assert s.sidebar.machines[0].last_seq == 1u64
+
+    s.apply_event_for_machine_at("local", domain_event(2u64, protocol.EVENT_WORKER_UPDATED, "w1", "{not json"), 1u64)
+    assert s.sidebar.machines[0].last_seq == 1u64
+    assert s.event_decode_errors.len() == 1u64
+}
+
+test "snapshot hydration, live events and reconnect replay produce identical workers and wakes" {
+    let started = protocol.WorkerDto {
+        worker_id: "w-1",
+        bot_id: "b1",
+        chat_id: "c1",
+        ticket_id: .Some("t-1"),
+        title: "Review patch",
+        engine: "claude",
+        model: "sonnet",
+        effort: "high",
+        status: "working",
+        created_at: "2027-01-05T08:00:00Z",
+        last_active_at: "2027-01-05T08:00:00Z",
+        effective_permission: "ask",
+        context_mode: "blind_review",
+        review_source_worker_id: "w-0",
+        stage_id: "st-review",
+    }
+    let completed = started.clone()
+    completed.status = "done"
+    completed.summary = "No blockers."
+    completed.last_active_at = "2027-01-05T09:00:00Z"
+    let retried = protocol.WorkerDto {
+        worker_id: "w-2",
+        bot_id: "b1",
+        chat_id: "c1",
+        title: "Old attempt",
+        status: "working",
+        created_at: "2027-01-05T08:00:00Z",
+        last_active_at: "2027-01-05T08:00:00Z",
+    }
+    let archived = retried.clone()
+    archived.status = "archived"
+    archived.archived = true
+    let created = protocol.WakeDto {
+        wake_id: "wake-1",
+        bot_id: "b1",
+        name: "Nightly",
+        kind: "cron",
+        status: "active",
+        enabled: true,
+        next_run_at: .Some("2027-01-05T10:00:00Z"),
+        created_at: "2027-01-05T08:00:00Z",
+    }
+    let fired = created.clone()
+    fired.last_event = "scheduled"
+    fired.next_run_at = .Some("2027-01-05T11:00:00Z")
+    fired.failed_7d_count = 1
+    fired.last_success_at = "2027-01-04T10:00:00Z"
+
+    let events = [
+        domain_event(11u64, protocol.EVENT_WORKER_STARTED, "w-1", std.json.encode(started)),
+        domain_event(12u64, protocol.EVENT_WORKER_STARTED, "w-2", std.json.encode(retried)),
+        domain_event(13u64, protocol.EVENT_WAKE_CREATED, "wake-1", std.json.encode(created)),
+        domain_event(14u64, protocol.EVENT_WORKER_COMPLETED, "w-1", std.json.encode(completed)),
+        domain_event(15u64, protocol.EVENT_WORKER_ARCHIVED, "w-2", std.json.encode(archived)),
+        domain_event(16u64, protocol.EVENT_WAKE_RUN_UPDATED, "wake-1", "{\"run_id\":\"r1\",\"wake_id\":\"wake-1\",\"occurrence_key\":\"a\",\"status\":\"failed\",\"started_at\":\"2027-01-05T10:00:00Z\",\"failed_7d_count\":1,\"last_success_at\":\"2027-01-04T10:00:00Z\"}"),
+        domain_event(17u64, protocol.EVENT_WAKE_FIRED, "wake-1", "{\"wake_id\":\"wake-1\",\"last_event\":\"scheduled\",\"next_run_at\":\"2027-01-05T11:00:00Z\"}"),
+    ]
+
+    let hydrated = make_connected_state()
+    hydrated.apply_snapshot("local", protocol.Snapshot {
+        current_seq: 17u64,
+        bots_json: "[]",
+        chats_json: "[]",
+        tickets_json: "[]",
+        workers_json: "[${std.json.encode(completed)},${std.json.encode(archived)}]",
+        approvals_json: "[]",
+        wakes_json: "[${std.json.encode(fired)}]",
+        terminals_json: "[]",
+    }, 1u64)
+
+    let live = make_connected_state()
+    for ev in events {
+        live.apply_event_for_machine_at("local", ev, 1u64)
+    }
+
+    let replayed = make_connected_state()
+    for i in 0..3 {
+        replayed.apply_event_for_machine_at("local", events[i], 1u64)
+    }
+    replayed.set_connection_status(.Offline)
+    replayed.apply_welcome(protocol.Welcome { protocol_version: 1, daemon_version: "0.1.0", machine_name: "mac", detected_clis: [], current_seq: 17u64 })
+    // The replay overlaps what was already applied.
+    for ev in events {
+        replayed.apply_event_for_machine_at("local", ev, 1u64)
+    }
+    // A late duplicate of `worker.started` must not reopen a finished worker.
+    replayed.apply_event_for_machine_at("local", events[0], 1u64)
+
+    assert hydrated.board.workers.len() == 2u64
+    assert hydrated.board.workers[0].status == "done"
+    assert hydrated.board.workers[0].stage_id == "st-review"
+    assert hydrated.board.workers[0].review_source_worker_id == "w-0"
+    assert hydrated.board.workers[1].status == "archived" && hydrated.board.workers[1].archived
+    assert live.board.workers == hydrated.board.workers
+    assert replayed.board.workers == hydrated.board.workers
+
+    assert hydrated.automations.wakes.len() == 1u64
+    assert hydrated.automations.wakes[0].failed_7d_count == 1
+    assert hydrated.automations.wakes[0].last_success_at == "2027-01-04T10:00:00Z"
+    assert hydrated.automations.wakes[0].next_run_at == "2027-01-05T11:00:00Z"
+    assert live.automations.wakes == hydrated.automations.wakes
+    assert replayed.automations.wakes == hydrated.automations.wakes
+}

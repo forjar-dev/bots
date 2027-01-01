@@ -1,0 +1,8 @@
+out/
+.blood/
+*.db
+*.db-wal
+*.db-shm
+*.db.bak
+*.sock
+.DS_Store

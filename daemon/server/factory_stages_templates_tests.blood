@@ -1,0 +1,477 @@
+/// Worker profiles, ticket stages and team templates.
+namespace daemon.server
+
+test "worker_profile RPCs create, update and delete profiles, refusing duplicate ids and stale revisions and scoping by bot" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-prof-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let state = ServerState.new(paths, "test-mac")?
+        let now = "2026-12-31T15:00:00Z"
+
+        let _b1 = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-p1"),
+            name: "Alpha",
+            engine: "claude",
+            permission: "full",
+        }, now)?
+        let _b2 = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-p2"),
+            name: "Beta",
+            engine: "claude",
+            permission: "full",
+        }, now)?
+
+        // Create profile
+        let created = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "wp-c1",
+            method: protocol.METHOD_WORKER_PROFILE_CREATE,
+            params_json: "{\"profile_id\":\"prf-rev\",\"bot_id\":\"bot-p1\",\"name\":\"Reviewer\",\"role_prompt\":\"Be strict.\",\"engine\":\"claude\",\"model\":\"sonnet\",\"effort\":\"high\",\"permission\":\"ask\"}",
+        })?
+        assert created.response.ok
+        assert created.broadcasts.len() == 1
+        assert created.broadcasts[0].event_type == protocol.EVENT_WORKER_PROFILE_CREATED
+
+        // Duplicate profile_id rejected
+        let dup = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "wp-c2",
+            method: protocol.METHOD_WORKER_PROFILE_CREATE,
+            params_json: "{\"profile_id\":\"prf-rev\",\"bot_id\":\"bot-p1\",\"name\":\"Reviewer 2\",\"engine\":\"claude\"}",
+        })?
+        assert !dup.response.ok
+        assert dup.response.error_code == .Some(protocol.ERR_WORKER_PROFILE_ALREADY_EXISTS)
+
+        // List returns only requested bot_id
+        let list_b1 = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "wp-l1",
+            method: protocol.METHOD_WORKER_PROFILE_LIST,
+            params_json: "{\"bot_id\":\"bot-p1\"}",
+        })?
+        assert list_b1.response.ok
+        assert list_b1.response.result_json.contains("prf-rev")
+        let list_b2 = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "wp-l2",
+            method: protocol.METHOD_WORKER_PROFILE_LIST,
+            params_json: "{\"bot_id\":\"bot-p2\"}",
+        })?
+        assert list_b2.response.ok
+        assert !list_b2.response.result_json.contains("prf-rev")
+
+        // Update succeeds with expected_revision=1
+        let upd = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "wp-u1",
+            method: protocol.METHOD_WORKER_PROFILE_UPDATE,
+            params_json: "{\"profile_id\":\"prf-rev\",\"expected_revision\":1,\"role_prompt\":\"Be very strict.\"}",
+        })?
+        assert upd.response.ok
+        assert upd.broadcasts.len() == 1
+        assert upd.broadcasts[0].event_type == protocol.EVENT_WORKER_PROFILE_UPDATED
+        assert upd.response.result_json.contains("\"revision\":2")
+
+        // Stale update rejected with conflict
+        let conflict = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "wp-u2",
+            method: protocol.METHOD_WORKER_PROFILE_UPDATE,
+            params_json: "{\"profile_id\":\"prf-rev\",\"expected_revision\":1,\"name\":\"Stale\"}",
+        })?
+        assert !conflict.response.ok
+        assert conflict.response.error_code == .Some(protocol.ERR_WORKER_PROFILE_CONFLICT)
+
+        // Stale delete rejected, current delete succeeds
+        let del_bad = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "wp-d1",
+            method: protocol.METHOD_WORKER_PROFILE_DELETE,
+            params_json: "{\"profile_id\":\"prf-rev\",\"expected_revision\":1}",
+        })?
+        assert !del_bad.response.ok
+        assert del_bad.response.error_code == .Some(protocol.ERR_WORKER_PROFILE_CONFLICT)
+
+        let del_ok = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "wp-d2",
+            method: protocol.METHOD_WORKER_PROFILE_DELETE,
+            params_json: "{\"profile_id\":\"prf-rev\",\"expected_revision\":2}",
+        })?
+        assert del_ok.response.ok
+        assert del_ok.broadcasts.len() == 1
+        assert del_ok.broadcasts[0].event_type == protocol.EVENT_WORKER_PROFILE_DELETED
+    }
+}
+
+test "a required profile skill fails closed when missing or tampered, and the role_prompt is included when approved" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-pskl-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-31T15:10:00Z"
+        let b1 = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-sk5"),
+            name: "Skill Bot",
+            engine: "claude",
+            permission: "full",
+        }, now)?
+        let bot = daemon.bots.get_bot(mut db, "bot-sk5")?
+        let _p = daemon.workers.create_worker_profile(mut db, protocol.CreateWorkerProfileParams {
+            profile_id: .Some("prf-sk"),
+            bot_id: "bot-sk5",
+            name: "SecReviewer",
+            role_prompt: "Audit every auth check.",
+            engine: "claude",
+            permission: "ask",
+            skill_refs_json: "[\"sec-audit\"]",
+        }, now)?
+        let w = daemon.workers.launch_worker(mut db, paths, daemon.workers.LaunchWorkerParams {
+            worker_id: .Some("wrk-sk-1"),
+            bot_id: "bot-sk5",
+            chat_id: b1.home_chat_id.clone(),
+            title: "Audit",
+            profile_id: .Some("prf-sk"),
+        }, now)?.worker
+
+        // Missing required skill fails closed
+        let prep_missing = prepare_worker_prompt_and_skills(mut db, bot, w)?
+        assert prep_missing.fail_reason is .Some(msg) && msg.contains("sec-audit")
+
+        // Importing and approving makes it succeed with role_prompt and skill content
+        let _ = daemon.skills.import_skill(mut db, daemon.skills.ImportSkillParams {
+            bot_id: "bot-sk5",
+            name: "sec-audit",
+            content: "Check tenant scoping on every RPC.",
+        }, now)?
+        let _ = daemon.skills.approve_skill(mut db, "bot-sk5", "sec-audit", now)?
+        let prep_ok = prepare_worker_prompt_and_skills(mut db, bot, w)?
+        assert prep_ok.fail_reason.is_none()
+        assert prep_ok.system_prompt.contains("Audit every auth check.")
+        assert prep_ok.skills_prompt.contains("Check tenant scoping on every RPC.")
+
+        // Tampering the approved skill on disk fails closed again
+        daemon.storage.write_private_atomic("${bot.home_dir}/skills/sec-audit/SKILL.md", "tampered!\n")?
+        let prep_tampered = prepare_worker_prompt_and_skills(mut db, bot, w)?
+        assert prep_tampered.fail_reason is .Some(msg2) && msg2.contains("sec-audit")
+    }
+}
+
+test "ticket stage RPCs handle the flow, conflicts, the bot skip guard, closed-ticket launches and blind redaction" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-stg-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let state = ServerState.new(paths, "test-mac")?
+        let repo_dir = "${std.r#test.TempDir.path(tmp)}/repo-stg"
+        let (base_sha, _) = init_repo_with_two_commits(repo_dir)?
+        let now = "2026-12-31T15:10:00Z"
+
+        let bot_res = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-stg"),
+            name: "StageBot",
+            engine: "claude",
+            permission: "full",
+        }, now)?
+        let chat_id = bot_res.home_chat_id.clone()
+        let _t = daemon.tickets.create_ticket(mut db, daemon.tickets.CreateTicketParams {
+            ticket_id: .Some("tkt-stg"),
+            bot_id: "bot-stg",
+            chat_id: .Some(chat_id.clone()),
+            title: "Ship stages",
+            brief: "Add stage checklist.",
+            project: repo_dir.clone(),
+        }, now)?
+        let _pr = daemon.tickets.link_pr(mut db, daemon.tickets.LinkPrParams {
+            ticket_id: "tkt-stg",
+            repo: "acme/forjar",
+            number: 42,
+            title: "SECRET PR TITLE",
+            worker_id: .Some("wrk-stg-impl"),
+        }, now)?
+
+        // Configure stages Plan -> Implement -> Review
+        let set_res = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "o6-set",
+            method: protocol.METHOD_TICKET_STAGES_SET,
+            params_json: "{\"ticket_id\":\"tkt-stg\",\"stages\":[{\"stage_id\":\"plan\",\"name\":\"Plan\"},{\"stage_id\":\"impl\",\"name\":\"Implement\"},{\"stage_id\":\"rev\",\"name\":\"Review\"}]}",
+        })?
+        assert set_res.response.ok
+        assert set_res.broadcasts.len() == 1
+        assert set_res.broadcasts[0].event_type == protocol.EVENT_TICKET_STAGES_CONFIGURED
+
+        // Launch implementer tied to stage_id="impl"
+        let impl_launch = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "o6-impl",
+            method: protocol.METHOD_WORKER_LAUNCH,
+            params_json: "{\"worker_id\":\"wrk-stg-impl\",\"bot_id\":\"bot-stg\",\"chat_id\":\"$chat_id\",\"ticket_id\":\"tkt-stg\",\"title\":\"Impl\",\"repo_path\":\"$repo_dir\",\"stage_id\":\"impl\"}",
+        })?
+        assert impl_launch.response.ok
+        assert impl_launch.response.result_json.contains("\"stage_id\":\"impl\"")
+        let impl_w = daemon.workers.get_worker(mut db, "wrk-stg-impl")?
+        daemon.storage.write_private_atomic("${impl_w.worktree_path}/impl.txt", "done\n")?
+        let _ = git_output(impl_w.worktree_path, ["add", "impl.txt"])?
+        let _ = git_output(impl_w.worktree_path, ["commit", "-q", "-m", "impl commit"])?
+        let subject_sha = git_output(impl_w.worktree_path, ["rev-parse", "HEAD"])?
+
+        // Launch blind reviewer tied to stage_id="rev"
+        let rev_launch = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "o6-rev-w",
+            method: protocol.METHOD_WORKER_LAUNCH,
+            params_json: "{\"worker_id\":\"wrk-stg-rev\",\"bot_id\":\"bot-stg\",\"chat_id\":\"$chat_id\",\"ticket_id\":\"tkt-stg\",\"title\":\"Rev\",\"repo_path\":\"$repo_dir\",\"stage_id\":\"rev\",\"review_target\":{\"source_worker_id\":\"wrk-stg-impl\",\"base_sha\":\"$base_sha\",\"subject_sha\":\"$subject_sha\"}}",
+        })?
+        assert rev_launch.response.ok
+        assert rev_launch.response.result_json.contains("\"stage_id\":\"rev\"")
+        assert rev_launch.response.result_json.contains("\"review_source_worker_id\":\"wrk-stg-impl\"")
+
+        // Plan -> active -> passed
+        let p_act = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "stg-prof-1",
+            method: protocol.METHOD_TICKET_STAGE_UPDATE,
+            params_json: "{\"ticket_id\":\"tkt-stg\",\"stage_id\":\"plan\",\"expected_revision\":1,\"status\":\"active\"}",
+        })?
+        assert p_act.response.ok
+        assert p_act.broadcasts.len() == 1
+        assert p_act.broadcasts[0].event_type == protocol.EVENT_TICKET_STAGE_UPDATED
+
+        let p_pass = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "stg-prof-2",
+            method: protocol.METHOD_TICKET_STAGE_UPDATE,
+            params_json: "{\"ticket_id\":\"tkt-stg\",\"stage_id\":\"plan\",\"expected_revision\":2,\"status\":\"passed\",\"outcome_reason\":\"ok\"}",
+        })?
+        assert p_pass.response.ok
+
+        // Bot cannot skip a stage
+        let skip_bot = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "o6-skip-bot",
+            method: protocol.METHOD_TICKET_STAGE_UPDATE,
+            params_json: "{\"ticket_id\":\"tkt-stg\",\"stage_id\":\"impl\",\"expected_revision\":1,\"status\":\"skipped\",\"actor\":\"bot\"}",
+        })?
+        assert !skip_bot.response.ok
+        assert skip_bot.response.error_code == .Some(protocol.ERR_TICKET_STAGE_CONFLICT)
+
+        // Review fails with changes_requested; ticket stays open
+        let r_fail = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "o6-rfail",
+            method: protocol.METHOD_TICKET_STAGE_UPDATE,
+            params_json: "{\"ticket_id\":\"tkt-stg\",\"stage_id\":\"rev\",\"expected_revision\":1,\"status\":\"failed\",\"outcome_reason\":\"changes_requested\",\"summary\":\"Missing test\"}",
+        })?
+        assert r_fail.response.ok
+        assert daemon.tickets.get_ticket(mut db, "tkt-stg")?.status != "closed"
+
+        // Stale revision gets ERR_TICKET_STAGE_CONFLICT
+        let stale = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "o6-stale",
+            method: protocol.METHOD_TICKET_STAGE_UPDATE,
+            params_json: "{\"ticket_id\":\"tkt-stg\",\"stage_id\":\"rev\",\"expected_revision\":1,\"status\":\"passed\",\"outcome_reason\":\"ok\"}",
+        })?
+        assert !stale.response.ok
+        assert stale.response.error_code == .Some(protocol.ERR_TICKET_STAGE_CONFLICT)
+
+        // Retry review -> passed; ticket still open
+        let r_retry = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "o6-retry",
+            method: protocol.METHOD_TICKET_STAGE_RETRY,
+            params_json: "{\"ticket_id\":\"tkt-stg\",\"stage_id\":\"rev\",\"expected_revision\":2,\"actor\":\"owner\"}",
+        })?
+        assert r_retry.response.ok
+        assert r_retry.broadcasts.len() == 1
+        assert r_retry.broadcasts[0].event_type == protocol.EVENT_TICKET_STAGE_UPDATED
+
+        let r_pass = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "o6-rpass",
+            method: protocol.METHOD_TICKET_STAGE_UPDATE,
+            params_json: "{\"ticket_id\":\"tkt-stg\",\"stage_id\":\"rev\",\"expected_revision\":3,\"status\":\"passed\",\"outcome_reason\":\"ok\"}",
+        })?
+        assert r_pass.response.ok
+        assert daemon.tickets.get_ticket(mut db, "tkt-stg")?.status != "closed"
+
+        // Normal ticket.get includes stages; blind review hides stages and strips PR title/worker_id
+        let norm_get = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "o6-get-norm",
+            method: protocol.METHOD_TICKET_GET,
+            params_json: "{\"ticket_id\":\"tkt-stg\"}",
+        })?
+        assert norm_get.response.ok
+        assert norm_get.response.result_json.contains("\"stage_id\":\"rev\"")
+        assert norm_get.response.result_json.contains("SECRET PR TITLE")
+
+        let blind_get = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "o6-get-blind",
+            method: protocol.METHOD_TICKET_GET,
+            params_json: "{\"ticket_id\":\"tkt-stg\",\"blind_review_worker_id\":\"wrk-stg-rev\"}",
+        })?
+        assert blind_get.response.ok
+        assert blind_get.response.result_json.contains("\"stages\":[]")
+        assert blind_get.response.result_json.contains("acme/forjar")
+        assert !blind_get.response.result_json.contains("SECRET PR TITLE")
+        assert !blind_get.response.result_json.contains("wrk-stg-impl")
+
+        // Close ticket and verify stage launch is rejected
+        let _closed = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "o6-close",
+            method: protocol.METHOD_TICKET_CLOSE,
+            params_json: "{\"ticket_id\":\"tkt-stg\",\"stop_workers\":true}",
+        })?
+        assert _closed.response.ok
+        let closed_launch = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "o6-launch-closed",
+            method: protocol.METHOD_WORKER_LAUNCH,
+            params_json: "{\"worker_id\":\"wrk-stg-after\",\"bot_id\":\"bot-stg\",\"chat_id\":\"$chat_id\",\"ticket_id\":\"tkt-stg\",\"title\":\"Too late\",\"repo_path\":\"$repo_dir\",\"stage_id\":\"plan\"}",
+        })?
+        assert !closed_launch.response.ok
+        assert closed_launch.response.error_code == .Some(protocol.ERR_INVALID_WORKER_INPUT)
+    }
+}
+
+test "team_template RPCs list, preview without mutating, apply idempotently, refuse conflicts and create no wakes" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-tpl-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let state = ServerState.new(paths, "test-mac")?
+
+        let list_res = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "o7-list",
+            method: protocol.METHOD_TEAM_TEMPLATE_LIST,
+            params_json: "{}",
+        })?
+        assert list_res.response.ok
+        let list_dto = std.json.decode<protocol.TeamTemplateListResult>(list_res.response.result_json)?
+        assert list_dto.templates.len() >= 3
+        let tpl_id = list_dto.templates[0].template_id.clone()
+
+        // Preview does not mutate DB
+        let prev_res = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "o7-prev1",
+            method: protocol.METHOD_TEAM_TEMPLATE_PREVIEW,
+            params_json: "{\"template_id\":\"$tpl_id\",\"bot_id\":\"bot-tpl\",\"bot_name\":\"FactoryBot\",\"engine\":\"claude\",\"permission\":\"full\",\"enable_automations\":false}",
+        })?
+        assert prev_res.response.ok
+        let prev_dto = std.json.decode<protocol.TeamTemplatePreviewResult>(prev_res.response.result_json)?
+        assert prev_dto.conflicts.is_empty()
+        assert daemon.bots.list_bots(mut db)?.is_empty()
+
+        // Unknown template returns ERR_TEAM_TEMPLATE_NOT_FOUND
+        let missing_res = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "o7-miss",
+            method: protocol.METHOD_TEAM_TEMPLATE_PREVIEW,
+            params_json: "{\"template_id\":\"no-such-tpl\",\"bot_id\":\"bot-tpl\",\"bot_name\":\"FactoryBot\"}",
+        })?
+        assert !missing_res.response.ok
+        assert missing_res.response.error_code == .Some(protocol.ERR_TEAM_TEMPLATE_NOT_FOUND)
+
+        // Apply with enable_automations: false creates zero wakes
+        let apply1 = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "o7-app1",
+            method: protocol.METHOD_TEAM_TEMPLATE_APPLY,
+            params_json: "{\"request_id\":\"req-tpl-1\",\"template_id\":\"$tpl_id\",\"bot_id\":\"bot-tpl\",\"bot_name\":\"FactoryBot\",\"engine\":\"claude\",\"permission\":\"full\",\"enable_automations\":false}",
+        })?
+        assert apply1.response.ok
+        let dto1 = std.json.decode<protocol.TeamTemplateApplyResult>(apply1.response.result_json)?
+        assert !dto1.already_applied
+        assert dto1.created_wake_ids.is_empty()
+        assert !dto1.created_profile_ids.is_empty()
+        assert !apply1.broadcasts.is_empty()
+        let prof_count = daemon.workers.list_worker_profiles(mut db, "bot-tpl")?.len()
+        let skill_count = daemon.skills.list_skills(mut db, "bot-tpl")?.len()
+        assert daemon.wakes.list_wakes(mut db, daemon.wakes.ListWakesParams { bot_id: .Some("bot-tpl") })?.is_empty()
+
+        // Idempotent replay with same request_id
+        let apply_replay = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "o7-app-replay",
+            method: protocol.METHOD_TEAM_TEMPLATE_APPLY,
+            params_json: "{\"request_id\":\"req-tpl-1\",\"template_id\":\"$tpl_id\",\"bot_id\":\"bot-tpl\",\"bot_name\":\"FactoryBot\",\"engine\":\"claude\",\"permission\":\"full\",\"enable_automations\":false}",
+        })?
+        assert apply_replay.response.ok
+        let dto_replay = std.json.decode<protocol.TeamTemplateApplyResult>(apply_replay.response.result_json)?
+        assert dto_replay.already_applied
+        assert apply_replay.broadcasts.is_empty()
+        assert daemon.workers.list_worker_profiles(mut db, "bot-tpl")?.len() == prof_count
+        assert daemon.skills.list_skills(mut db, "bot-tpl")?.len() == skill_count
+
+        // Preview now detects conflict without mutating
+        let prev_conflict = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "o7-prev2",
+            method: protocol.METHOD_TEAM_TEMPLATE_PREVIEW,
+            params_json: "{\"template_id\":\"$tpl_id\",\"bot_id\":\"bot-tpl\",\"bot_name\":\"FactoryBot\"}",
+        })?
+        assert prev_conflict.response.ok
+        let prev_dto2 = std.json.decode<protocol.TeamTemplatePreviewResult>(prev_conflict.response.result_json)?
+        assert !prev_dto2.conflicts.is_empty()
+
+        // Different request_id on existing bot_id returns ERR_TEAM_TEMPLATE_CONFLICT
+        let apply_conflict = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "o7-app-conflict",
+            method: protocol.METHOD_TEAM_TEMPLATE_APPLY,
+            params_json: "{\"request_id\":\"req-tpl-2\",\"template_id\":\"$tpl_id\",\"bot_id\":\"bot-tpl\",\"bot_name\":\"FactoryBot\",\"engine\":\"claude\",\"permission\":\"full\",\"enable_automations\":false}",
+        })?
+        assert !apply_conflict.response.ok
+        assert apply_conflict.response.error_code == .Some(protocol.ERR_TEAM_TEMPLATE_CONFLICT)
+    }
+}
+
+test "a team template apply that fails midway still broadcasts what it created" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-tplmid-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let state = ServerState.new(paths, "test-mac")?
+        let now = "2026-12-31T16:05:00Z"
+        // A first attempt left the intent marker and the bot; then the owner took the profile name.
+        let _ = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_TEAM_TEMPLATE_APPLYING,
+            entity_id: "bot-mid",
+            occurred_on: now.clone(),
+            payload_json: std.json.encode(daemon.bots.TeamTemplateMarker { request_id: "req-mid", template_id: "solo-builder", bot_id: "bot-mid", bot_name: "Midway", engine: "claude", permission: "ask" }),
+        })?
+        let template = daemon.bots.get_team_template("solo-builder")?
+        let _ = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-mid"), name: "Midway", role: template.name.clone(), instructions: template.default_role_prompt.clone(), permission: "ask",
+        }, now)?
+        let _ = daemon.workers.create_worker_profile(mut db, protocol.CreateWorkerProfileParams {
+            profile_id: .Some("prf-owner"), bot_id: "bot-mid", name: "Solo Builder", engine: "claude",
+        }, now)?
+
+        let res = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "o67-mid",
+            method: protocol.METHOD_TEAM_TEMPLATE_APPLY,
+            params_json: "{\"request_id\":\"req-mid\",\"template_id\":\"solo-builder\",\"bot_id\":\"bot-mid\",\"bot_name\":\"Midway\",\"engine\":\"claude\",\"permission\":\"ask\"}",
+        })?
+        assert res.response.error_code == .Some(protocol.ERR_WORKER_PROFILE_ALREADY_EXISTS)
+        let kinds: Vec<str> = []
+        for ev in res.broadcasts {
+            kinds.push(ev.event_type.clone())
+        }
+        assert kinds.contains(protocol.EVENT_BOT_CREATED)
+        assert kinds.contains(protocol.EVENT_CHAT_CREATED)
+    }
+}
+
+test "a database error midway through a template apply still broadcasts the new bot" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-tpldb-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let state = ServerState.new(paths, "test-mac")?
+        let _ = db.exec("CREATE TRIGGER refuse_profile BEFORE INSERT ON worker_profiles BEGIN SELECT RAISE(ABORT, 'refused'); END;")?
+
+        let res = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "o67-db",
+            method: protocol.METHOD_TEAM_TEMPLATE_APPLY,
+            params_json: "{\"request_id\":\"req-db\",\"template_id\":\"solo-builder\",\"bot_id\":\"bot-db\",\"bot_name\":\"Broken\",\"engine\":\"claude\",\"permission\":\"ask\"}",
+        })?
+        assert !res.response.ok
+        let kinds: Vec<str> = []
+        for ev in res.broadcasts {
+            kinds.push(ev.event_type.clone())
+        }
+        assert kinds.contains(protocol.EVENT_BOT_CREATED)
+        assert kinds.contains(protocol.EVENT_CHAT_CREATED)
+    }
+}

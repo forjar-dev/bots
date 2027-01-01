@@ -1,0 +1,915 @@
+namespace daemon.storage
+
+fn enqueue_pending_delivery(
+    mut db: bsqlite.Database,
+    d: PendingDelivery,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    enqueue_pending_delivery_in_tx(mut db, d)?
+}
+
+fn consume_bot_turn_notes(
+    mut db: bsqlite.Database,
+    chat_id: str,
+    consumed_at: str,
+) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let notes = peek_bot_turn_notes(mut db, chat_id)?
+    if notes.is_empty() {
+        return []
+    }
+    let note_ids: Vec<str> = []
+    let out: Vec<str> = []
+    for note in notes {
+        note_ids.push(note.note_id.clone())
+        if !note.body.trim().is_empty() {
+            out.push(note.body.clone())
+        }
+    }
+    mark_bot_turn_notes_consumed(mut db, note_ids.view_of(), consumed_at)?
+    out
+}
+
+fn temp_paths(prefix: str) -> (std.r#test.TempDir, Paths) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix(prefix)?
+    let paths = Paths.at(tmp.path())
+    let err: Option<std.sys.IoError> = try {
+        prepare(paths)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if err is .Some(e) {
+        std.r#test.TempDir.close_quiet(move tmp)
+        fail e
+    }
+    (move tmp, paths)
+}
+
+fn seed_bot_and_chat(mut db: bsqlite.Database, now: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "INSERT INTO bots (bot_id, name, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)",
+        [text("bot-1"), text("Forge"), text(now), text(now)],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO chats (chat_id, bot_id, title, is_home, created_at, updated_at) VALUES (?1, ?2, ?3, 1, ?4, ?5)",
+        [text("chat-1"), text("bot-1"), text("Home"), text(now), text(now)],
+    )?
+}
+
+fn strip_sql_comments(sql: str) -> str {
+    let lines: Vec<str> = []
+    for line in sql.lines() {
+        if !line.trim().starts_with("--") {
+            lines.push(line.clone())
+        }
+    }
+    std.text.join(lines, "\n").trim()
+}
+
+test "schema creates all seventeen tables and matches schema.sql" {
+    provide { std.sys.Host } {
+        let (tmp, paths) = temp_paths("forjar-storage-schema-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let db = open(paths)?
+        defer bsqlite.Database.close(move db)
+
+        let file_sql = strip_sql_comments(std.sys.Fs.read_text("daemon/storage/schema.sql")?)
+        assert file_sql == SCHEMA_SQL.trim()
+
+        let expected = [
+            "approvals",
+            "blocks",
+            "bot_turn_notes",
+            "bots",
+            "chats",
+            "event_log",
+            "knowledge_changes",
+            "pending_deliveries",
+            "ticket_comments",
+            "ticket_prs",
+            "ticket_stages",
+            "tickets",
+            "wake_runs",
+            "wakes",
+            "worker_batches",
+            "worker_profiles",
+            "workers",
+        ]
+        let rows = db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")?
+        assert rows.len() == expected.len()
+        for i in 0..expected.len() {
+            assert cell_text(rows, i, 0) == expected[i]
+        }
+    }
+}
+
+test "pragmas enable wal full sync and foreign keys" {
+    provide { std.sys.Host } {
+        let (tmp, paths) = temp_paths("forjar-storage-pragmas-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let db = open(paths)?
+        defer bsqlite.Database.close(move db)
+
+        let jm = db.query("PRAGMA journal_mode")?
+        assert cell_text(jm, 0, 0) == "wal"
+
+        let sync = db.query("PRAGMA synchronous")?
+        assert cell_u64(sync, 0, 0) == 2
+
+        let fk = db.query("PRAGMA foreign_keys")?
+        assert cell_u64(fk, 0, 0) == 1
+
+        let failed_fk: bool = try {
+            let _ = db.exec_params(
+                "INSERT INTO chats (chat_id, bot_id, title, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                [text("orphan"), text("missing-bot"), text("Bad"), text("2026-12-30T00:00:00Z"), text("2026-12-30T00:00:00Z")],
+            )?
+            false
+        } catch {
+            bsqlite.Error.Constraint => true
+            _ => ?
+        }
+        assert failed_fk
+    }
+}
+
+test "event_log assigns monotonic seq and replays since" {
+    provide { std.sys.Host } {
+        let (tmp, paths) = temp_paths("forjar-storage-events-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let db = open(paths)?
+        defer bsqlite.Database.close(move db)
+
+        assert current_seq(mut db)? == 0
+        assert earliest_seq(mut db)? == 0
+
+        let s1 = append_event(mut db, NewEvent { event_type: protocol.EVENT_BOT_CREATED, entity_id: "bot-1", occurred_on: "2026-12-30T10:00:00Z", payload_json: "{}" })?
+        let s2 = append_event(mut db, NewEvent { event_type: protocol.EVENT_CHAT_CREATED, entity_id: "chat-1", occurred_on: "2026-12-30T10:00:01Z", payload_json: "{}" })?
+        let s3 = append_event(mut db, NewEvent { event_type: protocol.EVENT_TICKET_CREATED, entity_id: "t-1", occurred_on: "2026-12-30T10:00:02Z", payload_json: "{}" })?
+        assert s1 == 1
+        assert s2 == 2
+        assert s3 == 3
+        assert current_seq(mut db)? == 3
+        assert earliest_seq(mut db)? == 1
+
+        let replay = events_since(mut db, 1)?
+        assert replay.len() == 2
+        assert replay[0].seq == 2
+        assert replay[0].event_type == protocol.EVENT_CHAT_CREATED
+        assert replay[1].seq == 3
+        assert replay[1].entity_id == "t-1"
+
+        let counts = snapshot_counts(mut db)?
+        assert counts.events == 3
+        assert counts.current_seq == 3
+    }
+}
+
+test "tickets enforce status and priority check constraints" {
+    provide { std.sys.Host } {
+        let (tmp, paths) = temp_paths("forjar-storage-checks-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let db = open(paths)?
+        defer bsqlite.Database.close(move db)
+
+        let now = "2026-12-30T10:00:00Z"
+        seed_bot_and_chat(mut db, now)?
+
+        let _ = db.exec_params(
+            "INSERT INTO tickets (ticket_id, number, bot_id, chat_id, title, status, priority, created_at, updated_at) VALUES (?1, 1, 'bot-1', 'chat-1', 'Ship P0', 'working', 'high', ?2, ?2)",
+            [text("t-1"), text(now)],
+        )?
+
+        let bad_status: bool = try {
+            let _ = db.exec_params(
+                "INSERT INTO tickets (ticket_id, number, bot_id, chat_id, title, status, priority, created_at, updated_at) VALUES (?1, 2, 'bot-1', 'chat-1', 'Bad status', 'bogus', 'low', ?2, ?2)",
+                [text("t-bad-status"), text(now)],
+            )?
+            false
+        } catch {
+            bsqlite.Error.Constraint => true
+            _ => ?
+        }
+        assert bad_status
+
+        let bad_priority: bool = try {
+            let _ = db.exec_params(
+                "INSERT INTO tickets (ticket_id, number, bot_id, chat_id, title, status, priority, created_at, updated_at) VALUES (?1, 3, 'bot-1', 'chat-1', 'Bad priority', 'todo', 'urgent', ?2, ?2)",
+                [text("t-bad-priority"), text(now)],
+            )?
+            false
+        } catch {
+            bsqlite.Error.Constraint => true
+            _ => ?
+        }
+        assert bad_priority
+    }
+}
+
+test "atomic backup creates valid sqlite copy" {
+    provide { std.sys.Host } {
+        let (tmp, paths) = temp_paths("forjar-storage-backup-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let bytes: u64 = 0
+        {
+            let db = open(paths)?
+            defer bsqlite.Database.close(move db)
+            let _ = append_event(mut db, NewEvent { event_type: protocol.EVENT_BOT_CREATED, entity_id: "bot-42", occurred_on: "2026-12-30T11:00:00Z", payload_json: "{\"ok\":true}" })?
+            bytes = backup_database(mut db, paths)?
+        }
+        assert bytes > 0
+        assert std.sys.Fs.exists(paths.backup())?
+
+        let backup_db = bsqlite.Database.open(paths.backup())?
+        defer bsqlite.Database.close(move backup_db)
+        let rows = backup_db.query("SELECT entity_id FROM event_log WHERE seq = 1")?
+        assert rows.len() == 1
+        assert cell_text(rows, 0, 0) == "bot-42"
+    }
+}
+
+test "startup recovery is idempotent" {
+    provide { std.sys.Host } {
+        let (tmp, paths) = temp_paths("forjar-storage-recover-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let db = open(paths)?
+        defer bsqlite.Database.close(move db)
+
+        let now = "2026-12-30T12:00:00Z"
+        seed_bot_and_chat(mut db, now)?
+        let _ = db.exec_params(
+            "INSERT INTO blocks (chat_id, seq, block_id, kind, payload_json, created_at) VALUES ('chat-1', 1, 'b-1', 'streaming', '{}', ?1)",
+            [text(now)],
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO workers (worker_id, bot_id, chat_id, title, status, pid, last_active_at, created_at) VALUES ('w-1', 'bot-1', 'chat-1', 'Fix bug', 'running', 99999, ?1, ?1)",
+            [text(now)],
+        )?
+
+        let first = recover_on_startup(mut db, "2026-12-30T12:05:00Z")?
+        assert first.interrupted_blocks == 1
+        assert first.stopped_workers == 1
+
+        let second = recover_on_startup(mut db, "2026-12-30T12:06:00Z")?
+        assert second.interrupted_blocks == 0
+        assert second.stopped_workers == 0
+
+        let b = db.query("SELECT kind FROM blocks WHERE block_id = 'b-1'")?
+        assert cell_text(b, 0, 0) == "interrupted"
+
+        let w = db.query("SELECT status, pid FROM workers WHERE worker_id = 'w-1'")?
+        assert cell_text(w, 0, 0) == "stopped"
+    }
+}
+
+test "startup recovery withdraws orphaned pending approvals and emits resolved event" {
+    provide { std.sys.Host } {
+        let (tmp, paths) = temp_paths("forjar-storage-recover-apr-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let db = open(paths)?
+        defer bsqlite.Database.close(move db)
+        let now = "2026-12-30T12:00:00Z"
+        seed_bot_and_chat(mut db, now)?
+        let _ = db.exec_params(
+            "INSERT INTO approvals (approval_id, bot_id, chat_id, kind, status, created_at) VALUES ('apr-orphan', 'bot-1', 'chat-1', 'permission', 'pending', ?1)",
+            [text(now)],
+        )?
+        let first = recover_on_startup(mut db, "2026-12-30T12:05:00Z")?
+        assert first.withdrawn_approvals == 1
+
+        let rows = db.query("SELECT status FROM approvals WHERE approval_id = 'apr-orphan'")?
+        assert cell_text(rows, 0, 0) == "withdrawn"
+        assert count_events_for_entity(mut db, protocol.EVENT_APPROVAL_RESOLVED, "apr-orphan")? == 1
+
+        let second = recover_on_startup(mut db, "2026-12-30T12:06:00Z")?
+        assert second.withdrawn_approvals == 0
+        assert count_events_for_entity(mut db, protocol.EVENT_APPROVAL_RESOLVED, "apr-orphan")? == 1
+    }
+}
+
+test "startup recovery keeps a pending Ask to Full message waiting for its owner" {
+    provide { std.sys.Host } {
+        let (tmp, paths) = temp_paths("forjar-storage-recover-msg-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let db = open(paths)?
+        defer bsqlite.Database.close(move db)
+        let now = "2026-12-30T12:00:00Z"
+        seed_bot_and_chat(mut db, now)?
+        let _ = db.exec_params(
+            "INSERT INTO approvals (approval_id, bot_id, chat_id, kind, status, created_at) VALUES ('apr-msg', 'bot-1', 'chat-1', 'bot_message', 'pending', ?1)",
+            [text(now)],
+        )?
+        assert recover_on_startup(mut db, "2026-12-30T12:05:00Z")?.withdrawn_approvals == 0
+        assert cell_text(db.query("SELECT status FROM approvals WHERE approval_id = 'apr-msg'")?, 0, 0) == "pending"
+    }
+}
+
+test "init_schema idempotently migrates legacy chats table adding engine_session_id" {
+    provide { std.sys.Host } {
+        let (tmp, paths) = temp_paths("forjar-storage-migrate-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let db = bsqlite.Database.open_rw(paths.database())?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("PRAGMA foreign_keys=ON;")?
+        let _ = db.exec("CREATE TABLE bots (bot_id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);")?
+        let _ = db.exec("CREATE TABLE chats (chat_id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, title TEXT NOT NULL, is_home INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);")?
+        let _ = db.exec("INSERT INTO chats (chat_id, bot_id, title, is_home, archived, created_at, updated_at) VALUES ('c-old', 'b-old', 'Legacy', 1, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');")?
+
+        assert !table_has_column(mut db, "chats", "engine_session_id")?
+        init_schema(mut db)?
+        assert table_has_column(mut db, "chats", "engine_session_id")?
+
+        // Second init_schema call must be completely idempotent.
+        init_schema(mut db)?
+        let rows = db.query("SELECT engine_session_id FROM chats WHERE chat_id = 'c-old'")?
+        assert rows.len() == 1
+        assert cell_text(rows, 0, 0) == ""
+    }
+}
+
+test "prune_event_log keeps last N events and preserves monotonic autoincrement seq" {
+    provide { std.sys.Host } {
+        let (tmp, paths) = temp_paths("forjar-storage-prune-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let db = open(paths)?
+        defer bsqlite.Database.close(move db)
+        for i in 1..6 {
+            let _ = append_event(mut db, NewEvent {
+                event_type: protocol.EVENT_BOT_UPDATED,
+                entity_id: "bot-$i",
+                occurred_on: "2026-12-30T12:00:0${i}Z",
+                payload_json: "{}",
+            })?
+        }
+        let deleted = prune_event_log(mut db, 2)?
+        assert deleted == 3
+        assert earliest_seq(mut db)? == 4
+        assert current_seq(mut db)? == 5
+
+        // Monotonic AUTOINCREMENT sequence must continue at 6, never reusing deleted seqs.
+        let s6 = append_event(mut db, NewEvent {
+            event_type: protocol.EVENT_BOT_UPDATED,
+            entity_id: "bot-6",
+            occurred_on: "2026-12-30T12:00:06Z",
+            payload_json: "{}",
+        })?
+        assert s6 == 6
+    }
+}
+
+test "recover_on_startup preserves durable wake approvals and consumes turn notes once" {
+    provide { std.sys.Host } {
+        let (tmp, paths) = temp_paths("forjar-storage-w1-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let db = open(paths)?
+        defer bsqlite.Database.close(move db)
+        let now = "2026-12-30T12:00:00Z"
+        seed_bot_and_chat(mut db, now)?
+        let _ = db.exec_params(
+            "INSERT INTO approvals (approval_id, bot_id, chat_id, kind, status, created_at) VALUES ('apr-int', 'bot-1', 'chat-1', 'permission', 'pending', ?1)",
+            [text(now)],
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO approvals (approval_id, bot_id, chat_id, kind, status, created_at) VALUES ('apr-old-wake', 'bot-1', 'chat-1', 'wake', 'pending', ?1)",
+            [text(now)],
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO approvals (approval_id, bot_id, chat_id, kind, status, created_at) VALUES ('apr-wake', 'bot-1', 'chat-1', 'wake_activation', 'pending', ?1)",
+            [text(now)],
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO approvals (approval_id, bot_id, chat_id, kind, status, created_at) VALUES ('apr-merge', 'bot-1', 'chat-1', 'pr_merge', 'pending', ?1)",
+            [text(now)],
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO approvals (approval_id, bot_id, chat_id, kind, status, created_at) VALUES ('apr-worker-launch', 'bot-1', 'chat-1', 'worker_launch', 'pending', ?1)",
+            [text(now)],
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO approvals (approval_id, bot_id, chat_id, kind, status, created_at) VALUES ('apr-kdiff', 'bot-1', 'chat-1', 'knowledge_diff', 'pending', ?1)",
+            [text(now)],
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO workers (worker_id, bot_id, chat_id, title, status, pid, proc_started_at, cmdline, last_active_at, created_at) VALUES ('w-needs', 'bot-1', 'chat-1', 'Waiting', 'needs_you', 12345, 'started', 'claude', ?1, ?1)",
+            [text(now)],
+        )?
+        let rep = recover_on_startup(mut db, "2026-12-30T12:05:00Z")?
+        assert rep.withdrawn_approvals == 2
+        assert rep.stopped_workers == 1
+        assert cell_text(db.query("SELECT status FROM approvals WHERE approval_id = 'apr-int'")?, 0, 0) == "withdrawn"
+        assert cell_text(db.query("SELECT status FROM approvals WHERE approval_id = 'apr-old-wake'")?, 0, 0) == "withdrawn"
+        assert cell_text(db.query("SELECT status FROM approvals WHERE approval_id = 'apr-wake'")?, 0, 0) == "pending"
+        assert cell_text(db.query("SELECT status FROM approvals WHERE approval_id = 'apr-merge'")?, 0, 0) == "pending"
+        assert cell_text(db.query("SELECT status FROM approvals WHERE approval_id = 'apr-worker-launch'")?, 0, 0) == "pending"
+        assert cell_text(db.query("SELECT status FROM approvals WHERE approval_id = 'apr-kdiff'")?, 0, 0) == "pending"
+        let w_row = db.query("SELECT status, pid, proc_started_at, cmdline FROM workers WHERE worker_id = 'w-needs'")?
+        assert cell_text(w_row, 0, 0) == "stopped"
+        assert cell_text(w_row, 0, 2) == ""
+        assert cell_text(w_row, 0, 3) == ""
+
+        // Backoff progression: 5s -> 10s -> 20s -> capped at 600s.
+        assert delivery_backoff_secs(0) == 5
+        assert delivery_backoff_secs(1) == 10
+        assert delivery_backoff_secs(2) == 20
+        assert delivery_backoff_secs(10) == 600
+
+        // Durable delivery enqueue -> due -> backoff -> reset for bot -> delivered.
+        enqueue_pending_delivery(mut db, PendingDelivery {
+            delivery_id: "dlv-1",
+            bot_id: "bot-1",
+            chat_id: "chat-1",
+            kind: "worker_batch",
+            payload_json: "{}",
+            created_at: now.clone(),
+        })?
+        assert has_due_pending_deliveries(mut db, now)?
+        assert next_pending_delivery_due_at(mut db)? == .Some("")
+        assert list_due_pending_deliveries(mut db, now)?.len() == 1
+        reschedule_delivery_backoff(mut db, "dlv-1", 1, "2099-01-01T00:00:00Z", "busy")?
+        assert !has_due_pending_deliveries(mut db, now)?
+        assert next_pending_delivery_due_at(mut db)? == .Some("2099-01-01T00:00:00Z")
+        let reset_n = reset_pending_deliveries_for_bot(mut db, "bot-1")?
+        assert reset_n == 1
+        assert has_due_pending_deliveries(mut db, now)?
+        mark_delivery_delivered(mut db, "dlv-1", now)?
+        assert !has_due_pending_deliveries(mut db, now)?
+        assert next_pending_delivery_due_at(mut db)?.is_none()
+        assert list_due_pending_deliveries(mut db, now)?.len() == 0
+
+        // Quiet turn notes consume once.
+        append_bot_turn_note(mut db, BotTurnNote {
+            note_id: "n-1",
+            bot_id: "bot-1",
+            chat_id: "chat-1",
+            kind: "owner_stop",
+            body: "[System note: stopped]",
+            created_at: now.clone(),
+        })?
+        let first_notes = consume_bot_turn_notes(mut db, "chat-1", now)?
+        assert first_notes == ["[System note: stopped]"]
+        let second_notes = consume_bot_turn_notes(mut db, "chat-1", now)?
+        assert second_notes.is_empty()
+    }
+}
+
+test "sweep_stale_engine_fifos removes only engine fifo files and append_log writes daemon.log" {
+    provide { std.sys.Host } {
+        let (tmp, paths) = temp_paths("forjar-storage-hygiene-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        write_private_atomic("${paths.run_dir()}/engine-c1.fifo", "")?
+        write_private_atomic("${paths.run_dir()}/engine-c1.fifo.err", "boom")?
+        write_private_atomic("${paths.run_dir()}/fb-prw-123-456-7.fifo", "")?
+        write_private_atomic("${paths.run_dir()}/fb-prw-123-456-7.fifo.err", "gh err")?
+        write_private_atomic("${paths.run_dir()}/mcp-chat-stale.json", "{}")?
+        make_private_dir("${paths.run_dir()}/opencode-stale-1")?
+        write_private_atomic("${paths.run_dir()}/opencode-stale-1/opencode.json", "{}")?
+        write_private_atomic("${paths.run_dir()}/keep-me.txt", "ok")?
+
+        let removed = sweep_stale_engine_fifos(paths)
+        assert removed == 6
+        assert !std.sys.Fs.exists("${paths.run_dir()}/engine-c1.fifo")?
+        assert !std.sys.Fs.exists("${paths.run_dir()}/engine-c1.fifo.err")?
+        assert !std.sys.Fs.exists("${paths.run_dir()}/fb-prw-123-456-7.fifo")?
+        assert !std.sys.Fs.exists("${paths.run_dir()}/fb-prw-123-456-7.fifo.err")?
+        assert !std.sys.Fs.exists("${paths.run_dir()}/mcp-chat-stale.json")?
+        assert !std.sys.Fs.exists("${paths.run_dir()}/opencode-stale-1")?
+        assert std.sys.Fs.exists("${paths.run_dir()}/keep-me.txt")?
+
+        append_log(paths, "daemon startup test-line")
+        let log_text = std.sys.Fs.read_text(paths.log_file())?
+        assert log_text.contains("daemon startup test-line")
+    }
+}
+
+test "legacy migration converts worker_clis_json='[]' at user_version=0 but preserves explicit '[]' at user_version=1" {
+    provide { std.sys.Host } {
+        let (tmp, paths) = temp_paths("forjar-storage-uv1-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let now = "2026-12-31T12:00:00Z"
+
+        // Simulate a pre-migration database (user_version = 0) with legacy '[]'.
+        {
+            let db = open(paths)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("PRAGMA user_version = 0;")?
+            let _ = db.exec_params(
+                "INSERT INTO bots (bot_id, name, worker_clis_json, created_at, updated_at) VALUES (?1, ?2, '[]', ?3, ?4)",
+                [text("bot-legacy"), text("Legacy"), text(now), text(now)],
+            )?
+        }
+
+        // Re-opening runs the one-time migration and bumps user_version to 1.
+        {
+            let db = open(paths)?
+            defer bsqlite.Database.close(move db)
+            let uv = cell_u64(db.query("PRAGMA user_version;")?, 0, 0)
+            assert uv == 1
+            let w_clis = cell_text(db.query("SELECT worker_clis_json FROM bots WHERE bot_id = 'bot-legacy'")?, 0, 0)
+            assert w_clis == ""
+
+            // Explicit '[]' written after migration (user_version >= 1) must stay '[]'.
+            let _ = db.exec_params(
+                "INSERT INTO bots (bot_id, name, worker_clis_json, created_at, updated_at) VALUES (?1, ?2, '[]', ?3, ?4)",
+                [text("bot-strict"), text("Strict"), text(now), text(now)],
+            )?
+        }
+
+        {
+            let db = open(paths)?
+            defer bsqlite.Database.close(move db)
+            let strict_clis = cell_text(db.query("SELECT worker_clis_json FROM bots WHERE bot_id = 'bot-strict'")?, 0, 0)
+            assert strict_clis == "[]"
+        }
+    }
+}
+
+test "registering and joining a worker batch preserves the closed flag, and marking its summary emitted is atomic" {
+    provide { std.sys.Host } {
+        let (tmp, paths) = temp_paths("forjar-storage-batches-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let db = open(paths)?
+        defer bsqlite.Database.close(move db)
+        let now = "2026-12-31T12:00:00Z"
+        seed_bot_and_chat(mut db, now)?
+        let _ = db.exec_params(
+            "INSERT INTO bots (bot_id, name, created_at, updated_at) VALUES ('bot-2', 'Anvil', ?1, ?1)",
+            [text(now)],
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO chats (chat_id, bot_id, title, is_home, created_at, updated_at) VALUES ('chat-2', 'bot-2', 'Home', 1, ?1, ?1)",
+            [text(now)],
+        )?
+
+        let _ = db.exec("BEGIN IMMEDIATE;")?
+        let b1 = register_or_join_worker_batch_in_tx(mut db, WorkerBatch {
+            batch_id: "b-open",
+            bot_id: "bot-1",
+            chat_id: "chat-1",
+            ticket_id: .Some("tkt-1"),
+            turn_id: "turn-1",
+            closed: false,
+            created_at: now.clone(),
+        })?
+        assert !b1.closed
+        assert !b1.summary_emitted
+        assert b1.bot_id == "bot-1"
+        assert b1.ticket_id == .Some("tkt-1")
+
+        // Joining an existing batch preserves original destination and closed flag.
+        let joined = register_or_join_worker_batch_in_tx(mut db, WorkerBatch {
+            batch_id: "b-open",
+            bot_id: "bot-2",
+            chat_id: "chat-2",
+            closed: true,
+            created_at: now.clone(),
+        })?
+        assert !joined.closed
+        assert joined.bot_id == "bot-1"
+        assert joined.chat_id == "chat-1"
+
+        close_worker_batch_in_tx(mut db, "b-open")?
+        let .Some(closed_b) = get_worker_batch(mut db, "b-open")? else {
+            assert false
+            return
+        }
+        assert closed_b.closed
+
+        // First summary claim succeeds, second returns false.
+        assert mark_worker_batch_summary_emitted_in_tx(mut db, "b-open")?
+        assert !mark_worker_batch_summary_emitted_in_tx(mut db, "b-open")?
+
+        // Migrate only un-emitted ticket batches.
+        let _ = register_or_join_worker_batch_in_tx(mut db, WorkerBatch {
+            batch_id: "b-move",
+            bot_id: "bot-1",
+            chat_id: "chat-1",
+            ticket_id: .Some("tkt-1"),
+            created_at: now.clone(),
+        })?
+        migrate_ticket_batches_in_tx(mut db, "tkt-1", "bot-2", "chat-2")?
+        let _ = db.exec("COMMIT;")?
+
+        let .Some(already) = get_worker_batch(mut db, "b-open")? else {
+            assert false
+            return
+        }
+        assert already.bot_id == "bot-1"
+        let .Some(moved) = get_worker_batch(mut db, "b-move")? else {
+            assert false
+            return
+        }
+        assert moved.bot_id == "bot-2"
+        assert moved.chat_id == "chat-2"
+
+        delete_worker_batches_for_bot_in_tx(mut db, "bot-2")?
+        assert get_worker_batch(mut db, "b-move")?.is_none()
+        assert get_worker_batch(mut db, "b-open")?.is_some()
+    }
+}
+
+test "peeking turn notes leaves them unconsumed, consuming marks only the given ids, and failed and uncertain delivery statuses stay distinct" {
+    provide { std.sys.Host } {
+        let (tmp, paths) = temp_paths("forjar-storage-h7h8-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let db = open(paths)?
+        defer bsqlite.Database.close(move db)
+        let now = "2026-12-31T12:00:00Z"
+        seed_bot_and_chat(mut db, now)?
+
+        append_bot_turn_note(mut db, BotTurnNote {
+            note_id: "n-a",
+            bot_id: "bot-1",
+            chat_id: "chat-1",
+            kind: "owner_stop",
+            body: "first note",
+            created_at: "2026-12-31T12:00:01Z",
+        })?
+        append_bot_turn_note(mut db, BotTurnNote {
+            note_id: "n-b",
+            bot_id: "bot-1",
+            chat_id: "chat-1",
+            kind: "ticket_transfer",
+            body: "second note",
+            created_at: "2026-12-31T12:00:02Z",
+        })?
+
+        // Peek twice returns both notes without setting consumed_at.
+        let first_peek = peek_bot_turn_notes(mut db, "chat-1")?
+        assert first_peek.len() == 2
+        assert first_peek[0].note_id == "n-a"
+        assert first_peek[1].note_id == "n-b"
+        let second_peek = peek_bot_turn_notes(mut db, "chat-1")?
+        assert second_peek.len() == 2
+
+        // Mark ONLY n-a consumed -> n-b stays visible.
+        mark_bot_turn_notes_consumed(mut db, ["n-a"], now)?
+        let third_peek = peek_bot_turn_notes(mut db, "chat-1")?
+        assert third_peek.len() == 1
+        assert third_peek[0].note_id == "n-b"
+
+        // consume_bot_turn_notes delegates and returns only remaining note body.
+        let rest = consume_bot_turn_notes(mut db, "chat-1", now)?
+        assert rest == ["second note"]
+        assert peek_bot_turn_notes(mut db, "chat-1")?.is_empty()
+
+        // enqueue_pending_delivery_in_tx + failed permanent vs uncertain statuses.
+        let _ = db.exec("BEGIN IMMEDIATE;")?
+        enqueue_pending_delivery_in_tx(mut db, PendingDelivery {
+            delivery_id: "dlv-bad-json",
+            bot_id: "bot-1",
+            chat_id: "chat-1",
+            kind: "worker_batch",
+            payload_json: "{corrupt",
+            created_at: now.clone(),
+        })?
+        enqueue_pending_delivery_in_tx(mut db, PendingDelivery {
+            delivery_id: "dlv-uncertain",
+            bot_id: "bot-1",
+            chat_id: "chat-1",
+            kind: "worker_batch",
+            payload_json: "{}",
+            created_at: now.clone(),
+        })?
+        let _ = db.exec("COMMIT;")?
+
+        mark_delivery_failed_permanent(mut db, "dlv-bad-json", "2026-12-31T12:01:00Z", "invalid json")?
+        let r_fail = db.query("SELECT status, delivered_at, last_error FROM pending_deliveries WHERE delivery_id = 'dlv-bad-json'")?
+        assert cell_text(r_fail, 0, 0) == "failed"
+        assert opt_text(r_fail, 0, 1).is_none()
+        assert cell_text(r_fail, 0, 2) == "invalid json"
+
+        mark_delivery_uncertain(mut db, "dlv-uncertain", "pipe closed after write")?
+        let r_unc = db.query("SELECT status, delivered_at, last_error FROM pending_deliveries WHERE delivery_id = 'dlv-uncertain'")?
+        assert cell_text(r_unc, 0, 0) == "uncertain"
+        assert opt_text(r_unc, 0, 1).is_none()
+        assert cell_text(r_unc, 0, 2) == "pipe closed after write"
+
+        // Neither failed nor uncertain deliveries are re-selected as due.
+        assert list_due_pending_deliveries(mut db, "2099-01-01T00:00:00Z")?.is_empty()
+    }
+}
+
+test "open batches are queryable and bind their turn_id on join, pending deliveries are readable, and chats and bots migrate" {
+    provide { std.sys.Host } {
+        let (tmp, paths) = temp_paths("forjar-storage-mig-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let db = open(paths)?
+        defer bsqlite.Database.close(move db)
+        let now = "2026-12-31T13:00:00Z"
+        seed_bot_and_chat(mut db, now)?
+        let _ = db.exec_params(
+            "INSERT INTO chats (chat_id, bot_id, title, is_home, created_at, updated_at) VALUES ('chat-side', 'bot-1', 'Side', 0, ?1, ?1)",
+            [text(now)],
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO bots (bot_id, name, created_at, updated_at) VALUES ('bot-2', 'Anvil', ?1, ?1)",
+            [text(now)],
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO chats (chat_id, bot_id, title, is_home, created_at, updated_at) VALUES ('chat-2', 'bot-2', 'Home', 1, ?1, ?1)",
+            [text(now)],
+        )?
+
+        let _ = db.exec("BEGIN IMMEDIATE;")?
+        let b_no_turn = register_or_join_worker_batch_in_tx(mut db, WorkerBatch {
+            batch_id: "b-turn-bind",
+            bot_id: "bot-1",
+            chat_id: "chat-side",
+            created_at: now.clone(),
+        })?
+        assert b_no_turn.turn_id.is_empty()
+        let b_bound = register_or_join_worker_batch_in_tx(mut db, WorkerBatch {
+            batch_id: "b-turn-bind",
+            bot_id: "bot-1",
+            chat_id: "chat-side",
+            turn_id: "trn-99",
+            created_at: now.clone(),
+        })?
+        assert b_bound.turn_id == "trn-99"
+        enqueue_pending_delivery_in_tx(mut db, PendingDelivery {
+            delivery_id: "dlv-side",
+            bot_id: "bot-1",
+            chat_id: "chat-side",
+            kind: "worker_batch",
+            payload_json: "{\"message\":\"hi\"}",
+            attempts: 3,
+            created_at: now.clone(),
+        })?
+        let _ = db.exec("COMMIT;")?
+
+        assert list_open_worker_batches(mut db)?.len() == 1
+        assert list_open_worker_batches_for_turn(mut db, "chat-side", "", "trn-99")?.len() == 1
+        assert list_open_worker_batches_for_turn(mut db, "chat-side", "", "trn-other")?.len() == 0
+        let .Some(pd) = get_pending_delivery(mut db, "dlv-side")? else { assert false; return }
+        assert pd.attempts == 3
+
+        let _ = db.exec("BEGIN IMMEDIATE;")?
+        migrate_chat_batches_in_tx(mut db, "chat-side", "chat-1")?
+        migrate_chat_deliveries_in_tx(mut db, "chat-side", "chat-1")?
+        let _ = db.exec("COMMIT;")?
+        assert get_worker_batch(mut db, "b-turn-bind")?.map { move b => b.chat_id } == .Some("chat-1")
+        assert get_pending_delivery(mut db, "dlv-side")?.map { move d => d.chat_id } == .Some("chat-1")
+
+        let _ = db.exec("BEGIN IMMEDIATE;")?
+        migrate_bot_batches_in_tx(mut db, "bot-1", "bot-2", "chat-2")?
+        migrate_bot_deliveries_in_tx(mut db, "bot-1", "bot-2", "chat-2")?
+        let _ = db.exec("COMMIT;")?
+        let .Some(mb) = get_worker_batch(mut db, "b-turn-bind")? else { assert false; return }
+        assert mb.bot_id == "bot-2" && mb.chat_id == "chat-2"
+        let .Some(md) = get_pending_delivery(mut db, "dlv-side")? else { assert false; return }
+        assert md.bot_id == "bot-2" && md.chat_id == "chat-2"
+    }
+}
+
+test "init_schema idempotently adds the worker_profiles table and 7 factory and review columns to a legacy workers table" {
+    provide { std.sys.Host } {
+        let (tmp, paths) = temp_paths("forjar-storage-cols-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let db = bsqlite.Database.open_rw(paths.database())?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("PRAGMA foreign_keys=ON;")?
+        let _ = db.exec("CREATE TABLE bots (bot_id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);")?
+        let _ = db.exec("CREATE TABLE chats (chat_id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, title TEXT NOT NULL, is_home INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0, engine_session_id TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);")?
+        let _ = db.exec("CREATE TABLE workers (worker_id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, chat_id TEXT NOT NULL, ticket_id TEXT, batch_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL, repo_path TEXT NOT NULL DEFAULT '', worktree_path TEXT NOT NULL DEFAULT '', worktree_mark TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '', engine TEXT NOT NULL DEFAULT 'claude', engine_session_id TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', effort TEXT NOT NULL DEFAULT 'medium', brief TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'starting', pid INTEGER, proc_started_at TEXT NOT NULL DEFAULT '', cmdline TEXT NOT NULL DEFAULT '', last_active_at TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);")?
+        let _ = db.exec("INSERT INTO workers (worker_id, bot_id, chat_id, title, status, last_active_at, created_at) VALUES ('w-old', 'b-old', 'c-old', 'Legacy', 'done', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');")?
+
+        init_schema(mut db)?
+        init_schema(mut db)?
+
+        let new_cols = [
+            "profile_id",
+            "profile_snapshot_json",
+            "retry_of_worker_id",
+            "base_sha",
+            "subject_sha",
+            "effective_permission",
+            "context_mode",
+        ]
+        for col in new_cols {
+            assert table_has_column(mut db, "workers", col)?
+        }
+        let rows = db.query("SELECT profile_id, profile_snapshot_json, retry_of_worker_id, base_sha, subject_sha, effective_permission, context_mode FROM workers WHERE worker_id = 'w-old'")?
+        assert rows.len() == 1
+        assert cell_text(rows, 0, 0) == ""
+        assert cell_text(rows, 0, 6) == "standard"
+
+        let wp_rows = db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'worker_profiles'")?
+        assert wp_rows.len() == 1
+    }
+}
+
+test "migration adds review_source_worker_id, stage_id and the stage index to legacy workers tables idempotently" {
+    provide { std.sys.Host } {
+        let (tmp, paths) = temp_paths("forjar-storage-stages-migrate-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        if true {
+            let legacy = bsqlite.Database.open_rw(paths.database())?
+            defer bsqlite.Database.close(move legacy)
+            let _ = legacy.exec("CREATE TABLE workers (worker_id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, chat_id TEXT NOT NULL, ticket_id TEXT, batch_id TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'starting');")?
+        }
+
+        let db = open(paths)?
+        defer bsqlite.Database.close(move db)
+        assert table_has_column(mut db, "workers", "review_source_worker_id")?
+        assert table_has_column(mut db, "workers", "stage_id")?
+        let idx = db.query("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_workers_stage_id'")?
+        assert idx.len() == 1
+        // Re-running the migration is a no-op.
+        init_schema(mut db)?
+        init_schema(mut db)?
+        let stages = db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'ticket_stages'")?
+        assert stages.len() == 1
+    }
+}
+
+fn chats_have_session_column(path: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    table_has_column(mut db, "chats", "engine_session_id")?
+}
+
+fn has_table(path: str, table: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = '$table';")?.len() > 0
+}
+
+/// Rewinds the database to the schema that predates `chats.engine_session_id`.
+fn downgrade_schema(p: Paths, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(p.database())?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+test "startup keeps a 0600 copy of the database as it was before migrating it" {
+    provide { std.sys.Host } {
+        let (tmp, paths) = temp_paths("forjar-storage-premigrate-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        {
+            let db = open(paths)?
+            defer bsqlite.Database.close(move db)
+        }
+        assert !std.sys.Fs.exists(paths.pre_migrate_backup())?
+
+        downgrade_schema(paths, "ALTER TABLE chats DROP COLUMN engine_session_id;")?
+        {
+            let db = open(paths)?
+            defer bsqlite.Database.close(move db)
+        }
+        assert chats_have_session_column(paths.database())?
+        assert !chats_have_session_column(paths.pre_migrate_backup())?
+        assert (std.sys.Fs.lstat(paths.pre_migrate_backup())?.mode & 0o777) == 0o600
+        assert !std.sys.Fs.exists(paths.migration_marker())?
+
+        // The migrated schema differs from the backup, so the next start keeps the older generation.
+        {
+            let db = open(paths)?
+            defer bsqlite.Database.close(move db)
+        }
+        assert !chats_have_session_column("${paths.pre_migrate_backup()}.1")?
+        {
+            let db = open(paths)?
+            defer bsqlite.Database.close(move db)
+        }
+        assert !chats_have_session_column("${paths.pre_migrate_backup()}.1")?
+    }
+}
+
+test "a migration that keeps failing never overwrites the last good backup" {
+    provide { std.sys.Host } {
+        let (tmp, paths) = temp_paths("forjar-storage-badmigration-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        {
+            let db = open(paths)?
+            defer bsqlite.Database.close(move db)
+        }
+        // A table squatting on an index name makes `init_schema` fail after it has started altering.
+        downgrade_schema(paths, "ALTER TABLE chats DROP COLUMN engine_session_id; DROP INDEX idx_workers_stage_id; CREATE TABLE idx_workers_stage_id (x TEXT);")?
+        for _ in 0..3 {
+            let failed = try {
+                let db = open(paths)?
+                bsqlite.Database.close(move db)
+                false
+            } catch {
+                bsqlite.Error.Constraint => true
+                err => fail err
+            }
+            assert failed
+        }
+        assert std.sys.Fs.exists(paths.migration_marker())?
+        assert !chats_have_session_column(paths.pre_migrate_backup())?
+
+        // An older build keeps writing before the next attempt: that data is copied too.
+        downgrade_schema(paths, "CREATE TABLE written_later (x TEXT);")?
+        let retried = try {
+            let db = open(paths)?
+            bsqlite.Database.close(move db)
+            false
+        } catch {
+            bsqlite.Error.Constraint => true
+            err => fail err
+        }
+        assert retried
+        assert has_table("${paths.pre_migrate_backup()}.latest", "written_later")?
+        assert !has_table(paths.pre_migrate_backup(), "written_later")?
+    }
+}

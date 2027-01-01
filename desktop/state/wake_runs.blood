@@ -1,0 +1,234 @@
+namespace desktop.state
+
+// Wake run history (`wake.runs.list`, `forjar.wakes.run.updated`) and the health label derived from it.
+
+const MAX_RUNS_PER_WAKE: u64 = 20u64
+
+@derive(std.Eq, std.Show)
+pub struct WakeRunItem {
+    pub run_id: str
+    pub machine_id: str = "local"
+    pub wake_id: str = ""
+    pub status: str = "running"
+    pub started_at: str = ""
+    pub finished_at: str = ""
+    pub ticket_id: str = ""
+    pub chat_id: str = ""
+    pub summary: str = ""
+    pub failure_reason: str = ""
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum WakeHealth {
+    NeverRan
+    Paused
+    Offline
+    Failed
+    Uncertain
+    Healthy
+}
+
+pub fn WakeHealth.label(health: WakeHealth) -> str {
+    match health {
+        .NeverRan => "Never ran"
+        .Paused => "Paused"
+        .Offline => "Offline"
+        .Failed => "Failed"
+        .Uncertain => "Uncertain"
+        .Healthy => "Healthy"
+    }
+}
+
+/// What is known about one wake; `latest_outcome` is the newest `succeeded | failed | uncertain` run, or `""`.
+pub struct WakeHealthFacts {
+    pub offline: bool = false
+    pub latest_outcome: str = ""
+    pub has_runs: bool = false
+}
+
+/// `Healthy` requires evidence of success: a run that is merely not failing reads `Uncertain`.
+pub fn classify_wake_health(w: WakeItem, facts: WakeHealthFacts) -> WakeHealth {
+    if facts.offline {
+        return .Offline
+    }
+    if !w.enabled {
+        return .Paused
+    }
+    let status = w.status.trim().lower()
+    if status == "failed" || status == "auth_required" || facts.latest_outcome == "failed" {
+        return .Failed
+    }
+    if status == "uncertain" || facts.latest_outcome == "uncertain" {
+        return .Uncertain
+    }
+    if facts.latest_outcome == "succeeded" || !w.last_success_at.is_empty() {
+        return .Healthy
+    }
+    if w.failed_7d_count > 0 {
+        return .Failed
+    }
+    if !facts.has_runs && w.last_event.trim().is_empty() {
+        return .NeverRan
+    }
+    .Uncertain
+}
+
+pub fn AppState.wake_health(s: AppState, w: WakeItem) -> WakeHealth {
+    let latest = ""
+    let has_runs = false
+    for run in s.wake_runs_for(w.machine_id, w.wake_id) {
+        has_runs = true
+        if run.status == "succeeded" || run.status == "failed" || run.status == "uncertain" {
+            latest = run.status.clone()
+            break
+        }
+    }
+    classify_wake_health(w, WakeHealthFacts { offline: s.is_machine_offline(w.machine_id), latest_outcome: latest, has_runs })
+}
+
+/// Sum of the daemon's per-wake 7-day failure counts, respecting the machine filter.
+pub fn AppState.automations_failed_7d(s: AppState) -> u64 {
+    let total: u64 = 0u64
+    for w in s.automations.wakes {
+        if s.sidebar.machine_filter is .Some(mid) {
+            if w.machine_id != mid {
+                continue
+            }
+        }
+        if w.failed_7d_count > 0 {
+            total += w.failed_7d_count.to_u64()
+        }
+    }
+    total
+}
+
+/// Newest first.
+pub fn AppState.wake_runs_for(s: AppState, machine_id: str, wake_id: str) -> Vec<WakeRunItem> {
+    let out: Vec<WakeRunItem> = []
+    for run in s.automations.runs {
+        if run.wake_id == wake_id && run.machine_id == machine_id {
+            out.push(run.clone())
+        }
+    }
+    out.sort_by { a, b => b.started_at.cmp(a.started_at) }
+    out
+}
+
+fn wake_run_from_dto(dto: protocol.WakeRunDto, machine_id: str) -> WakeRunItem {
+    WakeRunItem {
+        run_id: dto.run_id.clone(),
+        machine_id: machine_id.clone(),
+        wake_id: dto.wake_id.clone(),
+        status: dto.status.trim().lower(),
+        started_at: dto.started_at.clone(),
+        finished_at: dto.finished_at.clone(),
+        ticket_id: dto.ticket_id.clone(),
+        chat_id: dto.chat_id.clone(),
+        summary: dto.summary.clone(),
+        failure_reason: dto.failure_reason.clone(),
+    }
+}
+
+fn AppState.wake_run_index(s: AppState, machine_id: str, run_id: str) -> Option<u64> {
+    for i in 0..s.automations.runs.len() {
+        if s.automations.runs[i].run_id == run_id && s.automations.runs[i].machine_id == machine_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn AppState.upsert_wake_run(mut s: AppState, move run: WakeRunItem) {
+    if run.run_id.is_empty() || run.wake_id.is_empty() {
+        return
+    }
+    if s.wake_run_index(run.machine_id, run.run_id) is .Some(ix) {
+        s.automations.runs[ix] = move run
+    } else {
+        s.automations.runs.push(move run)
+    }
+    s.automations.rev += 1u64
+}
+
+/// `forjar.wakes.run.updated`: stores the run and takes the wake's 7-day count and last success from the
+/// daemon. Counting here would add a replayed failure twice. `false` when the payload is unreadable.
+pub fn AppState.apply_wake_run_event(mut s: AppState, machine_id: str, env: protocol.EventEnvelope) -> bool {
+    let dto = std.json.decode<protocol.WakeRunDto>(env.payload_json) catch {
+        std.json.Bad { .. } => return false
+    }
+    let item = wake_run_from_dto(dto, machine_id)
+    if item.run_id.is_empty() || item.wake_id.is_empty() {
+        return true
+    }
+    if s.wake_index_for_machine(machine_id, item.wake_id) is .Some(wix) {
+        let stats = wake_run_stats_of(env.payload_json)
+        if stats.failed_7d_count is .Some(count) {
+            s.automations.wakes[wix].failed_7d_count = count
+        }
+        if stats.last_success_at is .Some(at) {
+            s.automations.wakes[wix].last_success_at = at.clone()
+        }
+    }
+    s.upsert_wake_run(item)
+    true
+}
+
+/// `wake.runs.list` response; accepts `{"runs": [...]}` or a bare array.
+pub fn AppState.apply_wake_run_list(mut s: AppState, machine_id: str, params_json: str, result_json: str) {
+    let params = std.json.decode<protocol.ListWakeRunsParams>(params_json) catch {
+        std.json.Bad { .. } => return
+    }
+    let dtos: Vec<protocol.WakeRunDto> = try {
+        std.json.decode<protocol.WakeRunListResult>(result_json)?.runs
+    } catch {
+        std.json.Bad { .. } => std.json.decode<Vec<protocol.WakeRunDto>>(result_json) catch {
+            std.json.Bad { .. } => return
+        }
+    }
+    s.automations.runs.retain(|r| !(r.machine_id == machine_id && r.wake_id == params.wake_id))
+    s.automations.rev += 1u64
+    for dto in dtos {
+        s.upsert_wake_run(wake_run_from_dto(dto, machine_id))
+    }
+}
+
+pub fn AppState.enqueue_wake_runs_list(mut s: AppState, wake_id: str) {
+    if wake_id.is_empty() {
+        return
+    }
+    let params = protocol.ListWakeRunsParams { wake_id: wake_id.clone(), limit: MAX_RUNS_PER_WAKE.to_i64() }
+    s.enqueue_host_rpc(s.wake_machine_id(wake_id), protocol.METHOD_WAKE_RUNS_LIST, std.json.encode(params))
+}
+
+/// Loads the history of every wake on `machine_id` so health labels in the overview are not guesses.
+pub fn AppState.refresh_wake_runs(mut s: AppState, machine_id: str) {
+    let ids: Vec<str> = []
+    for w in s.automations.wakes {
+        if w.machine_id == machine_id {
+            ids.push(w.wake_id.clone())
+        }
+    }
+    for wake_id in ids {
+        s.enqueue_wake_runs_list(wake_id)
+    }
+}
+
+pub fn AppState.refresh_all_wake_runs(mut s: AppState) {
+    let ids: Vec<str> = []
+    for w in s.automations.wakes {
+        ids.push(w.wake_id.clone())
+    }
+    for wake_id in ids {
+        s.enqueue_wake_runs_list(wake_id)
+    }
+}
+
+pub fn AppState.toggle_wake_runs(mut s: AppState, wake_id: str) {
+    if s.automations.expanded_run_wake_ids.contains(wake_id) {
+        s.automations.expanded_run_wake_ids.retain(|k| k != wake_id)
+    } else {
+        s.automations.expanded_run_wake_ids.push(wake_id.clone())
+        s.enqueue_wake_runs_list(wake_id)
+    }
+    s.automations.rev += 1u64
+}

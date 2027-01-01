@@ -1,0 +1,408 @@
+/// PR watcher target parsing, cursor hydration, anti-self-loop guards, and poll evaluation.
+namespace daemon.wakes
+
+pub struct PrWatchTarget {
+    pub repo: str
+    pub number: u64
+    pub bot_actor_marker: str
+}
+
+/// Extracts and validates `(repo, number, bot_actor_marker)` from a `pr_watch` wake's `config_json`.
+pub fn parse_pr_watch_target(config_json: str) -> PrWatchTarget fails { InvalidWakeInputError } {
+    let doc = std.json.decode<std.json.Value>(config_json) catch {
+        std.json.Bad { .. } => fail InvalidWakeInputError { reason: "invalid pr_watch config_json" }
+    }
+    let .Some(repo_raw) = json_get_str(doc, "repo") else {
+        fail InvalidWakeInputError { reason: "pr_watch config_json missing repo" }
+    }
+    let repo = validate_repo(repo_raw)?
+    let .Some(number) = json_get_u64(doc, "number") else {
+        fail InvalidWakeInputError { reason: "pr_watch config_json missing positive number" }
+    }
+    validate_pr_number(number)?
+    let marker = match json_get_str(doc, "bot_actor_marker") {
+        .Some(m) if !m.trim().is_empty() => m.trim()
+        _ => DEFAULT_BOT_ACTOR_MARKER
+    }
+    PrWatchTarget { repo, number, bot_actor_marker: marker }
+}
+
+/// Parses raw `gh pr view --json ...` stdout for a `pr_watch` target into a `PrSnapshot`.
+pub fn parse_pr_snapshot_json(
+    target: PrWatchTarget,
+    raw_json: str,
+) -> daemon.tickets.PrSnapshot fails { InvalidWakeInputError } {
+    try {
+        daemon.tickets.parse_gh_pr_json(target.repo, target.number, raw_json)?
+    } catch {
+        daemon.tickets.InvalidTicketInputError { reason } => fail InvalidWakeInputError { reason }
+    }
+}
+
+fn decode_cursor(cursor_json: str) -> PrCursor {
+    if cursor_json.trim().is_empty() || cursor_json.trim() == "{}" {
+        return PrCursor {}
+    }
+    std.json.decode<PrCursor>(cursor_json) catch {
+        std.json.Bad { .. } => PrCursor {}
+    }
+}
+
+/// Records the commit SHA produced by the Bot's own last turn so `pr_watch` ignores it (anti-self-loop).
+pub fn record_bot_turn_sha(
+    mut db: bsqlite.Database,
+    wake_id: str,
+    sha: str,
+) -> Wake needs { std.sys.Fs } fails { WakeNotFoundError, bsqlite.Error } {
+    let current = get_wake(mut db, wake_id)?
+    let cur = decode_cursor(current.cursor_json)
+    cur.last_bot_turn_sha = sha.trim()
+    let encoded = std.json.encode(cur)
+    let _ = db.exec_params(
+        "UPDATE wakes SET cursor_json = ?1 WHERE wake_id = ?2",
+        [daemon.storage.text(encoded), daemon.storage.text(current.wake_id)],
+    )?
+    get_wake(mut db, current.wake_id)?
+}
+
+/// Hydrates initial `pr_watch` cursor state from a baseline snapshot without firing a wake event.
+/// Prevents noisy first-poll notifications when attaching a watcher to an already-active PR.
+pub fn hydrate_pr_cursor(
+    mut db: bsqlite.Database,
+    wake_id: str,
+    snapshot: daemon.tickets.PrSnapshot,
+) -> Wake needs { std.sys.Fs } fails { WakeNotFoundError, bsqlite.Error } {
+    let current = get_wake(mut db, wake_id)?
+    let cur = decode_cursor(current.cursor_json)
+    cur.last_sha = snapshot.head_sha.clone()
+    cur.last_checks_hash = snapshot.checks_hash.clone()
+    cur.last_review_id = snapshot.latest_review_id.clone()
+    cur.last_comment_id = snapshot.latest_comment_id.clone()
+    cur.last_merged = snapshot.merged
+    let encoded = std.json.encode(cur)
+    let _ = db.exec_params(
+        "UPDATE wakes SET cursor_json = ?1 WHERE wake_id = ?2",
+        [daemon.storage.text(encoded), daemon.storage.text(current.wake_id)],
+    )?
+    get_wake(mut db, current.wake_id)?
+}
+
+fn is_bot_self_author(author: str, marker: str) -> bool {
+    let a = author.trim()
+    let m = marker.trim()
+    if a.is_empty() || m.is_empty() {
+        return false
+    }
+    std.text.eq_ignore_ascii_case(a, m) || std.text.eq_ignore_ascii_case(a, "$m[bot]")
+}
+
+/// Evaluates one `pr_watch` snapshot against persisted separate cursors (`sha`, `checks`, `review_id`,
+/// `comment_id`, `merged`) with anti-self-loop filtering.
+/// On PR merge: marks `ticket_prs.merged = 1`, emits `forjar.wakes.wake.fired`, appends a 1-line
+/// `TicketEvent`/`SystemNotice` block to the Bot's chat waking the Bot, and **NEVER auto-closes the Ticket**.
+pub fn evaluate_pr_poll(
+    mut db: bsqlite.Database,
+    wake_id: str,
+    snapshot: daemon.tickets.PrSnapshot,
+    now: str,
+) -> WakeFired needs { std.sys.Fs, std.sys.Random } fails { WakeNotFoundError, InvalidWakeInputError, bsqlite.Error } {
+    let current = get_wake(mut db, wake_id)?
+    if current.kind != "pr_watch" {
+        fail InvalidWakeInputError { reason: "wake '$wake_id' is not a pr_watch wake" }
+    }
+    let target = parse_pr_watch_target(current.config_json)?
+    let cursor = decode_cursor(current.cursor_json)
+    let changed_reasons: Vec<str> = []
+    let became_merged = false
+
+    // 1. Head SHA cursor (with anti-self-loop against `last_bot_turn_sha`).
+    if !snapshot.head_sha.is_empty() && snapshot.head_sha != cursor.last_sha {
+        cursor.last_sha = snapshot.head_sha.clone()
+        if snapshot.head_sha != cursor.last_bot_turn_sha {
+            changed_reasons.push("sha:${snapshot.head_sha}")
+        }
+    }
+
+    // 2. Checks rollup cursor.
+    if !snapshot.checks_hash.is_empty() && snapshot.checks_hash != cursor.last_checks_hash {
+        cursor.last_checks_hash = snapshot.checks_hash.clone()
+        changed_reasons.push("checks:${snapshot.checks_passed}/${snapshot.checks_total}")
+    }
+
+    // 3. Review cursor (with anti-self-loop against `bot_actor_marker`).
+    if !snapshot.latest_review_id.is_empty() && snapshot.latest_review_id != cursor.last_review_id {
+        cursor.last_review_id = snapshot.latest_review_id.clone()
+        if !is_bot_self_author(snapshot.latest_review_author, target.bot_actor_marker) {
+            changed_reasons.push("review:${snapshot.latest_review_id}")
+        }
+    }
+
+    // 4. Comment cursor (with anti-self-loop against `bot_actor_marker`).
+    if !snapshot.latest_comment_id.is_empty() && snapshot.latest_comment_id != cursor.last_comment_id {
+        cursor.last_comment_id = snapshot.latest_comment_id.clone()
+        if !is_bot_self_author(snapshot.latest_comment_author, target.bot_actor_marker) {
+            changed_reasons.push("comment:${snapshot.latest_comment_id}")
+        }
+    }
+
+    // 5. Merge transition cursor (false -> true).
+    if snapshot.merged && !cursor.last_merged {
+        cursor.last_merged = true
+        became_merged = true
+        changed_reasons.push("pr_merged")
+    }
+
+    let next_cursor_json = std.json.encode(cursor)
+    let next_run = format_ns_rfc3339(parse_now_ns(now) + PR_WATCH_INTERVAL_S * 1_000_000_000)
+    let did_fire = !changed_reasons.is_empty()
+    let event_label = if became_merged {
+        "pr_merged"
+    } else if did_fire {
+        std.text.join(changed_reasons, ",")
+    } else {
+        current.last_event.clone()
+    }
+    let note_label = if became_merged {
+        "PR ${target.repo}#${target.number} merged (ticket remains open)."
+    } else if did_fire {
+        "PR ${target.repo}#${target.number} updated: $event_label"
+    } else {
+        current.last_note.clone()
+    }
+
+    let events: Vec<protocol.EventEnvelope> = []
+    let notice_block: Option<daemon.chats.Block> = .None
+    let wake_text = ""
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let tx_err: Option<bsqlite.Error> = try {
+        let _ = db.exec_params(
+            "UPDATE wakes SET cursor_json = ?1, last_event = ?2, last_note = ?3, next_run_at = ?4 WHERE wake_id = ?5",
+            [
+                daemon.storage.text(next_cursor_json),
+                daemon.storage.text(event_label),
+                daemon.storage.text(note_label),
+                daemon.storage.text(next_run),
+                daemon.storage.text(current.wake_id),
+            ],
+        )?
+        if became_merged {
+            daemon.tickets.mark_pr_merged_in_tx(mut db, current.ticket_id, target.repo, target.number)?
+        }
+        let updated = get_wake(mut db, current.wake_id) catch {
+            WakeNotFoundError { .. } => fail bsqlite.Error.NotFound
+            e => fail e
+        }
+        if did_fire {
+            let chat_json = match updated.chat_id {
+                .Some(cid) => std.json.encode(cid)
+                .None => "null"
+            }
+            let tkt_json = match updated.ticket_id {
+                .Some(tid) => std.json.encode(tid)
+                .None => "null"
+            }
+            let payload = "{\"wake_id\":${std.json.encode(updated.wake_id)},\"bot_id\":${std.json.encode(updated.bot_id)},\"chat_id\":$chat_json,\"ticket_id\":$tkt_json,\"kind\":\"pr_watch\",\"repo\":${std.json.encode(target.repo)},\"number\":${target.number},\"event\":${std.json.encode(event_label)},\"merged\":$became_merged,\"note\":${std.json.encode(note_label)},\"last_event\":${std.json.encode(updated.last_event)},\"last_note\":${std.json.encode(updated.last_note)},\"status\":${std.json.encode(updated.status)},\"enabled\":${updated.enabled}}"
+            let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+                event_type: protocol.EVENT_WAKE_FIRED,
+                entity_id: updated.wake_id.clone(),
+                occurred_on: now.clone(),
+                payload_json: payload.clone(),
+            })?
+            events.push(protocol.EventEnvelope {
+                seq,
+                event_type: protocol.EVENT_WAKE_FIRED,
+                entity_id: updated.wake_id.clone(),
+                occurred_on: now.clone(),
+                payload_json: payload,
+            })
+            wake_text = if updated.prompt.trim().is_empty() {
+                note_label.clone()
+            } else {
+                "$note_label\n${updated.prompt.trim()}"
+            }
+            let chat_id_opt: Option<str> = try {
+                .Some(resolve_wake_chat_id(mut db, updated)?)
+            } catch {
+                daemon.bots.BotNotFoundError { .. } => .None
+                e => fail e
+            }
+            if chat_id_opt is .Some(cid) {
+                let blk_kind = if updated.ticket_id.is_some() { "TicketEvent" } else { "SystemNotice" }
+                let blk_payload = "{\"wake_id\":${std.json.encode(updated.wake_id)},\"ticket_id\":$tkt_json,\"event\":${std.json.encode(event_label)},\"text\":${std.json.encode(note_label)}}"
+                let appended_opt: Option<daemon.chats.BlockAppended> = try {
+                    .Some(daemon.chats.append_block_in_tx(mut db, daemon.chats.NewBlock {
+                        chat_id: cid,
+                        block_id: daemon.bots.new_id("blk"),
+                        kind: blk_kind,
+                        payload_json: blk_payload,
+                        created_at: now.clone(),
+                    })?)
+                } catch {
+                    daemon.chats.InvalidChatInputError { .. } => .None
+                    e => fail e
+                }
+                if appended_opt is .Some(appended) {
+                    events.push(appended.event)
+                    notice_block = .Some(appended.block)
+                }
+            }
+        }
+        let _ = db.exec("COMMIT;")?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if tx_err is .Some(err) {
+        daemon.storage.rollback_quiet(mut db)
+        fail err
+    }
+
+    let updated = get_wake(mut db, current.wake_id)?
+    WakeFired {
+        wake: updated,
+        fired: did_fire,
+        events,
+        notice_block,
+        wake_bot: did_fire,
+        wake_text,
+    }
+}
+
+/// Lists enabled active `pr_watch` wakes due to poll at `now_rfc3339`.
+pub fn list_due_pr_watches(
+    mut db: bsqlite.Database,
+    now_rfc3339: str,
+) -> Vec<Wake> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let now_ns = parse_now_ns(now_rfc3339)
+    let rows = db.query(
+        "SELECT $WAKE_COLUMNS FROM wakes WHERE enabled = 1 AND status = 'active' AND kind = 'pr_watch' ORDER BY next_run_at ASC",
+    )?
+    let out: Vec<Wake> = []
+    for i in 0..rows.len() {
+        let w = wake_from_row(rows, i)
+        match w.next_run_at {
+            .None => out.push(w)
+            .Some(due_str) if due_str.trim().is_empty() => out.push(w)
+            .Some(due_str) => {
+                let due_ns = parse_now_ns(due_str)
+                if due_ns == 0 || now_ns >= due_ns {
+                    out.push(w)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Advances a wake's `next_run_at` to `now + 60 s` (used to back off after a failed `gh pr view` poll).
+pub fn bump_wake_next_run(
+    mut db: bsqlite.Database,
+    wake_id: str,
+    now_rfc3339: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let next_run = format_ns_rfc3339(parse_now_ns(now_rfc3339) + PR_WATCH_INTERVAL_S * 1_000_000_000)
+    let _ = db.exec_params(
+        "UPDATE wakes SET next_run_at = ?1 WHERE wake_id = ?2",
+        [daemon.storage.text(next_run), daemon.storage.text(wake_id)],
+    )?
+}
+
+/// Persists explicit poll health status (`active`, `auth_required`, `failed`) + note on a `pr_watch` wake.
+pub fn set_wake_poll_status(
+    mut db: bsqlite.Database,
+    wake_id: str,
+    status: str,
+    last_note: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "UPDATE wakes SET status = ?1, last_note = ?2 WHERE wake_id = ?3",
+        [daemon.storage.text(status), daemon.storage.text(last_note), daemon.storage.text(wake_id)],
+    )?
+}
+
+/// Returns `true` only when a `pr_watch` poll error indicates authentication/authorization failure.
+pub fn is_pr_watch_auth_error(err_msg: str) -> bool {
+    let low = err_msg.lower()
+    low.contains("401")
+        || low.contains("unauthorized")
+        || low.contains("bad credentials")
+        || low.contains("logged in")
+        || low.contains("auth login")
+        || low.contains("authentication")
+        || low.contains("not logged into")
+}
+
+/// Records a `pr_watch` poll error with resilience:
+/// - Auth errors transition `status` to `"auth_required"`.
+/// - Transient network/timeout/rate errors keep `status = "active"` with `last_note` + 60 s backoff.
+/// Returns the resulting `status`.
+pub fn record_pr_watch_poll_error(
+    mut db: bsqlite.Database,
+    wake_id: str,
+    err_msg: str,
+    now_rfc3339: str,
+) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let next_status = if is_pr_watch_auth_error(err_msg) {
+        "auth_required"
+    } else {
+        "active"
+    }
+    set_wake_poll_status(mut db, wake_id, next_status, err_msg)?
+    bump_wake_next_run(mut db, wake_id, now_rfc3339)?
+    next_status
+}
+
+/// Pauses all enabled/active `pr_watch` wakes attached to `ticket_id` (e.g. when a ticket closes).
+/// Emits `forjar.wakes.wake.updated` for each paused wake atomically.
+pub fn pause_pr_watches_for_ticket(
+    mut db: bsqlite.Database,
+    ticket_id: str,
+    now: str,
+) -> Vec<WakeMutated> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let paused: Vec<WakeMutated> = []
+    let tx_err: Option<bsqlite.Error> = try {
+        let rows = db.query_params(
+            "SELECT $WAKE_COLUMNS FROM wakes WHERE ticket_id = ?1 AND kind = 'pr_watch' AND (enabled = 1 OR status = 'active') ORDER BY created_at ASC",
+            [daemon.storage.text(ticket_id)],
+        )?
+        for i in 0..rows.len() {
+            let w = wake_from_row(rows, i)
+            let _ = db.exec_params(
+                "UPDATE wakes SET enabled = 0, status = 'paused', last_note = 'Ticket closed' WHERE wake_id = ?1",
+                [daemon.storage.text(w.wake_id)],
+            )?
+            let updated_rows = db.query_params(
+                "SELECT $WAKE_COLUMNS FROM wakes WHERE wake_id = ?1 LIMIT 1",
+                [daemon.storage.text(w.wake_id)],
+            )?
+            if updated_rows.len() > 0 {
+                let updated = wake_from_row(updated_rows, 0)
+                let payload = std.json.encode(updated)
+                let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+                    event_type: protocol.EVENT_WAKE_UPDATED,
+                    entity_id: updated.wake_id.clone(),
+                    occurred_on: now.clone(),
+                    payload_json: payload.clone(),
+                })?
+                paused.push(WakeMutated {
+                    wake: updated,
+                    event: protocol.EventEnvelope {
+                        seq,
+                        event_type: protocol.EVENT_WAKE_UPDATED,
+                        entity_id: w.wake_id.clone(),
+                        occurred_on: now.clone(),
+                        payload_json: payload,
+                    },
+                })
+            }
+        }
+        let _ = db.exec("COMMIT;")?
+        return paused
+    } catch {
+        e => .Some(e)
+    }
+    daemon.storage.rollback_quiet(mut db)
+    let .Some(err) = tx_err else { fail bsqlite.Error.Transaction }
+    fail err
+}

@@ -1,0 +1,1028 @@
+/// ACP (Agent Client Protocol) JSON-RPC 2.0 driver for `opencode`, `cursor-agent`, `agy`, and `copilot`.
+namespace daemon.engines
+
+const ACP_DETAIL_BYTES: u64 = 160
+
+@derive(std.Json)
+struct AcpMessage {
+    @std.Json(raw) id: str = ""
+    method: str = ""
+    @std.Json(raw) params: str = ""
+    @std.Json(raw) result: str = ""
+    error: Option<AcpRpcError> = .None
+}
+
+@derive(std.Json)
+struct AcpRpcError {
+    code: i64 = 0
+    message: str = ""
+}
+
+@derive(std.Json)
+struct AcpResult {
+    @std.Json(rename: "sessionId") session_id: str = ""
+    @std.Json(rename: "stopReason") stop_reason: str = ""
+}
+
+@derive(std.Json)
+struct AcpUpdateParams {
+    @std.Json(rename: "sessionId") session_id: str = ""
+    update: Option<AcpUpdate> = .None
+}
+
+@derive(std.Json)
+struct AcpUpdate {
+    @std.Json(rename: "sessionUpdate") kind: str = ""
+    @std.Json(raw) content: str = ""
+    @std.Json(rename: "toolCallId") tool_call_id: str = ""
+    title: str = ""
+    name: str = ""
+    @std.Json(rename: "kind") tool_kind: str = ""
+    status: str = ""
+    @std.Json(rename: "rawInput", raw) raw_input: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct AcpQuestionOptionMeta {
+    id: str = ""
+    label: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct AcpQuestionMeta {
+    id: str = ""
+    prompt: str = ""
+    multiple: bool = false
+    other: str = ""
+    options: Vec<AcpQuestionOptionMeta> = []
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct AcpReplyMeta {
+    @std.Json(rename: "_forjar_acp_reply") kind: str = ""
+    questions: Vec<AcpQuestionMeta> = []
+}
+
+@derive(std.Json)
+struct AcpDecisionInput {
+    decision: str = ""
+    answers: Vec<str> = []
+}
+
+@derive(std.Json)
+struct AcpContent {
+    @std.Json(rename: "type") kind: str = ""
+    text: str = ""
+}
+
+@derive(std.Json)
+struct AcpPermissionParams {
+    @std.Json(rename: "sessionId") session_id: str = ""
+    @std.Json(rename: "toolCall") tool_call: Option<AcpToolCallRef> = .None
+    options: Vec<AcpPermissionOption> = []
+}
+
+@derive(std.Json)
+struct AcpToolCallRef {
+    @std.Json(rename: "toolCallId") tool_call_id: str = ""
+    title: str = ""
+    @std.Json(rename: "kind") tool_kind: str = ""
+}
+
+@derive(std.Json)
+struct AcpPermissionOption {
+    @std.Json(rename: "optionId") option_id: str = ""
+    name: str = ""
+    kind: str = ""
+}
+
+/// Returns the normalized ACP subcommand/flags for a supported ACP CLI id.
+pub fn acp_args_for(engine: str) -> Vec<str> fails { EngineFailure } {
+    match engine.trim() {
+        "opencode" | "cursor-agent" | "agy" => ["acp"]
+        "copilot" => ["--acp"]
+        other => fail EngineFailure { message: "engine '$other' is not an ACP CLI" }
+    }
+}
+
+/// OpenCode allows every tool unless told otherwise. `Ask` asks for anything with a side effect and keeps
+/// reads free, except `.env` files.
+const OPENCODE_ASK_POLICY: str = "{\"*\":\"ask\",\"bash\":\"ask\",\"edit\":\"ask\",\"webfetch\":\"ask\",\"websearch\":\"ask\",\"task\":\"ask\",\"skill\":\"ask\",\"external_directory\":\"ask\",\"doom_loop\":\"ask\",\"read\":{\"*\":\"allow\",\"*.env\":\"ask\",\"*.env.*\":\"ask\",\"*.env.example\":\"allow\"},\"glob\":\"allow\",\"grep\":\"allow\",\"list\":\"allow\",\"question\":\"allow\",\"todowrite\":\"allow\"}"
+
+/// The variables that hold OpenCode to `Ask`. The repository's own `opencode.json` and `.opencode/` are not
+/// read, because they can disable `build`, make an unrestricted agent the default or allow tools by name.
+/// `OPENCODE_PERMISSION` overrides the global settings, and the config content pins the default agent to
+/// `build` and repeats the policy there.
+fn opencode_ask_env() -> Vec<(str, str)> {
+    [
+        ("OPENCODE_DISABLE_PROJECT_CONFIG", "1"),
+        ("OPENCODE_PERMISSION", OPENCODE_ASK_POLICY),
+        ("OPENCODE_CONFIG_CONTENT", "{\"default_agent\":\"build\",\"agent\":{\"build\":{\"permission\":$OPENCODE_ASK_POLICY}}}"),
+    ]
+}
+
+/// Builds the ACP CLI command with normalized flags, flavor-specific permission flags, and sanitized environment.
+pub fn build_acp_command(config: EngineConfig) -> std.sys.Command needs { std.sys.Env } fails { EngineFailure } {
+    let eng = config.engine.trim()
+    let args = acp_args_for(eng)?
+    let program = if config.program.trim().is_empty() { eng } else { config.program.trim() }
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    if eng == "agy" && config.permission == "full" {
+        std.sys.arg(mut cmd, "--dangerously-skip-permissions")
+    }
+    if eng == "copilot" && config.permission == "full" {
+        std.sys.arg(mut cmd, "--allow-all")
+    }
+    cmd.cwd = config.cwd.clone()
+    // Anything but an explicit `full` is held to `Ask`, over whatever the caller or the host set.
+    let restricted: Vec<(str, str)> = if eng == "opencode" && config.permission != "full" { opencode_ask_env() } else { [] }
+    let extra: Vec<(str, str)> = []
+    for (k, v) in config.extra_env {
+        let replaced = for (name, _) in restricted {
+            if name == k {
+                break true
+            }
+        } else {
+            false
+        }
+        if !replaced {
+            extra.push((k.clone(), v.clone()))
+        }
+    }
+    for (k, v) in restricted {
+        extra.push((k.clone(), v.clone()))
+    }
+    if eng == "opencode" && !config.opencode_config_dir.trim().is_empty() {
+        extra.push(("OPENCODE_CONFIG_DIR", config.opencode_config_dir.trim()))
+    }
+    cmd.env = .Some(engine_env_from_host(extra.view_of()))
+    cmd
+}
+
+/// Encodes the ACP `initialize` JSON-RPC request tailored to the provider flavor.
+pub fn acp_initialize_line_for(id: u64, engine: str) -> str {
+    let caps = match engine.trim() {
+        "agy" => ",\"clientCapabilities\":{\"session\":{\"configOptions\":{\"boolean\":{}}},\"elicitation\":{\"form\":{}}}"
+        "cursor-agent" => ",\"clientCapabilities\":{\"_meta\":{\"parameterizedModelPicker\":true,\"subagents\":true}}"
+        _ => ""
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1$caps,\"clientInfo\":{\"name\":\"forjar-bots\",\"version\":\"0.1.0\"}}}"
+}
+
+/// Returns `true` when `init_response_json` advertises `sessionCapabilities.systemPrompt`.
+pub fn acp_caps_has_system_prompt(init_response_json: str) -> bool {
+    let doc = std.json.decode<std.json.Value>(init_response_json) catch {
+        std.json.Bad { .. } => return false
+    }
+    let .Some(res) = json_obj_get(doc, "result") else { return false }
+    let .Some(acaps) = json_obj_get(res, "agentCapabilities") else { return false }
+    let .Some(scaps) = json_obj_get(acaps, "sessionCapabilities") else { return false }
+    json_obj_get(scaps, "systemPrompt").is_some()
+}
+
+/// Returns `true` when `init_response_json` advertises `_meta.antigravity.systemPrompt.append`.
+pub fn acp_caps_has_agy_append(init_response_json: str) -> bool {
+    let doc = std.json.decode<std.json.Value>(init_response_json) catch {
+        std.json.Bad { .. } => return false
+    }
+    let .Some(res) = json_obj_get(doc, "result") else { return false }
+    let .Some(acaps) = json_obj_get(res, "agentCapabilities") else { return false }
+    let .Some(meta) = json_obj_get(acaps, "_meta") else { return false }
+    let .Some(agy) = json_obj_get(meta, "antigravity") else { return false }
+    let .Some(sp) = json_obj_get(agy, "systemPrompt") else { return false }
+    match json_obj_get(sp, "append") {
+        .Some(std.json.Value.Bool { value }) => value
+        _ => false
+    }
+}
+
+/// Returns `true` when an ACP `session/new` response advertises `configOptions` containing `id == "thought_level"`.
+pub fn acp_session_new_has_thought_level(result_json: str) -> bool {
+    let doc = std.json.decode<std.json.Value>(result_json) catch {
+        std.json.Bad { .. } => return false
+    }
+    let root = match json_obj_get(doc, "result") {
+        .Some(res) => res
+        .None => doc
+    }
+    let .Some(std.json.Value.List { items }) = json_obj_get(root, "configOptions") else {
+        return false
+    }
+    for i in 0..items.len() {
+        let item = items.get(i)
+        if json_obj_get(item, "id") is .Some(std.json.Value.Str { value }) && value.trim() == "thought_level" {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the ACP flavor mode id for `(engine, permission)`, or `""` when the flavor has no mode mapping.
+pub fn acp_mode_for(engine: str, permission: str) -> str {
+    let is_full = permission == "full"
+    match engine.trim() {
+        "agy" => if is_full { "accept-edits" } else { "default" }
+        // OpenCode modes are its agents, and a project's own agent can allow what `Ask` must not; `build` is
+        // the one the launch environment holds to `Ask`, also when a session is resumed.
+        "opencode" => if is_full { "" } else { "build" }
+        _ => ""
+    }
+}
+
+/// Encodes ACP `session/new` including negotiated `systemPrompt` / `_meta.antigravity.systemPrompt.append` and `mcpServers`.
+/// Returns `(json_line, injected_system_prompt)` so callers know whether to prepend instructions on the first user turn.
+pub fn acp_session_new_line_full(id: u64, engine: str, init_response_json: str, cfg: EngineConfig) -> (str, bool) {
+    let servers = if cfg.mcp_servers_json.trim().is_empty() { "[]" } else { cfg.mcp_servers_json.trim() }
+    let body = "\"cwd\":${std.json.encode(cfg.cwd)},\"mcpServers\":$servers"
+    let full_instructions = combine_system_prompt(cfg.system_prompt, cfg.skills_prompt)
+    let injected = false
+    if !full_instructions.is_empty() {
+        if acp_caps_has_system_prompt(init_response_json) {
+            body.push(",\"systemPrompt\":{\"mode\":\"append\",\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(full_instructions)}}]}")
+            injected = true
+        } else if acp_caps_has_agy_append(init_response_json) || engine.trim() == "agy" {
+            body.push(",\"_meta\":{\"antigravity\":{\"systemPrompt\":{\"append\":${std.json.encode(full_instructions)}}}}")
+            injected = true
+        } else if engine.trim() == "opencode" && !cfg.opencode_config_dir.trim().is_empty() {
+            // OpenCode reads AGENTS.md from OPENCODE_CONFIG_DIR written by engine_runtime.
+            injected = true
+        }
+    }
+    ("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"session/new\",\"params\":{$body}}", injected)
+}
+
+/// Encodes the ACP `session/new` JSON-RPC request with optional `mcpServers` JSON array.
+pub fn acp_session_new_line_with_mcp(id: u64, cwd: str, mcp_servers_json: str) -> str {
+    let servers = if mcp_servers_json.trim().is_empty() { "[]" } else { mcp_servers_json.trim() }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"session/new\",\"params\":{\"cwd\":${std.json.encode(cwd)},\"mcpServers\":$servers}}"
+}
+
+/// Encodes the ACP `session/new` JSON-RPC request.
+pub fn acp_session_new_line(id: u64, cwd: str) -> str {
+    acp_session_new_line_with_mcp(id, cwd, "[]")
+}
+
+/// Encodes the ACP `session/load` JSON-RPC request to resume a persisted session with MCP servers.
+pub fn acp_session_load_line(id: u64, session_id: str, cwd: str, mcp_servers_json: str) -> str {
+    let servers = if mcp_servers_json.trim().is_empty() { "[]" } else { mcp_servers_json.trim() }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"session/load\",\"params\":{\"sessionId\":${std.json.encode(session_id)},\"cwd\":${std.json.encode(cwd)},\"mcpServers\":$servers}}"
+}
+
+/// Encodes the ACP `session/set_mode` JSON-RPC request.
+pub fn acp_session_set_mode_line(id: u64, session_id: str, mode_id: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"session/set_mode\",\"params\":{\"sessionId\":${std.json.encode(session_id)},\"modeId\":${std.json.encode(mode_id)}}}"
+}
+
+/// Encodes the ACP `session/set_model` JSON-RPC request.
+pub fn acp_session_set_model_line(id: u64, session_id: str, model_id: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"session/set_model\",\"params\":{\"sessionId\":${std.json.encode(session_id)},\"modelId\":${std.json.encode(model_id)}}}"
+}
+
+/// Encodes the ACP `session/set_config_option` JSON-RPC request.
+pub fn acp_session_set_config_option_line(id: u64, session_id: str, config_id: str, value: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":${std.json.encode(session_id)},\"configId\":${std.json.encode(config_id)},\"value\":${std.json.encode(value)}}}"
+}
+
+/// Encodes the ACP `session/prompt` JSON-RPC request.
+pub fn acp_session_prompt_line(id: u64, session_id: str, text: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"session/prompt\",\"params\":{\"sessionId\":${std.json.encode(session_id)},\"prompt\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}]}}"
+}
+
+/// Encodes the ACP `session/cancel` JSON-RPC notification.
+pub fn acp_session_cancel_line(session_id: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":${std.json.encode(session_id)}}}"
+}
+
+/// Encodes a fail-closed cancellation response for an unsupported or malformed ACP permission request.
+pub fn acp_refusal_line(request_id: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${jsonrpc_id_literal(request_id)},\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}"
+}
+
+/// Encodes a JSON-RPC `-32601` Method Not Found error response for unhandled ACP server-to-client requests.
+pub fn acp_method_not_found_line(request_id: str, method: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${jsonrpc_id_literal(request_id)},\"error\":{\"code\":-32601,\"message\":${std.json.encode("Method not found: $method")}}}"
+}
+
+/// Encodes a JSON-RPC `-32602` Invalid Params error response for unsupported ACP elicitation forms.
+pub fn acp_invalid_params_line(request_id: str, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${jsonrpc_id_literal(request_id)},\"error\":{\"code\":-32602,\"message\":${std.json.encode(message)}}}"
+}
+
+fn json_obj_get(val: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Object { keys, values } = val else { return .None }
+    for i in 0..keys.len() {
+        if keys.get(i) == key {
+            return .Some(values.get(i).clone())
+        }
+    }
+    .None
+}
+
+fn normalize_option_key(raw: str) -> str {
+    raw.trim().lower().replace("-", "_").replace(" ", "_")
+}
+
+/// Exact priority matcher:
+/// for each desired kind in priority order, first matches normalized `optionId`, then exact `kind`.
+/// Prevents `allow_always` from ever being selected ahead of `allow_once`.
+fn pick_acp_option(options: Vec<AcpPermissionOption>, kinds: [str]) -> Option<str> {
+    for want in kinds {
+        for opt in options {
+            if !opt.option_id.trim().is_empty() && normalize_option_key(opt.option_id) == want {
+                return .Some(opt.option_id.clone())
+            }
+        }
+        for opt in options {
+            if !opt.option_id.trim().is_empty() && normalize_option_key(opt.kind) == want {
+                return .Some(opt.option_id.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Drops every `allow_always`-kind option, whatever its `optionId` says: an owner's "Allow once"
+/// must never become a session-wide grant.
+fn one_time_options(options: Vec<AcpPermissionOption>) -> Vec<AcpPermissionOption> {
+    options.filter { opt => normalize_option_key(opt.kind) != "allow_always" }
+}
+
+/// Encodes an ACP `session/request_permission` response using exact priority matching.
+/// Fails closed with `cancelled` if `request.request_id` is empty, `input_json` is invalid, or no matching option exists.
+pub fn acp_decision_line(request: PendingRequest, decision: Decision) -> str {
+    if request.request_id.trim().is_empty() || !is_valid_json_object(request.input_json) {
+        return acp_refusal_line(request.request_id)
+    }
+    let parsed = std.json.decode<AcpPermissionParams>(request.input_json) catch {
+        std.json.Bad { .. } => return acp_refusal_line(request.request_id)
+    }
+    let option_opt = match decision {
+        .Allow => pick_acp_option(one_time_options(parsed.options), ["allow_once", "allow"])
+        .Deny => pick_acp_option(parsed.options, ["reject_once", "reject", "deny", "reject_always"])
+    }
+    let .Some(option_id) = option_opt else {
+        return acp_refusal_line(request.request_id)
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":${jsonrpc_id_literal(request.request_id)},\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":${std.json.encode(option_id)}}}}"
+}
+
+/// Encodes an automatic `Full`-permission ACP allow response. `Full` blocks nothing, so it takes
+/// `allow_always` when that is the only allow offered; a downgrade to `Ask` then opens a new session.
+pub fn acp_auto_allow_line(request: PendingRequest) -> str {
+    if request.request_id.trim().is_empty() || !is_valid_json_object(request.input_json) {
+        return acp_refusal_line(request.request_id)
+    }
+    let parsed = std.json.decode<AcpPermissionParams>(request.input_json) catch {
+        std.json.Bad { .. } => return acp_refusal_line(request.request_id)
+    }
+    let .Some(option_id) = pick_acp_option(parsed.options, ["allow_once", "allow", "allow_always"]) else {
+        return acp_refusal_line(request.request_id)
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":${jsonrpc_id_literal(request.request_id)},\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":${std.json.encode(option_id)}}}}"
+}
+
+fn acp_picked_option_ids(q: AcpQuestionMeta, answer: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if answer.is_empty() {
+        return out
+    }
+    if !q.multiple {
+        for opt in q.options {
+            if opt.label == answer {
+                out.push(opt.id.clone())
+                return out
+            }
+        }
+        return out
+    }
+    let parts = answer.split(", ")
+    for part in parts {
+        for opt in q.options {
+            if opt.label == part {
+                out.push(opt.id.clone())
+                break
+            }
+        }
+    }
+    out
+}
+
+fn acp_encode_elicitation_reply(req_id: str, meta: AcpReplyMeta, action: str, answers: Vec<str>) -> str {
+    let id_lit = jsonrpc_id_literal(req_id)
+    if action == "cancel" {
+        return "{\"jsonrpc\":\"2.0\",\"id\":$id_lit,\"result\":{\"action\":\"cancel\"}}"
+    }
+    if action == "decline" || action == "deny" {
+        return "{\"jsonrpc\":\"2.0\",\"id\":$id_lit,\"result\":{\"action\":\"decline\"}}"
+    }
+    let content_pairs: Vec<str> = []
+    for i in 0..meta.questions.len() {
+        if i >= answers.len() {
+            break
+        }
+        let q = meta.questions[i].clone()
+        let ans = answers[i].clone()
+        if ans.is_empty() {
+            continue
+        }
+        let picked = acp_picked_option_ids(q, ans)
+        if !q.multiple && picked.len() == 1 {
+            content_pairs.push("${std.json.encode(q.id)}:${std.json.encode(picked[0])}")
+        } else if q.multiple && !picked.is_empty() && picked.len() == ans.split(", ").len() {
+            content_pairs.push("${std.json.encode(q.id)}:${std.json.encode(picked)}")
+        } else if !q.other.is_empty() {
+            content_pairs.push("${std.json.encode(q.other)}:${std.json.encode(ans)}")
+        } else if q.options.is_empty() {
+            content_pairs.push("${std.json.encode(q.id)}:${std.json.encode(ans)}")
+        }
+    }
+    if content_pairs.is_empty() {
+        return "{\"jsonrpc\":\"2.0\",\"id\":$id_lit,\"result\":{\"action\":\"decline\"}}"
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_lit,\"result\":{\"action\":\"accept\",\"content\":{${std.text.join(content_pairs, ",")}}}}"
+}
+
+fn acp_encode_cursor_ask_reply(req_id: str, meta: AcpReplyMeta, action: str, answers: Vec<str>) -> str {
+    let id_lit = jsonrpc_id_literal(req_id)
+    if action != "allow" && action != "accept" {
+        return "{\"jsonrpc\":\"2.0\",\"id\":$id_lit,\"result\":{\"outcome\":{\"outcome\":\"skipped\",\"reason\":\"User skipped\"}}}"
+    }
+    let items: Vec<str> = []
+    for i in 0..meta.questions.len() {
+        let q = meta.questions[i].clone()
+        let ans = if i < answers.len() { answers[i].clone() } else { "" }
+        let picked = acp_picked_option_ids(q, ans)
+        items.push("{\"questionId\":${std.json.encode(q.id)},\"selectedOptionIds\":${std.json.encode(picked)}}")
+    }
+    if items.is_empty() || answers.is_empty() {
+        return "{\"jsonrpc\":\"2.0\",\"id\":$id_lit,\"result\":{\"outcome\":{\"outcome\":\"skipped\",\"reason\":\"User skipped\"}}}"
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_lit,\"result\":{\"outcome\":{\"outcome\":\"answered\",\"answers\":[${std.text.join(items, ",")}]}}}"
+}
+
+fn acp_encode_decision_question_reply(req_id: str, meta: AcpReplyMeta, action: str, answers: Vec<str>) -> str {
+    if (action != "allow" && action != "accept") || meta.questions.is_empty() || answers.is_empty() {
+        return acp_refusal_line(req_id)
+    }
+    let q = meta.questions[0].clone()
+    let picked = acp_picked_option_ids(q, answers[0].clone())
+    if picked.len() != 1 {
+        return acp_refusal_line(req_id)
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":${jsonrpc_id_literal(req_id)},\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":${std.json.encode(picked[0])}}}}"
+}
+
+fn acp_reply_meta_of(pending_req: PendingRequest) -> Option<AcpReplyMeta> {
+    if !is_valid_json_object(pending_req.input_json) {
+        return .None
+    }
+    let meta = std.json.decode<AcpReplyMeta>(pending_req.input_json) catch {
+        std.json.Bad { .. } => return .None
+    }
+    if meta.kind.is_empty() {
+        return .None
+    }
+    .Some(meta)
+}
+
+/// Encodes a reply to an ACP `elicitation/create`, `cursor/ask_question`, or decision-style `interaction_*` question request.
+/// `decision_json` may be a bare verb (`"allow"`, `"deny"`, `"decline"`, `"cancel"`) or JSON `{"decision":"...","answers":[...]}`.
+pub fn acp_question_reply_line(request_id: str, pending_req: PendingRequest, decision_json: str) -> str {
+    let raw = decision_json.trim()
+    let action = ""
+    let answers: Vec<str> = []
+    if raw.starts_with("{") {
+        let parsed = std.json.decode<AcpDecisionInput>(raw) catch {
+            std.json.Bad { .. } => AcpDecisionInput { decision: "cancel" }
+        }
+        action = parsed.decision.trim().lower()
+        answers = parsed.answers
+        if action.is_empty() && !answers.is_empty() {
+            action = "accept"
+        }
+    } else {
+        let trimmed = raw.trim().lower()
+        action = if trimmed == "\"allow\"" || trimmed == "allow" || trimmed == "accept" {
+            "allow"
+        } else if trimmed == "\"deny\"" || trimmed == "deny" || trimmed == "\"decline\"" || trimmed == "decline" {
+            "decline"
+        } else {
+            "cancel"
+        }
+    }
+    let .Some(meta) = acp_reply_meta_of(pending_req) else {
+        return acp_refusal_line(request_id)
+    }
+    match meta.kind.clone() {
+        "elicitation" => acp_encode_elicitation_reply(request_id, meta, action, answers)
+        "cursor_ask" => acp_encode_cursor_ask_reply(request_id, meta, action, answers)
+        "decision" => acp_encode_decision_question_reply(request_id, meta, action, answers)
+        _ => acp_refusal_line(request_id)
+    }
+}
+
+/// Translates a normalized `ApprovalDecision` into an ACP JSON-RPC response line.
+pub fn acp_encode_decision(request: PendingRequest, decision: ApprovalDecision) -> str {
+    if acp_reply_meta_of(request) is .Some(meta) {
+        return match decision {
+            .Allow => match meta.kind.clone() {
+                "elicitation" => acp_encode_elicitation_reply(request.request_id, meta, "accept", [])
+                "cursor_ask" => acp_encode_cursor_ask_reply(request.request_id, meta, "accept", [])
+                _ => acp_refusal_line(request.request_id)
+            }
+            .Deny => match meta.kind.clone() {
+                "elicitation" => acp_encode_elicitation_reply(request.request_id, meta, "decline", [])
+                "cursor_ask" => acp_encode_cursor_ask_reply(request.request_id, meta, "decline", [])
+                _ => acp_refusal_line(request.request_id)
+            }
+            .Answer { answers } => match meta.kind.clone() {
+                "elicitation" => acp_encode_elicitation_reply(request.request_id, meta, "accept", answers)
+                "cursor_ask" => acp_encode_cursor_ask_reply(request.request_id, meta, "accept", answers)
+                "decision" => acp_encode_decision_question_reply(request.request_id, meta, "accept", answers)
+                _ => acp_refusal_line(request.request_id)
+            }
+        }
+    }
+    match decision {
+        .Allow => acp_decision_line(request, .Allow)
+        .Deny => acp_decision_line(request, .Deny)
+        .Answer { .. } => acp_refusal_line(request.request_id)
+    }
+}
+
+/// Parses one ACP JSON-RPC 2.0 line into normalized `EngineEvent`s.
+pub fn parse_acp_line(line: str) -> Vec<EngineEvent> {
+    let msg = std.json.decode<AcpMessage>(line) catch {
+        std.json.Bad { .. } => return acp_unread_permission(line)
+    }
+    if msg.error is .Some(err) {
+        let text = if err.message.is_empty() { "acp rpc error ${err.code}" } else { err.message.clone() }
+        return [EngineEvent.EngineError { message: text }]
+    }
+    if msg.method.is_empty() {
+        return parse_acp_result(msg)
+    }
+    match msg.method.clone() {
+        "session/update" => parse_acp_update(msg.params)
+        "session/request_permission" => parse_acp_permission(msg)
+        "elicitation/create" => parse_acp_elicitation(msg)
+        "cursor/ask_question" => parse_acp_cursor_ask(msg)
+        _ => {
+            let req_id = jsonrpc_id_string(msg.id)
+            if !req_id.is_empty() {
+                [EngineEvent.Unsupported { request_id: req_id }]
+            } else {
+                []
+            }
+        }
+    }
+}
+
+fn acp_unread_permission(line: str) -> Vec<EngineEvent> {
+    if !line.contains("session/request_permission") && !line.contains("elicitation/create") && !line.contains("cursor/ask_question") {
+        return []
+    }
+    let id = extract_raw_scalar_id(line)
+    if id.is_empty() {
+        return [EngineEvent.EngineError { message: "unreadable permission request from acp" }]
+    }
+    [EngineEvent.Unsupported { request_id: id }]
+}
+
+fn parse_acp_result(msg: AcpMessage) -> Vec<EngineEvent> {
+    if msg.result.trim().is_empty() {
+        return []
+    }
+    let res = std.json.decode<AcpResult>(msg.result) catch {
+        std.json.Bad { .. } => return []
+    }
+    if !res.session_id.is_empty() {
+        return [EngineEvent.TurnStarted { session_id: res.session_id.clone() }]
+    }
+    if !res.stop_reason.is_empty() {
+        return match res.stop_reason.clone() {
+            "cancelled" => [EngineEvent.TurnDone { failed: false, interrupted: true, message: "" }]
+            "refusal" => [EngineEvent.TurnDone { failed: true, interrupted: false, message: "refusal" }]
+            _ => [EngineEvent.TurnDone { failed: false, interrupted: false, message: "" }]
+        }
+    }
+    []
+}
+
+fn acp_raw_input_detail(raw_input: str) -> str {
+    let trimmed = raw_input.trim()
+    if trimmed.is_empty() || trimmed == "null" || trimmed == "{}" {
+        return ""
+    }
+    let doc = std.json.decode<std.json.Value>(trimmed) catch {
+        std.json.Bad { .. } => return truncate_engine_detail(trimmed, ACP_DETAIL_BYTES)
+    }
+    let .Object { .. } = doc else {
+        return ""
+    }
+    let keys: [str; 9] = ["command", "CommandLine", "file_path", "Path", "path", "url", "query", "pattern", "target"]
+    for k in keys {
+        if json_obj_get(doc, k) is .Some(std.json.Value.Str { value }) {
+            let v = value.trim()
+            if !v.is_empty() {
+                return truncate_engine_detail(v, ACP_DETAIL_BYTES)
+            }
+        }
+    }
+    ""
+}
+
+fn acp_decode_text_chunk(raw_content: str) -> str {
+    let trimmed = raw_content.trim()
+    if !trimmed.starts_with("{") {
+        return ""
+    }
+    let c = std.json.decode<AcpContent>(trimmed) catch {
+        std.json.Bad { .. } => return ""
+    }
+    if c.kind == "text" { c.text.clone() } else { "" }
+}
+
+fn parse_acp_update(params_raw: str) -> Vec<EngineEvent> {
+    let p = std.json.decode<AcpUpdateParams>(params_raw) catch {
+        std.json.Bad { .. } => return []
+    }
+    let .Some(u) = p.update else { return [] }
+    match u.kind.clone() {
+        "agent_message_chunk" => {
+            let text = acp_decode_text_chunk(u.content)
+            if !text.is_empty() { [EngineEvent.Delta { text }] } else { [] }
+        }
+        "agent_thought_chunk" => {
+            let text = acp_decode_text_chunk(u.content)
+            if !text.is_empty() { [EngineEvent.ThinkingDelta { text }] } else { [] }
+        }
+        "tool_call" | "tool_call_update" => {
+            let name = if !u.title.trim().is_empty() {
+                u.title.trim()
+            } else if !u.name.trim().is_empty() {
+                u.name.trim()
+            } else {
+                u.tool_kind.trim()
+            }
+            let raw_detail = acp_raw_input_detail(u.raw_input)
+            let detail = if raw_detail.is_empty() || raw_detail == name { "" } else { raw_detail }
+            let failed = u.status == "failed" || u.status == "error"
+            let finished = u.status == "completed" || failed
+            [EngineEvent.ToolCallBlock {
+                id: u.tool_call_id.clone(),
+                name,
+                detail,
+                failed,
+                finished,
+            }]
+        }
+        _ => []
+    }
+}
+
+fn acp_str_first(obj: std.json.Value, keys: [str]) -> str {
+    for k in keys {
+        if json_obj_get(obj, k) is .Some(std.json.Value.Str { value }) {
+            let v = value.trim()
+            if !v.is_empty() {
+                return v
+            }
+        }
+    }
+    ""
+}
+
+fn acp_bool_any(obj: std.json.Value, keys: [str]) -> bool {
+    for k in keys {
+        if json_obj_get(obj, k) is .Some(std.json.Value.Bool { value }) && value {
+            return true
+        }
+    }
+    false
+}
+
+fn acp_distinct_choices(items: Vec<(str, str, str)>) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    for i in 0..items.len() {
+        let (id, label, desc) = items[i].clone()
+        let dup = for j in 0..items.len() {
+            if j != i && items[j].1 == label && items[j].0 != id {
+                break true
+            }
+        } else {
+            false
+        }
+        let final_label = if dup { "$label ($id)" } else { label }
+        out.push((id, final_label, desc))
+    }
+    out
+}
+
+fn acp_choices_to_ui_and_meta(raw_choices: Vec<(str, str, str)>) -> (Vec<QuestionChoice>, Vec<AcpQuestionOptionMeta>) {
+    let distinct = acp_distinct_choices(raw_choices)
+    let ui_opts: Vec<QuestionChoice> = []
+    let meta_opts: Vec<AcpQuestionOptionMeta> = []
+    for i in 0..distinct.len() {
+        let oid = distinct[i].0.clone()
+        let olabel = distinct[i].1.clone()
+        let odesc = distinct[i].2.clone()
+        ui_opts.push(QuestionChoice { label: olabel.clone(), description: odesc })
+        meta_opts.push(AcpQuestionOptionMeta { id: oid, label: olabel })
+    }
+    (ui_opts, meta_opts)
+}
+
+fn acp_sort_keys_natural(raw_keys: Vec<str>) -> Vec<str> {
+    let keys = raw_keys.clone()
+    let n = keys.len()
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let a = keys[i].clone()
+            let b = keys[j].clone()
+            let swap = if b.len() < a.len() {
+                true
+            } else if b.len() == a.len() && b < a {
+                true
+            } else {
+                false
+            }
+            if swap {
+                keys[i] = b
+                keys[j] = a
+            }
+        }
+    }
+    keys
+}
+
+fn acp_parse_schema_choices(prop: std.json.Value) -> Option<Vec<(str, str, str)>> {
+    let out: Vec<(str, str, str)> = []
+    if json_obj_get(prop, "enum") is .Some(std.json.Value.List { items }) {
+        for i in 0..items.len() {
+            match items.get(i) {
+                std.json.Value.Str { value } => out.push((value.clone(), value.clone(), ""))
+                _ => return .None
+            }
+        }
+    }
+    let choice_keys: [str; 2] = ["oneOf", "anyOf"]
+    for ck in choice_keys {
+        if json_obj_get(prop, ck) is .Some(std.json.Value.List { items }) {
+            for i in 0..items.len() {
+                let c = items.get(i)
+                let .Some(std.json.Value.Str { value: const_val }) = json_obj_get(c, "const") else {
+                    return .None
+                }
+                let title = acp_str_first(c, ["title"])
+                let label = if title.is_empty() { const_val.clone() } else { title }
+                out.push((const_val.clone(), label, ""))
+            }
+        }
+    }
+    .Some(out)
+}
+
+fn acp_build_question_event(
+    req_id: str,
+    tool_use_id: str,
+    reply_kind: str,
+    q_items: Vec<QuestionItem>,
+    meta_items: Vec<AcpQuestionMeta>,
+) -> Vec<EngineEvent> {
+    let questions_json = std.json.encode(QuestionsPayload { questions: q_items.clone() })
+    let meta_json = std.json.encode(AcpReplyMeta { kind: reply_kind.clone(), questions: meta_items.clone() })
+    [EngineEvent.QuestionRequest {
+        request: PendingRequest {
+            request_id: req_id.clone(),
+            tool_use_id: tool_use_id.clone(),
+            tool: QUESTION_TOOL,
+            input_json: meta_json,
+            is_question: true,
+        },
+        questions_json,
+    }]
+}
+
+fn parse_acp_elicitation(msg: AcpMessage) -> Vec<EngineEvent> {
+    let req_id = jsonrpc_id_string(msg.id)
+    if req_id.is_empty() {
+        return [EngineEvent.EngineError { message: "acp elicitation/create missing id" }]
+    }
+    let doc = std.json.decode<std.json.Value>(msg.params) catch {
+        std.json.Bad { .. } => return [EngineEvent.Unsupported { request_id: req_id }]
+    }
+    let mode = acp_str_first(doc, ["mode"])
+    if !mode.is_empty() && mode != "form" {
+        return [EngineEvent.Unsupported { request_id: req_id }]
+    }
+    let .Some(schema) = json_obj_get(doc, "requestedSchema") else {
+        return [EngineEvent.Unsupported { request_id: req_id }]
+    }
+    let .Some(std.json.Value.Object { keys: prop_keys, .. }) = json_obj_get(schema, "properties") else {
+        return [EngineEvent.Unsupported { request_id: req_id }]
+    }
+    if prop_keys.len() == 0 {
+        return [EngineEvent.Unsupported { request_id: req_id }]
+    }
+    let .Some(props_obj) = json_obj_get(schema, "properties") else {
+        return [EngineEvent.Unsupported { request_id: req_id }]
+    }
+    let prop_vec: Vec<str> = []
+    for i in 0..prop_keys.len() {
+        prop_vec.push(prop_keys.get(i).clone())
+    }
+    let sorted_keys = acp_sort_keys_natural(prop_vec)
+    let q_items: Vec<QuestionItem> = []
+    let meta_items: Vec<AcpQuestionMeta> = []
+    for key in sorted_keys {
+        if key.ends_with("_other") && key.len() > 6 {
+            let base = key[0..key.len() - 6].clone()
+            if prop_vec.contains(base) {
+                continue
+            }
+        }
+        let .Some(prop) = json_obj_get(props_obj, key) else {
+            return [EngineEvent.Unsupported { request_id: req_id }]
+        }
+        let ptype = acp_str_first(prop, ["type"])
+        let prompt = acp_str_first(prop, ["title", "description"])
+        let prompt_final = if prompt.is_empty() { key.clone() } else { prompt }
+        let multiple = false
+        let raw_choices: Vec<(str, str, str)> = []
+        if ptype == "string" {
+            let .Some(ch) = acp_parse_schema_choices(prop) else {
+                return [EngineEvent.Unsupported { request_id: req_id }]
+            }
+            raw_choices = ch
+        } else if ptype == "array" {
+            multiple = true
+            let .Some(items_schema) = json_obj_get(prop, "items") else {
+                return [EngineEvent.Unsupported { request_id: req_id }]
+            }
+            let .Some(ch) = acp_parse_schema_choices(items_schema) else {
+                return [EngineEvent.Unsupported { request_id: req_id }]
+            }
+            if ch.is_empty() {
+                return [EngineEvent.Unsupported { request_id: req_id }]
+            }
+            raw_choices = ch
+        } else {
+            return [EngineEvent.Unsupported { request_id: req_id }]
+        }
+        let (ui_opts, meta_opts) = acp_choices_to_ui_and_meta(raw_choices)
+        let other_key = "${key}_other"
+        let has_other = prop_vec.contains(other_key)
+        q_items.push(QuestionItem {
+            question: prompt_final.clone(),
+            header: "",
+            multiple,
+            options: ui_opts,
+        })
+        meta_items.push(AcpQuestionMeta {
+            id: key.clone(),
+            prompt: prompt_final,
+            multiple,
+            other: if has_other { other_key } else { "" },
+            options: meta_opts,
+        })
+    }
+    if q_items.is_empty() {
+        return [EngineEvent.Unsupported { request_id: req_id }]
+    }
+    let tool_use_id = acp_str_first(doc, ["toolCallId"])
+    let final_tuid = if tool_use_id.is_empty() { req_id.clone() } else { tool_use_id }
+    acp_build_question_event(req_id, final_tuid, "elicitation", q_items, meta_items)
+}
+
+fn parse_acp_cursor_ask(msg: AcpMessage) -> Vec<EngineEvent> {
+    let req_id = jsonrpc_id_string(msg.id)
+    if req_id.is_empty() {
+        return [EngineEvent.EngineError { message: "acp cursor/ask_question missing id" }]
+    }
+    let doc = std.json.decode<std.json.Value>(msg.params) catch {
+        std.json.Bad { .. } => return [EngineEvent.Unsupported { request_id: req_id }]
+    }
+    let raw_questions: Vec<std.json.Value> = []
+    if json_obj_get(doc, "questions") is .Some(std.json.Value.List { items }) {
+        for i in 0..items.len() {
+            raw_questions.push(items.get(i).clone())
+        }
+    }
+    if json_obj_get(doc, "input") is .Some(inp) {
+        if json_obj_get(inp, "questions") is .Some(std.json.Value.List { items }) {
+            for i in 0..items.len() {
+                raw_questions.push(items.get(i).clone())
+            }
+        }
+    }
+    let q_items: Vec<QuestionItem> = []
+    let meta_items: Vec<AcpQuestionMeta> = []
+    for raw_q in raw_questions {
+        let prompt = acp_str_first(raw_q, ["question", "prompt", "text", "header"])
+        let header = acp_str_first(raw_q, ["header", "title"])
+        let qid = acp_str_first(raw_q, ["id"])
+        let multiple = acp_bool_any(raw_q, ["multiSelect", "allowMultiple", "multiple"])
+        let raw_choices: Vec<(str, str, str)> = []
+        if json_obj_get(raw_q, "options") is .Some(std.json.Value.List { items }) {
+            for j in 0..items.len() {
+                let o = items.get(j)
+                match o {
+                    std.json.Value.Str { value } => raw_choices.push((value.clone(), value.clone(), ""))
+                    std.json.Value.Object { .. } => {
+                        let label = acp_str_first(o, ["label", "value", "text", "id"])
+                        if !label.is_empty() {
+                            let oid = acp_str_first(o, ["id", "optionId", "value"])
+                            let final_oid = if oid.is_empty() { label.clone() } else { oid }
+                            let desc = acp_str_first(o, ["description", "detail"])
+                            raw_choices.push((final_oid, label, desc))
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !prompt.is_empty() || !raw_choices.is_empty() {
+            let final_id = if qid.is_empty() { prompt.clone() } else { qid }
+            let (ui_opts, meta_opts) = acp_choices_to_ui_and_meta(raw_choices)
+            q_items.push(QuestionItem { question: prompt.clone(), header, multiple, options: ui_opts })
+            meta_items.push(AcpQuestionMeta { id: final_id, prompt, multiple, other: "", options: meta_opts })
+        }
+    }
+    if q_items.is_empty() {
+        return [EngineEvent.Unsupported { request_id: req_id }]
+    }
+    let tool_use_id = acp_str_first(doc, ["toolCallId"])
+    let final_tuid = if tool_use_id.is_empty() { req_id.clone() } else { tool_use_id }
+    acp_build_question_event(req_id, final_tuid, "cursor_ask", q_items, meta_items)
+}
+
+fn is_decision_permission(tool_use_id: str, title: str, options: Vec<AcpPermissionOption>) -> bool {
+    if !tool_use_id.starts_with("interaction_") || title.trim().is_empty() || options.is_empty() {
+        return false
+    }
+    for opt in options {
+        if normalize_option_key(opt.kind).starts_with("reject") {
+            return false
+        }
+    }
+    true
+}
+
+fn parse_acp_permission(msg: AcpMessage) -> Vec<EngineEvent> {
+    let req_id = jsonrpc_id_string(msg.id)
+    if req_id.is_empty() {
+        return [EngineEvent.EngineError { message: "acp session/request_permission missing id" }]
+    }
+    if !is_valid_json_object(msg.params) {
+        return [EngineEvent.Unsupported { request_id: req_id }]
+    }
+    let p = std.json.decode<AcpPermissionParams>(msg.params) catch {
+        std.json.Bad { .. } => return [EngineEvent.Unsupported { request_id: req_id }]
+    }
+    let has_valid_option = for opt in p.options {
+        if !opt.option_id.trim().is_empty() {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_valid_option {
+        return [EngineEvent.Unsupported { request_id: req_id }]
+    }
+    let (tool_use_id, raw_title, tool) = match p.tool_call {
+        .Some(tc) => (
+            if !tc.tool_call_id.is_empty() { tc.tool_call_id.clone() } else { req_id.clone() },
+            tc.title.clone(),
+            if !tc.title.is_empty() { tc.title.clone() } else if !tc.tool_kind.is_empty() { tc.tool_kind.clone() } else { "tool" },
+        )
+        .None => (req_id.clone(), "", "tool")
+    }
+    if is_decision_permission(tool_use_id, raw_title, p.options) {
+        let raw_choices: Vec<(str, str, str)> = []
+        for opt in p.options {
+            let oid = opt.option_id.trim()
+            if oid.is_empty() {
+                continue
+            }
+            let lbl = if opt.name.trim().is_empty() { oid.clone() } else { opt.name.trim() }
+            raw_choices.push((oid, lbl, ""))
+        }
+        let (ui_opts, meta_opts) = acp_choices_to_ui_and_meta(raw_choices)
+        let q_items: Vec<QuestionItem> = [QuestionItem { question: raw_title.trim(), header: "", multiple: false, options: ui_opts }]
+        let meta_items: Vec<AcpQuestionMeta> = [AcpQuestionMeta { id: raw_title.trim(), prompt: raw_title.trim(), multiple: false, other: "", options: meta_opts }]
+        return acp_build_question_event(req_id, tool_use_id, "decision", q_items, meta_items)
+    }
+    [EngineEvent.PermissionRequest {
+        request: PendingRequest {
+            request_id: req_id,
+            tool_use_id,
+            tool,
+            input_json: msg.params.clone(),
+            is_question: false,
+        },
+    }]
+}

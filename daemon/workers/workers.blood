@@ -1,0 +1,1773 @@
+/// Isolated sub-agent workers, Git worktrees, concurrency caps, batch single-wakeup,
+/// 10-minute idle auto-sleep, transparent resume, diff stats, and strict PID identity checks.
+namespace daemon.workers
+
+pub const MAX_WORKERS_PER_CHAT: u64 = 6
+pub const MAX_WORKERS_PER_MACHINE: u64 = 12
+pub const SLEEP_AFTER_SECS: i64 = 600
+pub const GIT_TIMEOUT_NS: u64 = 10_000_000_000
+pub const KILL_GRACE_NS: u64 = 500_000_000
+
+const WORKER_COLUMNS: str = "worker_id, bot_id, chat_id, ticket_id, batch_id, title, repo_path, worktree_path, branch, engine, model, effort, brief, summary, status, pid, proc_started_at, cmdline, last_active_at, archived, created_at, engine_session_id, worktree_mark, profile_id, profile_snapshot_json, retry_of_worker_id, base_sha, subject_sha, effective_permission, context_mode, review_source_worker_id, stage_id"
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Worker {
+    pub worker_id: str
+    pub bot_id: str
+    pub chat_id: str
+    pub ticket_id: Option<str> = .None
+    pub batch_id: str = ""
+    pub title: str
+    pub repo_path: str = ""
+    pub worktree_path: str = ""
+    pub worktree_mark: str = ""
+    pub branch: str = ""
+    pub engine: str = "claude"
+    pub engine_session_id: str = ""
+    pub model: str = ""
+    pub effort: str = "medium"
+    pub brief: str = ""
+    pub summary: str = ""
+    pub status: str = "starting"
+    pub pid: Option<u64> = .None
+    pub proc_started_at: str = ""
+    pub cmdline: str = ""
+    pub last_active_at: str = ""
+    pub archived: bool = false
+    pub created_at: str = ""
+    pub profile_id: str = ""
+    pub profile_snapshot_json: str = ""
+    pub retry_of_worker_id: str = ""
+    pub base_sha: str = ""
+    pub subject_sha: str = ""
+    pub effective_permission: str = ""
+    pub context_mode: str = "standard"
+    pub review_source_worker_id: str = ""
+    pub stage_id: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LaunchWorkerParams {
+    pub worker_id: Option<str> = .None
+    pub bot_id: str
+    pub chat_id: str
+    pub ticket_id: Option<str> = .None
+    pub batch_id: str = ""
+    pub title: str
+    pub repo_path: str = ""
+    pub engine: str = ""
+    pub model: str = ""
+    pub effort: str = ""
+    pub brief: str = ""
+    pub profile_id: Option<str> = .None
+    /// Ignored by every public launch path: only `retry_worker` may record a retry lineage.
+    pub retry_of_worker_id: str = ""
+    pub review_target: Option<protocol.ReviewTargetDto> = .None
+    pub stage_id: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ListWorkersParams {
+    pub bot_id: Option<str> = .None
+    pub chat_id: Option<str> = .None
+    pub ticket_id: Option<str> = .None
+    pub batch_id: Option<str> = .None
+    pub status: Option<str> = .None
+    pub include_archived: bool = false
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkerIdParams {
+    pub worker_id: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SendWorkerParams {
+    pub worker_id: str
+    pub message: str
+    pub message_id: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RetryWorkerParams {
+    pub worker_id: str
+    pub new_worker_id: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkerFileChange {
+    pub path: str
+    pub added: u64
+    pub deleted: u64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkerChanges {
+    pub worker_id: str
+    pub branch: str
+    pub worktree_path: str
+    pub files_changed: u64
+    pub additions: u64
+    pub deletions: u64
+    pub files: Vec<WorkerFileChange>
+    pub diff_preview: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct ProcIdentity {
+    pub pid: u64
+    pub proc_started_at: str
+    pub cmdline: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct WorkerNotFoundError {
+    pub worker_id: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct WorkerAlreadyExistsError {
+    pub worker_id: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct WorkerLimitReachedError {
+    pub scope: str
+    pub active: u64
+    pub limit: u64
+}
+
+@derive(std.Eq, std.Show)
+pub struct InvalidWorkerInputError {
+    pub reason: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct BatchCompletionResult {
+    pub batch_id: str
+    pub bot_id: str
+    pub chat_id: str
+    pub ticket_id: Option<str>
+    pub delivery_id: str
+    pub summary_text: str
+    pub summary_block: daemon.chats.Block
+    pub events: Vec<protocol.EventEnvelope>
+}
+
+@derive(std.Eq, std.Show)
+pub struct WorkerMutated {
+    pub worker: Worker
+    pub events: Vec<protocol.EventEnvelope>
+    pub batch_completed: bool
+    pub summary_block: Option<daemon.chats.Block>
+    pub delivery_id: str = ""
+    pub batch_completion: Option<BatchCompletionResult> = .None
+}
+
+@derive(std.Eq, std.Show)
+pub struct WorkerStopResult {
+    pub worker: Worker
+    pub signal_sent: bool
+    pub pid_mismatch_skipped: bool
+    pub events: Vec<protocol.EventEnvelope>
+    pub batch_completed: bool
+    pub summary_block: Option<daemon.chats.Block>
+    pub delivery_id: str = ""
+    pub batch_completion: Option<BatchCompletionResult> = .None
+}
+
+@derive(std.Eq, std.Show)
+pub struct WorkerSendResult {
+    pub worker: Worker
+    pub resumed: bool
+    pub event: protocol.EventEnvelope
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BatchWorkerItem {
+    pub worker_id: str
+    pub title: str
+    pub status: str
+    pub summary: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BatchSummaryPayload {
+    pub batch_id: str
+    pub total: u64
+    pub done: u64
+    pub failed: u64
+    pub stopped: u64
+    pub workers: Vec<BatchWorkerItem>
+}
+
+pub fn is_active_status(status: str) -> bool {
+    status == "starting" || status == "working" || status == "needs_you"
+}
+
+pub fn is_terminal_status(status: str) -> bool {
+    status == "done" || status == "failed" || status == "stopped"
+}
+
+pub fn validate_worker_id(raw: str) -> str fails { InvalidWorkerInputError } {
+    try {
+        daemon.bots.validate_identifier(raw, "worker_id")?
+    } catch {
+        daemon.bots.InvalidBotInputError { reason } => fail InvalidWorkerInputError { reason }
+    }
+}
+
+fn opt_u64(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<u64> {
+    let .Some(value) = rows.cell(row, col) else { return .None }
+    match value {
+        .Int(n) if n > 0 => .Some(n.to_u64())
+        _ => .None
+    }
+}
+
+fn worker_from_row(rows: bsqlite.RowSet, i: u64) -> Worker {
+    Worker {
+        worker_id: daemon.storage.cell_text(rows, i, 0),
+        bot_id: daemon.storage.cell_text(rows, i, 1),
+        chat_id: daemon.storage.cell_text(rows, i, 2),
+        ticket_id: daemon.storage.opt_text(rows, i, 3),
+        batch_id: daemon.storage.cell_text(rows, i, 4),
+        title: daemon.storage.cell_text(rows, i, 5),
+        repo_path: daemon.storage.cell_text(rows, i, 6),
+        worktree_path: daemon.storage.cell_text(rows, i, 7),
+        branch: daemon.storage.cell_text(rows, i, 8),
+        engine: daemon.storage.cell_text(rows, i, 9),
+        model: daemon.storage.cell_text(rows, i, 10),
+        effort: daemon.storage.cell_text(rows, i, 11),
+        brief: daemon.storage.cell_text(rows, i, 12),
+        summary: daemon.storage.cell_text(rows, i, 13),
+        status: daemon.storage.cell_text(rows, i, 14),
+        pid: opt_u64(rows, i, 15),
+        proc_started_at: daemon.storage.cell_text(rows, i, 16),
+        cmdline: daemon.storage.cell_text(rows, i, 17),
+        last_active_at: daemon.storage.cell_text(rows, i, 18),
+        archived: daemon.storage.cell_u64(rows, i, 19) != 0,
+        created_at: daemon.storage.cell_text(rows, i, 20),
+        engine_session_id: daemon.storage.cell_text(rows, i, 21),
+        worktree_mark: daemon.storage.cell_text(rows, i, 22),
+        profile_id: daemon.storage.cell_text(rows, i, 23),
+        profile_snapshot_json: daemon.storage.cell_text(rows, i, 24),
+        retry_of_worker_id: daemon.storage.cell_text(rows, i, 25),
+        base_sha: daemon.storage.cell_text(rows, i, 26),
+        subject_sha: daemon.storage.cell_text(rows, i, 27),
+        effective_permission: daemon.storage.cell_text(rows, i, 28),
+        context_mode: {
+            let cm = daemon.storage.cell_text(rows, i, 29)
+            if cm.is_empty() { "standard" } else { cm }
+        },
+        review_source_worker_id: daemon.storage.cell_text(rows, i, 30),
+        stage_id: daemon.storage.cell_text(rows, i, 31),
+    }
+}
+
+pub fn list_ids_for_bot_in_tx(
+    mut db: bsqlite.Database,
+    bot_id: str,
+    ticket_ids: [str],
+    chat_ids: [str],
+) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<str> = []
+    let rows = db.query_params(
+        "SELECT worker_id FROM workers WHERE bot_id = ?1",
+        [daemon.storage.text(bot_id)],
+    )?
+    for i in 0..rows.len() {
+        let id = daemon.storage.cell_text(rows, i, 0)
+        if !out.contains(id) {
+            out.push(id)
+        }
+    }
+    for tid in ticket_ids {
+        let t_rows = db.query_params(
+            "SELECT worker_id FROM workers WHERE ticket_id = ?1",
+            [daemon.storage.text(tid)],
+        )?
+        for i in 0..t_rows.len() {
+            let id = daemon.storage.cell_text(t_rows, i, 0)
+            if !out.contains(id) {
+                out.push(id)
+            }
+        }
+    }
+    for cid in chat_ids {
+        let c_rows = db.query_params(
+            "SELECT worker_id FROM workers WHERE chat_id = ?1",
+            [daemon.storage.text(cid)],
+        )?
+        for i in 0..c_rows.len() {
+            let id = daemon.storage.cell_text(c_rows, i, 0)
+            if !out.contains(id) {
+                out.push(id)
+            }
+        }
+    }
+    out
+}
+
+pub fn reassign_for_chat_in_tx(
+    mut db: bsqlite.Database,
+    from_chat_id: str,
+    to_chat_id: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "UPDATE workers SET chat_id = ?1 WHERE chat_id = ?2",
+        [daemon.storage.text(to_chat_id), daemon.storage.text(from_chat_id)],
+    )?
+}
+
+/// Resolves and validates a worker engine via `daemon.engines.resolve_worker_engine`
+/// BEFORE creating any database row or git worktree.
+/// - `worker_clis_json == ""` (unset) falls back to `[bot_engine]` if supported.
+/// - `worker_clis_json == "[]"` (explicit empty allowlist) fails closed immediately.
+pub fn resolve_launch_engine(
+    bot_engine: str,
+    worker_clis_json: str,
+    requested_engine: str,
+) -> str fails { InvalidWorkerInputError } {
+    try {
+        daemon.engines.resolve_worker_engine(bot_engine, worker_clis_json, requested_engine)?
+    } catch {
+        daemon.engines.EngineFailure { message } => fail InvalidWorkerInputError { reason: message }
+    }
+}
+
+/// Returns a copy of `w` with `cmdline` cleared so process command lines never leak into events or public DTOs.
+pub fn redact_worker_for_public(w: Worker) -> Worker {
+    Worker {
+        worker_id: w.worker_id.clone(),
+        bot_id: w.bot_id.clone(),
+        chat_id: w.chat_id.clone(),
+        ticket_id: w.ticket_id.clone(),
+        batch_id: w.batch_id.clone(),
+        title: w.title.clone(),
+        repo_path: w.repo_path.clone(),
+        worktree_path: w.worktree_path.clone(),
+        worktree_mark: w.worktree_mark.clone(),
+        branch: w.branch.clone(),
+        engine: w.engine.clone(),
+        engine_session_id: w.engine_session_id.clone(),
+        model: w.model.clone(),
+        effort: w.effort.clone(),
+        brief: w.brief.clone(),
+        summary: w.summary.clone(),
+        status: w.status.clone(),
+        pid: w.pid,
+        proc_started_at: w.proc_started_at.clone(),
+        cmdline: "",
+        last_active_at: w.last_active_at.clone(),
+        archived: w.archived,
+        created_at: w.created_at.clone(),
+        profile_id: w.profile_id.clone(),
+        profile_snapshot_json: w.profile_snapshot_json.clone(),
+        retry_of_worker_id: w.retry_of_worker_id.clone(),
+        base_sha: w.base_sha.clone(),
+        subject_sha: w.subject_sha.clone(),
+        effective_permission: w.effective_permission.clone(),
+        context_mode: w.context_mode.clone(),
+        review_source_worker_id: w.review_source_worker_id.clone(),
+        stage_id: w.stage_id.clone(),
+    }
+}
+
+pub fn reassign_for_ticket_in_tx(
+    mut db: bsqlite.Database,
+    ticket_id: str,
+    to_bot_id: str,
+    to_chat_id: str,
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let moved = db.exec_params(
+        "UPDATE workers SET bot_id = ?1, chat_id = ?2 WHERE ticket_id = ?3",
+        [daemon.storage.text(to_bot_id), daemon.storage.text(to_chat_id), daemon.storage.text(ticket_id)],
+    )?
+    daemon.storage.migrate_ticket_batches_in_tx(mut db, ticket_id, to_bot_id, to_chat_id)?
+    std.num.max(moved, 0).to_u64()
+}
+
+pub fn reassign_for_bot_in_tx(
+    mut db: bsqlite.Database,
+    from_bot_id: str,
+    to_bot_id: str,
+    to_chat_id: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "UPDATE workers SET bot_id = ?1, chat_id = ?2 WHERE bot_id = ?3",
+        [daemon.storage.text(to_bot_id), daemon.storage.text(to_chat_id), daemon.storage.text(from_bot_id)],
+    )?
+}
+
+pub fn delete_for_bot_in_tx(
+    mut db: bsqlite.Database,
+    bot_id: str,
+    ticket_ids: [str],
+    chat_ids: [str],
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "DELETE FROM workers WHERE bot_id = ?1",
+        [daemon.storage.text(bot_id)],
+    )?
+    for tid in ticket_ids {
+        let _ = db.exec_params(
+            "DELETE FROM workers WHERE ticket_id = ?1",
+            [daemon.storage.text(tid)],
+        )?
+    }
+    for cid in chat_ids {
+        let _ = db.exec_params(
+            "DELETE FROM workers WHERE chat_id = ?1",
+            [daemon.storage.text(cid)],
+        )?
+    }
+    daemon.storage.delete_worker_batches_for_bot_in_tx(mut db, bot_id)?
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CompleteWorkerParams {
+    pub worker_id: str
+    pub status: str
+    pub summary: str = ""
+    pub now: str
+}
+
+/// Launches a worker associated with an optional parent `turn_id`. When `close_on_insert` is `true`
+/// (live RPC with explicit `batch_id` and no active parent turn barrier), the batch is marked closed
+/// atomically in Step 1 so it can never remain stuck at `closed = 0`.
+pub fn launch_worker_in_turn(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    params: LaunchWorkerParams,
+    turn_id: str,
+    close_on_insert: bool,
+    now: str,
+) -> WorkerMutated needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { WorkerAlreadyExistsError, WorkerLimitReachedError, InvalidWorkerInputError, WorkerProfileNotFoundError, WorkerProfileIncompatibleError, daemon.bots.BotNotFoundError, daemon.chats.ChatNotFoundError, bsqlite.Error } {
+    // `params.retry_of_worker_id` is caller-controlled (RPC, approval payload): never trust it here.
+    launch_worker_core(mut db, paths, params, turn_id, close_on_insert, "", now)?
+}
+
+/// Single launch implementation. `retry_of_worker_id` is internal-only: `retry_worker` is the sole non-empty caller.
+fn launch_worker_core(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    params: LaunchWorkerParams,
+    turn_id: str,
+    close_on_insert: bool,
+    retry_of_worker_id: str,
+    now: str,
+) -> WorkerMutated needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { WorkerAlreadyExistsError, WorkerLimitReachedError, InvalidWorkerInputError, WorkerProfileNotFoundError, WorkerProfileIncompatibleError, daemon.bots.BotNotFoundError, daemon.chats.ChatNotFoundError, bsqlite.Error } {
+    let title = params.title.trim()
+    if title.is_empty() {
+        fail InvalidWorkerInputError { reason: "worker title must not be empty" }
+    }
+    let worker_id = match params.worker_id {
+        .Some(id) if !id.trim().is_empty() => validate_worker_id(id.trim())?
+        _ => daemon.bots.new_id("wrk")
+    }
+    let bot = daemon.bots.get_bot(mut db, params.bot_id)?
+    let _ = daemon.chats.get_chat(mut db, params.chat_id)?
+
+    let stage_id = params.stage_id.trim()
+    if !stage_id.is_empty() {
+        let stage_ticket_id = match params.ticket_id {
+            .Some(tid) => tid.trim()
+            .None => ""
+        }
+        if stage_ticket_id.is_empty() {
+            fail InvalidWorkerInputError { reason: "stage_id requires ticket_id" }
+        }
+        let block_reason = daemon.tickets.stage_launch_block_reason(mut db, stage_ticket_id, stage_id)?
+        if !block_reason.is_empty() {
+            fail InvalidWorkerInputError { reason: block_reason }
+        }
+    }
+
+    let req_profile_id = match params.profile_id {
+        .Some(pid) => pid.trim()
+        .None => ""
+    }
+    let profile_id = ""
+    let profile_snapshot_json = ""
+    let effective_permission = ""
+    let engine = ""
+    let model = ""
+    let effort = ""
+    if !req_profile_id.is_empty() {
+        let profile = get_worker_profile(mut db, req_profile_id)?
+        if profile.bot_id != params.bot_id {
+            fail WorkerProfileIncompatibleError {
+                profile_id: profile.profile_id.clone(),
+                reason: "worker profile '${profile.profile_id}' belongs to bot '${profile.bot_id}', not '${params.bot_id}'",
+            }
+        }
+        let profile_engine = try {
+            resolve_launch_engine(bot.engine, bot.worker_clis_json, profile.engine)?
+        } catch {
+            InvalidWorkerInputError { reason } => fail WorkerProfileIncompatibleError {
+                profile_id: profile.profile_id.clone(),
+                reason,
+            }
+        }
+        let req_engine = params.engine.trim()
+        if !req_engine.is_empty() && req_engine != profile_engine {
+            fail WorkerProfileIncompatibleError {
+                profile_id: profile.profile_id.clone(),
+                reason: "engine override '$req_engine' is incompatible with profile engine '$profile_engine'",
+            }
+        }
+        let req_model = params.model.trim()
+        if !req_model.is_empty() && !profile.model.is_empty() && req_model != profile.model {
+            fail WorkerProfileIncompatibleError {
+                profile_id: profile.profile_id.clone(),
+                reason: "model override '$req_model' is incompatible with profile model '${profile.model}'",
+            }
+        }
+        let req_effort = params.effort.trim()
+        if !req_effort.is_empty() && !profile.effort.is_empty() && req_effort != profile.effort {
+            fail WorkerProfileIncompatibleError {
+                profile_id: profile.profile_id.clone(),
+                reason: "effort override '$req_effort' is incompatible with profile effort '${profile.effort}'",
+            }
+        }
+        profile_id = profile.profile_id.clone()
+        profile_snapshot_json = profile_snapshot_json_for(profile)
+        effective_permission = effective_worker_permission(bot.permission, .Some(profile.permission))
+        engine = profile_engine
+        model = if !profile.model.is_empty() { profile.model.clone() } else { req_model }
+        effort = if !profile.effort.is_empty() {
+            profile.effort.clone()
+        } else if !req_effort.is_empty() {
+            req_effort
+        } else {
+            "medium"
+        }
+    } else {
+        engine = resolve_launch_engine(bot.engine, bot.worker_clis_json, params.engine)?
+        model = params.model.trim()
+        effort = if params.effort.trim().is_empty() { "medium" } else { params.effort.trim() }
+        effective_permission = effective_worker_permission(bot.permission, .None)
+    }
+
+    let repo_trimmed = params.repo_path.trim()
+    let base_sha = ""
+    let subject_sha = ""
+    let context_mode = "standard"
+    let review_source_worker_id = ""
+    if params.review_target is .Some(rt) {
+        if repo_trimmed.is_empty() {
+            fail InvalidWorkerInputError { reason: "review_target requires a git repo_path" }
+        }
+        base_sha = verify_git_commit(repo_trimmed, rt.base_sha)?
+        subject_sha = verify_git_commit(repo_trimmed, rt.subject_sha)?
+        review_source_worker_id = verify_review_source(mut db, paths, ReviewSourceCheck {
+            source_worker_id: rt.source_worker_id.clone(),
+            bot_id: params.bot_id.clone(),
+            ticket_id: params.ticket_id.clone(),
+            repo_path: repo_trimmed.clone(),
+            base_sha: base_sha.clone(),
+            subject_sha: subject_sha.clone(),
+        })?
+        context_mode = "blind_review"
+    }
+    let req_batch = params.batch_id.trim()
+    let is_auto_single = req_batch.is_empty()
+    let effective_batch_id = if is_auto_single { "batch-$worker_id" } else { req_batch.clone() }
+    let clean_turn_id = turn_id.trim()
+
+    // Step 1: persist intent BEFORE any external side effect (git worktree add).
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let dup = try {
+        db.query_params(
+            "SELECT worker_id FROM workers WHERE worker_id = ?1 LIMIT 1",
+            [daemon.storage.text(worker_id)],
+        )?
+    } catch {
+        e => { daemon.storage.rollback_quiet(mut db); fail e }
+    }
+    if dup.len() > 0 {
+        daemon.storage.rollback_quiet(mut db)
+        fail WorkerAlreadyExistsError { worker_id: worker_id.clone() }
+    }
+    let chat_rows = try {
+        db.query_params(
+            "SELECT COUNT(*) FROM workers WHERE chat_id = ?1 AND status IN ('starting','working','needs_you')",
+            [daemon.storage.text(params.chat_id)],
+        )?
+    } catch {
+        e => { daemon.storage.rollback_quiet(mut db); fail e }
+    }
+    let chat_active = daemon.storage.cell_u64(chat_rows, 0, 0)
+    if chat_active >= MAX_WORKERS_PER_CHAT {
+        daemon.storage.rollback_quiet(mut db)
+        fail WorkerLimitReachedError { scope: "chat", active: chat_active, limit: MAX_WORKERS_PER_CHAT }
+    }
+    let machine_rows = try {
+        db.query("SELECT COUNT(*) FROM workers WHERE status IN ('starting','working','needs_you')")?
+    } catch {
+        e => { daemon.storage.rollback_quiet(mut db); fail e }
+    }
+    let machine_active = daemon.storage.cell_u64(machine_rows, 0, 0)
+    if machine_active >= MAX_WORKERS_PER_MACHINE {
+        daemon.storage.rollback_quiet(mut db)
+        fail WorkerLimitReachedError { scope: "machine", active: machine_active, limit: MAX_WORKERS_PER_MACHINE }
+    }
+    let insert_err: Option<bsqlite.Error> = try {
+        let _ = daemon.storage.register_or_join_worker_batch_in_tx(mut db, daemon.storage.WorkerBatch {
+            batch_id: effective_batch_id.clone(),
+            bot_id: params.bot_id.clone(),
+            chat_id: params.chat_id.clone(),
+            ticket_id: params.ticket_id.clone(),
+            turn_id: clean_turn_id.clone(),
+            closed: is_auto_single || close_on_insert,
+            created_at: now.clone(),
+        })?
+        if close_on_insert && !is_auto_single {
+            daemon.storage.close_worker_batch_in_tx(mut db, effective_batch_id)?
+        }
+        let _ = db.exec_params(
+            "INSERT INTO workers ($WORKER_COLUMNS) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '', '', ?8, ?9, ?10, ?11, '', 'starting', NULL, '', '', ?12, 0, ?13, '', '', ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+            [
+                daemon.storage.text(worker_id),
+                daemon.storage.text(params.bot_id),
+                daemon.storage.text(params.chat_id),
+                daemon.storage.opt_str_param(params.ticket_id),
+                daemon.storage.text(effective_batch_id),
+                daemon.storage.text(title),
+                daemon.storage.text(repo_trimmed),
+                daemon.storage.text(engine),
+                daemon.storage.text(model),
+                daemon.storage.text(effort),
+                daemon.storage.text(params.brief),
+                daemon.storage.text(now),
+                daemon.storage.text(now),
+                daemon.storage.text(profile_id),
+                daemon.storage.text(profile_snapshot_json),
+                daemon.storage.text(retry_of_worker_id),
+                daemon.storage.text(base_sha),
+                daemon.storage.text(subject_sha),
+                daemon.storage.text(effective_permission),
+                daemon.storage.text(context_mode),
+                daemon.storage.text(review_source_worker_id),
+                daemon.storage.text(stage_id),
+            ],
+        )?
+        let _ = db.exec("COMMIT;")?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if insert_err is .Some(err) {
+        daemon.storage.rollback_quiet(mut db)
+        fail err
+    }
+
+    // Step 2: when repo_path is set, require an isolated git worktree (fail closed if non-git).
+    let (wt_path, branch, wt_mark) = try {
+        if repo_trimmed.is_empty() {
+            ("", "", "")
+        } else {
+            let (wp, br, mk) = try_create_worktree_at(paths, repo_trimmed, worker_id, subject_sha)?
+            if wp.is_empty() {
+                fail InvalidWorkerInputError { reason: "repo_path is not a git repository; cannot create isolated worktree" }
+            }
+            (wp, br, mk)
+        }
+    } catch {
+        InvalidWorkerInputError { reason } => {
+            let _ = db.exec("BEGIN IMMEDIATE;")?
+            let fail_tx_err: Option<bsqlite.Error> = try {
+                let _ = db.exec_params(
+                    "UPDATE workers SET status = 'failed', summary = ?1, last_active_at = ?2 WHERE worker_id = ?3",
+                    [daemon.storage.text(reason), daemon.storage.text(now), daemon.storage.text(worker_id)],
+                )?
+                let failed_worker = Worker {
+                    worker_id: worker_id.clone(),
+                    bot_id: params.bot_id.clone(),
+                    chat_id: params.chat_id.clone(),
+                    ticket_id: params.ticket_id.clone(),
+                    batch_id: effective_batch_id.clone(),
+                    title: title.clone(),
+                    repo_path: repo_trimmed.clone(),
+                    worktree_path: "",
+                    worktree_mark: "",
+                    branch: "",
+                    engine: engine.clone(),
+                    model: model.clone(),
+                    effort: effort.clone(),
+                    brief: params.brief.clone(),
+                    summary: reason.clone(),
+                    status: "failed",
+                    pid: .None,
+                    proc_started_at: "",
+                    cmdline: "",
+                    last_active_at: now.clone(),
+                    archived: false,
+                    created_at: now.clone(),
+                    profile_id: profile_id.clone(),
+                    profile_snapshot_json: profile_snapshot_json.clone(),
+                    retry_of_worker_id: retry_of_worker_id.clone(),
+                    base_sha: base_sha.clone(),
+                    subject_sha: subject_sha.clone(),
+                    effective_permission: effective_permission.clone(),
+                    context_mode: context_mode.clone(),
+                    review_source_worker_id: review_source_worker_id.clone(),
+                    stage_id: stage_id.clone(),
+                }
+                let fail_payload = std.json.encode(redact_worker_for_public(failed_worker))
+                let _ = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+                    event_type: protocol.EVENT_WORKER_FAILED,
+                    entity_id: worker_id.clone(),
+                    occurred_on: now.clone(),
+                    payload_json: fail_payload,
+                })?
+                let _ = try_finalize_batch_in_tx(mut db, effective_batch_id, worker_id, now)?
+                let _ = db.exec("COMMIT;")?
+                .None
+            } catch {
+                e => .Some(e)
+            }
+            if fail_tx_err is .Some(err) {
+                daemon.storage.rollback_quiet(mut db)
+                fail err
+            }
+            fail InvalidWorkerInputError { reason }
+        }
+    }
+
+    // Step 3: finalize started state & record event.
+    let worker = Worker {
+        worker_id: worker_id.clone(),
+        bot_id: params.bot_id.clone(),
+        chat_id: params.chat_id.clone(),
+        ticket_id: params.ticket_id.clone(),
+        batch_id: effective_batch_id,
+        title: title.clone(),
+        repo_path: repo_trimmed,
+        worktree_path: wt_path.clone(),
+        worktree_mark: wt_mark.clone(),
+        branch: branch.clone(),
+        engine,
+        model,
+        effort,
+        brief: params.brief.clone(),
+        summary: "",
+        status: "working",
+        pid: .None,
+        proc_started_at: "",
+        cmdline: "",
+        last_active_at: now.clone(),
+        archived: false,
+        created_at: now.clone(),
+        profile_id,
+        profile_snapshot_json,
+        retry_of_worker_id: retry_of_worker_id.clone(),
+        base_sha,
+        subject_sha,
+        effective_permission,
+        context_mode,
+        review_source_worker_id,
+        stage_id,
+    }
+    let payload = std.json.encode(redact_worker_for_public(worker.clone()))
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let tx_err: Option<bsqlite.Error> = try {
+        let _ = db.exec_params(
+            "UPDATE workers SET worktree_path = ?1, worktree_mark = ?2, branch = ?3, status = 'working', last_active_at = ?4 WHERE worker_id = ?5",
+            [daemon.storage.text(wt_path), daemon.storage.text(wt_mark), daemon.storage.text(branch), daemon.storage.text(now), daemon.storage.text(worker_id)],
+        )?
+        let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_WORKER_STARTED,
+            entity_id: worker.worker_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload.clone(),
+        })?
+        let _ = db.exec("COMMIT;")?
+        let event = protocol.EventEnvelope {
+            seq,
+            event_type: protocol.EVENT_WORKER_STARTED,
+            entity_id: worker.worker_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload,
+        }
+        return WorkerMutated {
+            worker,
+            events: [event],
+            batch_completed: false,
+            summary_block: .None,
+        }
+    } catch {
+        e => .Some(e)
+    }
+    daemon.storage.rollback_quiet(mut db)
+    let .Some(err) = tx_err else { fail bsqlite.Error.Transaction }
+    fail err
+}
+
+pub fn get_worker(mut db: bsqlite.Database, worker_id: str) -> Worker needs { std.sys.Fs } fails { WorkerNotFoundError, bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT $WORKER_COLUMNS FROM workers WHERE worker_id = ?1 LIMIT 1",
+        [daemon.storage.text(worker_id)],
+    )?
+    if rows.len() == 0 {
+        fail WorkerNotFoundError { worker_id: worker_id.clone() }
+    }
+    worker_from_row(rows, 0)
+}
+
+pub fn list_workers(mut db: bsqlite.Database, params: ListWorkersParams) -> Vec<Worker> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let clauses: Vec<str> = []
+    let bound: Vec<bsqlite.OwnedVal> = []
+    if params.bot_id is .Some(v) && !v.is_empty() {
+        let idx = bound.len() + 1
+        clauses.push("bot_id = ?$idx")
+        bound.push(daemon.storage.text(v))
+    }
+    if params.chat_id is .Some(v) && !v.is_empty() {
+        let idx = bound.len() + 1
+        clauses.push("chat_id = ?$idx")
+        bound.push(daemon.storage.text(v))
+    }
+    if params.ticket_id is .Some(v) && !v.is_empty() {
+        let idx = bound.len() + 1
+        clauses.push("ticket_id = ?$idx")
+        bound.push(daemon.storage.text(v))
+    }
+    if params.batch_id is .Some(v) && !v.is_empty() {
+        let idx = bound.len() + 1
+        clauses.push("batch_id = ?$idx")
+        bound.push(daemon.storage.text(v))
+    }
+    if params.status is .Some(v) && !v.is_empty() {
+        let idx = bound.len() + 1
+        clauses.push("status = ?$idx")
+        bound.push(daemon.storage.text(v))
+    }
+    if !params.include_archived && params.status.is_none() {
+        clauses.push("archived = 0")
+    }
+    let sql = if clauses.is_empty() {
+        "SELECT $WORKER_COLUMNS FROM workers ORDER BY created_at DESC, worker_id ASC"
+    } else {
+        "SELECT $WORKER_COLUMNS FROM workers WHERE ${std.text.join(clauses, " AND ")} ORDER BY created_at DESC, worker_id ASC"
+    }
+    let rows = if bound.is_empty() {
+        db.query(sql)?
+    } else {
+        db.query_params(sql, bound.view_of())?
+    }
+    let out: Vec<Worker> = []
+    for i in 0..rows.len() {
+        out.push(worker_from_row(rows, i))
+    }
+    out
+}
+
+pub fn list_workers_for_ticket(mut db: bsqlite.Database, ticket_id: str) -> Vec<Worker> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT $WORKER_COLUMNS FROM workers WHERE ticket_id = ?1 ORDER BY created_at ASC, worker_id ASC",
+        [daemon.storage.text(ticket_id)],
+    )?
+    let out: Vec<Worker> = []
+    for i in 0..rows.len() {
+        out.push(worker_from_row(rows, i))
+    }
+    out
+}
+
+/// Counts active workers (`starting`, `running`, `working`, `needs_you`) owned by `bot_id`.
+/// Number of workers (any status) already launched for any stage of `ticket_id`.
+pub fn count_workers_with_stage_for_ticket(mut db: bsqlite.Database, ticket_id: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT COUNT(*) FROM workers WHERE ticket_id = ?1 AND stage_id != ''",
+        [daemon.storage.text(ticket_id)],
+    )?
+    daemon.storage.cell_u64(rows, 0, 0)
+}
+
+pub fn count_active_workers_for_bot(mut db: bsqlite.Database, bot_id: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT COUNT(*) FROM workers WHERE bot_id = ?1 AND status IN ('starting','running','working','needs_you')",
+        [daemon.storage.text(bot_id)],
+    )?
+    daemon.storage.cell_u64(rows, 0, 0)
+}
+
+/// Counts workers with an attached worktree path owned by `bot_id`.
+pub fn count_worktrees_for_bot(mut db: bsqlite.Database, bot_id: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT COUNT(*) FROM workers WHERE bot_id = ?1 AND worktree_path != ''",
+        [daemon.storage.text(bot_id)],
+    )?
+    daemon.storage.cell_u64(rows, 0, 0)
+}
+
+/// Lists full `Worker` records for active workers (`starting`, `running`, `working`, `needs_you`) across the machine.
+pub fn list_active_workers(mut db: bsqlite.Database) -> Vec<Worker> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query(
+        "SELECT $WORKER_COLUMNS FROM workers WHERE status IN ('starting','running','working','needs_you') ORDER BY created_at ASC, worker_id ASC",
+    )?
+    let out: Vec<Worker> = []
+    for i in 0..rows.len() {
+        out.push(worker_from_row(rows, i))
+    }
+    out
+}
+
+/// Lists full `Worker` records for active workers (`starting`, `running`, `working`, `needs_you`) owned by `bot_id`.
+pub fn list_active_workers_for_bot(mut db: bsqlite.Database, bot_id: str) -> Vec<Worker> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT $WORKER_COLUMNS FROM workers WHERE bot_id = ?1 AND status IN ('starting','running','working','needs_you') ORDER BY created_at ASC, worker_id ASC",
+        [daemon.storage.text(bot_id)],
+    )?
+    let out: Vec<Worker> = []
+    for i in 0..rows.len() {
+        out.push(worker_from_row(rows, i))
+    }
+    out
+}
+
+/// Transitions a worker between `'working'` and `'needs_you'` around pending worker approvals.
+/// Returns `.None` if the worker was not in the expected source status (no-op).
+pub fn set_worker_needs_you(
+    mut db: bsqlite.Database,
+    worker_id: str,
+    needs_you: bool,
+    now: str,
+) -> Option<WorkerMutated> needs { std.sys.Fs } fails { WorkerNotFoundError, bsqlite.Error } {
+    let from_status = if needs_you { "working" } else { "needs_you" }
+    let to_status = if needs_you { "needs_you" } else { "working" }
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let affected = try {
+        db.exec_params(
+            "UPDATE workers SET status = ?1, last_active_at = ?2 WHERE worker_id = ?3 AND status = ?4",
+            [
+                daemon.storage.text(to_status),
+                daemon.storage.text(now),
+                daemon.storage.text(worker_id),
+                daemon.storage.text(from_status),
+            ],
+        )?
+    } catch {
+        e => { daemon.storage.rollback_quiet(mut db); fail e }
+    }
+    if affected != 1 {
+        let exists = try {
+            db.query_params(
+                "SELECT 1 FROM workers WHERE worker_id = ?1 LIMIT 1",
+                [daemon.storage.text(worker_id)],
+            )?.len() > 0
+        } catch {
+            e => { daemon.storage.rollback_quiet(mut db); fail e }
+        }
+        daemon.storage.rollback_quiet(mut db)
+        if !exists {
+            fail WorkerNotFoundError { worker_id: worker_id.clone() }
+        }
+        return .None
+    }
+    let tx_err: Option<bsqlite.Error> = try {
+        let rows = db.query_params(
+            "SELECT $WORKER_COLUMNS FROM workers WHERE worker_id = ?1 LIMIT 1",
+            [daemon.storage.text(worker_id)],
+        )?
+        let updated = worker_from_row(rows, 0)
+        let payload = "{\"worker_id\":${std.json.encode(updated.worker_id)},\"status\":${std.json.encode(updated.status)},\"needs_you\":$needs_you}"
+        let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_WORKER_UPDATED,
+            entity_id: updated.worker_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload.clone(),
+        })?
+        let _ = db.exec("COMMIT;")?
+        let event = protocol.EventEnvelope {
+            seq,
+            event_type: protocol.EVENT_WORKER_UPDATED,
+            entity_id: updated.worker_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload,
+        }
+        return .Some(WorkerMutated {
+            worker: updated,
+            events: [event],
+            batch_completed: false,
+            summary_block: .None,
+        })
+    } catch {
+        e => .Some(e)
+    }
+    daemon.storage.rollback_quiet(mut db)
+    let .Some(err) = tx_err else { fail bsqlite.Error.Transaction }
+    fail err
+}
+
+fn event_type_for_terminal(status: str) -> str {
+    match status {
+        "done" => protocol.EVENT_WORKER_COMPLETED
+        "failed" => protocol.EVENT_WORKER_FAILED
+        _ => protocol.EVENT_WORKER_STOPPED
+    }
+}
+
+/// Atomically finalizes a closed worker batch inside an open `BEGIN IMMEDIATE` transaction when every
+/// worker in `batch_id` is in a terminal state (`done`, `failed`, `stopped`).
+/// Appends one `WorkerSummary` block to the batch's authoritative `chat_id`, emits
+/// `forjar.workers.batch.completed`, and enqueues one durable `pending_deliveries` row in the SAME tx.
+pub fn try_finalize_batch_in_tx(
+    mut db: bsqlite.Database,
+    batch_id: str,
+    trigger_worker_id: str,
+    now: str,
+) -> Option<BatchCompletionResult> needs { std.sys.Fs } fails { bsqlite.Error } {
+    finalize_batch_in_tx(mut db, batch_id, trigger_worker_id, now, .Finished)?
+}
+
+/// What the parent is told happened to its batch.
+@derive(Copy)
+enum BatchOutcome {
+    Finished
+    InterruptedByRestart
+}
+
+fn batch_outcome_phrase(outcome: BatchOutcome) -> str {
+    match outcome {
+        .Finished => "finished"
+        .InterruptedByRestart => "was interrupted by a daemon restart; stopped workers may have unfinished work"
+    }
+}
+
+fn finalize_batch_in_tx(
+    mut db: bsqlite.Database,
+    batch_id: str,
+    trigger_worker_id: str,
+    now: str,
+    outcome: BatchOutcome,
+) -> Option<BatchCompletionResult> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let bid = batch_id.trim()
+    if bid.is_empty() {
+        return .None
+    }
+    let batch_opt = daemon.storage.get_worker_batch(mut db, bid)?
+    let b_rows = db.query_params(
+        "SELECT $WORKER_COLUMNS FROM workers WHERE batch_id = ?1 ORDER BY created_at ASC, worker_id ASC",
+        [daemon.storage.text(bid)],
+    )?
+    if b_rows.len() == 0 {
+        return .None
+    }
+    let (batch_bot_id, batch_chat_id, batch_ticket_id, has_batch_row) = match batch_opt {
+        .Some(batch) => {
+            if !batch.closed || batch.summary_emitted {
+                return .None
+            }
+            (batch.bot_id, batch.chat_id, batch.ticket_id, true)
+        }
+        .None => {
+            if daemon.storage.count_events_for_entity(mut db, protocol.EVENT_WORKER_BATCH_COMPLETED, bid)? > 0 {
+                return .None
+            }
+            let fallback = worker_from_row(b_rows, 0)
+            (fallback.bot_id, fallback.chat_id, fallback.ticket_id, false)
+        }
+    }
+    let rem_rows = db.query_params(
+        "SELECT COUNT(*) FROM workers WHERE batch_id = ?1 AND status NOT IN ('done','failed','stopped','sleeping','archived')",
+        [daemon.storage.text(bid)],
+    )?
+    let remaining = daemon.storage.cell_u64(rem_rows, 0, 0)
+    if remaining > 0 {
+        return .None
+    }
+    if has_batch_row {
+        if !daemon.storage.mark_worker_batch_summary_emitted_in_tx(mut db, bid)? {
+            return .None
+        }
+    }
+    let items: Vec<BatchWorkerItem> = []
+    let done_n: u64 = 0
+    let failed_n: u64 = 0
+    let stopped_n: u64 = 0
+    for i in 0..b_rows.len() {
+        let bw = worker_from_row(b_rows, i)
+        if bw.status == "done" || bw.status == "sleeping" || bw.status == "archived" {
+            done_n += 1
+        } else if bw.status == "failed" {
+            failed_n += 1
+        } else {
+            stopped_n += 1
+        }
+        items.push(BatchWorkerItem {
+            worker_id: bw.worker_id.clone(),
+            title: bw.title.clone(),
+            status: bw.status.clone(),
+            summary: bw.summary.clone(),
+        })
+    }
+    let summary_obj = BatchSummaryPayload {
+        batch_id: bid.clone(),
+        total: items.len(),
+        done: done_n,
+        failed: failed_n,
+        stopped: stopped_n,
+        workers: items,
+    }
+    let sum_json = std.json.encode(summary_obj)
+    let block_id = "wsum-$bid"
+    let blk_appended = daemon.chats.append_block_in_tx(mut db, daemon.chats.NewBlock {
+        chat_id: batch_chat_id.clone(),
+        block_id,
+        kind: "WorkerSummary",
+        payload_json: sum_json.clone(),
+        created_at: now.clone(),
+    }) catch {
+        daemon.chats.InvalidChatInputError { .. } => fail bsqlite.Error.Constraint
+        e => fail e
+    }
+    let b_seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+        event_type: protocol.EVENT_WORKER_BATCH_COMPLETED,
+        entity_id: bid.clone(),
+        occurred_on: now.clone(),
+        payload_json: sum_json.clone(),
+    })?
+    let batch_event = protocol.EventEnvelope {
+        seq: b_seq,
+        event_type: protocol.EVENT_WORKER_BATCH_COMPLETED,
+        entity_id: bid.clone(),
+        occurred_on: now.clone(),
+        payload_json: sum_json.clone(),
+    }
+    let delivery_id = "dlv-batch-$bid"
+    let summary_text = "Worker batch '$bid' ${batch_outcome_phrase(outcome)}:\n$sum_json"
+    let dlv_payload = "{\"message_id\":${std.json.encode(delivery_id)},\"text\":${std.json.encode(summary_text)}}"
+    let trigger_opt: Option<str> = if trigger_worker_id.trim().is_empty() {
+        .None
+    } else {
+        .Some(trigger_worker_id.clone())
+    }
+    daemon.storage.enqueue_pending_delivery_in_tx(mut db, daemon.storage.PendingDelivery {
+        delivery_id: delivery_id.clone(),
+        bot_id: batch_bot_id.clone(),
+        chat_id: batch_chat_id.clone(),
+        ticket_id: batch_ticket_id.clone(),
+        worker_id: trigger_opt,
+        batch_id: bid.clone(),
+        kind: "worker_batch",
+        payload_json: dlv_payload,
+        next_attempt_at: "",
+        created_at: now.clone(),
+    })?
+    .Some(BatchCompletionResult {
+        batch_id: bid,
+        bot_id: batch_bot_id,
+        chat_id: batch_chat_id,
+        ticket_id: batch_ticket_id,
+        delivery_id,
+        summary_text,
+        summary_block: blk_appended.block,
+        events: [blk_appended.event, batch_event],
+    })
+}
+
+/// Closes a daemon-managed worker batch and immediately emits its consolidated summary + durable
+/// delivery if every worker in the batch has already reached a terminal state.
+pub fn close_batch(
+    mut db: bsqlite.Database,
+    batch_id: str,
+    now: str,
+) -> Option<BatchCompletionResult> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let bid = batch_id.trim()
+    if bid.is_empty() {
+        return .None
+    }
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let tx_err: Option<bsqlite.Error> = try {
+        daemon.storage.close_worker_batch_in_tx(mut db, bid)?
+        let trig_rows = db.query_params(
+            "SELECT worker_id FROM workers WHERE batch_id = ?1 ORDER BY last_active_at DESC, worker_id DESC LIMIT 1",
+            [daemon.storage.text(bid)],
+        )?
+        let trigger_id = if trig_rows.len() > 0 { daemon.storage.cell_text(trig_rows, 0, 0) } else { "" }
+        let res = try_finalize_batch_in_tx(mut db, bid, trigger_id, now)?
+        let _ = db.exec("COMMIT;")?
+        return res
+    } catch {
+        e => .Some(e)
+    }
+    daemon.storage.rollback_quiet(mut db)
+    let .Some(err) = tx_err else { fail bsqlite.Error.Transaction }
+    fail err
+}
+
+/// Completes a worker atomically into `'done' | 'failed' | 'stopped'`.
+/// Idempotent if already in a terminal state.
+/// When the batch is closed and EVERY worker in `batch_id` reaches a terminal state, emits EXACTLY ONE
+/// `forjar.workers.batch.completed` event, appends ONE `WorkerSummary` block to the authoritative batch Chat,
+/// and inserts ONE durable `pending_deliveries` row in the same transaction.
+pub fn complete_worker(
+    mut db: bsqlite.Database,
+    params: CompleteWorkerParams,
+) -> WorkerMutated needs { std.sys.Fs } fails { WorkerNotFoundError, InvalidWorkerInputError, bsqlite.Error } {
+    let worker_id = params.worker_id
+    let status = params.status
+    let summary = params.summary
+    let now = params.now
+    if !is_terminal_status(status) {
+        fail InvalidWorkerInputError { reason: "terminal worker status must be done, failed, or stopped" }
+    }
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let affected = try {
+        db.exec_params(
+            "UPDATE workers SET status = ?1, summary = CASE WHEN ?2 != '' THEN ?2 ELSE summary END, pid = NULL, proc_started_at = '', cmdline = '', last_active_at = ?3, archived = CASE WHEN ?1 = 'done' THEN 1 ELSE archived END WHERE worker_id = ?4 AND status NOT IN ('done','failed','stopped','sleeping','archived')",
+            [
+                daemon.storage.text(status),
+                daemon.storage.text(summary),
+                daemon.storage.text(now),
+                daemon.storage.text(worker_id),
+            ],
+        )?
+    } catch {
+        e => { daemon.storage.rollback_quiet(mut db); fail e }
+    }
+    if affected != 1 {
+        let rows = try {
+            db.query_params(
+                "SELECT $WORKER_COLUMNS FROM workers WHERE worker_id = ?1 LIMIT 1",
+                [daemon.storage.text(worker_id)],
+            )?
+        } catch {
+            e => { daemon.storage.rollback_quiet(mut db); fail e }
+        }
+        daemon.storage.rollback_quiet(mut db)
+        if rows.len() == 0 {
+            fail WorkerNotFoundError { worker_id: worker_id.clone() }
+        }
+        return WorkerMutated {
+            worker: worker_from_row(rows, 0),
+            events: [],
+            batch_completed: false,
+            summary_block: .None,
+        }
+    }
+    let tx_err: Option<bsqlite.Error> = try {
+        let rows = db.query_params(
+            "SELECT $WORKER_COLUMNS FROM workers WHERE worker_id = ?1 LIMIT 1",
+            [daemon.storage.text(worker_id)],
+        )?
+        let worker = worker_from_row(rows, 0)
+        let ev_type = event_type_for_terminal(status)
+        let w_payload = std.json.encode(redact_worker_for_public(worker))
+        let w_seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: ev_type.clone(),
+            entity_id: worker.worker_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: w_payload.clone(),
+        })?
+        let events: Vec<protocol.EventEnvelope> = [
+            protocol.EventEnvelope {
+                seq: w_seq,
+                event_type: ev_type,
+                entity_id: worker.worker_id.clone(),
+                occurred_on: now.clone(),
+                payload_json: w_payload,
+            },
+        ]
+        let batch_completed = false
+        let summary_block: Option<daemon.chats.Block> = .None
+        let delivery_id = ""
+        let batch_completion: Option<BatchCompletionResult> = .None
+        if !worker.batch_id.is_empty() {
+            if try_finalize_batch_in_tx(mut db, worker.batch_id, worker.worker_id, now)? is .Some(bc) {
+                for ev in bc.events {
+                    events.push(ev.clone())
+                }
+                batch_completed = true
+                summary_block = .Some(bc.summary_block.clone())
+                delivery_id = bc.delivery_id.clone()
+                batch_completion = .Some(bc)
+            }
+        }
+        let _ = db.exec("COMMIT;")?
+        return WorkerMutated {
+            worker,
+            events,
+            batch_completed,
+            summary_block,
+            delivery_id,
+            batch_completion,
+        }
+    } catch {
+        e => .Some(e)
+    }
+    daemon.storage.rollback_quiet(mut db)
+    let .Some(err) = tx_err else { fail bsqlite.Error.Transaction }
+    fail err
+}
+
+/// Attaches verified OS process identity `(pid, proc_started_at, cmdline_fingerprint)` for a daemon-spawned worker.
+/// Raw command lines are hashed to `"sha256:<64-lowercase-hex>"` before writing to SQLite.
+/// External RPC `worker.launch` never accepts caller-supplied PID metadata.
+pub fn attach_worker_process(
+    mut db: bsqlite.Database,
+    worker_id: str,
+    identity: ProcIdentity,
+    now: str,
+) -> Worker needs { std.sys.Fs } fails { WorkerNotFoundError, InvalidWorkerInputError, bsqlite.Error } {
+    let cmdline_fp = cmdline_fingerprint(identity.cmdline)
+    if identity.pid == 0 || identity.proc_started_at.trim().is_empty() || cmdline_fp.is_empty() {
+        fail InvalidWorkerInputError { reason: "process identity must include pid, proc_started_at, and cmdline" }
+    }
+    let _ = get_worker(mut db, worker_id)?
+    let _ = db.exec_params(
+        "UPDATE workers SET pid = ?1, proc_started_at = ?2, cmdline = ?3, last_active_at = ?4 WHERE worker_id = ?5",
+        [
+            daemon.storage.uint(identity.pid),
+            daemon.storage.text(identity.proc_started_at.trim()),
+            daemon.storage.text(cmdline_fp),
+            daemon.storage.text(now),
+            daemon.storage.text(worker_id),
+        ],
+    )?
+    get_worker(mut db, worker_id)?
+}
+
+/// Sends a message to a worker. Transparently resumes `'sleeping'`, `'archived'`, or `'done'`
+/// workers back to `'working'` (`archived = 0`) and updates `last_active_at`, enforcing
+/// chat/machine active worker caps inside the transaction before resuming.
+pub fn send_to_worker(
+    mut db: bsqlite.Database,
+    params: SendWorkerParams,
+    now: str,
+) -> WorkerSendResult needs { std.sys.Fs } fails { WorkerNotFoundError, WorkerLimitReachedError, InvalidWorkerInputError, bsqlite.Error } {
+    let msg = params.message.trim()
+    if msg.is_empty() {
+        fail InvalidWorkerInputError { reason: "worker message must not be empty" }
+    }
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let current = try {
+        get_worker(mut db, params.worker_id)?
+    } catch {
+        e => { daemon.storage.rollback_quiet(mut db); fail e }
+    }
+    let resumed = current.status == "sleeping"
+        || current.status == "archived"
+        || current.status == "done"
+        || current.status == "failed"
+        || current.status == "stopped"
+        || current.archived
+    if resumed && !is_active_status(current.status) {
+        let chat_rows = try {
+            db.query_params(
+                "SELECT COUNT(*) FROM workers WHERE chat_id = ?1 AND status IN ('starting','working','needs_you')",
+                [daemon.storage.text(current.chat_id)],
+            )?
+        } catch {
+            e => { daemon.storage.rollback_quiet(mut db); fail e }
+        }
+        let chat_active = daemon.storage.cell_u64(chat_rows, 0, 0)
+        if chat_active >= MAX_WORKERS_PER_CHAT {
+            daemon.storage.rollback_quiet(mut db)
+            fail WorkerLimitReachedError { scope: "chat", active: chat_active, limit: MAX_WORKERS_PER_CHAT }
+        }
+        let machine_rows = try {
+            db.query("SELECT COUNT(*) FROM workers WHERE status IN ('starting','working','needs_you')")?
+        } catch {
+            e => { daemon.storage.rollback_quiet(mut db); fail e }
+        }
+        let machine_active = daemon.storage.cell_u64(machine_rows, 0, 0)
+        if machine_active >= MAX_WORKERS_PER_MACHINE {
+            daemon.storage.rollback_quiet(mut db)
+            fail WorkerLimitReachedError { scope: "machine", active: machine_active, limit: MAX_WORKERS_PER_MACHINE }
+        }
+    }
+    let next_status = if resumed { "working" } else { current.status.clone() }
+    let next_archived = if resumed { false } else { current.archived }
+    let tx_err: Option<bsqlite.Error> = try {
+        let _ = db.exec_params(
+            "UPDATE workers SET status = ?1, archived = ?2, last_active_at = ?3 WHERE worker_id = ?4",
+            [
+                daemon.storage.text(next_status),
+                daemon.storage.int(if next_archived { 1 } else { 0 }),
+                daemon.storage.text(now),
+                daemon.storage.text(current.worker_id),
+            ],
+        )?
+        let updated = get_worker(mut db, current.worker_id) catch {
+            WorkerNotFoundError { .. } => fail bsqlite.Error.NotFound
+            e => fail e
+        }
+        let payload = "{\"worker_id\":${std.json.encode(updated.worker_id)},\"status\":${std.json.encode(updated.status)},\"resumed\":$resumed,\"message\":${std.json.encode(msg)}}"
+        let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_WORKER_UPDATED,
+            entity_id: updated.worker_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload.clone(),
+        })?
+        let _ = db.exec("COMMIT;")?
+        let event = protocol.EventEnvelope {
+            seq,
+            event_type: protocol.EVENT_WORKER_UPDATED,
+            entity_id: updated.worker_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload,
+        }
+        return WorkerSendResult { worker: updated, resumed, event }
+    } catch {
+        e => .Some(e)
+    }
+    daemon.storage.rollback_quiet(mut db)
+    let .Some(err) = tx_err else { fail bsqlite.Error.Transaction }
+    fail err
+}
+
+/// Safely stops a worker (verifying `(pid, proc_started_at, cmdline)` before signaling)
+/// without blocking, returning any `ProcIdentity` needing delayed `SIGKILL` escalation
+/// and triggering single-wakeup batch completion if it was the last active worker in its batch.
+pub fn stop_worker_nonblocking(
+    mut db: bsqlite.Database,
+    worker_id: str,
+    now: str,
+) -> (WorkerStopResult, Option<ProcIdentity>) needs { std.sys.Fs, std.sys.Process } fails { WorkerNotFoundError, InvalidWorkerInputError, bsqlite.Error } {
+    let current = get_worker(mut db, worker_id)?
+    let (signal_sent, pid_mismatch_skipped, pending_kill) = begin_terminate_worker_pid(current)
+    let completed = complete_worker(mut db, CompleteWorkerParams {
+        worker_id: worker_id.clone(),
+        status: "stopped",
+        summary: "",
+        now: now.clone(),
+    })?
+    let events = completed.events
+    if pid_mismatch_skipped {
+        let notice = "{\"worker_id\":${std.json.encode(worker_id)},\"pid\":${current.pid ?? 0},\"pid_mismatch_skipped\":true}"
+        let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_WORKER_UPDATED,
+            entity_id: worker_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: notice.clone(),
+        })?
+        events.push(protocol.EventEnvelope {
+            seq,
+            event_type: protocol.EVENT_WORKER_UPDATED,
+            entity_id: worker_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: notice,
+        })
+    }
+    let result = WorkerStopResult {
+        worker: completed.worker,
+        signal_sent,
+        pid_mismatch_skipped,
+        events,
+        batch_completed: completed.batch_completed,
+        summary_block: completed.summary_block,
+        delivery_id: completed.delivery_id,
+        batch_completion: completed.batch_completion,
+    }
+    (result, pending_kill)
+}
+
+/// Transitions a non-active worker (`done|failed|stopped|sleeping`) to `'archived'` (`archived = 1`).
+pub fn archive_worker(
+    mut db: bsqlite.Database,
+    worker_id: str,
+    now: str,
+) -> WorkerMutated needs { std.sys.Fs } fails { WorkerNotFoundError, InvalidWorkerInputError, bsqlite.Error } {
+    let current = get_worker(mut db, worker_id)?
+    if is_active_status(current.status) {
+        fail InvalidWorkerInputError { reason: "cannot archive an active worker; stop it first" }
+    }
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let tx_err: Option<bsqlite.Error> = try {
+        let _ = db.exec_params(
+            "UPDATE workers SET status = 'archived', archived = 1, last_active_at = ?1 WHERE worker_id = ?2",
+            [daemon.storage.text(now), daemon.storage.text(current.worker_id)],
+        )?
+        let updated = get_worker(mut db, current.worker_id) catch {
+            WorkerNotFoundError { .. } => fail bsqlite.Error.NotFound
+            e => fail e
+        }
+        let payload = std.json.encode(redact_worker_for_public(updated))
+        let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_WORKER_ARCHIVED,
+            entity_id: updated.worker_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload.clone(),
+        })?
+        let _ = db.exec("COMMIT;")?
+        let event = protocol.EventEnvelope {
+            seq,
+            event_type: protocol.EVENT_WORKER_ARCHIVED,
+            entity_id: updated.worker_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload,
+        }
+        return WorkerMutated { worker: updated, events: [event], batch_completed: false, summary_block: .None }
+    } catch {
+        e => .Some(e)
+    }
+    daemon.storage.rollback_quiet(mut db)
+    let .Some(err) = tx_err else { fail bsqlite.Error.Transaction }
+    fail err
+}
+
+/// Closes every open `worker_batches` row whose workers have all reached terminal states
+/// (used during startup recovery so orphaned batches emit their summary and durable delivery).
+pub fn close_all_open_terminal_batches(
+    mut db: bsqlite.Database,
+    now: str,
+) -> Vec<BatchCompletionResult> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let open = daemon.storage.list_open_worker_batches(mut db)?
+    let completed: Vec<BatchCompletionResult> = []
+    for b in open {
+        let rem_rows = db.query_params(
+            "SELECT COUNT(*) FROM workers WHERE batch_id = ?1 AND status NOT IN ('done','failed','stopped','sleeping','archived')",
+            [daemon.storage.text(b.batch_id)],
+        )?
+        if daemon.storage.cell_u64(rem_rows, 0, 0) == 0 {
+            if close_batch(mut db, b.batch_id, now)? is .Some(bc) {
+                completed.push(bc)
+            }
+        }
+    }
+    completed
+}
+
+/// Daemon restart: stops every worker left active and, in the same transaction, tells each parent bot,
+/// through the batch summary or, when that batch has none left to send, through a restart notice.
+/// Returns how many workers were stopped.
+pub fn stop_workers_interrupted_by_restart(
+    mut db: bsqlite.Database,
+    now: str,
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let interrupted = list_active_workers(mut db)?
+    if interrupted.is_empty() {
+        return 0
+    }
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    defer daemon.storage.rollback_quiet(mut db)
+    for w in interrupted {
+        stop_interrupted_worker_in_tx(mut db, w.worker_id, now)?
+    }
+    let summarized: Vec<str> = []
+    for w in interrupted {
+        if w.batch_id.is_empty() || summarized.contains(w.batch_id) {
+            continue
+        }
+        daemon.storage.close_worker_batch_in_tx(mut db, w.batch_id)?
+        if finalize_batch_in_tx(mut db, w.batch_id, w.worker_id, now, .InterruptedByRestart)? is .Some(_) {
+            summarized.push(w.batch_id.clone())
+        }
+    }
+    let unsummarized: Vec<Worker> = [w.clone() for w in interrupted if !summarized.contains(w.batch_id)]
+    enqueue_restart_notices_in_tx(mut db, unsummarized.view_of(), now)?
+    let _ = db.exec("COMMIT;")?
+    interrupted.len()
+}
+
+fn stop_interrupted_worker_in_tx(
+    mut db: bsqlite.Database,
+    worker_id: str,
+    now: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "UPDATE workers SET status = 'stopped', summary = CASE WHEN summary = '' THEN 'Interrupted by a daemon restart.' ELSE summary END, pid = NULL, proc_started_at = '', cmdline = '', last_active_at = ?1 WHERE worker_id = ?2",
+        [daemon.storage.text(now), daemon.storage.text(worker_id)],
+    )?
+    let rows = db.query_params(
+        "SELECT $WORKER_COLUMNS FROM workers WHERE worker_id = ?1 LIMIT 1",
+        [daemon.storage.text(worker_id)],
+    )?
+    let _ = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+        event_type: protocol.EVENT_WORKER_STOPPED,
+        entity_id: worker_id.clone(),
+        occurred_on: now.clone(),
+        payload_json: std.json.encode(redact_worker_for_public(worker_from_row(rows, 0))),
+    })?
+}
+
+/// One durable delivery per parent chat, listing the workers no batch summary will mention.
+fn enqueue_restart_notices_in_tx(
+    mut db: bsqlite.Database,
+    workers: [Worker],
+    now: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let told: Vec<str> = []
+    for first in workers {
+        if told.contains(first.chat_id) {
+            continue
+        }
+        told.push(first.chat_id.clone())
+        let lines = [
+            "- ${w.title} (${w.worker_id})" for w in workers if w.chat_id == first.chat_id
+        ]
+        let delivery_id = "dlv-restart-${first.worker_id}-$now"
+        let text = "A daemon restart stopped these workers; their work may be unfinished:\n${std.text.join(lines, "\n")}"
+        daemon.storage.enqueue_pending_delivery_in_tx(mut db, daemon.storage.PendingDelivery {
+            delivery_id: delivery_id.clone(),
+            bot_id: first.bot_id.clone(),
+            chat_id: first.chat_id.clone(),
+            worker_id: .Some(first.worker_id.clone()),
+            kind: "worker_restart",
+            payload_json: "{\"message_id\":${std.json.encode(delivery_id)},\"text\":${std.json.encode(text)}}",
+            created_at: now.clone(),
+        })?
+    }
+}
+
+/// Retries a worker by launching a fresh worker with the same spec (enforcing concurrency caps).
+pub fn retry_worker(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    params: RetryWorkerParams,
+    now: str,
+) -> WorkerMutated needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { WorkerNotFoundError, WorkerAlreadyExistsError, WorkerLimitReachedError, InvalidWorkerInputError, WorkerProfileNotFoundError, WorkerProfileIncompatibleError, daemon.bots.BotNotFoundError, daemon.chats.ChatNotFoundError, bsqlite.Error } {
+    let orig = get_worker(mut db, params.worker_id)?
+    let retry_batch_id = if orig.batch_id == "batch-${orig.worker_id}" {
+        ""
+    } else {
+        match daemon.storage.get_worker_batch(mut db, orig.batch_id)? {
+            .Some(b) if b.closed || b.summary_emitted => ""
+            _ => orig.batch_id.clone()
+        }
+    }
+    let review_target: Option<protocol.ReviewTargetDto> = if !orig.base_sha.is_empty() && !orig.subject_sha.is_empty() {
+        .Some(protocol.ReviewTargetDto {
+            source_worker_id: orig.review_source_worker_id.clone(),
+            base_sha: orig.base_sha.clone(),
+            subject_sha: orig.subject_sha.clone(),
+        })
+    } else {
+        .None
+    }
+    // A profile-backed worker is relaunched from its CURRENT profile: engine/model/effort overrides
+    // copied from the old worker would falsely conflict after a compatible profile edit.
+    let from_profile = !orig.profile_id.is_empty()
+    launch_worker_core(mut db, paths, LaunchWorkerParams {
+        worker_id: params.new_worker_id.clone(),
+        bot_id: orig.bot_id.clone(),
+        chat_id: orig.chat_id.clone(),
+        ticket_id: orig.ticket_id.clone(),
+        batch_id: retry_batch_id,
+        title: orig.title.clone(),
+        repo_path: orig.repo_path.clone(),
+        engine: if from_profile { "" } else { orig.engine.clone() },
+        model: if from_profile { "" } else { orig.model.clone() },
+        effort: if from_profile { "" } else { orig.effort.clone() },
+        brief: orig.brief.clone(),
+        profile_id: if from_profile { .Some(orig.profile_id.clone()) } else { .None },
+        review_target,
+        stage_id: orig.stage_id.clone(),
+    }, "", false, orig.worker_id, now)?
+}
+
+/// Sweeps completed (`'done'`) workers that have been idle for at least `SLEEP_AFTER_SECS` (600 s),
+/// transitioning status to `'sleeping'`. NEVER kills or sleeps actively `'working'`, `'starting'`, or `'needs_you'` workers!
+/// Returns `(Worker, EventEnvelope)` with each worker's true monotonic `event_log.seq`.
+pub fn sweep_idle_workers(
+    mut db: bsqlite.Database,
+    now_epoch_s: i64,
+    now_rfc3339: str,
+) -> Vec<(Worker, protocol.EventEnvelope)> needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
+    let rows = db.query(
+        "SELECT $WORKER_COLUMNS FROM workers WHERE status = 'done' ORDER BY last_active_at ASC",
+    )?
+    let slept: Vec<(Worker, protocol.EventEnvelope)> = []
+    for i in 0..rows.len() {
+        let w = worker_from_row(rows, i)
+        let last_ts = std.time.parse_rfc3339(w.last_active_at) catch {
+            std.Malformed { .. } => continue
+        }
+        let last_epoch_s = last_ts.ns / 1_000_000_000
+        if now_epoch_s - last_epoch_s < SLEEP_AFTER_SECS {
+            continue
+        }
+        let _ = safe_terminate_worker_pid(w)
+        let _ = db.exec("BEGIN IMMEDIATE;")?
+        let pending_ev: Option<(Worker, protocol.EventEnvelope)> = .None
+        let tx_err: Option<bsqlite.Error> = try {
+            let _ = db.exec_params(
+                "UPDATE workers SET status = 'sleeping', pid = NULL, proc_started_at = '', cmdline = '', last_active_at = ?1 WHERE worker_id = ?2 AND status = 'done'",
+                [daemon.storage.text(now_rfc3339), daemon.storage.text(w.worker_id)],
+            )?
+            let updated_rows = db.query_params(
+                "SELECT $WORKER_COLUMNS FROM workers WHERE worker_id = ?1 LIMIT 1",
+                [daemon.storage.text(w.worker_id)],
+            )?
+            if updated_rows.len() > 0 {
+                let updated = worker_from_row(updated_rows, 0)
+                let payload = std.json.encode(redact_worker_for_public(updated))
+                let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+                    event_type: protocol.EVENT_WORKER_SLEPT,
+                    entity_id: updated.worker_id.clone(),
+                    occurred_on: now_rfc3339.clone(),
+                    payload_json: payload.clone(),
+                })?
+                let ev = protocol.EventEnvelope {
+                    seq,
+                    event_type: protocol.EVENT_WORKER_SLEPT,
+                    entity_id: updated.worker_id.clone(),
+                    occurred_on: now_rfc3339.clone(),
+                    payload_json: payload,
+                }
+                pending_ev = .Some((updated, ev))
+            }
+            let _ = db.exec("COMMIT;")?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        if tx_err is .Some(_) {
+            daemon.storage.rollback_quiet(mut db)
+        } else if pending_ev is .Some(pair) {
+            slept.push(pair)
+        }
+    }
+    slept
+}
+
+/// Returns the timeout in nanoseconds until the earliest `'done'` worker reaches `SLEEP_AFTER_SECS`,
+/// or `.None` when zero `'done'` workers exist (keeping 0% CPU idle sleep).
+pub fn next_worker_sleep_timeout_ns(
+    mut db: bsqlite.Database,
+    now_epoch_s: i64,
+) -> Option<u64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query(
+        "SELECT last_active_at FROM workers WHERE status = 'done' ORDER BY last_active_at ASC LIMIT 1",
+    )?
+    if rows.len() == 0 {
+        return .None
+    }
+    let last_str = daemon.storage.cell_text(rows, 0, 0)
+    let last_ts = std.time.parse_rfc3339(last_str) catch {
+        std.Malformed { .. } => return .None
+    }
+    let due_epoch_s = (last_ts.ns / 1_000_000_000) + SLEEP_AFTER_SECS
+    if due_epoch_s <= now_epoch_s {
+        .Some(0)
+    } else {
+        .Some(((due_epoch_s - now_epoch_s) * 1_000_000_000).to_u64())
+    }
+}
+
+pub fn clear_worktree_path(
+    mut db: bsqlite.Database,
+    worker_id: str,
+    now: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "UPDATE workers SET worktree_path = '', last_active_at = ?1 WHERE worker_id = ?2",
+        [daemon.storage.text(now), daemon.storage.text(worker_id)],
+    )?
+}
+
+pub fn set_worker_session_id(
+    mut db: bsqlite.Database,
+    worker_id: str,
+    session_id: str,
+    now: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "UPDATE workers SET engine_session_id = ?1, last_active_at = ?2 WHERE worker_id = ?3",
+        [daemon.storage.text(session_id.trim()), daemon.storage.text(now), daemon.storage.text(worker_id)],
+    )?
+}

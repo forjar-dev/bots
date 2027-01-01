@@ -1,0 +1,2022 @@
+/// Board RPC dispatchers: approvals, tickets, workers, wakes, and ticket transfer.
+namespace daemon.server
+
+@derive(Copy)
+struct BadCloseParams {}
+
+fn decode_close_ticket_params(raw: str) -> daemon.tickets.CloseTicketParams fails { BadCloseParams } {
+    let doc = std.json.decode<std.json.Value>(raw) catch {
+        std.json.Bad { .. } => fail BadCloseParams {}
+    }
+    let .Object { keys, values } = doc else {
+        fail BadCloseParams {}
+    }
+    let ticket_id = ""
+    let close_note = ""
+    let stop_workers = false
+    let delete_worktrees = false
+    let seen_map: Option<str> = .None
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        let v = values.get(i)
+        match k {
+            "ticket_id" => {
+                if v is .Str { value } { ticket_id = value.clone() }
+            }
+            "close_note" => {
+                if v is .Str { value } { close_note = value.clone() }
+            }
+            "stop_workers" => {
+                if v is .Bool { value } { stop_workers = value }
+            }
+            "delete_worktrees" => {
+                if v is .Bool { value } { delete_worktrees = value }
+            }
+            "seen_map" => match v {
+                .Str { value } => { seen_map = .Some(value.clone()) }
+                .Object { .. } => { seen_map = .Some(std.json.encode(v)) }
+                .Null => { seen_map = .None }
+                _ => {}
+            }
+            _ => {}
+        }
+    }
+    daemon.tickets.CloseTicketParams {
+        ticket_id,
+        close_note,
+        stop_workers,
+        delete_worktrees,
+        seen_map,
+    }
+}
+
+/// What no longer matches the frozen scope of a pending `worker_launch` approval: the profile was edited
+/// or deleted, or the effective permission widened. `.None` when `allow` may launch what was reviewed.
+/// A payload or bot that cannot be read is left to the launch itself, which reports it.
+fn launch_scope_conflict(
+    mut db: bsqlite.Database,
+    bot_id: str,
+    payload_json: str,
+) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let frozen = std.json.decode<protocol.WorkerLaunchApprovalDto>(payload_json) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let bot_opt: Option<daemon.bots.Bot> = try {
+        .Some(daemon.bots.get_bot(mut db, bot_id)?)
+    } catch {
+        daemon.bots.BotNotFoundError { .. } => .None
+        err => fail err
+    }
+    let .Some(bot) = bot_opt else {
+        return .None
+    }
+    let profile_id = (frozen.profile_id ?? "").trim()
+    let profile_permission: Option<str> = .None
+    if !profile_id.is_empty() {
+        let profile_opt: Option<daemon.workers.WorkerProfile> = try {
+            .Some(daemon.workers.get_worker_profile(mut db, profile_id)?)
+        } catch {
+            daemon.workers.WorkerProfileNotFoundError { .. } => .None
+            err => fail err
+        }
+        let .Some(profile) = profile_opt else {
+            return .Some("worker profile '$profile_id' was deleted")
+        }
+        if profile.revision != frozen.profile_revision {
+            return .Some("worker profile '$profile_id' changed (revision ${frozen.profile_revision} → ${profile.revision})")
+        }
+        if profile_fingerprint(profile) != frozen.profile_fingerprint {
+            return .Some("worker profile '$profile_id' was replaced")
+        }
+        profile_permission = .Some(profile.permission.clone())
+    }
+    let current = daemon.workers.effective_worker_permission(bot.permission, profile_permission)
+    if current == "full" && frozen.effective_permission != "full" {
+        return .Some("the effective permission widened from ask to full")
+    }
+    .None
+}
+
+fn profile_fingerprint(profile: daemon.workers.WorkerProfile) -> str {
+    daemon.storage.sha256_hex(std.json.encode(profile))
+}
+
+/// Canonical SHAs of a review target, so the approved commits cannot move while the approval waits.
+fn freeze_review_target(
+    repo_path: str,
+    target: protocol.ReviewTargetDto,
+) -> protocol.ReviewTargetDto needs { std.sys.Fs, std.sys.Process } fails { daemon.workers.InvalidWorkerInputError } {
+    if repo_path.is_empty() {
+        fail daemon.workers.InvalidWorkerInputError { reason: "review_target requires a git repo_path" }
+    }
+    protocol.ReviewTargetDto {
+        source_worker_id: target.source_worker_id.trim(),
+        base_sha: daemon.workers.verify_git_commit(repo_path, target.base_sha)?,
+        subject_sha: daemon.workers.verify_git_commit(repo_path, target.subject_sha)?,
+    }
+}
+
+/// Never says "failed": GitHub may have merged.
+fn uncertain_merge_message(reason: str) -> str {
+    "PR merge outcome unknown: $reason and GitHub did not confirm either way. Check the PR; requesting the merge again is safe."
+}
+
+fn dispatch_approval_rpc(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    effective_path: str,
+    req: protocol.RpcRequest,
+    live_batch_id: str,
+    live_turn_id: str,
+    close_batch_on_insert: bool,
+    now: str,
+) -> Option<DispatchResult> needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
+    let followups: Vec<Vec<u8>> = []
+    let broadcasts: Vec<protocol.EventEnvelope> = []
+    if req.method == protocol.METHOD_APPROVAL_LIST {
+        let params = if req.params_json.trim().is_empty() {
+            daemon.approvals.ListApprovalsParams {}
+        } else {
+            std.json.decode<daemon.approvals.ListApprovalsParams>(req.params_json) catch {
+                std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid approval.list params JSON")))
+            }
+        }
+        let items = daemon.approvals.list_approvals(mut db, params)?
+        return .Some(plain_result(protocol.RpcResponse.success(req.id, std.json.encode(items))))
+    }
+    if req.method == protocol.METHOD_APPROVAL_RESOLVE {
+        let params = std.json.decode<daemon.approvals.ResolveApprovalParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid approval.resolve params JSON")))
+        }
+        let _ = db.exec("BEGIN IMMEDIATE;")?
+        let target_opt: Option<daemon.approvals.Approval> = try {
+            let all = daemon.approvals.list_approvals(mut db, daemon.approvals.ListApprovalsParams {})?
+            let found: Option<daemon.approvals.Approval> = .None
+            for a in all {
+                if a.approval_id == params.approval_id {
+                    found = .Some(a.clone())
+                    break
+                }
+            }
+            found
+        } catch {
+            e => {
+                daemon.storage.rollback_quiet(mut db)
+                fail e
+            }
+        }
+        let .Some(target) = target_opt else {
+            daemon.storage.rollback_quiet(mut db)
+            return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_APPROVAL_NOT_FOUND, "approval not found: ${params.approval_id}")))
+        }
+        // A `knowledge_diff` bound to a change has its own two-phase apply. Only memory approvals requested
+        // before every write became a change still carry their content and stay on the path below.
+        if target.kind == protocol.APPROVAL_KIND_KNOWLEDGE_DIFF {
+            let change_id = extract_json_str(target.payload_json, "change_id") ?? ""
+            if !change_id.is_empty() {
+                daemon.storage.rollback_quiet(mut db)
+                return .Some(resolve_knowledge_change_approval(mut db, paths, req.id, params, change_id, now)?)
+            }
+        }
+        if target.kind == "worker_launch" && is_decision_allow(params.decision_json) {
+            let bot_paused = try {
+                daemon.bots.get_bot(mut db, target.bot_id)?.paused
+            } catch {
+                daemon.bots.BotNotFoundError { .. } => false
+                e => {
+                    daemon.storage.rollback_quiet(mut db)
+                    fail e
+                }
+            }
+            if bot_paused {
+                daemon.storage.rollback_quiet(mut db)
+                return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_BOT_INPUT, "bot is paused; resume it before approving worker launch")))
+            }
+            let conflict = try {
+                launch_scope_conflict(mut db, target.bot_id, target.payload_json)?
+            } catch {
+                e => {
+                    daemon.storage.rollback_quiet(mut db)
+                    fail e
+                }
+            }
+            if conflict is .Some(why) {
+                daemon.storage.rollback_quiet(mut db)
+                return .Some(plain_result(protocol.RpcResponse.failure(
+                    req.id,
+                    protocol.ERR_LAUNCH_SCOPE_CONFLICT,
+                    "launch scope conflict: $why since approval was requested; deny it and request the launch again",
+                )))
+            }
+        }
+        let resolved = try {
+            daemon.approvals.resolve_approval_in_tx(mut db, params.approval_id, params.decision_json, now)?
+        } catch {
+            daemon.approvals.ApprovalNotFoundError { approval_id } => {
+                daemon.storage.rollback_quiet(mut db)
+                return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_APPROVAL_NOT_FOUND, "approval not found: $approval_id")))
+            }
+            daemon.approvals.ApprovalAlreadyResolvedError { approval_id } => {
+                daemon.storage.rollback_quiet(mut db)
+                return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_APPROVAL_ALREADY_RESOLVED, "approval already resolved: $approval_id")))
+            }
+            daemon.approvals.InvalidApprovalDecisionError { reason } => {
+                daemon.storage.rollback_quiet(mut db)
+                return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_APPROVAL_DECISION, "invalid decision_json: $reason")))
+            }
+            e => {
+                daemon.storage.rollback_quiet(mut db)
+                fail e
+            }
+        }
+        let kd_pending_write: Option<(str, str, str)> = .None
+        if (target.kind == "knowledge_diff" || resolved.approval.kind == "knowledge_diff") && is_decision_allow(params.decision_json) {
+            let kd_bot_id = extract_json_str(resolved.approval.payload_json, "bot_id") ?? resolved.approval.bot_id.clone()
+            let kd_target = extract_json_str(resolved.approval.payload_json, "target") ?? ""
+            let kd_base_hash = extract_json_str(resolved.approval.payload_json, "base_hash") ?? ""
+            let .Some(kd_content) = extract_json_str(resolved.approval.payload_json, "content") else {
+                daemon.storage.rollback_quiet(mut db)
+                return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_MEMORY_PATH, "knowledge_diff approval payload missing content")))
+            }
+            if kd_target.is_empty() {
+                daemon.storage.rollback_quiet(mut db)
+                return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_MEMORY_PATH, "knowledge_diff approval payload missing target")))
+            }
+            let (cur_file, cur_exists) = try {
+                daemon.bots.read_memory_file_if_present(mut db, kd_bot_id, kd_target)?
+            } catch {
+                daemon.bots.BotNotFoundError { bot_id } => {
+                    daemon.storage.rollback_quiet(mut db)
+                    return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_BOT_NOT_FOUND, "bot not found: $bot_id")))
+                }
+                daemon.bots.InvalidMemoryPathError { path, reason } => {
+                    daemon.storage.rollback_quiet(mut db)
+                    return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_MEMORY_PATH, "invalid memory path '$path': $reason")))
+                }
+                std.sys.IoError { path, .. } => {
+                    daemon.storage.rollback_quiet(mut db)
+                    return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_IO, "filesystem error ($path)")))
+                }
+                std.Malformed { .. } => {
+                    daemon.storage.rollback_quiet(mut db)
+                    return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_ENCODING, "memory file is not valid UTF-8")))
+                }
+                e => {
+                    daemon.storage.rollback_quiet(mut db)
+                    fail e
+                }
+            }
+            let current_hash = if cur_exists { daemon.storage.sha256_hex(cur_file.content) } else { "" }
+            if current_hash != kd_base_hash {
+                daemon.storage.rollback_quiet(mut db)
+                return .Some(plain_result(protocol.RpcResponse.failure(
+                    req.id,
+                    protocol.ERR_INVALID_MEMORY_PATH,
+                    "knowledge diff conflict: '$kd_target' changed on disk since approval was requested",
+                )))
+            }
+            kd_pending_write = .Some((kd_bot_id, kd_target, kd_content))
+        }
+        let wake_event_opt: Option<protocol.EventEnvelope> = .None
+        if target.kind == "wake_activation" || resolved.approval.kind == "wake_activation" {
+            let approved = is_decision_allow(params.decision_json)
+            let wake_id = extract_json_str(resolved.approval.payload_json, "wake_id") ?? ""
+            if wake_id.is_empty() {
+                daemon.storage.rollback_quiet(mut db)
+                return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_WAKE_INPUT, "wake_activation approval payload missing wake_id")))
+            }
+            let expected_revision = extract_json_str(resolved.approval.payload_json, "config_revision") ?? ""
+            let wake_res = try {
+                daemon.wakes.resolve_wake_activation_in_tx(mut db, wake_id, expected_revision, approved, now)?
+            } catch {
+                daemon.wakes.WakeNotFoundError { wake_id: missing_id } => {
+                    daemon.storage.rollback_quiet(mut db)
+                    return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_WAKE_INPUT, "wake not found: $missing_id")))
+                }
+                daemon.wakes.InvalidWakeInputError { reason } => {
+                    daemon.storage.rollback_quiet(mut db)
+                    return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_WAKE_INPUT, reason)))
+                }
+                e => {
+                    daemon.storage.rollback_quiet(mut db)
+                    fail e
+                }
+            }
+            wake_event_opt = .Some(wake_res.event)
+        }
+        if kd_pending_write is .Some((wb_bot, wb_target, wb_content)) {
+            let _ = try {
+                daemon.bots.write_memory_file(mut db, wb_bot, wb_target, wb_content)?
+            } catch {
+                daemon.bots.BotNotFoundError { bot_id } => {
+                    daemon.storage.rollback_quiet(mut db)
+                    return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_BOT_NOT_FOUND, "bot not found: $bot_id")))
+                }
+                daemon.bots.InvalidMemoryPathError { path, reason } => {
+                    daemon.storage.rollback_quiet(mut db)
+                    return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_MEMORY_PATH, "invalid memory path '$path': $reason")))
+                }
+                std.sys.IoError { path, .. } => {
+                    daemon.storage.rollback_quiet(mut db)
+                    return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_IO, "filesystem error ($path)")))
+                }
+                e => {
+                    daemon.storage.rollback_quiet(mut db)
+                    fail e
+                }
+            }
+        }
+        if resolved.approval.kind == protocol.APPROVAL_KIND_BOT_MESSAGE {
+            try {
+                enqueue_approved_bot_message(mut db, resolved.approval, params.decision_json, now)?
+            } catch {
+                e => {
+                    daemon.storage.rollback_quiet(mut db)
+                    fail e
+                }
+            }
+        }
+        let _ = try {
+            db.exec("COMMIT;")?
+            true
+        } catch {
+            e => {
+                daemon.storage.rollback_quiet(mut db)
+                fail e
+            }
+        }
+        broadcasts.push(resolved.event.clone())
+        let action = EngineAction.DeliverDecision {
+            approval_id: resolved.approval.approval_id.clone(),
+            chat_id: resolved.approval.chat_id.clone(),
+            decision_json: params.decision_json.clone(),
+        }
+        let response_json = std.json.encode(resolved.approval)
+        if resolved.approval.kind == "wake_activation" {
+            if wake_event_opt is .Some(ev) {
+                broadcasts.push(ev)
+            }
+            action = EngineAction.None
+        } else if resolved.approval.kind == "knowledge_diff" {
+            action = EngineAction.None
+            if kd_pending_write is .Some((wb_bot, wb_target, _)) {
+                daemon.storage.append_log(paths, "approval=${resolved.approval.approval_id} knowledge_diff allow bot=$wb_bot target=$wb_target")
+            }
+        } else if resolved.approval.kind == protocol.APPROVAL_KIND_BOT_MESSAGE {
+            let settled = settle_bot_message(mut db, req.id, resolved.approval, params.decision_json, now)?
+            for ev in settled.broadcasts {
+                broadcasts.push(ev.clone())
+            }
+            action = settled.action
+        } else if resolved.approval.kind == "worker_launch" {
+            action = EngineAction.None
+            if is_decision_allow(params.decision_json) {
+                let launch_err: Option<str> = .None
+                let decoded_opt: Option<protocol.WorkerLaunchApprovalDto> = try {
+                    .Some(std.json.decode<protocol.WorkerLaunchApprovalDto>(resolved.approval.payload_json)?)
+                } catch {
+                    std.json.Bad { .. } => {
+                        launch_err = .Some("Worker launch failed: invalid approval payload JSON")
+                        .None
+                    }
+                }
+                if decoded_opt is .Some(lp) {
+                    let launch_params = daemon.workers.LaunchWorkerParams {
+                        worker_id: lp.worker_id.clone(),
+                        bot_id: lp.bot_id.clone(),
+                        chat_id: lp.chat_id.clone(),
+                        ticket_id: lp.ticket_id.clone(),
+                        batch_id: if lp.batch_id.trim().is_empty() && !live_batch_id.is_empty() {
+                            live_batch_id.clone()
+                        } else {
+                            lp.batch_id.clone()
+                        },
+                        title: lp.title.clone(),
+                        repo_path: lp.repo_path.clone(),
+                        engine: lp.engine.clone(),
+                        model: lp.model.clone(),
+                        effort: lp.effort.clone(),
+                        brief: lp.brief.clone(),
+                        profile_id: lp.profile_id.clone(),
+                        retry_of_worker_id: "",
+                        review_target: lp.review_target.clone(),
+                        stage_id: lp.stage_id.clone(),
+                    }
+                    let before_seq = daemon.storage.current_seq(mut db)?
+                    let launched_opt: Option<daemon.workers.WorkerMutated> = try {
+                        .Some(daemon.workers.launch_worker_in_turn(mut db, paths, launch_params, live_turn_id, close_batch_on_insert, now)?)
+                    } catch {
+                        daemon.workers.WorkerAlreadyExistsError { worker_id } => {
+                            launch_err = .Some("Worker launch failed: worker already exists ($worker_id)")
+                            .None
+                        }
+                        daemon.workers.WorkerProfileNotFoundError { profile_id } => {
+                            launch_err = .Some("Worker launch failed: worker profile not found ($profile_id)")
+                            .None
+                        }
+                        daemon.workers.WorkerProfileIncompatibleError { reason, .. } => {
+                            launch_err = .Some("Worker launch failed: $reason")
+                            .None
+                        }
+                        daemon.workers.WorkerLimitReachedError { scope, active, limit } => {
+                            launch_err = .Some("Worker launch failed: worker $scope limit reached ($active/$limit)")
+                            .None
+                        }
+                        daemon.workers.InvalidWorkerInputError { reason } => {
+                            let new_evs = daemon.storage.events_since(mut db, before_seq)?
+                            for ev in new_evs {
+                                broadcasts.push(ev.clone())
+                            }
+                            launch_err = .Some("Worker launch failed: $reason")
+                            .None
+                        }
+                        daemon.bots.BotNotFoundError { bot_id } => {
+                            launch_err = .Some("Worker launch failed: bot not found ($bot_id)")
+                            .None
+                        }
+                        daemon.chats.ChatNotFoundError { chat_id } => {
+                            launch_err = .Some("Worker launch failed: chat not found ($chat_id)")
+                            .None
+                        }
+                        err => fail err
+                    }
+                    if launched_opt is .Some(launched) {
+                        for ev in launched.events {
+                            broadcasts.push(ev.clone())
+                        }
+                        action = EngineAction.LaunchWorker { worker: launched.worker.clone() }
+                    }
+                }
+                if launch_err is .Some(msg) {
+                    daemon.storage.append_log(paths, "approval=${resolved.approval.approval_id} worker_launch allow failed: $msg")
+                    let notice_payload = "{\"text\":${std.json.encode(msg)},\"error\":true,\"approval_id\":${std.json.encode(resolved.approval.approval_id)}}"
+                    let blk_opt: Option<daemon.chats.BlockAppended> = try {
+                        .Some(daemon.chats.append_block(mut db, daemon.chats.NewBlock {
+                            chat_id: resolved.approval.chat_id.clone(),
+                            block_id: daemon.bots.new_id("blk"),
+                            kind: "SystemNotice",
+                            payload_json: notice_payload,
+                            created_at: now.clone(),
+                        })?)
+                    } catch {
+                        daemon.chats.ChatNotFoundError { .. } | daemon.chats.InvalidChatInputError { .. } => .None
+                        err => fail err
+                    }
+                    if blk_opt is .Some(appended) {
+                        broadcasts.push(appended.event)
+                    }
+                    response_json = attach_launch_error(response_json, msg)
+                }
+            }
+        } else if resolved.approval.kind == "pr_merge" {
+            action = EngineAction.None
+            if is_decision_allow(params.decision_json) {
+                let tkt_id = extract_json_str(resolved.approval.payload_json, "ticket_id") ?? ""
+                let repo = extract_json_str(resolved.approval.payload_json, "repo") ?? ""
+                let num = extract_json_u64(resolved.approval.payload_json, "number") ?? 0
+                let method = extract_json_str(resolved.approval.payload_json, "method") ?? "squash"
+                let expected_head_sha = extract_json_str(resolved.approval.payload_json, "expected_head_sha") ?? ""
+                let merge_err: Option<str> = .None
+                if !tkt_id.is_empty() && !repo.is_empty() && num > 0 {
+                    let merge_res: Option<daemon.tickets.PrMergeOutcome> = try {
+                        .Some(daemon.tickets.pr_merge(mut db, daemon.tickets.PrMergeParams {
+                            ticket_id: tkt_id.clone(),
+                            repo: repo.clone(),
+                            number: num,
+                            method,
+                            expected_head_sha,
+                        }, true, gh_cli_in(effective_path), now)?)
+                    } catch {
+                        daemon.tickets.TicketNotFoundError { ticket_id } => {
+                            merge_err = .Some("PR merge failed: ticket not found ($ticket_id)")
+                            .None
+                        }
+                        daemon.tickets.InvalidTicketInputError { reason } => {
+                            merge_err = .Some("PR merge failed: $reason")
+                            .None
+                        }
+                        daemon.tickets.PrMergeUncertainError { reason, .. } => {
+                            merge_err = .Some(uncertain_merge_message(reason))
+                            .None
+                        }
+                        daemon.bots.BotNotFoundError { bot_id } => {
+                            merge_err = .Some("PR merge failed: bot not found ($bot_id)")
+                            .None
+                        }
+                        err => fail err
+                    }
+                    if merge_res is .Some(mo) {
+                        for ev in mo.events {
+                            broadcasts.push(ev.clone())
+                        }
+                        if mo.result.wake_bot {
+                            action = EngineAction.SendMessage {
+                                chat_id: resolved.approval.chat_id.clone(),
+                                bot_id: resolved.approval.bot_id.clone(),
+                                message_id: daemon.bots.new_id("msg"),
+                                text: mo.result.wake_text.clone(),
+                            }
+                        }
+                    }
+                } else {
+                    merge_err = .Some("PR merge failed: approval payload missing ticket_id, repo, or PR number")
+                }
+                if merge_err is .Some(msg) {
+                    let notice_payload = "{\"text\":${std.json.encode(msg)},\"error\":true,\"ticket_id\":${std.json.encode(tkt_id)},\"repo\":${std.json.encode(repo)},\"number\":$num}"
+                    let blk_opt: Option<daemon.chats.BlockAppended> = try {
+                        .Some(daemon.chats.append_block(mut db, daemon.chats.NewBlock {
+                            chat_id: resolved.approval.chat_id.clone(),
+                            block_id: daemon.bots.new_id("blk"),
+                            kind: "SystemNotice",
+                            payload_json: notice_payload,
+                            created_at: now.clone(),
+                        })?)
+                    } catch {
+                        daemon.chats.ChatNotFoundError { .. } | daemon.chats.InvalidChatInputError { .. } => .None
+                        err => fail err
+                    }
+                    if blk_opt is .Some(appended) {
+                        broadcasts.push(appended.event)
+                    }
+                    response_json = attach_merge_error(response_json, msg)
+                }
+            }
+        }
+        return .Some(DispatchResult {
+            response: protocol.RpcResponse.success(req.id, response_json),
+            followups,
+            broadcasts,
+            action,
+            should_stop: false,
+        })
+    }
+    .None
+}
+
+fn dispatch_ticket_rpc(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    effective_path: str,
+    req: protocol.RpcRequest,
+    now: str,
+) -> Option<DispatchResult> needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
+    let followups: Vec<Vec<u8>> = []
+    if req.method == protocol.METHOD_TICKET_CREATE {
+        let params = std.json.decode<daemon.tickets.CreateTicketParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid ticket.create params JSON")))
+        }
+        return .Some(try {
+            let created = daemon.tickets.create_ticket(mut db, params, now)?
+            DispatchResult {
+                response: protocol.RpcResponse.success(req.id, std.json.encode(created.ticket)),
+                followups,
+                broadcasts: created.events,
+                action: .None,
+                should_stop: false,
+            }
+        } catch {
+            daemon.tickets.TicketAlreadyExistsError { ticket_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TICKET_ALREADY_EXISTS, "ticket already exists: $ticket_id"))
+            daemon.tickets.InvalidTicketInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_TICKET_INPUT, reason))
+            daemon.bots.BotNotFoundError { bot_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_BOT_NOT_FOUND, "bot not found: $bot_id"))
+            daemon.chats.ChatNotFoundError { chat_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_CHAT_NOT_FOUND, "chat not found: $chat_id"))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_TICKET_LIST {
+        let params = if req.params_json.trim().is_empty() {
+            daemon.tickets.ListTicketsParams {}
+        } else {
+            std.json.decode<daemon.tickets.ListTicketsParams>(req.params_json) catch {
+                std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid ticket.list params JSON")))
+            }
+        }
+        let items = daemon.tickets.list_tickets(mut db, params)?
+        return .Some(plain_result(protocol.RpcResponse.success(req.id, std.json.encode(items))))
+    }
+    if req.method == protocol.METHOD_TICKET_GET {
+        let params = std.json.decode<daemon.tickets.GetTicketParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid ticket.get params JSON")))
+        }
+        let blind_worker_id = (extract_json_str(req.params_json, "blind_review_worker_id") ?? "").trim()
+        if !blind_worker_id.is_empty() {
+            return .Some(try {
+                let w = daemon.workers.get_worker(mut db, blind_worker_id)?
+                if w.context_mode != "blind_review" {
+                    return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_TICKET_INPUT, "worker '$blind_worker_id' is not a blind_review worker")))
+                }
+                if w.ticket_id != .Some(params.ticket_id.clone()) {
+                    return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_TICKET_INPUT, "blind_review worker '$blind_worker_id' is not authorized for ticket '${params.ticket_id}'")))
+                }
+                let detail = daemon.tickets.get_ticket_blind_review_detail(mut db, params.ticket_id, w.base_sha, w.subject_sha)?
+                plain_result(protocol.RpcResponse.success(req.id, std.json.encode(detail)))
+            } catch {
+                daemon.workers.WorkerNotFoundError { worker_id } =>
+                    plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_WORKER_NOT_FOUND, "worker not found: $worker_id"))
+                daemon.tickets.TicketNotFoundError { ticket_id } =>
+                    plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TICKET_NOT_FOUND, "ticket not found: $ticket_id"))
+                daemon.tickets.InvalidTicketInputError { reason } =>
+                    plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_TICKET_INPUT, reason))
+                err => fail err
+            })
+        }
+        return .Some(try {
+            let detail = daemon.tickets.get_ticket_detail(mut db, params.ticket_id, params.filter)?
+            plain_result(protocol.RpcResponse.success(req.id, std.json.encode(detail)))
+        } catch {
+            daemon.tickets.TicketNotFoundError { ticket_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TICKET_NOT_FOUND, "ticket not found: $ticket_id"))
+            daemon.tickets.InvalidTicketInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_TICKET_INPUT, reason))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_TICKET_UPDATE {
+        let params = std.json.decode<daemon.tickets.UpdateTicketParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid ticket.update params JSON")))
+        }
+        return .Some(try {
+            let updated = daemon.tickets.update_ticket(mut db, params, now)?
+            DispatchResult {
+                response: protocol.RpcResponse.success(req.id, std.json.encode(updated.ticket)),
+                followups,
+                broadcasts: updated.events,
+                action: .None,
+                should_stop: false,
+            }
+        } catch {
+            daemon.tickets.TicketNotFoundError { ticket_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TICKET_NOT_FOUND, "ticket not found: $ticket_id"))
+            daemon.tickets.InvalidTicketInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_TICKET_INPUT, reason))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_TICKET_COMMENT {
+        let params = std.json.decode<daemon.tickets.CommentTicketParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid ticket.comment params JSON")))
+        }
+        return .Some(try {
+            let mutated = daemon.tickets.comment_ticket(mut db, params, now)?
+            DispatchResult {
+                response: protocol.RpcResponse.success(req.id, std.json.encode(mutated.comment)),
+                followups,
+                broadcasts: [mutated.event],
+                action: .None,
+                should_stop: false,
+            }
+        } catch {
+            daemon.tickets.TicketNotFoundError { ticket_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TICKET_NOT_FOUND, "ticket not found: $ticket_id"))
+            daemon.tickets.InvalidTicketInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_TICKET_INPUT, reason))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_TICKET_LINK_PR {
+        let params = std.json.decode<daemon.tickets.LinkPrParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid ticket.link_pr params JSON")))
+        }
+        return .Some(try {
+            let mutated = daemon.tickets.link_pr(mut db, params, now)?
+            DispatchResult {
+                response: protocol.RpcResponse.success(req.id, std.json.encode(mutated.pr)),
+                followups,
+                broadcasts: [mutated.event],
+                action: .None,
+                should_stop: false,
+            }
+        } catch {
+            daemon.tickets.TicketNotFoundError { ticket_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TICKET_NOT_FOUND, "ticket not found: $ticket_id"))
+            daemon.tickets.InvalidTicketInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_TICKET_INPUT, reason))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_TICKET_PENDING {
+        let params = std.json.decode<daemon.tickets.TicketIdParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid ticket.pending params JSON")))
+        }
+        return .Some(try {
+            let res = daemon.tickets.ticket_pending(mut db, paths, params.ticket_id)?
+            plain_result(protocol.RpcResponse.success(req.id, std.json.encode(res)))
+        } catch {
+            daemon.tickets.TicketNotFoundError { ticket_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TICKET_NOT_FOUND, "ticket not found: $ticket_id"))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_TICKET_CLOSE {
+        let params = decode_close_ticket_params(req.params_json) catch {
+            BadCloseParams {} => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid ticket.close params JSON")))
+        }
+        let was_closed = is_ticket_closed(mut db, params.ticket_id)?
+        return .Some(try {
+            let (closed, stopped_ids, pending_kills) = daemon.tickets.close_ticket_nonblocking(mut db, paths, params, now)?
+            let close_events: Vec<protocol.EventEnvelope> = closed.events
+            let paused_wakes = daemon.wakes.pause_pr_watches_for_ticket(mut db, params.ticket_id, now)?
+            for pm in paused_wakes {
+                close_events.push(pm.event.clone())
+            }
+            if !was_closed {
+                for ev in reflect_on_ticket_close(mut db, paths, params.ticket_id, now)? {
+                    close_events.push(ev.clone())
+                }
+            }
+            let action = if !stopped_ids.is_empty() || !pending_kills.is_empty() {
+                EngineAction.StopWorkers { worker_ids: stopped_ids, pending_kills }
+            } else {
+                EngineAction.None
+            }
+            DispatchResult {
+                response: protocol.RpcResponse.success(req.id, std.json.encode(closed.ticket)),
+                followups,
+                broadcasts: close_events,
+                action,
+                should_stop: false,
+            }
+        } catch {
+            daemon.tickets.TicketNotFoundError { ticket_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TICKET_NOT_FOUND, "ticket not found: $ticket_id"))
+            daemon.tickets.TicketHasActiveWorkersError { ticket_id, active_count } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TICKET_HAS_ACTIVE_WORKERS, "ticket $ticket_id has $active_count active worker(s); pass stop_workers: true"))
+            daemon.tickets.TicketDirtyWorktreeMismatchError { ticket_id, worker_id, reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TICKET_DIRTY_WORKTREE_MISMATCH, "ticket $ticket_id worktree $worker_id: $reason"))
+            daemon.tickets.InvalidTicketInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_TICKET_INPUT, reason))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_TICKET_START {
+        let params = std.json.decode<protocol.TicketStartParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid ticket.start params JSON")))
+        }
+        return .Some(try {
+            let ticket = daemon.tickets.get_ticket(mut db, params.ticket_id)?
+            if ticket.status == "closed" {
+                return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_TICKET_INPUT, "cannot start a closed ticket; reopen it first")))
+            }
+            let bot_paused = try {
+                daemon.bots.get_bot(mut db, ticket.bot_id)?.paused
+            } catch {
+                daemon.bots.BotNotFoundError { .. } => false
+                err => fail err
+            }
+            if bot_paused {
+                return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_BOT_INPUT, "bot is paused; resume it before starting tickets")))
+            }
+            let updated_events: Vec<protocol.EventEnvelope> = []
+            let active_ticket = ticket.clone()
+            if ticket.status == "todo" {
+                let mutated = daemon.tickets.update_ticket(mut db, daemon.tickets.UpdateTicketParams {
+                    ticket_id: ticket.ticket_id.clone(),
+                    status: .Some("working"),
+                }, now) catch {
+                    daemon.tickets.InvalidTicketInputError { reason } => {
+                        return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_TICKET_INPUT, reason)))
+                    }
+                    daemon.tickets.TicketNotFoundError { ticket_id } => {
+                        return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TICKET_NOT_FOUND, "ticket not found: $ticket_id")))
+                    }
+                    err => fail err
+                }
+                active_ticket = mutated.ticket
+                for ev in mutated.events {
+                    updated_events.push(ev.clone())
+                }
+            }
+            let target_chat_id = if !active_ticket.chat_id.trim().is_empty() {
+                active_ticket.chat_id.clone()
+            } else {
+                match daemon.chats.home_chat_id_for_bot(mut db, active_ticket.bot_id)? {
+                    .Some(hc_id) => hc_id
+                    .None => {
+                        return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_CHAT_NOT_FOUND, "bot has no chat to start ticket in")))
+                    }
+                }
+            }
+            let msg_id = if !params.request_id.trim().is_empty() {
+                "tstart-${params.request_id.trim()}"
+            } else {
+                daemon.bots.new_id("msg")
+            }
+            let brief_part = if !active_ticket.brief.trim().is_empty() {
+                "\n\n${active_ticket.brief.trim()}"
+            } else {
+                ""
+            }
+            let proj_part = if !active_ticket.project.trim().is_empty() {
+                "\nProject: ${active_ticket.project.trim()}"
+            } else {
+                ""
+            }
+            let text = "Ticket ${active_ticket.display_key} assigned: ${active_ticket.title}$proj_part$brief_part\n\nPlease inspect, plan or execute, and update the ticket status/report as you progress."
+            let (_block, duplicate, maybe_ev) = daemon.chats.send_user_message(mut db, daemon.chats.SendChatParams {
+                chat_id: target_chat_id.clone(),
+                message_id: msg_id.clone(),
+                text: text.clone(),
+            }, now) catch {
+                daemon.chats.ChatNotFoundError { .. } => {
+                    return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_CHAT_NOT_FOUND, "chat not found: $target_chat_id")))
+                }
+                daemon.chats.InvalidChatInputError { reason } => {
+                    return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_CHAT_INPUT, reason)))
+                }
+                err => fail err
+            }
+            let action: EngineAction = if !duplicate {
+                if maybe_ev is .Some(ev) {
+                    updated_events.push(ev)
+                }
+                EngineAction.SendMessage {
+                    chat_id: target_chat_id,
+                    bot_id: active_ticket.bot_id.clone(),
+                    message_id: msg_id,
+                    text,
+                }
+            } else {
+                EngineAction.None
+            }
+            DispatchResult {
+                response: protocol.RpcResponse.success(req.id, std.json.encode(active_ticket)),
+                followups,
+                broadcasts: updated_events,
+                action,
+                should_stop: false,
+            }
+        } catch {
+            daemon.tickets.TicketNotFoundError { ticket_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TICKET_NOT_FOUND, "ticket not found: $ticket_id"))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_TICKET_REOPEN {
+        let params = std.json.decode<daemon.tickets.ReopenTicketParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid ticket.reopen params JSON")))
+        }
+        return .Some(try {
+            let reopened = daemon.tickets.reopen_ticket(mut db, params, now)?
+            DispatchResult {
+                response: protocol.RpcResponse.success(req.id, std.json.encode(reopened.ticket)),
+                followups,
+                broadcasts: reopened.events,
+                action: .None,
+                should_stop: false,
+            }
+        } catch {
+            daemon.tickets.TicketNotFoundError { ticket_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TICKET_NOT_FOUND, "ticket not found: $ticket_id"))
+            daemon.tickets.InvalidTicketInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_TICKET_INPUT, reason))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_TICKET_PR_PROOF {
+        let params = std.json.decode<daemon.tickets.PrProofParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid ticket.pr_proof params JSON")))
+        }
+        return .Some(try {
+            let proof = daemon.tickets.pr_proof(mut db, params, gh_cli_in(effective_path))?
+            plain_result(protocol.RpcResponse.success(req.id, std.json.encode(proof)))
+        } catch {
+            daemon.tickets.TicketNotFoundError { ticket_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TICKET_NOT_FOUND, "ticket not found: $ticket_id"))
+            daemon.tickets.InvalidTicketInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_TICKET_INPUT, reason))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_TICKET_PR_MERGE {
+        let params = std.json.decode<daemon.tickets.PrMergeParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid ticket.pr_merge params JSON")))
+        }
+        return .Some(try {
+            let outcome = daemon.tickets.pr_merge(mut db, params, false, gh_cli_in(effective_path), now)?
+            let action = if outcome.result.wake_bot {
+                let ticket = daemon.tickets.get_ticket(mut db, params.ticket_id) catch {
+                    daemon.tickets.TicketNotFoundError { .. } => {
+                        return .Some(DispatchResult {
+                            response: protocol.RpcResponse.success(req.id, std.json.encode(outcome.result)),
+                            followups,
+                            broadcasts: outcome.events,
+                            action: .None,
+                            should_stop: false,
+                        })
+                    }
+                    err => fail err
+                }
+                EngineAction.SendMessage {
+                    chat_id: ticket.chat_id.clone(),
+                    bot_id: ticket.bot_id.clone(),
+                    message_id: daemon.bots.new_id("msg"),
+                    text: outcome.result.wake_text.clone(),
+                }
+            } else {
+                EngineAction.None
+            }
+            DispatchResult {
+                response: protocol.RpcResponse.success(req.id, std.json.encode(outcome.result)),
+                followups,
+                broadcasts: outcome.events,
+                action,
+                should_stop: false,
+            }
+        } catch {
+            daemon.tickets.TicketNotFoundError { ticket_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TICKET_NOT_FOUND, "ticket not found: $ticket_id"))
+            daemon.tickets.PrMergeUncertainError { reason, .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_PR_MERGE_UNCERTAIN, uncertain_merge_message(reason)))
+            daemon.tickets.InvalidTicketInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_TICKET_INPUT, reason))
+            daemon.bots.BotNotFoundError { bot_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_BOT_NOT_FOUND, "bot not found: $bot_id"))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_TICKET_TRANSFER {
+        let params = std.json.decode<daemon.tickets.TransferTicketParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid ticket.transfer params JSON")))
+        }
+        return .Some(try {
+            let (moved, withdrawn_events) = transfer_ticket(mut db, params, now)?
+            let body = "{\"ticket\":${std.json.encode(moved.ticket)},\"from_bot_id\":${std.json.encode(moved.from_bot_id)},\"from_chat_id\":${std.json.encode(moved.from_chat_id)},\"to_bot_id\":${std.json.encode(moved.to_bot_id)},\"to_chat_id\":${std.json.encode(moved.to_chat_id)},\"moved_workers\":${moved.moved_workers},\"moved_wakes\":${moved.moved_wakes}}"
+            let all_events: Vec<protocol.EventEnvelope> = []
+            for ev in withdrawn_events {
+                all_events.push(ev.clone())
+            }
+            all_events.push(moved.event)
+            DispatchResult {
+                response: protocol.RpcResponse.success(req.id, body),
+                followups,
+                broadcasts: all_events,
+                action: EngineAction.ReassignTicketEngines {
+                    ticket_id: moved.ticket.ticket_id.clone(),
+                    to_bot_id: moved.to_bot_id.clone(),
+                    to_chat_id: moved.to_chat_id.clone(),
+                },
+                should_stop: false,
+            }
+        } catch {
+            daemon.tickets.TicketNotFoundError { ticket_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TICKET_NOT_FOUND, "ticket not found: $ticket_id"))
+            daemon.bots.BotNotFoundError { bot_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_BOT_NOT_FOUND, "bot not found: $bot_id"))
+            daemon.tickets.InvalidTicketInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_TICKET_INPUT, reason))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_TICKET_STAGES_SET {
+        let params = std.json.decode<protocol.SetTicketStagesParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid ticket.stages.set params JSON")))
+        }
+        return .Some(try {
+            let mutated = daemon.tickets.set_ticket_stages(mut db, params, now)?
+            let body = "{\"ticket_id\":${std.json.encode(mutated.ticket_id)},\"stages\":${std.json.encode(mutated.stages)}}"
+            DispatchResult {
+                response: protocol.RpcResponse.success(req.id, body),
+                followups,
+                broadcasts: mutated.events,
+                action: .None,
+                should_stop: false,
+            }
+        } catch {
+            daemon.tickets.TicketNotFoundError { ticket_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TICKET_NOT_FOUND, "ticket not found: $ticket_id"))
+            daemon.tickets.TicketStageConflictError { reason, .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TICKET_STAGE_CONFLICT, reason))
+            daemon.tickets.InvalidTicketInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_TICKET_INPUT, reason))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_TICKET_STAGE_UPDATE {
+        let params = std.json.decode<protocol.UpdateTicketStageParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid ticket.stage.update params JSON")))
+        }
+        return .Some(try {
+            let mutated = daemon.tickets.update_ticket_stage(mut db, params, now)?
+            DispatchResult {
+                response: protocol.RpcResponse.success(req.id, std.json.encode(mutated.stage)),
+                followups,
+                broadcasts: mutated.events,
+                action: .None,
+                should_stop: false,
+            }
+        } catch {
+            daemon.tickets.TicketNotFoundError { ticket_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TICKET_NOT_FOUND, "ticket not found: $ticket_id"))
+            daemon.tickets.TicketStageNotFoundError { ticket_id, stage_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TICKET_STAGE_NOT_FOUND, "stage '$stage_id' not found on ticket '$ticket_id'"))
+            daemon.tickets.TicketStageConflictError { reason, .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TICKET_STAGE_CONFLICT, reason))
+            daemon.tickets.InvalidTicketInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_TICKET_INPUT, reason))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_TICKET_STAGE_RETRY {
+        let params = std.json.decode<protocol.RetryTicketStageParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid ticket.stage.retry params JSON")))
+        }
+        return .Some(try {
+            let mutated = daemon.tickets.retry_ticket_stage(mut db, params, now)?
+            DispatchResult {
+                response: protocol.RpcResponse.success(req.id, std.json.encode(mutated.stage)),
+                followups,
+                broadcasts: mutated.events,
+                action: .None,
+                should_stop: false,
+            }
+        } catch {
+            daemon.tickets.TicketNotFoundError { ticket_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TICKET_NOT_FOUND, "ticket not found: $ticket_id"))
+            daemon.tickets.TicketStageNotFoundError { ticket_id, stage_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TICKET_STAGE_NOT_FOUND, "stage '$stage_id' not found on ticket '$ticket_id'"))
+            daemon.tickets.TicketStageConflictError { reason, .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TICKET_STAGE_CONFLICT, reason))
+            daemon.tickets.InvalidTicketInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_TICKET_INPUT, reason))
+            err => fail err
+        })
+    }
+    .None
+}
+
+fn dispatch_worker_rpc(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    req: protocol.RpcRequest,
+    live_batch_id: str,
+    live_turn_id: str,
+    close_batch_on_insert: bool,
+    now: str,
+) -> Option<DispatchResult> needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+    let followups: Vec<Vec<u8>> = []
+    if req.method == protocol.METHOD_WORKER_LAUNCH {
+        let params = std.json.decode<protocol.LaunchWorkerParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid worker.launch params JSON")))
+        }
+        return .Some(try {
+            let bot = daemon.bots.get_bot(mut db, params.bot_id)?
+            if bot.paused {
+                return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_BOT_INPUT, "bot is paused; resume it before launching workers")))
+            }
+            let title = params.title.trim()
+            if title.is_empty() {
+                return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_WORKER_INPUT, "worker title must not be empty")))
+            }
+            let _ = daemon.chats.get_chat(mut db, params.chat_id)?
+            let req_profile_id = match params.profile_id {
+                .Some(pid) => pid.trim()
+                .None => ""
+            }
+            let profile_perm: Option<str> = .None
+            let profile_scope: Option<(u64, str, str, str, str)> = .None
+            if !req_profile_id.is_empty() {
+                let profile = daemon.workers.get_worker_profile(mut db, req_profile_id)?
+                if profile.bot_id != params.bot_id {
+                    fail daemon.workers.WorkerProfileIncompatibleError {
+                        profile_id: profile.profile_id.clone(),
+                        reason: "worker profile '${profile.profile_id}' belongs to bot '${profile.bot_id}', not '${params.bot_id}'",
+                    }
+                }
+                let profile_engine = try {
+                    daemon.engines.resolve_worker_engine(bot.engine, bot.worker_clis_json, profile.engine)?
+                } catch {
+                    daemon.engines.EngineFailure { message } => fail daemon.workers.WorkerProfileIncompatibleError {
+                        profile_id: profile.profile_id.clone(),
+                        reason: message,
+                    }
+                }
+                let req_engine = params.engine.trim()
+                if !req_engine.is_empty() && req_engine != profile_engine {
+                    fail daemon.workers.WorkerProfileIncompatibleError {
+                        profile_id: profile.profile_id.clone(),
+                        reason: "engine override '$req_engine' is incompatible with profile engine '$profile_engine'",
+                    }
+                }
+                let req_model = params.model.trim()
+                if !req_model.is_empty() && !profile.model.is_empty() && req_model != profile.model {
+                    fail daemon.workers.WorkerProfileIncompatibleError {
+                        profile_id: profile.profile_id.clone(),
+                        reason: "model override '$req_model' is incompatible with profile model '${profile.model}'",
+                    }
+                }
+                let req_effort = params.effort.trim()
+                if !req_effort.is_empty() && !profile.effort.is_empty() && req_effort != profile.effort {
+                    fail daemon.workers.WorkerProfileIncompatibleError {
+                        profile_id: profile.profile_id.clone(),
+                        reason: "effort override '$req_effort' is incompatible with profile effort '${profile.effort}'",
+                    }
+                }
+                profile_perm = .Some(profile.permission.clone())
+                let frozen_model = if !profile.model.is_empty() { profile.model.clone() } else { req_model }
+                let frozen_effort = if !profile.effort.is_empty() {
+                    profile.effort.clone()
+                } else if !req_effort.is_empty() {
+                    req_effort
+                } else {
+                    "medium"
+                }
+                profile_scope = .Some((profile.revision, profile_engine.clone(), frozen_model, frozen_effort, profile_fingerprint(profile)))
+            } else {
+                let effective_engine = try {
+                    daemon.engines.resolve_worker_engine(bot.engine, bot.worker_clis_json, params.engine)?
+                } catch {
+                    daemon.engines.EngineFailure { message } => {
+                        return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_WORKER_INPUT, message)))
+                    }
+                }
+                params.engine = effective_engine
+            }
+            if params.review_target is .Some(rt) {
+                let src_wid = rt.source_worker_id.trim()
+                if src_wid.is_empty() {
+                    return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_WORKER_INPUT, "review_target requires source_worker_id")))
+                }
+                let src_worker = daemon.workers.get_worker(mut db, src_wid)?
+                if src_worker.bot_id != params.bot_id {
+                    return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_WORKER_INPUT, "review_target source worker '$src_wid' belongs to another bot")))
+                }
+                if params.ticket_id is .Some(tid) && !tid.trim().is_empty() {
+                    if src_worker.ticket_id != .Some(tid.trim()) {
+                        return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_WORKER_INPUT, "review_target source worker '$src_wid' belongs to a different ticket")))
+                    }
+                }
+            }
+            let req_stage_id = params.stage_id.trim()
+            if !req_stage_id.is_empty() {
+                let stage_ticket_id = match params.ticket_id {
+                    .Some(tid) => tid.trim()
+                    .None => ""
+                }
+                if stage_ticket_id.is_empty() {
+                    return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_WORKER_INPUT, "stage_id requires ticket_id")))
+                }
+                let block_reason = daemon.tickets.stage_launch_block_reason(mut db, stage_ticket_id, req_stage_id)?
+                if !block_reason.is_empty() {
+                    return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_WORKER_INPUT, block_reason)))
+                }
+            }
+            if params.repo_path.trim().is_empty() {
+                if params.ticket_id is .Some(tid) && !tid.trim().is_empty() {
+                    let tkt_opt: Option<daemon.tickets.Ticket> = try {
+                        .Some(daemon.tickets.get_ticket(mut db, tid.trim())?)
+                    } catch {
+                        daemon.tickets.TicketNotFoundError { .. } => .None
+                        err => fail err
+                    }
+                    if tkt_opt is .Some(tkt) {
+                        let proj = tkt.project.trim()
+                        if !proj.is_empty() && daemon.workers.is_git_repo_dir(proj) {
+                            params.repo_path = proj
+                        }
+                    }
+                }
+            }
+            if !params.repo_path.trim().is_empty() && !daemon.workers.is_git_repo_dir(params.repo_path.trim()) {
+                return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_WORKER_INPUT, "repo_path is not a git repository; cannot create isolated worktree")))
+            }
+            let eff_perm = daemon.workers.effective_worker_permission(bot.permission, profile_perm)
+            if eff_perm == "ask" {
+                let worker_id = match params.worker_id {
+                    .Some(id) if !id.trim().is_empty() => daemon.workers.validate_worker_id(id.trim())?
+                    _ => daemon.bots.new_id("wrk")
+                }
+                let (frozen_revision, frozen_engine, frozen_model, frozen_effort, frozen_fingerprint) = match profile_scope {
+                    .Some(scope) => scope
+                    .None => (
+                        0u64,
+                        params.engine.clone(),
+                        params.model.trim(),
+                        if params.effort.trim().is_empty() { "medium" } else { params.effort.trim() },
+                        "",
+                    )
+                }
+                // An empty model would follow later edits of the bot's model, so what would run is pinned now:
+                // the bot's model, or `default` when the engine cannot use it.
+                let shown_model = if !frozen_model.is_empty() {
+                    frozen_model
+                } else {
+                    let inherited = daemon.engines.effective_model_for(frozen_engine, bot.model)
+                    if inherited.is_empty() { "default" } else { inherited }
+                }
+                let frozen_review: Option<protocol.ReviewTargetDto> = match params.review_target {
+                    .Some(target) => .Some(freeze_review_target(params.repo_path.trim(), target)?)
+                    .None => .None
+                }
+                let gated_params = protocol.WorkerLaunchApprovalDto {
+                    worker_id: .Some(worker_id),
+                    bot_id: params.bot_id.clone(),
+                    chat_id: params.chat_id.clone(),
+                    ticket_id: params.ticket_id.clone(),
+                    batch_id: params.batch_id.trim(),
+                    title: title.clone(),
+                    repo_path: params.repo_path.trim(),
+                    engine: frozen_engine,
+                    model: shown_model,
+                    effort: frozen_effort,
+                    brief: params.brief.clone(),
+                    profile_id: params.profile_id.clone(),
+                    profile_revision: frozen_revision,
+                    profile_fingerprint: frozen_fingerprint,
+                    effective_permission: eff_perm.clone(),
+                    review_target: frozen_review,
+                    stage_id: params.stage_id.clone(),
+                }
+                let apr_payload = std.json.encode(gated_params)
+                let _ = db.exec("BEGIN IMMEDIATE;")?
+                let created_apr = try {
+                    daemon.approvals.request_approval_in_tx(mut db, daemon.approvals.CreateApprovalParams {
+                        bot_id: params.bot_id.clone(),
+                        chat_id: params.chat_id.clone(),
+                        ticket_id: params.ticket_id.clone(),
+                        worker_id: .None,
+                        kind: "worker_launch",
+                        payload_json: apr_payload,
+                    }, now)?
+                } catch {
+                    daemon.approvals.ApprovalAlreadyExistsError { approval_id } => {
+                        daemon.storage.rollback_quiet(mut db)
+                        return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_WORKER_ALREADY_EXISTS, "approval already exists: $approval_id")))
+                    }
+                    e => {
+                        daemon.storage.rollback_quiet(mut db)
+                        fail e
+                    }
+                }
+                let appended_blk = try {
+                    daemon.chats.append_block_in_tx(mut db, daemon.chats.NewBlock {
+                        chat_id: params.chat_id.clone(),
+                        block_id: daemon.bots.new_id("blk"),
+                        kind: "Approval",
+                        payload_json: std.json.encode(created_apr.approval),
+                        created_at: now.clone(),
+                    })?
+                } catch {
+                    daemon.chats.InvalidChatInputError { reason } => {
+                        daemon.storage.rollback_quiet(mut db)
+                        return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_CHAT_INPUT, reason)))
+                    }
+                    e => {
+                        daemon.storage.rollback_quiet(mut db)
+                        fail e
+                    }
+                }
+                let _ = try {
+                    db.exec("COMMIT;")?
+                    true
+                } catch {
+                    e => {
+                        daemon.storage.rollback_quiet(mut db)
+                        fail e
+                    }
+                }
+                let body = "{\"status\":\"needs_approval\",\"approval_id\":${std.json.encode(created_apr.approval.approval_id)},\"approval\":${std.json.encode(created_apr.approval)}}"
+                return .Some(DispatchResult {
+                    response: protocol.RpcResponse.success(req.id, body),
+                    followups,
+                    broadcasts: [created_apr.event, appended_blk.event],
+                    action: .None,
+                    should_stop: false,
+                })
+            }
+            let launch_params = daemon.workers.LaunchWorkerParams {
+                worker_id: params.worker_id.clone(),
+                bot_id: params.bot_id.clone(),
+                chat_id: params.chat_id.clone(),
+                ticket_id: params.ticket_id.clone(),
+                batch_id: if params.batch_id.trim().is_empty() && !live_batch_id.is_empty() {
+                    live_batch_id.clone()
+                } else {
+                    params.batch_id.clone()
+                },
+                title: params.title.clone(),
+                repo_path: params.repo_path.clone(),
+                engine: params.engine.clone(),
+                model: params.model.clone(),
+                effort: params.effort.clone(),
+                brief: params.brief.clone(),
+                profile_id: params.profile_id.clone(),
+                retry_of_worker_id: "",
+                review_target: params.review_target.clone(),
+                stage_id: params.stage_id.clone(),
+            }
+            let before_seq = daemon.storage.current_seq(mut db)?
+            let launched = try {
+                daemon.workers.launch_worker_in_turn(mut db, paths, launch_params, live_turn_id, close_batch_on_insert, now)?
+            } catch {
+                daemon.workers.InvalidWorkerInputError { reason } => {
+                    let new_evs = daemon.storage.events_since(mut db, before_seq)?
+                    return .Some(DispatchResult {
+                        response: protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_WORKER_INPUT, reason),
+                        followups,
+                        broadcasts: new_evs,
+                        action: .None,
+                        should_stop: false,
+                    })
+                }
+                err => fail err
+            }
+            DispatchResult {
+                response: protocol.RpcResponse.success(req.id, std.json.encode(daemon.workers.redact_worker_for_public(launched.worker))),
+                followups,
+                broadcasts: launched.events,
+                action: EngineAction.LaunchWorker { worker: launched.worker.clone() },
+                should_stop: false,
+            }
+        } catch {
+            daemon.workers.WorkerAlreadyExistsError { worker_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_WORKER_ALREADY_EXISTS, "worker already exists: $worker_id"))
+            daemon.workers.WorkerNotFoundError { worker_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_WORKER_NOT_FOUND, "worker not found: $worker_id"))
+            daemon.workers.WorkerProfileNotFoundError { profile_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_WORKER_PROFILE_NOT_FOUND, "worker profile not found: $profile_id"))
+            daemon.workers.WorkerProfileIncompatibleError { reason, .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_WORKER_PROFILE_INCOMPATIBLE, reason))
+            daemon.workers.WorkerLimitReachedError { scope, active, limit } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_WORKER_LIMIT_REACHED, "worker $scope limit reached ($active/$limit)"))
+            daemon.workers.InvalidWorkerInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_WORKER_INPUT, reason))
+            daemon.bots.BotNotFoundError { bot_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_BOT_NOT_FOUND, "bot not found: $bot_id"))
+            daemon.chats.ChatNotFoundError { chat_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_CHAT_NOT_FOUND, "chat not found: $chat_id"))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_WORKER_LIST {
+        let params = if req.params_json.trim().is_empty() {
+            daemon.workers.ListWorkersParams {}
+        } else {
+            std.json.decode<daemon.workers.ListWorkersParams>(req.params_json) catch {
+                std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid worker.list params JSON")))
+            }
+        }
+        let items = daemon.workers.list_workers(mut db, params)?
+        let public_items: Vec<daemon.workers.Worker> = []
+        for w in items {
+            public_items.push(daemon.workers.redact_worker_for_public(w))
+        }
+        return .Some(plain_result(protocol.RpcResponse.success(req.id, std.json.encode(public_items))))
+    }
+    if req.method == protocol.METHOD_WORKER_GET {
+        let params = std.json.decode<daemon.workers.WorkerIdParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid worker.get params JSON")))
+        }
+        return .Some(try {
+            let w = daemon.workers.redact_worker_for_public(daemon.workers.get_worker(mut db, params.worker_id)?)
+            plain_result(protocol.RpcResponse.success(req.id, std.json.encode(w)))
+        } catch {
+            daemon.workers.WorkerNotFoundError { worker_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_WORKER_NOT_FOUND, "worker not found: $worker_id"))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_WORKER_SEND {
+        let params = std.json.decode<daemon.workers.SendWorkerParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid worker.send params JSON")))
+        }
+        return .Some(try {
+            let worker_check: Option<daemon.workers.Worker> = try {
+                Option.Some(daemon.workers.get_worker(mut db, params.worker_id)?)
+            } catch {
+                daemon.workers.WorkerNotFoundError { .. } => .None
+                err => fail err
+            }
+            if worker_check is .Some(w) {
+                let bot_paused = try {
+                    daemon.bots.get_bot(mut db, w.bot_id)?.paused
+                } catch {
+                    daemon.bots.BotNotFoundError { .. } => false
+                    err => fail err
+                }
+                if bot_paused {
+                    return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_BOT_INPUT, "bot is paused; resume it before sending to workers")))
+                }
+            }
+            let sent = daemon.workers.send_to_worker(mut db, params, now)?
+            let public_worker = daemon.workers.redact_worker_for_public(sent.worker)
+            let body = "{\"worker\":${std.json.encode(public_worker)},\"resumed\":${sent.resumed}}"
+            DispatchResult {
+                response: protocol.RpcResponse.success(req.id, body),
+                followups,
+                broadcasts: [sent.event],
+                action: EngineAction.SendWorker { worker: sent.worker.clone(), message: params.message.clone() },
+                should_stop: false,
+            }
+        } catch {
+            daemon.workers.WorkerNotFoundError { worker_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_WORKER_NOT_FOUND, "worker not found: $worker_id"))
+            daemon.workers.WorkerLimitReachedError { scope, active, limit } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_WORKER_LIMIT_REACHED, "worker $scope limit reached ($active/$limit)"))
+            daemon.workers.InvalidWorkerInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_WORKER_INPUT, reason))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_WORKER_STOP {
+        let params = std.json.decode<daemon.workers.WorkerIdParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid worker.stop params JSON")))
+        }
+        return .Some(try {
+            let (stopped, pending_kill) = daemon.workers.stop_worker_nonblocking(mut db, params.worker_id, now)?
+            let summary_json = match stopped.summary_block {
+                .Some(blk) => blk.payload_json.clone()
+                .None => ""
+            }
+            let body = "{\"worker\":${std.json.encode(stopped.worker)},\"signal_sent\":${stopped.signal_sent},\"pid_mismatch_skipped\":${stopped.pid_mismatch_skipped},\"batch_completed\":${stopped.batch_completed}}"
+            DispatchResult {
+                response: protocol.RpcResponse.success(req.id, body),
+                followups,
+                broadcasts: stopped.events,
+                action: EngineAction.StopWorker {
+                    worker: stopped.worker.clone(),
+                    pending_kill,
+                    batch_completed: stopped.batch_completed,
+                    summary_json,
+                    batch_completion: stopped.batch_completion,
+                },
+                should_stop: false,
+            }
+        } catch {
+            daemon.workers.WorkerNotFoundError { worker_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_WORKER_NOT_FOUND, "worker not found: $worker_id"))
+            daemon.workers.InvalidWorkerInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_WORKER_INPUT, reason))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_WORKER_ARCHIVE {
+        let params = std.json.decode<daemon.workers.WorkerIdParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid worker.archive params JSON")))
+        }
+        return .Some(try {
+            let archived = daemon.workers.archive_worker(mut db, params.worker_id, now)?
+            let public_worker = daemon.workers.redact_worker_for_public(archived.worker)
+            DispatchResult {
+                response: protocol.RpcResponse.success(req.id, std.json.encode(public_worker)),
+                followups,
+                broadcasts: archived.events,
+                action: .None,
+                should_stop: false,
+            }
+        } catch {
+            daemon.workers.WorkerNotFoundError { worker_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_WORKER_NOT_FOUND, "worker not found: $worker_id"))
+            daemon.workers.InvalidWorkerInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_WORKER_INPUT, reason))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_WORKER_RETRY {
+        let params = std.json.decode<daemon.workers.RetryWorkerParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid worker.retry params JSON")))
+        }
+        return .Some(try {
+            let worker_check: Option<daemon.workers.Worker> = try {
+                Option.Some(daemon.workers.get_worker(mut db, params.worker_id)?)
+            } catch {
+                daemon.workers.WorkerNotFoundError { .. } => .None
+                err => fail err
+            }
+            if worker_check is .Some(w) {
+                let bot_paused = try {
+                    daemon.bots.get_bot(mut db, w.bot_id)?.paused
+                } catch {
+                    daemon.bots.BotNotFoundError { .. } => false
+                    err => fail err
+                }
+                if bot_paused {
+                    return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_BOT_INPUT, "bot is paused; resume it before retrying workers")))
+                }
+            }
+            let launched = daemon.workers.retry_worker(mut db, paths, params, now)?
+            DispatchResult {
+                response: protocol.RpcResponse.success(req.id, std.json.encode(launched.worker)),
+                followups,
+                broadcasts: launched.events,
+                action: EngineAction.LaunchWorker { worker: launched.worker.clone() },
+                should_stop: false,
+            }
+        } catch {
+            daemon.workers.WorkerNotFoundError { worker_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_WORKER_NOT_FOUND, "worker not found: $worker_id"))
+            daemon.workers.WorkerProfileNotFoundError { profile_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_WORKER_PROFILE_NOT_FOUND, "worker profile not found: $profile_id"))
+            daemon.workers.WorkerProfileIncompatibleError { reason, .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_WORKER_PROFILE_INCOMPATIBLE, reason))
+            daemon.workers.WorkerAlreadyExistsError { worker_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_WORKER_ALREADY_EXISTS, "worker already exists: $worker_id"))
+            daemon.workers.WorkerLimitReachedError { scope, active, limit } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_WORKER_LIMIT_REACHED, "worker $scope limit reached ($active/$limit)"))
+            daemon.workers.InvalidWorkerInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_WORKER_INPUT, reason))
+            daemon.bots.BotNotFoundError { bot_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_BOT_NOT_FOUND, "bot not found: $bot_id"))
+            daemon.chats.ChatNotFoundError { chat_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_CHAT_NOT_FOUND, "chat not found: $chat_id"))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_WORKER_CHANGES {
+        let params = std.json.decode<daemon.workers.WorkerIdParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid worker.changes params JSON")))
+        }
+        return .Some(try {
+            let changes = daemon.workers.worker_changes(mut db, paths, params.worker_id)?
+            plain_result(protocol.RpcResponse.success(req.id, std.json.encode(changes)))
+        } catch {
+            daemon.workers.WorkerNotFoundError { worker_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_WORKER_NOT_FOUND, "worker not found: $worker_id"))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_INBOX_LIST {
+        let inbox = build_inbox_list(mut db)?
+        return .Some(plain_result(protocol.RpcResponse.success(req.id, std.json.encode(inbox))))
+    }
+    .None
+}
+
+fn dispatch_worker_profile_rpc(
+    mut db: bsqlite.Database,
+    req: protocol.RpcRequest,
+    now: str,
+) -> Option<DispatchResult> needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let followups: Vec<Vec<u8>> = []
+    if req.method == protocol.METHOD_WORKER_PROFILE_LIST {
+        let params = std.json.decode<protocol.ListWorkerProfilesParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid worker_profile.list params JSON")))
+        }
+        let items = daemon.workers.list_worker_profiles(mut db, params.bot_id.trim())?
+        return .Some(plain_result(protocol.RpcResponse.success(req.id, std.json.encode(items))))
+    }
+    if req.method == protocol.METHOD_WORKER_PROFILE_CREATE {
+        let params = std.json.decode<protocol.CreateWorkerProfileParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid worker_profile.create params JSON")))
+        }
+        return .Some(try {
+            let created = daemon.workers.create_worker_profile(mut db, params, now)?
+            DispatchResult {
+                response: protocol.RpcResponse.success(req.id, std.json.encode(created.profile)),
+                followups,
+                broadcasts: [created.event],
+                action: .None,
+                should_stop: false,
+            }
+        } catch {
+            daemon.workers.WorkerProfileAlreadyExistsError { reason, .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_WORKER_PROFILE_ALREADY_EXISTS, reason))
+            daemon.workers.InvalidWorkerInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_WORKER_INPUT, reason))
+            daemon.bots.BotNotFoundError { bot_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_BOT_NOT_FOUND, "bot not found: $bot_id"))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_WORKER_PROFILE_UPDATE {
+        let params = std.json.decode<protocol.UpdateWorkerProfileParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid worker_profile.update params JSON")))
+        }
+        return .Some(try {
+            let updated = daemon.workers.update_worker_profile(mut db, params, now)?
+            DispatchResult {
+                response: protocol.RpcResponse.success(req.id, std.json.encode(updated.profile)),
+                followups,
+                broadcasts: [updated.event],
+                action: .None,
+                should_stop: false,
+            }
+        } catch {
+            daemon.workers.WorkerProfileNotFoundError { profile_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_WORKER_PROFILE_NOT_FOUND, "worker profile not found: $profile_id"))
+            daemon.workers.WorkerProfileConflictError { profile_id, expected_revision, actual_revision } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_WORKER_PROFILE_CONFLICT, "worker profile '$profile_id' revision conflict: expected $expected_revision, got $actual_revision"))
+            daemon.workers.WorkerProfileAlreadyExistsError { reason, .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_WORKER_PROFILE_ALREADY_EXISTS, reason))
+            daemon.workers.InvalidWorkerInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_WORKER_INPUT, reason))
+            daemon.bots.BotNotFoundError { bot_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_BOT_NOT_FOUND, "bot not found: $bot_id"))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_WORKER_PROFILE_DELETE {
+        let params = std.json.decode<protocol.DeleteWorkerProfileParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid worker_profile.delete params JSON")))
+        }
+        return .Some(try {
+            let deleted = daemon.workers.delete_worker_profile(mut db, params, now)?
+            let body = "{\"profile_id\":${std.json.encode(deleted.profile_id)},\"bot_id\":${std.json.encode(deleted.bot_id)}}"
+            DispatchResult {
+                response: protocol.RpcResponse.success(req.id, body),
+                followups,
+                broadcasts: [deleted.event],
+                action: .None,
+                should_stop: false,
+            }
+        } catch {
+            daemon.workers.WorkerProfileNotFoundError { profile_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_WORKER_PROFILE_NOT_FOUND, "worker profile not found: $profile_id"))
+            daemon.workers.WorkerProfileConflictError { profile_id, expected_revision, actual_revision } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_WORKER_PROFILE_CONFLICT, "worker profile '$profile_id' revision conflict: expected $expected_revision, got $actual_revision"))
+            err => fail err
+        })
+    }
+    .None
+}
+
+fn dispatch_team_template_rpc(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    req: protocol.RpcRequest,
+    now: str,
+) -> Option<DispatchResult> needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    if req.method == protocol.METHOD_TEAM_TEMPLATE_LIST {
+        let res = protocol.TeamTemplateListResult {
+            templates: daemon.bots.list_team_templates(),
+        }
+        return .Some(plain_result(protocol.RpcResponse.success(req.id, std.json.encode(res))))
+    }
+    if req.method == protocol.METHOD_TEAM_TEMPLATE_PREVIEW {
+        let params = std.json.decode<protocol.TeamTemplatePreviewParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid team_template.preview params JSON")))
+        }
+        return .Some(try {
+            let preview = daemon.bots.preview_team_template(mut db, paths, params)?
+            plain_result(protocol.RpcResponse.success(req.id, std.json.encode(preview)))
+        } catch {
+            daemon.bots.TeamTemplateNotFoundError { template_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TEAM_TEMPLATE_NOT_FOUND, "team template not found: $template_id"))
+            std.sys.IoError { path, .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_BOT_INPUT, "IO error reading template preview: $path"))
+            std.Malformed { .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_BOT_INPUT, "malformed team template input"))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_TEAM_TEMPLATE_APPLY {
+        let params = std.json.decode<protocol.TeamTemplateApplyParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid team_template.apply params JSON")))
+        }
+        let before_seq = daemon.storage.current_seq(mut db)?
+        let (code, message) = try {
+            let applied = daemon.bots.apply_team_template(mut db, paths, params, now)?
+            return .Some(DispatchResult {
+                response: protocol.RpcResponse.success(req.id, std.json.encode(applied.result)),
+                followups: [],
+                broadcasts: applied.events,
+                action: .None,
+                should_stop: false,
+            })
+        } catch {
+            daemon.bots.TeamTemplateNotFoundError { template_id } =>
+                (protocol.ERR_TEAM_TEMPLATE_NOT_FOUND, "team template not found: $template_id")
+            daemon.bots.TeamTemplateConflictError { reason } =>
+                (protocol.ERR_TEAM_TEMPLATE_CONFLICT, reason)
+            daemon.bots.InvalidBotInputError { reason } =>
+                (protocol.ERR_INVALID_BOT_INPUT, reason)
+            daemon.bots.BotAlreadyExistsError { bot_id } =>
+                (protocol.ERR_BOT_ALREADY_EXISTS, "bot already exists: $bot_id")
+            daemon.bots.BotNotFoundError { bot_id } =>
+                (protocol.ERR_BOT_NOT_FOUND, "bot not found: $bot_id")
+            daemon.workers.WorkerProfileAlreadyExistsError { reason, .. } =>
+                (protocol.ERR_WORKER_PROFILE_ALREADY_EXISTS, reason)
+            daemon.workers.InvalidWorkerInputError { reason } =>
+                (protocol.ERR_INVALID_WORKER_INPUT, reason)
+            daemon.skills.InvalidSkillInputError { reason } =>
+                (protocol.ERR_INVALID_SKILL_INPUT, reason)
+            daemon.skills.SkillNotFoundError { name } =>
+                (protocol.ERR_SKILL_NOT_FOUND, "skill not found: $name")
+            daemon.wakes.WakeAlreadyExistsError { wake_id } =>
+                (protocol.ERR_WAKE_ALREADY_EXISTS, "wake already exists: $wake_id")
+            daemon.wakes.InvalidWakeInputError { reason } =>
+                (protocol.ERR_INVALID_WAKE_INPUT, reason)
+            std.sys.IoError { path, .. } =>
+                (protocol.ERR_INVALID_BOT_INPUT, "IO error applying team template: $path")
+            std.Malformed { .. } =>
+                (protocol.ERR_INVALID_BOT_INPUT, "malformed team template input")
+            // Only `bsqlite.Error` is left; it must reach the broadcast below too.
+            e => {
+                daemon.storage.append_log(paths, "team_template.apply request=${params.request_id} database error: $e")
+                (protocol.ERR_INVALID_BOT_INPUT, "database error applying team template; retry to resume")
+            }
+        }
+        // A failed apply may have already created the bot: publish what exists so clients never miss it.
+        return .Some(DispatchResult {
+            response: protocol.RpcResponse.failure(req.id, code, message),
+            followups: [],
+            broadcasts: daemon.storage.events_since(mut db, before_seq)?,
+            action: .None,
+            should_stop: false,
+        })
+    }
+    .None
+}
+
+fn dispatch_wake_rpc(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    effective_path: str,
+    req: protocol.RpcRequest,
+    now: str,
+) -> Option<DispatchResult> needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
+    let followups: Vec<Vec<u8>> = []
+    if req.method == protocol.METHOD_WAKE_RUNS_LIST {
+        let params = std.json.decode<protocol.ListWakeRunsParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid wake.runs.list params JSON")))
+        }
+        let runs: Vec<protocol.WakeRunDto> = []
+        for run in daemon.wakes.list_wake_runs(mut db, params.wake_id, params.limit)? {
+            runs.push(wake_run_dto(run))
+        }
+        return .Some(plain_result(protocol.RpcResponse.success(req.id, std.json.encode(protocol.WakeRunListResult { runs }))))
+    }
+    if req.method == protocol.METHOD_WAKE_CREATE {
+        let params = std.json.decode<daemon.wakes.CreateWakeParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid wake.create params JSON")))
+        }
+        return .Some(try {
+            let created = daemon.wakes.create_wake(mut db, params, now)?
+            let apr_json = match created.approval {
+                .Some(a) => std.json.encode(a)
+                .None => "null"
+            }
+            let body = "{\"wake\":${std.json.encode(created.wake)},\"approval\":$apr_json}"
+            DispatchResult {
+                response: protocol.RpcResponse.success(req.id, body),
+                followups,
+                broadcasts: created.events,
+                action: .None,
+                should_stop: false,
+            }
+        } catch {
+            daemon.wakes.WakeAlreadyExistsError { wake_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_WAKE_ALREADY_EXISTS, "wake already exists: $wake_id"))
+            daemon.wakes.InvalidWakeInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_WAKE_INPUT, reason))
+            daemon.bots.BotNotFoundError { bot_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_BOT_NOT_FOUND, "bot not found: $bot_id"))
+            daemon.tickets.TicketNotFoundError { ticket_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TICKET_NOT_FOUND, "ticket not found: $ticket_id"))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_WAKE_LIST {
+        let params = if req.params_json.trim().is_empty() {
+            daemon.wakes.ListWakesParams {}
+        } else {
+            std.json.decode<daemon.wakes.ListWakesParams>(req.params_json) catch {
+                std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid wake.list params JSON")))
+            }
+        }
+        let listed = daemon.wakes.list_wakes(mut db, params)?
+        let items = daemon.wakes.with_run_stats(mut db, listed, now)?
+        return .Some(plain_result(protocol.RpcResponse.success(req.id, std.json.encode(items))))
+    }
+    if req.method == protocol.METHOD_WAKE_UPDATE {
+        let params = std.json.decode<daemon.wakes.UpdateWakeParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid wake.update params JSON")))
+        }
+        return .Some(try {
+            let updated = daemon.wakes.update_wake(mut db, params, now)?
+            DispatchResult {
+                response: protocol.RpcResponse.success(req.id, std.json.encode(wake_with_stats(mut db, updated.wake, now)?)),
+                followups,
+                broadcasts: updated.events,
+                action: .None,
+                should_stop: false,
+            }
+        } catch {
+            daemon.wakes.WakeNotFoundError { wake_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_WAKE_NOT_FOUND, "wake not found: $wake_id"))
+            daemon.wakes.InvalidWakeInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_WAKE_INPUT, reason))
+            daemon.bots.BotNotFoundError { bot_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_BOT_NOT_FOUND, "bot not found: $bot_id"))
+            daemon.tickets.TicketNotFoundError { ticket_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TICKET_NOT_FOUND, "ticket not found: $ticket_id"))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_WAKE_TOGGLE {
+        let params = std.json.decode<daemon.wakes.ToggleWakeParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid wake.toggle params JSON")))
+        }
+        return .Some(try {
+            let toggled = daemon.wakes.toggle_wake(mut db, params, now)?
+            DispatchResult {
+                response: protocol.RpcResponse.success(req.id, std.json.encode(wake_with_stats(mut db, toggled.wake, now)?)),
+                followups,
+                broadcasts: [toggled.event],
+                action: .None,
+                should_stop: false,
+            }
+        } catch {
+            daemon.wakes.WakeNotFoundError { wake_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_WAKE_NOT_FOUND, "wake not found: $wake_id"))
+            daemon.wakes.InvalidWakeInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_WAKE_INPUT, reason))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_WAKE_RUN_NOW {
+        let params = std.json.decode<daemon.wakes.WakeIdParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid wake.run_now params JSON")))
+        }
+        return .Some(try {
+            let wake_check: Option<daemon.wakes.Wake> = try {
+                Option.Some(daemon.wakes.get_wake(mut db, params.wake_id)?)
+            } catch {
+                daemon.wakes.WakeNotFoundError { .. } => .None
+                err => fail err
+            }
+            if wake_check is .Some(w) {
+                let bot_paused = try {
+                    daemon.bots.get_bot(mut db, w.bot_id)?.paused
+                } catch {
+                    daemon.bots.BotNotFoundError { .. } => false
+                    err => fail err
+                }
+                if bot_paused {
+                    return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_BOT_INPUT, "bot is paused; resume it before running wakes")))
+                }
+            }
+            let ran = daemon.wakes.run_wake_now(mut db, params.wake_id, .None, gh_cli_in(effective_path), now)?
+            let run = ran.run
+            if ran.fired && ran.wake.kind == "pr_watch" && wake_check is .Some(before) {
+                run = record_pr_watch_run(mut db, before.cursor_json, ran.wake, ran.events, now)?
+            }
+            let run_events: Vec<protocol.EventEnvelope> = []
+            for ev in ran.events {
+                run_events.push(ev.clone())
+            }
+            let run_id = ""
+            if run is .Some(started) {
+                run_id = started.run_id.clone()
+                run_events.push(wake_run_started_event(mut db, started)?)
+                if !ran.wake_bot {
+                    if close_wake_run(mut db, paths, run_id, ("succeeded", "Fired without waking the bot.", ""))? is .Some(ev) {
+                        run_events.push(ev)
+                    }
+                    run_id = ""
+                }
+            }
+            let res = daemon.wakes.WakeRunNowResult {
+                wake: wake_with_stats(mut db, ran.wake, now)?,
+                fired: ran.fired,
+                wake_bot: ran.wake_bot,
+                last_event: ran.wake.last_event.clone(),
+                last_note: ran.wake.last_note.clone(),
+            }
+            let action = if ran.wake_bot {
+                let target_chat = match ran.wake.chat_id {
+                    .Some(cid) if !cid.is_empty() => cid.clone()
+                    _ => daemon.bots.home_chat_id(mut db, ran.wake.bot_id) catch {
+                        daemon.bots.BotNotFoundError { bot_id } => {
+                            if !run_id.is_empty() {
+                                if close_wake_run(mut db, paths, run_id, ("failed", "", "bot not found: $bot_id"))? is .Some(ev) {
+                                    run_events.push(ev)
+                                }
+                            }
+                            return .Some(DispatchResult {
+                                response: protocol.RpcResponse.failure(req.id, protocol.ERR_BOT_NOT_FOUND, "bot not found: $bot_id"),
+                                followups,
+                                broadcasts: run_events,
+                                action: .None,
+                                should_stop: false,
+                            })
+                        }
+                        err => fail err
+                    }
+                }
+                EngineAction.SendMessage {
+                    chat_id: target_chat,
+                    bot_id: ran.wake.bot_id.clone(),
+                    message_id: daemon.bots.new_id("msg"),
+                    text: ran.wake_text.clone(),
+                }
+            } else {
+                EngineAction.None
+            }
+            DispatchResult {
+                response: protocol.RpcResponse.success(req.id, std.json.encode(res)),
+                followups,
+                broadcasts: run_events,
+                action,
+                should_stop: false,
+                wake_run_id: run_id,
+            }
+        } catch {
+            daemon.wakes.WakeNotFoundError { wake_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_WAKE_NOT_FOUND, "wake not found: $wake_id"))
+            daemon.wakes.InvalidWakeInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_WAKE_INPUT, reason))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_WAKE_DELETE {
+        let params = std.json.decode<daemon.wakes.WakeIdParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid wake.delete params JSON")))
+        }
+        return .Some(try {
+            let deleted = daemon.wakes.delete_wake(mut db, params.wake_id, now)?
+            let body = "{\"wake_id\":${std.json.encode(deleted.wake_id)}}"
+            DispatchResult {
+                response: protocol.RpcResponse.success(req.id, body),
+                followups,
+                broadcasts: deleted.events,
+                action: .None,
+                should_stop: false,
+            }
+        } catch {
+            daemon.wakes.WakeNotFoundError { wake_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_WAKE_NOT_FOUND, "wake not found: $wake_id"))
+            err => fail err
+        })
+    }
+    .None
+}
+
+fn transfer_ticket(
+    mut db: bsqlite.Database,
+    params: daemon.tickets.TransferTicketParams,
+    now: str,
+) -> (daemon.tickets.TicketTransferred, Vec<protocol.EventEnvelope>) needs { std.sys.Fs, std.sys.Random } fails { daemon.tickets.TicketNotFoundError, daemon.bots.BotNotFoundError, daemon.tickets.InvalidTicketInputError, bsqlite.Error } {
+    let _ = daemon.tickets.validate_ticket_id(params.ticket_id)?
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let ticket = try {
+        daemon.tickets.get_ticket(mut db, params.ticket_id)?
+    } catch {
+        e => { daemon.storage.rollback_quiet(mut db); fail e }
+    }
+    let target_bot = try {
+        daemon.bots.get_bot(mut db, params.to_bot_id)?
+    } catch {
+        e => { daemon.storage.rollback_quiet(mut db); fail e }
+    }
+    let target_chat_id = try {
+        daemon.bots.home_chat_id(mut db, target_bot.bot_id)?
+    } catch {
+        e => { daemon.storage.rollback_quiet(mut db); fail e }
+    }
+    let from_bot_id = ticket.bot_id.clone()
+    let from_chat_id = ticket.chat_id.clone()
+    let tx_err: Option<bsqlite.Error> = try {
+        let updated = daemon.tickets.reassign_ticket_in_tx(mut db, daemon.tickets.ReassignTicketSpec {
+            ticket_id: ticket.ticket_id.clone(),
+            to_bot_id: target_bot.bot_id.clone(),
+            to_chat_id: target_chat_id.clone(),
+            now: now.clone(),
+        }) catch {
+            daemon.tickets.TicketNotFoundError { .. } => fail bsqlite.Error.NotFound
+            e => fail e
+        }
+        let moved_workers = daemon.workers.reassign_for_ticket_in_tx(mut db, ticket.ticket_id, target_bot.bot_id, target_chat_id)?
+        let moved_wakes = daemon.wakes.reassign_for_ticket_in_tx(mut db, ticket.ticket_id, target_bot.bot_id, target_chat_id)?
+        let withdrawn_events = daemon.approvals.withdraw_pending_ticket_approvals_in_tx(mut db, ticket.ticket_id, "worker_launch", now)?
+        daemon.approvals.reassign_for_ticket_in_tx(mut db, ticket.ticket_id, target_bot.bot_id, target_chat_id)?
+        daemon.storage.migrate_ticket_deliveries_in_tx(mut db, ticket.ticket_id, target_bot.bot_id, target_chat_id)?
+        let note_body = "[System note: Ticket ${ticket.key_prefix}-${ticket.number} ('${ticket.title}') was transferred to you with $moved_workers worker(s) and $moved_wakes wake(s).]"
+        daemon.storage.append_bot_turn_note(mut db, daemon.storage.BotTurnNote {
+            note_id: daemon.bots.new_id("note"),
+            bot_id: target_bot.bot_id.clone(),
+            chat_id: target_chat_id.clone(),
+            kind: "ticket_transfer",
+            body: note_body,
+            created_at: now.clone(),
+        })?
+        let event = daemon.tickets.append_transferred_event_in_tx(mut db, daemon.tickets.TransferredEventSpec {
+            updated: updated.clone(),
+            from_bot_id: from_bot_id.clone(),
+            from_chat_id: from_chat_id.clone(),
+            to_bot_id: target_bot.bot_id.clone(),
+            to_chat_id: target_chat_id.clone(),
+            moved_workers,
+            moved_wakes,
+            now: now.clone(),
+        })?
+        let _ = db.exec("COMMIT;")?
+        return (daemon.tickets.TicketTransferred {
+            ticket: updated,
+            from_bot_id,
+            from_chat_id,
+            to_bot_id: target_bot.bot_id.clone(),
+            to_chat_id: target_chat_id,
+            moved_workers,
+            moved_wakes,
+            event,
+        }, withdrawn_events)
+    } catch {
+        e => .Some(e)
+    }
+    daemon.storage.rollback_quiet(mut db)
+    let .Some(err) = tx_err else { fail bsqlite.Error.Transaction }
+    fail err
+}

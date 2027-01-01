@@ -1,0 +1,783 @@
+/// GitHub PR snapshot fetching, merge proof validation, safe PR merge with a durable intent, and tx merge
+/// recording.
+namespace daemon.tickets
+
+pub const GH_TIMEOUT_NS: u64 = 5_000_000_000
+
+/// Normalized snapshot of a GitHub Pull Request (produced by `gh` or injected in unit tests).
+@derive(std.Json, std.Eq, std.Show)
+pub struct PrSnapshot {
+    pub repo: str
+    pub number: u64
+    pub head_sha: str = ""
+    pub author: str = ""
+    pub head_branch: str = ""
+    pub checks_hash: str = ""
+    pub latest_review_id: str = ""
+    pub latest_review_author: str = ""
+    pub latest_comment_id: str = ""
+    pub latest_comment_author: str = ""
+    pub state: str = "OPEN"
+    pub merged: bool = false
+    pub merged_at: str = ""
+    pub url: str = ""
+    pub checks_passed: u64 = 0
+    pub checks_total: u64 = 0
+    pub summary: str = ""
+}
+
+fn is_repo_segment_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '.'
+        || b == '_'
+        || b == '-'
+}
+
+fn validate_repo_segment(seg: str, label: str) fails { InvalidTicketInputError } {
+    if seg.is_empty() {
+        fail InvalidTicketInputError { reason: "repo $label must not be empty" }
+    }
+    if seg == "." || seg == ".." || seg.starts_with("-") || seg.contains("..") {
+        fail InvalidTicketInputError { reason: "invalid repo $label '$seg'" }
+    }
+    for i in 0..seg.len() {
+        if !is_repo_segment_char(seg.byte(i)) {
+            fail InvalidTicketInputError { reason: "repo $label contains invalid character" }
+        }
+    }
+}
+
+/// Strictly validates GitHub repo slug `[A-Za-z0-9._-]+/[A-Za-z0-9._-]+`, rejecting flags and shell metacharacters.
+pub fn validate_repo_slug(raw: str) -> str fails { InvalidTicketInputError } {
+    let s = raw.trim()
+    if s.is_empty() {
+        fail InvalidTicketInputError { reason: "repo must not be empty" }
+    }
+    if s.starts_with("-") || s.len() > 200 {
+        fail InvalidTicketInputError { reason: "invalid repo '$s'" }
+    }
+    let slash_idx: Option<u64> = .None
+    for i in 0..s.len() {
+        if s.byte(i) == '/' {
+            if slash_idx.is_some() {
+                fail InvalidTicketInputError { reason: "repo must contain exactly one '/'" }
+            }
+            slash_idx = .Some(i)
+        }
+    }
+    let .Some(pos) = slash_idx else {
+        fail InvalidTicketInputError { reason: "repo must have format owner/name" }
+    }
+    let owner = s[0..pos].clone()
+    let name = s[pos + 1..s.len()].clone()
+    validate_repo_segment(owner, "owner")?
+    validate_repo_segment(name, "name")?
+    s
+}
+
+fn json_get_str(doc: std.json.Value, key: str) -> Option<str> {
+    let .Object { keys, values } = doc else { return .None }
+    for i in 0..keys.len() {
+        if keys.get(i) == key {
+            if values.get(i) is .Str { value } {
+                return .Some(value.clone())
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Parses JSON returned by `gh pr view <num> --repo <repo> --json headRefOid,statusCheckRollup,reviews,comments,state,mergedAt,url`.
+pub fn parse_gh_pr_json(repo: str, number: u64, raw_json: str) -> PrSnapshot fails { InvalidTicketInputError } {
+    let clean_repo = validate_repo_slug(repo)?
+    if number == 0 {
+        fail InvalidTicketInputError { reason: "PR number must be a positive integer" }
+    }
+    let doc = std.json.decode<std.json.Value>(raw_json) catch {
+        std.json.Bad { .. } => fail InvalidTicketInputError { reason: "failed to parse gh pr view JSON output" }
+    }
+    let .Object { keys, values } = doc else {
+        fail InvalidTicketInputError { reason: "gh pr view JSON must be an object" }
+    }
+    let head_sha = ""
+    let author = ""
+    let head_branch = ""
+    let state = "OPEN"
+    let merged_at = ""
+    let url = ""
+    let checks_passed: u64 = 0
+    let checks_total: u64 = 0
+    let check_lines: Vec<str> = []
+    let latest_review_id = ""
+    let latest_review_author = ""
+    let latest_comment_id = ""
+    let latest_comment_author = ""
+
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        let v = values.get(i)
+        match k {
+            "headRefOid" => {
+                if v is .Str { value } { head_sha = value.clone() }
+            }
+            "headRefName" => {
+                if v is .Str { value } { head_branch = value.clone() }
+            }
+            "author" => {
+                author = json_get_str(v, "login") ?? ""
+            }
+            "state" => {
+                if v is .Str { value } { state = value.clone() }
+            }
+            "mergedAt" => {
+                if v is .Str { value } { merged_at = value.clone() }
+            }
+            "url" => {
+                if v is .Str { value } { url = value.clone() }
+            }
+            "statusCheckRollup" => {
+                if v is .List { items } {
+                    for ci in 0..items.len() {
+                        let item = items.get(ci)
+                        let cname = json_get_str(item, "name") ?? (json_get_str(item, "context") ?? "check-$ci")
+                        let cstatus = json_get_str(item, "status") ?? (json_get_str(item, "state") ?? "")
+                        let cconc = json_get_str(item, "conclusion") ?? (json_get_str(item, "state") ?? "")
+                        checks_total += 1
+                        if std.text.eq_ignore_ascii_case(cconc, "SUCCESS")
+                            || std.text.eq_ignore_ascii_case(cconc, "NEUTRAL")
+                            || std.text.eq_ignore_ascii_case(cconc, "SKIPPED")
+                        {
+                            checks_passed += 1
+                        }
+                        check_lines.push("$cname:$cstatus:$cconc")
+                    }
+                }
+            }
+            "reviews" => {
+                if v is .List { items } && items.len() > 0 {
+                    let last = items.get(items.len() - 1)
+                    latest_review_id = json_get_str(last, "id") ?? ""
+                    let .Object { keys: rk, values: rv } = last else { continue }
+                    for ri in 0..rk.len() {
+                        if rk.get(ri) == "author" {
+                            latest_review_author = json_get_str(rv.get(ri), "login") ?? ""
+                        }
+                    }
+                }
+            }
+            "comments" => {
+                if v is .List { items } && items.len() > 0 {
+                    let last = items.get(items.len() - 1)
+                    latest_comment_id = json_get_str(last, "id") ?? ""
+                    let .Object { keys: ck, values: cv } = last else { continue }
+                    for ci in 0..ck.len() {
+                        if ck.get(ci) == "author" {
+                            latest_comment_author = json_get_str(cv.get(ci), "login") ?? ""
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    check_lines.sort()
+    let checks_hash = if check_lines.is_empty() { "" } else { daemon.storage.sha256_hex(std.text.join(check_lines, "\n")) }
+    let merged = !merged_at.trim().is_empty() || std.text.eq_ignore_ascii_case(state.trim(), "MERGED")
+    let summary = "$clean_repo#$number [$state] checks $checks_passed/$checks_total"
+    PrSnapshot {
+        repo: clean_repo,
+        number,
+        head_sha,
+        author,
+        head_branch,
+        checks_hash,
+        latest_review_id,
+        latest_review_author,
+        latest_comment_id,
+        latest_comment_author,
+        state,
+        merged,
+        merged_at,
+        url,
+        checks_passed,
+        checks_total,
+        summary,
+    }
+}
+
+/// The `gh` to run, resolved by the caller on the daemon's effective `PATH`: a daemon started from Finder
+/// inherits a `PATH` without Homebrew.
+pub struct GhCli {
+    pub program: str
+    pub env: Option<Vec<str>> = .None
+    pub timeout_ns: u64 = GH_TIMEOUT_NS
+}
+
+fn gh_command(gh: GhCli, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(gh.program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.env = gh.env.clone()
+    cmd.timeout_ns = gh.timeout_ns
+    cmd
+}
+
+/// Fetches live PR metadata via `gh` using direct argv invocation (no shell).
+pub fn fetch_pr_snapshot_with(gh: GhCli, repo: str, number: u64) -> PrSnapshot needs { std.sys.Process } fails { InvalidTicketInputError } {
+    let clean_repo = validate_repo_slug(repo)?
+    if number == 0 {
+        fail InvalidTicketInputError { reason: "PR number must be a positive integer" }
+    }
+    let cmd = gh_command(gh, ["pr", "view", "$number", "--repo", clean_repo.clone(), "--json", "headRefOid,headRefName,author,statusCheckRollup,reviews,comments,state,mergedAt,url"])
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .TimedOut {
+                fail InvalidTicketInputError { reason: "gh pr view timed out" }
+            }
+            fail InvalidTicketInputError { reason: "failed to invoke gh CLI" }
+        }
+    }
+    if out.status != (std.sys.Exit.Code { code: 0 }) {
+        fail InvalidTicketInputError { reason: "gh pr view failed: ${out.stderr.trim()}" }
+    }
+    parse_gh_pr_json(clean_repo, number, out.stdout)?
+}
+
+/// Validates PR merge method strictly (`"squash" | "merge" | "rebase"`).
+pub fn validate_merge_method(raw: str) -> str fails { InvalidTicketInputError } {
+    let m = if raw.trim().is_empty() { "squash" } else { raw.trim() }
+    match m {
+        "squash" | "merge" | "rebase" => m.clone()
+        _ => fail InvalidTicketInputError { reason: "invalid merge method '$m' (expected squash|merge|rebase)" }
+    }
+}
+
+pub fn mark_pr_merged_in_tx(
+    mut db: bsqlite.Database,
+    ticket_id: Option<str>,
+    repo: str,
+    number: u64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if ticket_id is .Some(tid) && !tid.is_empty() {
+        let _ = db.exec_params(
+            "UPDATE ticket_prs SET merged = 1, merge_state = 'merged' WHERE ticket_id = ?1 AND repo = ?2 AND number = ?3",
+            [
+                daemon.storage.text(tid),
+                daemon.storage.text(repo),
+                daemon.storage.uint(number),
+            ],
+        )?
+    } else {
+        let _ = db.exec_params(
+            "UPDATE ticket_prs SET merged = 1, merge_state = 'merged' WHERE repo = ?1 AND number = ?2",
+            [daemon.storage.text(repo), daemon.storage.uint(number)],
+        )?
+    }
+}
+
+/// Builds a `PrProofResult` from a fetched or injected `PrSnapshot`.
+pub fn pr_proof_with_snapshot(
+    mut db: bsqlite.Database,
+    params: PrProofParams,
+    snapshot: PrSnapshot,
+) -> PrProofResult needs { std.sys.Fs } fails { TicketNotFoundError, InvalidTicketInputError, bsqlite.Error } {
+    let repo = validate_repo_slug(params.repo)?
+    if params.number == 0 {
+        fail InvalidTicketInputError { reason: "PR number must be a positive integer" }
+    }
+    let _ = get_ticket(mut db, params.ticket_id)?
+    PrProofResult {
+        ticket_id: params.ticket_id.clone(),
+        repo,
+        number: params.number,
+        state: snapshot.state.clone(),
+        merged: snapshot.merged,
+        checks_passed: snapshot.checks_passed,
+        checks_total: snapshot.checks_total,
+        head_sha: snapshot.head_sha.clone(),
+        author: snapshot.author.clone(),
+        head_branch: snapshot.head_branch.clone(),
+        url: snapshot.url.clone(),
+        summary: snapshot.summary.clone(),
+    }
+}
+
+/// Fetches live PR proof via `gh` CLI (strict validation, zero shell interpolation).
+pub fn pr_proof(
+    mut db: bsqlite.Database,
+    params: PrProofParams,
+    gh: Option<GhCli>,
+) -> PrProofResult needs { std.sys.Fs, std.sys.Process } fails { TicketNotFoundError, InvalidTicketInputError, bsqlite.Error } {
+    let repo = validate_repo_slug(params.repo)?
+    if params.number == 0 {
+        fail InvalidTicketInputError { reason: "PR number must be a positive integer" }
+    }
+    let _ = get_ticket(mut db, params.ticket_id)?
+    let .Some(found) = gh else {
+        fail InvalidTicketInputError { reason: GH_MISSING }
+    }
+    let snap = fetch_pr_snapshot_with(found, repo, params.number)?
+    pr_proof_with_snapshot(mut db, params, snap)?
+}
+
+/// Builds the exact `gh pr merge` argv (pins `--match-head-commit` when `expected_head_sha` is non-empty).
+pub fn gh_pr_merge_args(repo: str, number: u64, method: str, expected_head_sha: str) -> Vec<str> fails { InvalidTicketInputError } {
+    let clean_repo = validate_repo_slug(repo)?
+    if number == 0 {
+        fail InvalidTicketInputError { reason: "PR number must be a positive integer" }
+    }
+    let clean_method = validate_merge_method(method)?
+    let args: Vec<str> = ["pr", "merge", "$number", "--repo", clean_repo, "--$clean_method"]
+    let sha = expected_head_sha.trim()
+    if !sha.is_empty() {
+        args.push("--match-head-commit")
+        args.push(sha)
+    }
+    args
+}
+
+const GH_MISSING: str = "gh CLI not found on PATH"
+
+const MERGE_REQUESTED: str = "merging"
+const MERGE_UNCERTAIN: str = "uncertain"
+const MERGE_FAILED: str = "failed"
+const MERGE_DONE: str = "merged"
+
+/// `gh` could not say whether GitHub merged the PR: it is neither reported as merged nor as failed.
+@derive(std.Eq, std.Show)
+pub struct PrMergeUncertainError {
+    pub repo: str
+    pub number: u64
+    pub reason: str
+}
+
+/// How one `gh pr merge` run ended.
+enum GhMergeRun {
+    Succeeded
+    /// `gh` never ran, so GitHub was not asked.
+    NotRun { reason: str }
+    /// `gh` exited with an error. GitHub may still have merged (e.g. it failed afterwards).
+    Refused { reason: str }
+    /// `gh` was cut off with the request in flight.
+    Unanswered { reason: str }
+}
+
+@derive(Copy)
+enum GhPrState {
+    Merged
+    NotMerged
+    Unreadable
+}
+
+/// Runs `gh pr merge <num> --repo <repo> --<method> [--match-head-commit <sha>]` using direct argv invocation (no shell).
+fn run_gh_pr_merge(gh: GhCli, args: Vec<str>) -> GhMergeRun needs { std.sys.Process } {
+    let cmd = gh_command(gh, args)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return match kind {
+                .NotFound | .Denied | .NotPermitted => .NotRun { reason: "failed to invoke gh CLI" }
+                .TimedOut => .Unanswered { reason: "gh pr merge timed out" }
+                _ => .Unanswered { reason: "gh pr merge was interrupted" }
+            }
+        }
+    }
+    if out.status != (std.sys.Exit.Code { code: 0 }) {
+        return .Refused { reason: "gh pr merge failed: ${out.stderr.trim()}" }
+    }
+    .Succeeded
+}
+
+fn probe_pr_state(gh: GhCli, repo: str, number: u64) -> GhPrState needs { std.sys.Process } {
+    try {
+        if fetch_pr_snapshot_with(gh, repo, number)?.merged { .Merged } else { .NotMerged }
+    } catch {
+        InvalidTicketInputError { .. } => .Unreadable
+    }
+}
+
+struct PrKey {
+    ticket_id: str
+    repo: str
+    number: u64
+}
+
+/// `(merge_state, merge_method)` of a linked PR; both empty when no merge was ever requested.
+fn pr_merge_intent(mut db: bsqlite.Database, key: PrKey) -> (str, str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT merge_state, merge_method FROM ticket_prs WHERE ticket_id = ?1 AND repo = ?2 AND number = ?3 LIMIT 1",
+        [daemon.storage.text(key.ticket_id), daemon.storage.text(key.repo), daemon.storage.uint(key.number)],
+    )?
+    if rows.len() == 0 {
+        return ("", "")
+    }
+    (daemon.storage.cell_text(rows, 0, 0), daemon.storage.cell_text(rows, 0, 1))
+}
+
+/// Committed before `gh` runs, so a crash or a lost answer leaves something to reconcile.
+fn record_pr_merge_intent(mut db: bsqlite.Database, key: PrKey, method: str, now: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "INSERT INTO ticket_prs ($PR_COLUMNS, merge_state, merge_method) VALUES (?1, ?2, ?3, '', NULL, 0, ?4, ?5, ?6) ON CONFLICT(ticket_id, repo, number) DO UPDATE SET merge_state = excluded.merge_state, merge_method = excluded.merge_method",
+        [
+            daemon.storage.text(key.ticket_id),
+            daemon.storage.text(key.repo),
+            daemon.storage.uint(key.number),
+            daemon.storage.text(now),
+            daemon.storage.text(MERGE_REQUESTED),
+            daemon.storage.text(method),
+        ],
+    )?
+}
+
+fn settle_pr_merge_intent(mut db: bsqlite.Database, key: PrKey, state: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "UPDATE ticket_prs SET merge_state = ?1 WHERE ticket_id = ?2 AND repo = ?3 AND number = ?4",
+        [daemon.storage.text(state), daemon.storage.text(key.ticket_id), daemon.storage.text(key.repo), daemon.storage.uint(key.number)],
+    )?
+}
+
+/// Whether the ticket already listed the PR before this merge was requested.
+@derive(Copy)
+enum PrLink {
+    Listed
+    OnlyForThisMerge
+}
+
+fn pr_link(mut db: bsqlite.Database, key: PrKey) -> PrLink needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT 1 FROM ticket_prs WHERE ticket_id = ?1 AND repo = ?2 AND number = ?3 LIMIT 1",
+        [daemon.storage.text(key.ticket_id), daemon.storage.text(key.repo), daemon.storage.uint(key.number)],
+    )?
+    if rows.len() == 0 { .OnlyForThisMerge } else { .Listed }
+}
+
+/// A merge known not to have happened: a PR listed only to hold its intent is not left on the ticket.
+fn fail_pr_merge_intent(mut db: bsqlite.Database, key: PrKey, link: PrLink) needs { std.sys.Fs } fails { bsqlite.Error } {
+    match link {
+        .Listed => settle_pr_merge_intent(mut db, key, MERGE_FAILED)?
+        .OnlyForThisMerge => {
+            let _ = db.exec_params(
+                "DELETE FROM ticket_prs WHERE ticket_id = ?1 AND repo = ?2 AND number = ?3",
+                [daemon.storage.text(key.ticket_id), daemon.storage.text(key.repo), daemon.storage.uint(key.number)],
+            )?
+        }
+    }
+}
+
+/// Daemon startup: a merge still `merging` was cut off by a restart, so its outcome is unknown. Flags it and
+/// tells the owner in the ticket's chat.
+pub fn mark_interrupted_pr_merges_uncertain(
+    mut db: bsqlite.Database,
+    now: str,
+) -> Vec<protocol.EventEnvelope> needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT ticket_id, repo, number FROM ticket_prs WHERE merge_state = ?1 ORDER BY ticket_id ASC, repo ASC, number ASC",
+        [daemon.storage.text(MERGE_REQUESTED)],
+    )?
+    let events: Vec<protocol.EventEnvelope> = []
+    for i in 0..rows.len() {
+        let key = PrKey {
+            ticket_id: daemon.storage.cell_text(rows, i, 0),
+            repo: daemon.storage.cell_text(rows, i, 1),
+            number: daemon.storage.cell_u64(rows, i, 2),
+        }
+        settle_pr_merge_intent(mut db, key, MERGE_UNCERTAIN)?
+        let ticket: Option<Ticket> = try {
+            .Some(get_ticket(mut db, key.ticket_id)?)
+        } catch {
+            TicketNotFoundError { .. } => .None
+            e => fail e
+        }
+        let .Some(found) = ticket else { continue }
+        let note = "Merge of ${key.repo}#${key.number} was interrupted by a restart. Check GitHub; requesting the merge again is safe."
+        let payload = "{\"ticket_id\":${std.json.encode(found.ticket_id)},\"event\":\"pr_merge_uncertain\",\"repo\":${std.json.encode(key.repo)},\"number\":${key.number},\"text\":${std.json.encode(note)}}"
+        let told: Option<protocol.EventEnvelope> = try {
+            .Some(daemon.chats.append_block(mut db, daemon.chats.NewBlock {
+                chat_id: found.chat_id.clone(),
+                block_id: daemon.bots.new_id("blk"),
+                kind: "TicketEvent",
+                payload_json: payload,
+                created_at: now.clone(),
+            })?.event)
+        } catch {
+            daemon.chats.ChatNotFoundError { .. } | daemon.chats.InvalidChatInputError { .. } => .None
+            e => fail e
+        }
+        if told is .Some(event) {
+            events.push(event.clone())
+        }
+    }
+    events
+}
+
+fn finalize_pr_merge(
+    mut db: bsqlite.Database,
+    ticket: Ticket,
+    repo: str,
+    number: u64,
+    method: str,
+    now: str,
+) -> PrMergeOutcome needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let events: Vec<protocol.EventEnvelope> = []
+    let note = "Merged PR $repo#$number via $method (ticket remains open)."
+    let blk_payload = "{\"ticket_id\":${std.json.encode(ticket.ticket_id)},\"event\":\"pr_merged\",\"repo\":${std.json.encode(repo)},\"number\":$number,\"method\":${std.json.encode(method)},\"text\":${std.json.encode(note)}}"
+    let notice_block: Option<daemon.chats.Block> = .None
+    let pr = TicketPr {
+        ticket_id: ticket.ticket_id.clone(),
+        repo: repo.clone(),
+        number,
+        title: "",
+        worker_id: .None,
+        merged: true,
+        created_at: now.clone(),
+    }
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let tx_err: Option<bsqlite.Error> = try {
+        let _ = db.exec_params(
+            "INSERT INTO ticket_prs ($PR_COLUMNS, merge_state, merge_method) VALUES (?1, ?2, ?3, '', NULL, 1, ?4, ?5, ?6) ON CONFLICT(ticket_id, repo, number) DO UPDATE SET merged = 1, merge_state = excluded.merge_state, merge_method = excluded.merge_method",
+            [
+                daemon.storage.text(ticket.ticket_id),
+                daemon.storage.text(repo),
+                daemon.storage.uint(number),
+                daemon.storage.text(now),
+                daemon.storage.text(MERGE_DONE),
+                daemon.storage.text(method),
+            ],
+        )?
+        let _ = db.exec_params(
+            "UPDATE tickets SET updated_at = ?1 WHERE ticket_id = ?2",
+            [daemon.storage.text(now), daemon.storage.text(ticket.ticket_id)],
+        )?
+        let pr_payload = std.json.encode(pr)
+        let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_TICKET_PR_LINKED,
+            entity_id: ticket.ticket_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: pr_payload.clone(),
+        })?
+        events.push(protocol.EventEnvelope {
+            seq,
+            event_type: protocol.EVENT_TICKET_PR_LINKED,
+            entity_id: ticket.ticket_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: pr_payload,
+        })
+        let maybe_blk: Option<daemon.chats.BlockAppended> = try {
+            .Some(daemon.chats.append_block_in_tx(mut db, daemon.chats.NewBlock {
+                chat_id: ticket.chat_id.clone(),
+                block_id: daemon.bots.new_id("blk"),
+                kind: "TicketEvent",
+                payload_json: blk_payload,
+                created_at: now.clone(),
+            })?)
+        } catch {
+            daemon.chats.InvalidChatInputError { .. } => .None
+            e => fail e
+        }
+        if maybe_blk is .Some(appended) {
+            events.push(appended.event)
+            notice_block = .Some(appended.block)
+        }
+        let _ = db.exec("COMMIT;")?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if tx_err is .Some(err) {
+        daemon.storage.rollback_quiet(mut db)
+        fail err
+    }
+    PrMergeOutcome {
+        result: PrMergeResult {
+            ticket_id: ticket.ticket_id.clone(),
+            repo: repo.clone(),
+            number,
+            method: method.clone(),
+            merged: true,
+            approval_required: false,
+            approval_id: .None,
+            wake_bot: true,
+            wake_text: note,
+        },
+        events,
+        notice_block,
+    }
+}
+
+/// Merges a PR with `Full`/`Ask` permission gating:
+/// - In `"ask"` mode (unless `approved = true`), creates a pending `Approval(kind="pr_merge")` and does NOT invoke merge.
+/// - In `"full"` mode (or `approved = true`), executes `merge_fn`, marks `ticket_prs.merged = 1`,
+///   appends a 1-line `TicketEvent`, wakes the Bot, and **NEVER auto-closes the Ticket**.
+pub fn pr_merge_with_runner(
+    mut db: bsqlite.Database,
+    params: PrMergeParams,
+    approved: bool,
+    merge_fn: (str, u64, str) -> bool,
+    now: str,
+) -> PrMergeOutcome needs { std.sys.Fs, std.sys.Random } fails { TicketNotFoundError, InvalidTicketInputError, daemon.bots.BotNotFoundError, bsqlite.Error } {
+    let repo = validate_repo_slug(params.repo)?
+    if params.number == 0 {
+        fail InvalidTicketInputError { reason: "PR number must be a positive integer" }
+    }
+    let method = validate_merge_method(params.method)?
+    let ticket = get_ticket(mut db, params.ticket_id)?
+    let bot = daemon.bots.get_bot(mut db, ticket.bot_id)?
+
+    if !approved && bot.permission != "full" {
+        let expected_sha = params.expected_head_sha.trim()
+        let apr_payload = "{\"ticket_id\":${std.json.encode(ticket.ticket_id)},\"repo\":${std.json.encode(repo)},\"number\":${params.number},\"method\":${std.json.encode(method)},\"expected_head_sha\":${std.json.encode(expected_sha)}}"
+        let events: Vec<protocol.EventEnvelope> = []
+        let notice_block: Option<daemon.chats.Block> = .None
+        let created_apr_opt: Option<daemon.approvals.ApprovalMutated> = .None
+        let dup_apr_id: Option<str> = .None
+        let _ = db.exec("BEGIN IMMEDIATE;")?
+        let tx_err: Option<bsqlite.Error> = try {
+            let created_apr = daemon.approvals.request_approval_in_tx(mut db, daemon.approvals.CreateApprovalParams {
+                bot_id: ticket.bot_id.clone(),
+                chat_id: ticket.chat_id.clone(),
+                ticket_id: .Some(ticket.ticket_id.clone()),
+                kind: "pr_merge",
+                payload_json: apr_payload,
+            }, now)?
+            events.push(created_apr.event.clone())
+            let maybe_blk: Option<daemon.chats.BlockAppended> = try {
+                .Some(daemon.chats.append_block_in_tx(mut db, daemon.chats.NewBlock {
+                    chat_id: ticket.chat_id.clone(),
+                    block_id: daemon.bots.new_id("blk"),
+                    kind: "Approval",
+                    payload_json: std.json.encode(created_apr.approval),
+                    created_at: now.clone(),
+                })?)
+            } catch {
+                daemon.chats.InvalidChatInputError { .. } => .None
+                e => fail e
+            }
+            if maybe_blk is .Some(appended) {
+                events.push(appended.event)
+                notice_block = .Some(appended.block)
+            }
+            created_apr_opt = .Some(created_apr)
+            let _ = db.exec("COMMIT;")?
+            .None
+        } catch {
+            daemon.approvals.ApprovalAlreadyExistsError { approval_id } => {
+                dup_apr_id = .Some(approval_id)
+                .None
+            }
+            e => .Some(e)
+        }
+        if dup_apr_id is .Some(approval_id) {
+            daemon.storage.rollback_quiet(mut db)
+            return PrMergeOutcome {
+                result: PrMergeResult {
+                    ticket_id: ticket.ticket_id.clone(),
+                    repo,
+                    number: params.number,
+                    method,
+                    merged: false,
+                    approval_required: true,
+                    approval_id: .Some(approval_id),
+                    wake_bot: false,
+                    wake_text: "",
+                },
+                events: [],
+                notice_block: .None,
+            }
+        }
+        if tx_err is .Some(err) {
+            daemon.storage.rollback_quiet(mut db)
+            fail err
+        }
+        let .Some(created_apr) = created_apr_opt else { fail bsqlite.Error.Transaction }
+        return PrMergeOutcome {
+            result: PrMergeResult {
+                ticket_id: ticket.ticket_id.clone(),
+                repo,
+                number: params.number,
+                method,
+                merged: false,
+                approval_required: true,
+                approval_id: .Some(created_apr.approval.approval_id.clone()),
+                wake_bot: false,
+                wake_text: "",
+            },
+            events,
+            notice_block,
+        }
+    }
+
+    if !merge_fn(repo.clone(), params.number, method.clone()) {
+        fail InvalidTicketInputError { reason: "failed to merge PR $repo#${params.number}" }
+    }
+    finalize_pr_merge(mut db, ticket, repo, params.number, method, now)?
+}
+
+/// Live `ticket.pr_merge` using the real `gh pr merge` CLI (when allowed/approved). The intent is committed
+/// before `gh` runs; a lost or failed answer is checked against GitHub with `gh pr view`, and a merge whose
+/// outcome stays unknown is kept `uncertain` for the next attempt to settle.
+pub fn pr_merge(
+    mut db: bsqlite.Database,
+    params: PrMergeParams,
+    approved: bool,
+    gh: Option<GhCli>,
+    now: str,
+) -> PrMergeOutcome needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { TicketNotFoundError, InvalidTicketInputError, PrMergeUncertainError, daemon.bots.BotNotFoundError, bsqlite.Error } {
+    let repo = validate_repo_slug(params.repo)?
+    if params.number == 0 {
+        fail InvalidTicketInputError { reason: "PR number must be a positive integer" }
+    }
+    let method = validate_merge_method(params.method)?
+    let ticket = get_ticket(mut db, params.ticket_id)?
+    let bot = daemon.bots.get_bot(mut db, ticket.bot_id)?
+    if !approved && bot.permission != "full" {
+        return pr_merge_with_runner(mut db, params, false, { _r, _n, _m => false }, now)?
+    }
+    let args = gh_pr_merge_args(repo, params.number, method, params.expected_head_sha)?
+    let .Some(found) = gh else {
+        fail InvalidTicketInputError { reason: GH_MISSING }
+    }
+    let key = PrKey { ticket_id: ticket.ticket_id.clone(), repo: repo.clone(), number: params.number }
+    // An earlier attempt with no answer may have merged: ask before merging again.
+    let (previous, previous_method) = pr_merge_intent(mut db, key)?
+    if previous == MERGE_REQUESTED || previous == MERGE_UNCERTAIN {
+        match probe_pr_state(found, repo, params.number) {
+            .Merged => return finalize_pr_merge(mut db, ticket, repo, params.number, previous_method, now)?
+            .Unreadable => {
+                settle_pr_merge_intent(mut db, key, MERGE_UNCERTAIN)?
+                fail PrMergeUncertainError { repo, number: params.number, reason: "GitHub could not be asked whether the earlier merge landed" }
+            }
+            .NotMerged => {}
+        }
+    }
+    let link = pr_link(mut db, key)?
+    record_pr_merge_intent(mut db, key, method, now)?
+    let failure = match run_gh_pr_merge(found, args) {
+        .Succeeded => return finalize_pr_merge(mut db, ticket, repo, params.number, method, now)?
+        .NotRun { reason } => {
+            fail_pr_merge_intent(mut db, key, link)?
+            fail InvalidTicketInputError { reason }
+        }
+        .Refused { reason } => (reason.clone(), true)
+        .Unanswered { reason } => (reason.clone(), false)
+    }
+    let (reason, answered) = failure
+    match probe_pr_state(found, repo, params.number) {
+        .Merged => finalize_pr_merge(mut db, ticket, repo, params.number, method, now)?
+        // Only an answered refusal of a PR still open is a failure; a cut-off request may land later.
+        .NotMerged if answered => {
+            fail_pr_merge_intent(mut db, key, link)?
+            fail InvalidTicketInputError { reason }
+        }
+        _ => {
+            settle_pr_merge_intent(mut db, key, MERGE_UNCERTAIN)?
+            fail PrMergeUncertainError { repo, number: params.number, reason }
+        }
+    }
+}

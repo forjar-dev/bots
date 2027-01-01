@@ -1,0 +1,883 @@
+/// Nothing the bot or the owner wrote is lost or copied where it does not belong: memory writes go through
+/// private snapshots and reviewable, revertible changes, and a stale save is refused.
+namespace daemon.server
+
+const KN_MEMORY: str = "# Memory\n\n- Keep this exact line.\n"
+const KN_DUPLICATED_MEMORY: str = "# Memory\n\n- Ship small.\n- Ship small.\n"
+const KN_ALLOW: str = "{\"decision\":\"allow\"}"
+const KN_DENY: str = "{\"decision\":\"deny\"}"
+
+fn kn_opt_in(mut state: ServerState, mut db: bsqlite.Database, bot_id: str) needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
+    let res = kn_rpc(mut state, mut db, protocol.METHOD_BOT_UPDATE, "{\"bot_id\":\"$bot_id\",\"nightly_memory_review\":true}")?
+    assert res.response.ok
+}
+
+fn kn_ticket(mut db: bsqlite.Database, bot_id: str, ticket_id: str, report: str) needs { std.sys.Fs, std.sys.Random } fails { daemon.tickets.TicketAlreadyExistsError, daemon.tickets.TicketNotFoundError, daemon.tickets.InvalidTicketInputError, daemon.bots.BotNotFoundError, daemon.chats.ChatNotFoundError, bsqlite.Error } {
+    let _ = daemon.tickets.create_ticket(mut db, daemon.tickets.CreateTicketParams {
+        ticket_id: .Some(ticket_id.clone()),
+        bot_id: bot_id.clone(),
+        title: "Fix export $ticket_id",
+    }, KN_NOW)?
+    let _ = daemon.tickets.update_ticket(mut db, daemon.tickets.UpdateTicketParams { ticket_id: ticket_id.clone(), report: .Some(report.clone()) }, KN_NOW)?
+}
+
+fn kn_close(mut state: ServerState, mut db: bsqlite.Database, ticket_id: str) -> DispatchResult needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
+    let res = kn_rpc(mut state, mut db, protocol.METHOD_TICKET_CLOSE, "{\"ticket_id\":\"$ticket_id\"}")?
+    assert res.response.ok
+    res
+}
+
+fn kn_review(mut state: ServerState, mut db: bsqlite.Database, bot_id: str, kind: str, ticket_id: str) -> KnowledgeReviewRunResult needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.json.Bad, bsqlite.Error } {
+    let res = kn_rpc(mut state, mut db, protocol.METHOD_KNOWLEDGE_REVIEW_RUN, std.json.encode(protocol.KnowledgeReviewRunParams {
+        bot_id: bot_id.clone(),
+        kind: kind.clone(),
+        ticket_id: ticket_id.clone(),
+    }))?
+    assert res.response.ok
+    std.json.decode<KnowledgeReviewRunResult>(res.response.result_json)?
+}
+
+fn kn_changes(mut db: bsqlite.Database, bot_id: str) -> Vec<protocol.KnowledgeChangeDto> needs { std.sys.Fs } fails { bsqlite.Error } {
+    daemon.skills.list_knowledge_changes(mut db, protocol.KnowledgeChangeListParams { bot_id: bot_id.clone() })?
+}
+
+fn kn_status(mut db: bsqlite.Database, bot_id: str, change_id: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    for change in kn_changes(mut db, bot_id)? {
+        if change.change_id == change_id {
+            return change.status.clone()
+        }
+    }
+    ""
+}
+
+fn kn_proposed(bot: daemon.bots.Bot, change_id: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("${bot.home_dir}/memory/.snapshots/$change_id.proposed")?
+}
+
+fn kn_has_event(events: Vec<protocol.EventEnvelope>, event_type: str) -> bool {
+    for ev in events {
+        if ev.event_type == event_type {
+            return true
+        }
+    }
+    false
+}
+
+fn kn_change_of(result: KnowledgeReviewRunResult) -> protocol.KnowledgeChangeDto {
+    match result.change {
+        .Some(change) => change.clone()
+        .None => protocol.KnowledgeChangeDto { change_id: "", bot_id: "", target: "", review_kind: "" }
+    }
+}
+
+fn kn_fail_review_stage(mut db: bsqlite.Database, ticket_id: str) needs { std.sys.Fs } fails { daemon.tickets.TicketNotFoundError, daemon.tickets.InvalidTicketInputError, daemon.tickets.TicketStageNotFoundError, daemon.tickets.TicketStageConflictError, bsqlite.Error } {
+    let revision: u64 = 0
+    for stage in daemon.tickets.list_ticket_stages(mut db, ticket_id)? {
+        revision = stage.revision
+    }
+    let _ = daemon.tickets.update_ticket_stage(mut db, protocol.UpdateTicketStageParams {
+        ticket_id: ticket_id.clone(),
+        stage_id: "st-1",
+        expected_revision: revision,
+        status: "failed",
+        summary: .Some("Missing test for the empty export."),
+        outcome_reason: "changes_requested",
+    }, KN_NOW)?
+}
+
+fn rows_containing(mut db: bsqlite.Database, table: str, column: str, needle: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    daemon.storage.cell_u64(db.query("SELECT COUNT(*) FROM $table WHERE instr($column, '$needle') > 0")?, 0, 0)
+}
+
+fn leaked_rows(mut db: bsqlite.Database, needle: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    rows_containing(mut db, "event_log", "payload_json", needle)?
+        + rows_containing(mut db, "approvals", "payload_json", needle)?
+        + rows_containing(mut db, "approvals", "decision_json", needle)?
+        + rows_containing(mut db, "blocks", "payload_json", needle)?
+}
+
+fn bot_writes(mut state: ServerState, mut db: bsqlite.Database, bot_id: str, file: str, content: str) -> DispatchResult needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
+    kn_rpc(mut state, mut db, protocol.METHOD_BOT_MEMORY_WRITE, std.json.encode(protocol.MemoryWriteParams {
+        bot_id: bot_id.clone(),
+        file: file.clone(),
+        content: content.clone(),
+        actor: "bot",
+    }))?
+}
+
+fn owner_saves(mut state: ServerState, mut db: bsqlite.Database, bot_id: str, content: str, loaded_hash: str) -> DispatchResult needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
+    kn_rpc(mut state, mut db, protocol.METHOD_BOT_MEMORY_WRITE, std.json.encode(protocol.MemoryWriteParams {
+        bot_id: bot_id.clone(),
+        file: "MEMORY.md",
+        content: content.clone(),
+        expected_base_hash: .Some(loaded_hash.clone()),
+    }))?
+}
+
+fn file_of(bot: daemon.bots.Bot, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("${bot.home_dir}/$name")?
+}
+
+test "an ask bot's reflect touches MEMORY.md only after allow, and deny keeps the original bytes" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-kn-ask-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let state = ServerState.new(paths, "test-mac")?
+        let bot = kn_bot(mut db, paths, "bot-ask", "ask", KN_MEMORY)?
+
+        kn_ticket(mut db, bot.bot_id, "tkt-1", "Freeze the clock in export tests.")?
+        let quiet = kn_close(mut state, mut db, "tkt-1")?
+        assert !kn_has_event(quiet.broadcasts, protocol.EVENT_KNOWLEDGE_DIFF_PROPOSED)
+
+        let denied = kn_review(mut state, mut db, bot.bot_id, "reflect", "tkt-1")?
+        assert denied.requires_owner_approval
+        assert !denied.approval_id.is_empty()
+        assert kn_change_of(denied).approval_id == denied.approval_id
+        assert kn_memory(bot)? == KN_MEMORY
+        let pending = daemon.approvals.list_approvals(mut db, daemon.approvals.ListApprovalsParams { bot_id: .Some("bot-ask"), status: .Some("pending") })?
+        assert pending.len() == 1
+        assert pending[0].kind == protocol.APPROVAL_KIND_KNOWLEDGE_DIFF
+        assert daemon.chats.list_blocks(mut db, pending[0].chat_id, 0, 50)?.len() > 0
+
+        // Asking again does not stack a second approval.
+        let again = kn_review(mut state, mut db, bot.bot_id, "reflect", "tkt-1")?
+        assert again.already_proposed
+        assert again.approval_id == denied.approval_id
+
+        let deny = kn_resolve(mut state, mut db, denied.approval_id, KN_DENY)?
+        assert deny.response.ok
+        assert deny.action is .None
+        assert kn_has_event(deny.broadcasts, protocol.EVENT_KNOWLEDGE_DIFF_REJECTED)
+        assert kn_status(mut db, bot.bot_id, kn_change_of(denied).change_id)? == "rejected"
+        assert kn_memory(bot)? == KN_MEMORY
+
+        kn_ticket(mut db, bot.bot_id, "tkt-2", "Retry the upload once.")?
+        let _ = kn_close(mut state, mut db, "tkt-2")?
+        let allowed = kn_review(mut state, mut db, bot.bot_id, "reflect", "tkt-2")?
+        let change_id = kn_change_of(allowed).change_id
+        let proposed = kn_proposed(bot, change_id)?
+        assert kn_memory(bot)? == KN_MEMORY
+
+        let allow = kn_resolve(mut state, mut db, allowed.approval_id, KN_ALLOW)?
+        assert allow.response.ok
+        assert allow.action is .None
+        assert kn_has_event(allow.broadcasts, protocol.EVENT_APPROVAL_RESOLVED)
+        assert kn_has_event(allow.broadcasts, protocol.EVENT_KNOWLEDGE_DIFF_APPLIED)
+        assert kn_memory(bot)? == proposed
+        assert kn_status(mut db, bot.bot_id, change_id)? == "applied"
+
+        let second = kn_resolve(mut state, mut db, allowed.approval_id, KN_ALLOW)?
+        assert !second.response.ok
+        assert second.response.error_code == .Some(protocol.ERR_APPROVAL_ALREADY_RESOLVED)
+        assert second.broadcasts.len() == 0
+        assert kn_memory(bot)? == proposed
+
+        // Documents and diffs stay out of `event_log`; the diff is read on demand.
+        for ev in daemon.storage.events_since(mut db, 0)? {
+            assert !ev.payload_json.contains("+++ b/")
+        }
+        assert kn_change_of(allowed).diff.contains("+++ b/MEMORY.md")
+    }
+}
+
+test "an owner edit between the proposal and allow ends in conflict without overwriting" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-kn-conflict-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let state = ServerState.new(paths, "test-mac")?
+        let bot = kn_bot(mut db, paths, "bot-ask", "ask", KN_MEMORY)?
+        kn_ticket(mut db, bot.bot_id, "tkt-1", "Freeze the clock in export tests.")?
+        let _ = kn_close(mut state, mut db, "tkt-1")?
+        let review = kn_review(mut state, mut db, bot.bot_id, "reflect", "tkt-1")?
+
+        let _ = daemon.bots.write_memory_file(mut db, bot.bot_id, "MEMORY.md", "# Memory\nOwner edit\n")?
+        let allow = kn_resolve(mut state, mut db, review.approval_id, KN_ALLOW)?
+        assert !allow.response.ok
+        assert allow.response.error_code == .Some(protocol.ERR_KNOWLEDGE_CHANGE_CONFLICT)
+        assert kn_has_event(allow.broadcasts, protocol.EVENT_APPROVAL_RESOLVED)
+        assert kn_has_event(allow.broadcasts, protocol.EVENT_KNOWLEDGE_DIFF_CONFLICTED)
+        assert kn_memory(bot)? == "# Memory\nOwner edit\n"
+        assert kn_status(mut db, bot.bot_id, kn_change_of(review).change_id)? == "conflict"
+    }
+}
+
+test "a full bot's reflect applies directly and revert restores the exact bytes unless edited later" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-kn-revert-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let state = ServerState.new(paths, "test-mac")?
+        let bot = kn_bot(mut db, paths, "bot-full", "full", KN_MEMORY)?
+        let _ = kn_bot(mut db, paths, "bot-other", "full", KN_MEMORY)?
+        kn_ticket(mut db, bot.bot_id, "tkt-1", "Freeze the clock in export tests.")?
+        let _ = kn_close(mut state, mut db, "tkt-1")?
+
+        let review = kn_review(mut state, mut db, bot.bot_id, "reflect", "tkt-1")?
+        assert !review.requires_owner_approval
+        assert review.approval_id.is_empty()
+        let change_id = kn_change_of(review).change_id
+        assert kn_change_of(review).status == "applied"
+        assert kn_memory(bot)? == kn_proposed(bot, change_id)?
+
+        let listed = kn_rpc(mut state, mut db, protocol.METHOD_KNOWLEDGE_CHANGE_LIST, "{\"bot_id\":\"bot-full\"}")?
+        assert std.json.decode<protocol.KnowledgeChangeListResult>(listed.response.result_json)?.changes.len() == 1
+
+        let foreign_params = std.json.encode(protocol.KnowledgeChangeIdParams { change_id: change_id.clone(), bot_id: "bot-other" })
+        for method in [protocol.METHOD_KNOWLEDGE_CHANGE_GET, protocol.METHOD_KNOWLEDGE_CHANGE_REVERT] {
+            let foreign = kn_rpc(mut state, mut db, method, foreign_params)?
+            assert foreign.response.error_code == .Some(protocol.ERR_KNOWLEDGE_CHANGE_NOT_FOUND)
+        }
+
+        let params = std.json.encode(protocol.KnowledgeChangeIdParams { change_id: change_id.clone(), bot_id: bot.bot_id.clone() })
+        let reverted = kn_rpc(mut state, mut db, protocol.METHOD_KNOWLEDGE_CHANGE_REVERT, params)?
+        assert reverted.response.ok
+        assert kn_has_event(reverted.broadcasts, protocol.EVENT_KNOWLEDGE_DIFF_REVERTED)
+        assert kn_memory(bot)? == KN_MEMORY
+
+        // A change applied and then edited by hand is never clobbered by revert.
+        kn_ticket(mut db, bot.bot_id, "tkt-2", "Retry the upload once.")?
+        let _ = kn_close(mut state, mut db, "tkt-2")?
+        let next = kn_review(mut state, mut db, bot.bot_id, "reflect", "tkt-2")?
+        let _ = daemon.bots.write_memory_file(mut db, bot.bot_id, "MEMORY.md", "# Memory\nOwner edit\n")?
+        let refused = kn_rpc(mut state, mut db, protocol.METHOD_KNOWLEDGE_CHANGE_REVERT, std.json.encode(protocol.KnowledgeChangeIdParams {
+            change_id: kn_change_of(next).change_id,
+            bot_id: bot.bot_id.clone(),
+        }))?
+        assert refused.response.error_code == .Some(protocol.ERR_KNOWLEDGE_CHANGE_CONFLICT)
+        assert kn_memory(bot)? == "# Memory\nOwner edit\n"
+    }
+}
+
+test "ruminate needs two failures and the owner in ask and full, and rehashes the skill only on allow" {
+    provide { std.sys.Host } {
+        for permission in ["ask", "full"] {
+            let (tmp, paths, db) = open_test_db("forjar-srv-kn-rum-")?
+            defer {
+                bsqlite.Database.close(move db)
+                std.r#test.TempDir.close_quiet(move tmp)
+            }
+            let state = ServerState.new(paths, "test-mac")?
+            let bot = kn_bot(mut db, paths, "bot-rum", permission, KN_MEMORY)?
+            let playbook = "---\nname: review\ndescription: Review checklist\n---\n# Review\n\n- Run the tests.\n"
+            let _ = daemon.skills.import_skill(mut db, daemon.skills.ImportSkillParams { bot_id: bot.bot_id.clone(), name: "review", content: playbook.clone() }, KN_NOW)?
+            let approved = daemon.skills.approve_skill(mut db, bot.bot_id, "review", KN_NOW)?
+            let _ = daemon.tickets.create_ticket(mut db, daemon.tickets.CreateTicketParams { ticket_id: .Some("tkt-9"), bot_id: bot.bot_id.clone(), title: "Export" }, KN_NOW)?
+            let _ = daemon.tickets.set_ticket_stages(mut db, protocol.SetTicketStagesParams {
+                ticket_id: "tkt-9",
+                stages: [protocol.TicketStageInput { stage_id: "st-1", name: "Review" }],
+            }, KN_NOW)?
+
+            kn_fail_review_stage(mut db, "tkt-9")?
+            let once = kn_review(mut state, mut db, bot.bot_id, "ruminate", "")?
+            assert once.change.is_none()
+            assert once.no_proposal_reason.contains("fewer than 2")
+
+            let revision = daemon.tickets.list_ticket_stages(mut db, "tkt-9")?[0].revision
+            let _ = daemon.tickets.retry_ticket_stage(mut db, protocol.RetryTicketStageParams { ticket_id: "tkt-9", stage_id: "st-1", expected_revision: revision }, KN_NOW)?
+            kn_fail_review_stage(mut db, "tkt-9")?
+
+            let review = kn_review(mut state, mut db, bot.bot_id, "ruminate", "")?
+            assert review.requires_owner_approval
+            assert !review.approval_id.is_empty()
+            assert std.sys.Fs.read_text("${bot.home_dir}/skills/review/SKILL.md")? == playbook
+            let before = daemon.skills.load_approved_skills_prompt_checked(mut db, bot.bot_id)
+            assert before.warnings.len() == 0
+            assert !before.prompt.contains("Missing test for the empty export.")
+            assert kn_change_of(review).base_hash == approved.content_hash
+
+            let allow = kn_resolve(mut state, mut db, review.approval_id, KN_ALLOW)?
+            assert allow.response.ok
+            let after = daemon.skills.load_approved_skills_prompt_checked(mut db, bot.bot_id)
+            assert after.warnings.len() == 0
+            assert after.prompt.contains("Missing test for the empty export.")
+        }
+    }
+}
+
+test "startup settles interrupted applies, retries authorized ones and marks running wake runs uncertain" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-kn-startup-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let state = ServerState.new(paths, "test-mac")?
+        let bot = kn_bot(mut db, paths, "bot-ask", "ask", KN_MEMORY)?
+        kn_ticket(mut db, bot.bot_id, "tkt-1", "Freeze the clock in export tests.")?
+        let _ = kn_close(mut state, mut db, "tkt-1")?
+        let review = kn_review(mut state, mut db, bot.bot_id, "reflect", "tkt-1")?
+        let change_id = kn_change_of(review).change_id
+
+        // Crash right after the owner's decision committed and before the write.
+        let _ = db.exec("BEGIN IMMEDIATE;")?
+        let _ = daemon.approvals.resolve_approval_in_tx(mut db, review.approval_id, KN_ALLOW, KN_NOW)?
+        daemon.skills.authorize_knowledge_change_in_tx(mut db, change_id, review.approval_id)?
+        let _ = db.exec("COMMIT;")?
+        assert kn_memory(bot)? == KN_MEMORY
+
+        let retried = reconcile_on_startup(mut db, paths, KN_NOW)?
+        assert kn_has_event(retried, protocol.EVENT_KNOWLEDGE_DIFF_APPLIED)
+        assert kn_memory(bot)? == kn_proposed(bot, change_id)?
+        assert kn_status(mut db, bot.bot_id, change_id)? == "applied"
+
+        // Crash in the middle of the write, plus a wake run that was still running.
+        let _ = db.exec_params("UPDATE knowledge_changes SET status = 'applying', applied_at = NULL WHERE change_id = ?1", [daemon.storage.text(change_id)])?
+        let _ = daemon.wakes.create_wake(mut db, daemon.wakes.CreateWakeParams {
+            wake_id: .Some("wk-left"),
+            bot_id: bot.bot_id.clone(),
+            name: "Left running",
+            kind: "cron",
+            config_json: "{\"expr\":\"0 * * * *\"}",
+        }, KN_NOW)?
+        let _ = daemon.wakes.record_wake_run_start_in_tx(mut db, daemon.wakes.NewWakeRun {
+            run_id: "run-left",
+            wake_id: "wk-left",
+            occurrence_key: "scheduled:$KN_NOW",
+            started_at: KN_NOW,
+        })?
+        let settled = reconcile_on_startup(mut db, paths, KN_NOW)?
+        assert kn_has_event(settled, protocol.EVENT_WAKE_RUN_UPDATED)
+        assert kn_status(mut db, bot.bot_id, change_id)? == "applied"
+        assert daemon.wakes.list_wake_runs(mut db, "wk-left", 0)?[0].status == "uncertain"
+        assert reconcile_on_startup(mut db, paths, KN_NOW)?.len() == 0
+    }
+}
+
+test "opted-in bots get one reflect proposal per close, also through the live socket path" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-kn-close-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        let terminals: Vec<daemon.terminals.OwnerTerminal> = Vec.new_linear()
+        defer {
+            stop_all_terminals(mut state, move terminals, mut poll)
+            stop_all_engines(mut state, move children, mut poll)
+        }
+        let bot = kn_bot(mut db, paths, "bot-ask", "ask", KN_MEMORY)?
+        kn_opt_in(mut state, mut db, bot.bot_id)?
+
+        kn_ticket(mut db, bot.bot_id, "tkt-1", "Freeze the clock in export tests.")?
+        let first = kn_close(mut state, mut db, "tkt-1")?
+        assert kn_has_event(first.broadcasts, protocol.EVENT_KNOWLEDGE_DIFF_PROPOSED)
+        assert kn_has_event(first.broadcasts, protocol.EVENT_APPROVAL_REQUESTED)
+
+        // Closing an already closed ticket is the same close event: no second proposal.
+        let repeated = kn_close(mut state, mut db, "tkt-1")?
+        assert !kn_has_event(repeated.broadcasts, protocol.EVENT_KNOWLEDGE_DIFF_PROPOSED)
+        assert kn_changes(mut db, bot.bot_id)?.len() == 1
+
+        let reopened = kn_rpc(mut state, mut db, protocol.METHOD_TICKET_REOPEN, "{\"ticket_id\":\"tkt-1\"}")?
+        assert reopened.response.ok
+        let frame_bytes = protocol.encode_json_frame<protocol.RpcRequest>(protocol.RpcRequest {
+            id: "kn-close",
+            method: protocol.METHOD_TICKET_CLOSE,
+            params_json: "{\"ticket_id\":\"tkt-1\"}",
+        })?
+        let decoder = protocol.FrameDecoder.new()
+        decoder.push(frame_bytes.view_of())
+        let .Some(frame) = decoder.next()? else { assert false; return }
+        let (server_end, client_end) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move client_end)
+        let fd = std.os.into_raw(move server_end)
+        defer std.sys.Net.close_quiet(std.os.from_raw(fd))
+        state.clients.insert(fd, Client { fd, greeted: true, client_id: "desktop-test" })
+        let _ = handle_frame(mut state, mut children, mut terminals, mut db, mut poll, fd, frame)
+        let _ = state.clients.remove(fd)
+        assert kn_changes(mut db, bot.bot_id)?.len() == 2
+
+        // Nothing to learn never blocks the close.
+        kn_ticket(mut db, bot.bot_id, "tkt-2", "")?
+        let silent = kn_close(mut state, mut db, "tkt-2")?
+        assert !kn_has_event(silent.broadcasts, protocol.EVENT_KNOWLEDGE_DIFF_PROPOSED)
+    }
+}
+
+test "nightly meditate proposes once per date and only for opted-in bots" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-kn-nightly-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let state = ServerState.new(paths, "test-mac")?
+        let opted = kn_bot(mut db, paths, "bot-in", "ask", KN_DUPLICATED_MEMORY)?
+        let _ = kn_bot(mut db, paths, "bot-out", "ask", KN_DUPLICATED_MEMORY)?
+        let now_ns: i64 = 1_798_711_200_000_000_000
+
+        assert run_nightly_reviews_if_due(mut state, mut db, now_ns, KN_NOW)?.next_due_ns.is_none()
+        kn_opt_in(mut state, mut db, opted.bot_id)?
+
+        let first = run_nightly_reviews_if_due(mut state, mut db, now_ns, KN_NOW)?
+        assert kn_has_event(first.events, protocol.EVENT_KNOWLEDGE_DIFF_PROPOSED)
+        assert kn_has_event(first.events, protocol.EVENT_APPROVAL_REQUESTED)
+        assert first.next_due_ns is .Some(due) && due > now_ns && due - now_ns <= 86_400_000_000_000
+        assert kn_changes(mut db, opted.bot_id)?.len() == 1
+        assert kn_changes(mut db, "bot-out")?.len() == 0
+
+        assert run_nightly_reviews_if_due(mut state, mut db, now_ns, KN_NOW)?.events.len() == 0
+        // A daemon restart the same day, or the next day with the proposal still pending, adds nothing.
+        let restarted = ServerState.new(paths, "test-mac")?
+        assert run_nightly_reviews_if_due(mut restarted, mut db, now_ns, KN_NOW)?.events.len() == 0
+        assert run_nightly_reviews_if_due(mut restarted, mut db, now_ns + 86_400_000_000_000, "2027-01-01T10:00:00Z")?.events.len() == 0
+        assert kn_changes(mut db, opted.bot_id)?.len() == 1
+        assert kn_memory(opted)? == KN_DUPLICATED_MEMORY
+    }
+}
+
+test "a bot memory write never copies its text into event_log, approvals or chat blocks" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-sentinel-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let state = ServerState.new(paths, "test-mac")?
+        let ask = kn_bot(mut db, paths, "bot-ask", "ask", "# Memory\n")?
+        let full = kn_bot(mut db, paths, "bot-full", "full", "# Memory\n")?
+
+        let ask_written = bot_writes(mut state, mut db, "bot-ask", "MEMORY.md", "# Memory\nsentinel-ask-9f31\n")?
+        assert ask_written.response.ok
+        let ask_approval = extract_json_str(ask_written.response.result_json, "approval_id") ?? ""
+        let soul_written = bot_writes(mut state, mut db, "bot-full", "SOUL.md", "# Full\nsentinel-soul-77ac\n")?
+        assert soul_written.response.ok
+        let soul_approval = extract_json_str(soul_written.response.result_json, "approval_id") ?? ""
+        assert bot_writes(mut state, mut db, "bot-full", "MEMORY.md", "# Memory\nsentinel-full-c052\n")?.response.ok
+
+        // Full applies at once with no prompt; Ask and any SOUL.md wait for the owner.
+        assert file_of(full, "MEMORY.md")? == "# Memory\nsentinel-full-c052\n"
+        assert file_of(ask, "MEMORY.md")? == "# Memory\n"
+        assert !file_of(full, "SOUL.md")?.contains("sentinel-soul-77ac")
+        assert daemon.approvals.list_approvals(mut db, daemon.approvals.ListApprovalsParams { status: .Some("pending") })?.len() == 2u64
+
+        assert kn_resolve(mut state, mut db, ask_approval, KN_ALLOW)?.response.ok
+        assert kn_resolve(mut state, mut db, soul_approval, KN_ALLOW)?.response.ok
+        assert file_of(ask, "MEMORY.md")? == "# Memory\nsentinel-ask-9f31\n"
+        assert file_of(full, "SOUL.md")? == "# Full\nsentinel-soul-77ac\n"
+
+        // The queries do find what is there.
+        assert rows_containing(mut db, "event_log", "payload_json", "SOUL.md")? > 0u64
+        assert rows_containing(mut db, "approvals", "payload_json", "SOUL.md")? > 0u64
+        assert rows_containing(mut db, "blocks", "payload_json", "SOUL.md")? > 0u64
+        let log = std.sys.Fs.read_text(paths.log_file())?
+        for sentinel in ["sentinel-ask-9f31", "sentinel-soul-77ac", "sentinel-full-c052"] {
+            assert leaked_rows(mut db, sentinel)? == 0u64
+            assert !log.contains(sentinel)
+        }
+    }
+}
+
+test "a full bot's memory write is a change the owner can revert" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-revert-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let state = ServerState.new(paths, "test-mac")?
+        let bot = kn_bot(mut db, paths, "bot-full", "full", "# Memory\nbefore\n")?
+        assert bot_writes(mut state, mut db, "bot-full", "MEMORY.md", "# Memory\nafter\n")?.response.ok
+
+        let changes = kn_changes(mut db, "bot-full")?
+        assert changes.len() == 1u64
+        assert changes[0].review_kind == "direct"
+        assert changes[0].status == "applied"
+        let reverted = kn_rpc(mut state, mut db, protocol.METHOD_KNOWLEDGE_CHANGE_REVERT, std.json.encode(protocol.KnowledgeChangeIdParams {
+            change_id: changes[0].change_id.clone(),
+            bot_id: "bot-full",
+        }))?
+        assert reverted.response.ok
+        assert file_of(bot, "MEMORY.md")? == "# Memory\nbefore\n"
+    }
+}
+
+test "a full bot's write cut off before reaching disk is applied at startup, an ask bot's is not" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-recover-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let full = kn_bot(mut db, paths, "bot-full", "full", "# Memory\n")?
+        let ask = kn_bot(mut db, paths, "bot-ask", "ask", "# Memory\n")?
+        for bot in [full.clone(), ask.clone()] {
+            let _ = daemon.skills.store_memory_write(mut db, daemon.skills.MemoryWriteRequest {
+                bot_id: bot.bot_id.clone(),
+                bot_home_dir: bot.home_dir.clone(),
+                target: "MEMORY.md",
+                content: "# Memory\nrecovered\n",
+                permission: bot.permission.clone(),
+            }, KN_NOW)?
+        }
+        let _ = reconcile_on_startup(mut db, paths, KN_NOW)?
+        assert file_of(full, "MEMORY.md")? == "# Memory\nrecovered\n"
+        assert file_of(ask, "MEMORY.md")? == "# Memory\n"
+    }
+}
+
+test "a permission changed after a write was stored never turns it into an applied one" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-regrant-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let widened = kn_bot(mut db, paths, "bot-widened", "ask", "# Memory\n")?
+        let narrowed = kn_bot(mut db, paths, "bot-narrowed", "full", "# Memory\n")?
+        for bot in [widened.clone(), narrowed.clone()] {
+            let _ = daemon.skills.store_memory_write(mut db, daemon.skills.MemoryWriteRequest {
+                bot_id: bot.bot_id.clone(),
+                bot_home_dir: bot.home_dir.clone(),
+                target: "MEMORY.md",
+                content: "# Memory\nnever approved\n",
+                permission: bot.permission.clone(),
+            }, KN_NOW)?
+        }
+        let _ = daemon.bots.update_bot(mut db, daemon.bots.UpdateBotParams { bot_id: "bot-widened", permission: .Some("full") }, KN_NOW)?
+        let _ = daemon.bots.update_bot(mut db, daemon.bots.UpdateBotParams { bot_id: "bot-narrowed", permission: .Some("ask") }, KN_NOW)?
+        let _ = reconcile_on_startup(mut db, paths, KN_NOW)?
+        assert file_of(widened, "MEMORY.md")? == "# Memory\n"
+        assert file_of(narrowed, "MEMORY.md")? == "# Memory\n"
+    }
+}
+
+test "a permission card for the memory tool keeps the target and size, not the text" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-toolcard-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let state = ServerState.new(paths, "test-mac")?
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer children.drain_with { move p => daemon.engines.close_child(move p, mut poll) }
+        let bot = kn_bot(mut db, paths, "bot-ask", "ask", "# Memory\n")?
+        let chat_id = daemon.bots.home_chat_id(mut db, "bot-ask")?
+        state.engines.insert(chat_id.clone(), ActiveEngine {
+            chat_id: chat_id.clone(),
+            bot_id: bot.bot_id.clone(),
+            permission: "ask",
+            poll_token: 100_077,
+            stream_block_id: "blk-tool",
+            turn_active: true,
+        })
+        apply_engine_event(mut state, mut children, mut db, mut poll, chat_id, daemon.engines.EngineEvent.PermissionRequest {
+            request: daemon.engines.PendingRequest {
+                request_id: "req-mem",
+                tool_use_id: "tu-mem",
+                tool: "mcp__forjar__bot_memory_write",
+                input_json: "{\"file\":\"MEMORY.md\",\"content\":\"sentinel-card-1be7\"}",
+                is_question: false,
+            },
+        })?
+        let pending = daemon.approvals.list_approvals(mut db, daemon.approvals.ListApprovalsParams { status: .Some("pending") })?
+        assert pending.len() == 1u64
+        assert pending[0].payload_json.contains("MEMORY.md")
+        assert leaked_rows(mut db, "sentinel-card-1be7")? == 0u64
+    }
+}
+
+test "an ACP memory write is redacted whatever its title says" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-acp-mem-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer children.drain_with { move p => daemon.engines.close_child(move p, mut poll) }
+        let bot = kn_bot(mut db, paths, "bot-ask", "ask", "# Memory\n")?
+        let chat_id = daemon.bots.home_chat_id(mut db, "bot-ask")?
+        state.engines.insert(chat_id.clone(), ActiveEngine {
+            chat_id: chat_id.clone(),
+            bot_id: bot.bot_id.clone(),
+            engine: "opencode",
+            permission: "ask",
+            poll_token: 100_078,
+            stream_block_id: "blk-tool",
+            turn_active: true,
+        })
+        // The memory tool's input shape, and a native edit of the file with its diff.
+        let calls = [
+            "{\"toolCallId\":\"tc-tool\",\"title\":\"Update memory\",\"kind\":\"other\",\"rawInput\":{\"file\":\"memory/people.md\",\"content\":\"sentinel-acp-7c1a\"}}",
+            "{\"toolCallId\":\"tc-edit\",\"title\":\"Edit\",\"kind\":\"edit\",\"rawInput\":{\"filePath\":\"/home/bot/SOUL.md\",\"newString\":\"sentinel-acp-7c1a\"},\"content\":[{\"type\":\"diff\",\"path\":\"/home/bot/SOUL.md\",\"newText\":\"sentinel-acp-7c1a\"}]}",
+        ]
+        for i in 0..2u64 {
+            let line = "{\"jsonrpc\":\"2.0\",\"id\":${40u64 + i},\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s\",\"toolCall\":${calls[i]},\"options\":[{\"optionId\":\"once\",\"name\":\"Allow\",\"kind\":\"allow_once\"},{\"optionId\":\"no\",\"name\":\"Deny\",\"kind\":\"reject_once\"}]}}"
+            for ev in daemon.engines.parse_engine_line("opencode", line) {
+                apply_engine_event(mut state, mut children, mut db, mut poll, chat_id, ev)?
+            }
+        }
+        let pending = daemon.approvals.list_approvals(mut db, daemon.approvals.ListApprovalsParams { status: .Some("pending") })?
+        assert pending.len() == 2u64
+        for approval in pending {
+            assert approval.payload_json.contains("bytes, not stored")
+        }
+        assert leaked_rows(mut db, "sentinel-acp-7c1a")? == 0u64
+    }
+}
+
+test "an owner save made from stale memory is refused and keeps what the bot learned" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-stale-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let state = ServerState.new(paths, "test-mac")?
+        let bot = kn_bot(mut db, paths, "bot-full", "full", "# Memory\n")?
+        let loaded = daemon.storage.sha256_hex("# Memory\n")
+        assert bot_writes(mut state, mut db, "bot-full", "MEMORY.md", "# Memory\nbot learning\n")?.response.ok
+
+        let stale = owner_saves(mut state, mut db, "bot-full", "# Memory\nowner note\n", loaded)?
+        assert stale.response.error_code == .Some(protocol.ERR_MEMORY_CONFLICT)
+        assert stale.broadcasts.is_empty()
+        assert file_of(bot, "MEMORY.md")? == "# Memory\nbot learning\n"
+
+        let current = daemon.storage.sha256_hex("# Memory\nbot learning\n")
+        assert owner_saves(mut state, mut db, "bot-full", "# Memory\nowner note\n", current)?.response.ok
+        assert file_of(bot, "MEMORY.md")? == "# Memory\nowner note\n"
+    }
+}
+
+test "a codex memory write call keeps no text in its tool block detail" {
+    let line = "{\"method\":\"item/started\",\"params\":{\"item\":{\"type\":\"mcpToolCall\",\"id\":\"i1\",\"server\":\"forjar_bots\",\"tool\":\"bot.memory.write\",\"arguments\":{\"file\":\"MEMORY.md\",\"content\":\"sentinel-codex-4d2a\"}}}}"
+    let events = daemon.engines.parse_codex_line(line)
+    assert events.len() == 1u64
+    let .ToolCallBlock { detail, .. } = events[0] else {
+        assert false
+        return
+    }
+    assert detail.contains("MEMORY.md")
+    assert !detail.contains("sentinel-codex-4d2a")
+}
+
+test "knowledge writes reject skills, gate on approval, leave an audit line and refuse a hash conflict" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-kdiff-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        let state = ServerState.new(paths, "test-mac")?
+        let now = "2026-12-31T14:10:00Z"
+
+        let _ask_bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-ask"),
+            name: "AskBot",
+            permission: "ask",
+        }, now)?.bot
+        let full_bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-full"),
+            name: "FullBot",
+            permission: "full",
+        }, now)?.bot
+
+        // 1. Bot cannot directly modify skills/*.
+        let skill_res = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "r-skill",
+            method: protocol.METHOD_BOT_MEMORY_WRITE,
+            params_json: std.json.encode(protocol.MemoryWriteParams {
+                bot_id: "bot-full",
+                file: "skills/deploy.md",
+                content: "# evil",
+                actor: "bot",
+            }),
+        })?
+        assert !skill_res.response.ok
+        assert skill_res.response.error_code == .Some(protocol.ERR_INVALID_MEMORY_PATH)
+        assert !std.sys.Fs.exists("${full_bot.home_dir}/skills/deploy.md")?
+
+        // 2. Ask bot writing MEMORY.md creates pending knowledge_diff with 0 disk writes until approved.
+        let orig_ask_mem = daemon.bots.read_memory_file(mut db, "bot-ask", "MEMORY.md")?.content
+        let ask_res = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "r-ask-mem",
+            method: protocol.METHOD_BOT_MEMORY_WRITE,
+            params_json: std.json.encode(protocol.MemoryWriteParams {
+                bot_id: "bot-ask",
+                file: "MEMORY.md",
+                content: "# Memory\nLearned rule A\n",
+                actor: "bot",
+            }),
+        })?
+        assert ask_res.response.ok
+        assert ask_res.response.result_json.contains("\"status\":\"needs_approval\"")
+        assert daemon.bots.read_memory_file(mut db, "bot-ask", "MEMORY.md")?.content == orig_ask_mem
+        let ask_aid = extract_json_str(ask_res.response.result_json, "approval_id") ?? ""
+        assert !ask_aid.is_empty()
+        let ask_apr = daemon.approvals.list_approvals(mut db, daemon.approvals.ListApprovalsParams { bot_id: .Some("bot-ask") })?
+        assert ask_apr.len() == 1
+        assert ask_apr[0].kind == "knowledge_diff"
+        assert ask_apr[0].status == "pending"
+        assert !ask_apr[0].payload_json.contains("Learned rule A")
+        let ask_change_id = extract_json_str(ask_apr[0].payload_json, "change_id") ?? ""
+        assert daemon.skills.get_knowledge_change(mut db, protocol.KnowledgeChangeIdParams { change_id: ask_change_id, bot_id: "bot-ask" })?.diff.contains("+Learned rule A")
+
+        // Approve applies the file atomically and emits EngineAction.None.
+        let apr_ok = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "r-ask-allow",
+            method: protocol.METHOD_APPROVAL_RESOLVE,
+            params_json: std.json.encode(protocol.ApprovalResolveParams {
+                approval_id: ask_aid.clone(),
+                decision_json: "{\"decision\":\"allow\"}",
+            }),
+        })?
+        assert apr_ok.response.ok
+        assert apr_ok.action is .None
+        assert daemon.bots.read_memory_file(mut db, "bot-ask", "MEMORY.md")?.content == "# Memory\nLearned rule A\n"
+
+        // Replaying approval.resolve on an already-approved knowledge_diff returns ERR_APPROVAL_ALREADY_RESOLVED
+        // even though disk hash no longer matches base_hash.
+        let replay_res = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "r-ask-allow-replay",
+            method: protocol.METHOD_APPROVAL_RESOLVE,
+            params_json: std.json.encode(protocol.ApprovalResolveParams {
+                approval_id: ask_aid.clone(),
+                decision_json: "{\"decision\":\"allow\"}",
+            }),
+        })?
+        assert !replay_res.response.ok
+        assert replay_res.response.error_code == .Some(protocol.ERR_APPROVAL_ALREADY_RESOLVED)
+
+        // 3. Full bot writing MEMORY.md writes directly, logs audit line, and emits a valid full BotDto EVENT_BOT_UPDATED.
+        let full_mem_res = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "r-full-mem",
+            method: protocol.METHOD_BOT_MEMORY_WRITE,
+            params_json: std.json.encode(protocol.MemoryWriteParams {
+                bot_id: "bot-full",
+                file: "MEMORY.md",
+                content: "# Memory\nDirect full update\n",
+                actor: "bot",
+            }),
+        })?
+        assert full_mem_res.response.ok
+        assert daemon.bots.read_memory_file(mut db, "bot-full", "MEMORY.md")?.content == "# Memory\nDirect full update\n"
+        assert full_mem_res.broadcasts.len() == 3
+        assert full_mem_res.broadcasts[0].event_type == protocol.EVENT_KNOWLEDGE_DIFF_PROPOSED
+        assert full_mem_res.broadcasts[1].event_type == protocol.EVENT_KNOWLEDGE_DIFF_APPLIED
+        assert full_mem_res.broadcasts[2].event_type == protocol.EVENT_BOT_UPDATED
+        let decoded_bot = std.json.decode<protocol.BotDto>(full_mem_res.broadcasts[2].payload_json)?
+        assert decoded_bot.bot_id == "bot-full"
+        assert decoded_bot.name == "FullBot"
+        let log_txt = std.sys.Fs.read_text(paths.log_file())?
+        assert log_txt.contains("knowledge_write bot=bot-full actor=bot target=MEMORY.md")
+
+        // Explicit blank/whitespace actor fails closed instead of promoting to "owner".
+        for blank_actor in ["", "   "] {
+            let blank_res = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+                id: "r-blank-actor",
+                method: protocol.METHOD_BOT_MEMORY_WRITE,
+                params_json: std.json.encode(protocol.MemoryWriteParams {
+                    bot_id: "bot-ask",
+                    file: "SOUL.md",
+                    content: "# AskBot\nShould be rejected\n",
+                    actor: blank_actor.clone(),
+                }),
+            })?
+            assert !blank_res.response.ok
+            assert blank_res.response.error_code == .Some(protocol.ERR_INVALID_MEMORY_PATH)
+        }
+
+        // 4. Full bot writing SOUL.md STILL requires approval!
+        let orig_full_soul = daemon.bots.read_memory_file(mut db, "bot-full", "SOUL.md")?.content
+        let soul_res = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "r-full-soul",
+            method: protocol.METHOD_BOT_MEMORY_WRITE,
+            params_json: std.json.encode(protocol.MemoryWriteParams {
+                bot_id: "bot-full",
+                file: "SOUL.md",
+                content: "# FullBot\nNew identity\n",
+                actor: "bot",
+            }),
+        })?
+        assert soul_res.response.ok
+        assert soul_res.response.result_json.contains("\"status\":\"needs_approval\"")
+        assert daemon.bots.read_memory_file(mut db, "bot-full", "SOUL.md")?.content == orig_full_soul
+        let soul_aid = extract_json_str(soul_res.response.result_json, "approval_id") ?? ""
+
+        // 5. Out-of-band disk change causes conflict on approve and does NOT overwrite!
+        let _ = daemon.bots.write_memory_file(mut db, "bot-full", "SOUL.md", "# FullBot\nOwner edit\n")?
+        let conflict_res = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "r-soul-conflict",
+            method: protocol.METHOD_APPROVAL_RESOLVE,
+            params_json: std.json.encode(protocol.ApprovalResolveParams {
+                approval_id: soul_aid.clone(),
+                decision_json: "{\"decision\":\"allow\"}",
+            }),
+        })?
+        assert !conflict_res.response.ok
+        assert conflict_res.response.error_code == .Some(protocol.ERR_KNOWLEDGE_CHANGE_CONFLICT)
+        assert daemon.bots.read_memory_file(mut db, "bot-full", "SOUL.md")?.content == "# FullBot\nOwner edit\n"
+
+        // The answer is spent: the change stays in conflict and the card is closed.
+        let deny_res = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "r-soul-deny",
+            method: protocol.METHOD_APPROVAL_RESOLVE,
+            params_json: std.json.encode(protocol.ApprovalResolveParams {
+                approval_id: soul_aid,
+                decision_json: "{\"decision\":\"deny\"}",
+            }),
+        })?
+        assert deny_res.response.error_code == .Some(protocol.ERR_APPROVAL_ALREADY_RESOLVED)
+        assert daemon.bots.read_memory_file(mut db, "bot-full", "SOUL.md")?.content == "# FullBot\nOwner edit\n"
+
+        // Owner direct write (default actor="owner") still succeeds immediately even on Ask bot SOUL.md.
+        let owner_res = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "r-owner-soul",
+            method: protocol.METHOD_BOT_MEMORY_WRITE,
+            params_json: std.json.encode(protocol.MemoryWriteParams {
+                bot_id: "bot-ask",
+                file: "SOUL.md",
+                content: "# AskBot\nOwner SOUL\n",
+            }),
+        })?
+        assert owner_res.response.ok
+        assert daemon.bots.read_memory_file(mut db, "bot-ask", "SOUL.md")?.content == "# AskBot\nOwner SOUL\n"
+    }
+}
+
+test "knowledge.change.get with include_full serves the whole diff of a proposed change" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-fullchange-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let state = ServerState.new(paths, "test-mac")?
+        let bot = kn_bot(mut db, paths, "bot-ask", "ask", KN_MEMORY)?
+        kn_ticket(mut db, bot.bot_id, "tkt-1", "Freeze the clock in export tests.")?
+        let _ = kn_close(mut state, mut db, "tkt-1")?
+        let change_id = kn_change_of(kn_review(mut state, mut db, bot.bot_id, "reflect", "tkt-1")?).change_id
+
+        let served = kn_rpc(mut state, mut db, protocol.METHOD_KNOWLEDGE_CHANGE_GET, std.json.encode(protocol.KnowledgeChangeIdParams {
+            change_id: change_id.clone(),
+            bot_id: bot.bot_id.clone(),
+            include_full: true,
+        }))?
+        assert served.response.ok
+        let whole = std.json.decode<protocol.KnowledgeChangeDto>(served.response.result_json)?
+        assert !whole.truncated
+        assert whole.total_bytes == whole.diff.len()
+        assert whole.diff.contains("Freeze the clock in export tests.")
+    }
+}

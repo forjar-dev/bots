@@ -1,0 +1,487 @@
+/// Reusable per-bot worker profiles with revision concurrency checks and cumulative permissions.
+namespace daemon.workers
+
+const WORKER_PROFILE_COLUMNS: str = "profile_id, bot_id, name, role_prompt, engine, model, effort, permission, skill_refs_json, revision, created_at, updated_at"
+const MAX_PROFILE_NAME_LEN: u64 = 128
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkerProfile {
+    pub profile_id: str
+    pub bot_id: str
+    pub name: str
+    pub role_prompt: str = ""
+    pub engine: str
+    pub model: str = ""
+    pub effort: str = ""
+    pub permission: str = "ask"
+    pub skill_refs_json: str = "[]"
+    pub revision: u64 = 1
+    pub created_at: str = ""
+    pub updated_at: str = ""
+}
+
+@derive(std.Eq, std.Show)
+pub struct WorkerProfileAlreadyExistsError {
+    pub profile_id: str
+    pub reason: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct WorkerProfileNotFoundError {
+    pub profile_id: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct WorkerProfileConflictError {
+    pub profile_id: str
+    pub expected_revision: u64
+    pub actual_revision: u64
+}
+
+@derive(std.Eq, std.Show)
+pub struct WorkerProfileIncompatibleError {
+    pub profile_id: str
+    pub reason: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct WorkerProfileMutated {
+    pub profile: WorkerProfile
+    pub event: protocol.EventEnvelope
+}
+
+@derive(std.Eq, std.Show)
+pub struct WorkerProfileDeleted {
+    pub profile_id: str
+    pub bot_id: str
+    pub event: protocol.EventEnvelope
+}
+
+/// Computes the cumulative effective permission for a worker.
+/// Fails closed to `"ask"` if EITHER the bot or the profile specifies `"ask"` (or an unknown value);
+/// a profile can NEVER escalate above the bot's permission.
+pub fn effective_worker_permission(bot_permission: str, profile_permission: Option<str>) -> str {
+    let bot_perm = if bot_permission.trim() == "full" { "full" } else { "ask" }
+    match profile_permission {
+        .Some(raw) => {
+            if bot_perm == "full" && raw.trim() == "full" {
+                "full"
+            } else {
+                "ask"
+            }
+        }
+        .None => bot_perm
+    }
+}
+
+pub fn validate_profile_permission(raw: str) -> str fails { InvalidWorkerInputError } {
+    let p = raw.trim()
+    if p != "ask" && p != "full" {
+        fail InvalidWorkerInputError { reason: "worker profile permission must be 'ask' or 'full'" }
+    }
+    p
+}
+
+fn validate_profile_name(raw: str) -> str fails { InvalidWorkerInputError } {
+    let name = raw.trim()
+    if name.is_empty() {
+        fail InvalidWorkerInputError { reason: "worker profile name must not be empty" }
+    }
+    if name.len() > MAX_PROFILE_NAME_LEN {
+        fail InvalidWorkerInputError { reason: "worker profile name exceeds $MAX_PROFILE_NAME_LEN bytes" }
+    }
+    if name.contains("\0") {
+        fail InvalidWorkerInputError { reason: "worker profile name contains null byte" }
+    }
+    name
+}
+
+/// Parses `skill_refs_json` as a JSON array of valid skill names and returns the normalized list.
+pub fn parse_and_validate_skill_refs(raw_json: str) -> Vec<str> fails { InvalidWorkerInputError } {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() {
+        return []
+    }
+    let parsed = std.json.decode<Vec<str>>(trimmed) catch {
+        std.json.Bad { .. } => fail InvalidWorkerInputError { reason: "skill_refs_json must be a JSON string array" }
+    }
+    let out: Vec<str> = []
+    for item in parsed {
+        let valid = try {
+            daemon.skills.validate_skill_name(item)?
+        } catch {
+            daemon.skills.InvalidSkillInputError { reason } => fail InvalidWorkerInputError { reason }
+        }
+        if !out.contains(valid) {
+            out.push(valid)
+        }
+    }
+    out
+}
+
+/// Serializes ONLY non-secret profile fields for immutable storage on `workers.profile_snapshot_json`.
+pub fn profile_snapshot_json_for(profile: WorkerProfile) -> str {
+    "{\"profile_id\":${std.json.encode(profile.profile_id)},\"bot_id\":${std.json.encode(profile.bot_id)},\"name\":${std.json.encode(profile.name)},\"role_prompt\":${std.json.encode(profile.role_prompt)},\"engine\":${std.json.encode(profile.engine)},\"model\":${std.json.encode(profile.model)},\"effort\":${std.json.encode(profile.effort)},\"permission\":${std.json.encode(profile.permission)},\"skill_refs_json\":${std.json.encode(profile.skill_refs_json)},\"revision\":${profile.revision}}"
+}
+
+fn worker_profile_from_row(rows: bsqlite.RowSet, i: u64) -> WorkerProfile {
+    WorkerProfile {
+        profile_id: daemon.storage.cell_text(rows, i, 0),
+        bot_id: daemon.storage.cell_text(rows, i, 1),
+        name: daemon.storage.cell_text(rows, i, 2),
+        role_prompt: daemon.storage.cell_text(rows, i, 3),
+        engine: daemon.storage.cell_text(rows, i, 4),
+        model: daemon.storage.cell_text(rows, i, 5),
+        effort: daemon.storage.cell_text(rows, i, 6),
+        permission: daemon.storage.cell_text(rows, i, 7),
+        skill_refs_json: daemon.storage.cell_text(rows, i, 8),
+        revision: daemon.storage.cell_u64(rows, i, 9),
+        created_at: daemon.storage.cell_text(rows, i, 10),
+        updated_at: daemon.storage.cell_text(rows, i, 11),
+    }
+}
+
+pub fn list_worker_profiles(
+    mut db: bsqlite.Database,
+    bot_id: str,
+) -> Vec<WorkerProfile> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT $WORKER_PROFILE_COLUMNS FROM worker_profiles WHERE bot_id = ?1 ORDER BY name ASC, profile_id ASC",
+        [daemon.storage.text(bot_id)],
+    )?
+    let out: Vec<WorkerProfile> = []
+    for i in 0..rows.len() {
+        out.push(worker_profile_from_row(rows, i))
+    }
+    out
+}
+
+pub fn get_worker_profile(
+    mut db: bsqlite.Database,
+    profile_id: str,
+) -> WorkerProfile needs { std.sys.Fs } fails { WorkerProfileNotFoundError, bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT $WORKER_PROFILE_COLUMNS FROM worker_profiles WHERE profile_id = ?1 LIMIT 1",
+        [daemon.storage.text(profile_id)],
+    )?
+    if rows.len() == 0 {
+        fail WorkerProfileNotFoundError { profile_id: profile_id.clone() }
+    }
+    worker_profile_from_row(rows, 0)
+}
+
+pub fn create_worker_profile(
+    mut db: bsqlite.Database,
+    params: protocol.CreateWorkerProfileParams,
+    now: str,
+) -> WorkerProfileMutated needs { std.sys.Fs, std.sys.Random } fails { WorkerProfileAlreadyExistsError, InvalidWorkerInputError, daemon.bots.BotNotFoundError, bsqlite.Error } {
+    let name = validate_profile_name(params.name)?
+    let permission = validate_profile_permission(params.permission)?
+    let skill_refs = parse_and_validate_skill_refs(params.skill_refs_json)?
+    let normalized_skills = std.json.encode(skill_refs)
+    let profile_id = match params.profile_id {
+        .Some(id) if !id.trim().is_empty() => validate_worker_id(id.trim())?
+        _ => daemon.bots.new_id("wprf")
+    }
+    let bot = daemon.bots.get_bot(mut db, params.bot_id)?
+    let engine = resolve_launch_engine(bot.engine, bot.worker_clis_json, params.engine)?
+    let model = params.model.trim()
+    let effort = params.effort.trim()
+
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let dup_id = try {
+        db.query_params(
+            "SELECT profile_id FROM worker_profiles WHERE profile_id = ?1 LIMIT 1",
+            [daemon.storage.text(profile_id)],
+        )?
+    } catch {
+        e => { daemon.storage.rollback_quiet(mut db); fail e }
+    }
+    if dup_id.len() > 0 {
+        daemon.storage.rollback_quiet(mut db)
+        fail WorkerProfileAlreadyExistsError {
+            profile_id: profile_id.clone(),
+            reason: "worker profile id already exists: $profile_id",
+        }
+    }
+    let dup_name = try {
+        db.query_params(
+            "SELECT profile_id FROM worker_profiles WHERE bot_id = ?1 AND name = ?2 LIMIT 1",
+            [daemon.storage.text(bot.bot_id), daemon.storage.text(name)],
+        )?
+    } catch {
+        e => { daemon.storage.rollback_quiet(mut db); fail e }
+    }
+    if dup_name.len() > 0 {
+        let existing_id = daemon.storage.cell_text(dup_name, 0, 0)
+        daemon.storage.rollback_quiet(mut db)
+        fail WorkerProfileAlreadyExistsError {
+            profile_id: existing_id,
+            reason: "worker profile name '$name' already exists for bot '${bot.bot_id}'",
+        }
+    }
+
+    let profile = WorkerProfile {
+        profile_id: profile_id.clone(),
+        bot_id: bot.bot_id.clone(),
+        name,
+        role_prompt: params.role_prompt.clone(),
+        engine,
+        model,
+        effort,
+        permission,
+        skill_refs_json: normalized_skills,
+        revision: 1,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    }
+    let payload = std.json.encode(profile)
+    let tx_err: Option<bsqlite.Error> = try {
+        let _ = db.exec_params(
+            "INSERT INTO worker_profiles ($WORKER_PROFILE_COLUMNS) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11)",
+            [
+                daemon.storage.text(profile.profile_id),
+                daemon.storage.text(profile.bot_id),
+                daemon.storage.text(profile.name),
+                daemon.storage.text(profile.role_prompt),
+                daemon.storage.text(profile.engine),
+                daemon.storage.text(profile.model),
+                daemon.storage.text(profile.effort),
+                daemon.storage.text(profile.permission),
+                daemon.storage.text(profile.skill_refs_json),
+                daemon.storage.text(profile.created_at),
+                daemon.storage.text(profile.updated_at),
+            ],
+        )?
+        let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_WORKER_PROFILE_CREATED,
+            entity_id: profile.profile_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload.clone(),
+        })?
+        let _ = db.exec("COMMIT;")?
+        return WorkerProfileMutated {
+            profile,
+            event: protocol.EventEnvelope {
+                seq,
+                event_type: protocol.EVENT_WORKER_PROFILE_CREATED,
+                entity_id: profile_id,
+                occurred_on: now.clone(),
+                payload_json: payload,
+            },
+        }
+    } catch {
+        e => .Some(e)
+    }
+    daemon.storage.rollback_quiet(mut db)
+    let .Some(err) = tx_err else { fail bsqlite.Error.Transaction }
+    fail err
+}
+
+pub fn update_worker_profile(
+    mut db: bsqlite.Database,
+    params: protocol.UpdateWorkerProfileParams,
+    now: str,
+) -> WorkerProfileMutated needs { std.sys.Fs } fails { WorkerProfileNotFoundError, WorkerProfileConflictError, WorkerProfileAlreadyExistsError, InvalidWorkerInputError, daemon.bots.BotNotFoundError, bsqlite.Error } {
+    let existing = get_worker_profile(mut db, params.profile_id)?
+    if existing.revision != params.expected_revision {
+        fail WorkerProfileConflictError {
+            profile_id: existing.profile_id,
+            expected_revision: params.expected_revision,
+            actual_revision: existing.revision,
+        }
+    }
+    let bot = daemon.bots.get_bot(mut db, existing.bot_id)?
+    let next_name = match params.name {
+        .Some(v) => validate_profile_name(v)?
+        .None => existing.name.clone()
+    }
+    let next_role = match params.role_prompt {
+        .Some(v) => v.clone()
+        .None => existing.role_prompt.clone()
+    }
+    let next_engine = match params.engine {
+        .Some(v) => resolve_launch_engine(bot.engine, bot.worker_clis_json, v)?
+        .None => existing.engine.clone()
+    }
+    let next_model = match params.model {
+        .Some(v) => v.trim()
+        .None => existing.model.clone()
+    }
+    let next_effort = match params.effort {
+        .Some(v) => v.trim()
+        .None => existing.effort.clone()
+    }
+    let next_permission = match params.permission {
+        .Some(v) => validate_profile_permission(v)?
+        .None => existing.permission.clone()
+    }
+    let next_skills = match params.skill_refs_json {
+        .Some(v) => std.json.encode(parse_and_validate_skill_refs(v)?)
+        .None => existing.skill_refs_json.clone()
+    }
+
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let current = try {
+        get_worker_profile(mut db, existing.profile_id)?
+    } catch {
+        e => { daemon.storage.rollback_quiet(mut db); fail e }
+    }
+    if current.revision != params.expected_revision {
+        daemon.storage.rollback_quiet(mut db)
+        fail WorkerProfileConflictError {
+            profile_id: current.profile_id,
+            expected_revision: params.expected_revision,
+            actual_revision: current.revision,
+        }
+    }
+    if next_name != current.name {
+        let dup = try {
+            db.query_params(
+                "SELECT profile_id FROM worker_profiles WHERE bot_id = ?1 AND name = ?2 AND profile_id != ?3 LIMIT 1",
+                [daemon.storage.text(current.bot_id), daemon.storage.text(next_name), daemon.storage.text(current.profile_id)],
+            )?
+        } catch {
+            e => { daemon.storage.rollback_quiet(mut db); fail e }
+        }
+        if dup.len() > 0 {
+            let dup_id = daemon.storage.cell_text(dup, 0, 0)
+            daemon.storage.rollback_quiet(mut db)
+            fail WorkerProfileAlreadyExistsError {
+                profile_id: dup_id,
+                reason: "worker profile name '$next_name' already exists for bot '${current.bot_id}'",
+            }
+        }
+    }
+    let next_revision = current.revision + 1
+    let updated = WorkerProfile {
+        profile_id: current.profile_id.clone(),
+        bot_id: current.bot_id.clone(),
+        name: next_name,
+        role_prompt: next_role,
+        engine: next_engine,
+        model: next_model,
+        effort: next_effort,
+        permission: next_permission,
+        skill_refs_json: next_skills,
+        revision: next_revision,
+        created_at: current.created_at.clone(),
+        updated_at: now.clone(),
+    }
+    let payload = std.json.encode(updated)
+    let affected: i64 = try {
+        db.exec_params(
+            "UPDATE worker_profiles SET name = ?1, role_prompt = ?2, engine = ?3, model = ?4, effort = ?5, permission = ?6, skill_refs_json = ?7, revision = ?8, updated_at = ?9 WHERE profile_id = ?10 AND revision = ?11",
+            [
+                daemon.storage.text(updated.name),
+                daemon.storage.text(updated.role_prompt),
+                daemon.storage.text(updated.engine),
+                daemon.storage.text(updated.model),
+                daemon.storage.text(updated.effort),
+                daemon.storage.text(updated.permission),
+                daemon.storage.text(updated.skill_refs_json),
+                daemon.storage.uint(updated.revision),
+                daemon.storage.text(updated.updated_at),
+                daemon.storage.text(updated.profile_id),
+                daemon.storage.uint(params.expected_revision),
+            ],
+        )?
+    } catch {
+        e => { daemon.storage.rollback_quiet(mut db); fail e }
+    }
+    if affected != 1 {
+        daemon.storage.rollback_quiet(mut db)
+        fail WorkerProfileConflictError {
+            profile_id: updated.profile_id,
+            expected_revision: params.expected_revision,
+            actual_revision: current.revision,
+        }
+    }
+    let tx_err: Option<bsqlite.Error> = try {
+        let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_WORKER_PROFILE_UPDATED,
+            entity_id: updated.profile_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload.clone(),
+        })?
+        let _ = db.exec("COMMIT;")?
+        return WorkerProfileMutated {
+            profile: updated.clone(),
+            event: protocol.EventEnvelope {
+                seq,
+                event_type: protocol.EVENT_WORKER_PROFILE_UPDATED,
+                entity_id: updated.profile_id,
+                occurred_on: now.clone(),
+                payload_json: payload,
+            },
+        }
+    } catch {
+        e => .Some(e)
+    }
+    daemon.storage.rollback_quiet(mut db)
+    let .Some(err) = tx_err else { fail bsqlite.Error.Transaction }
+    fail err
+}
+
+pub fn delete_worker_profile(
+    mut db: bsqlite.Database,
+    params: protocol.DeleteWorkerProfileParams,
+    now: str,
+) -> WorkerProfileDeleted needs { std.sys.Fs } fails { WorkerProfileNotFoundError, WorkerProfileConflictError, bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let current = try {
+        get_worker_profile(mut db, params.profile_id)?
+    } catch {
+        e => { daemon.storage.rollback_quiet(mut db); fail e }
+    }
+    if current.revision != params.expected_revision {
+        daemon.storage.rollback_quiet(mut db)
+        fail WorkerProfileConflictError {
+            profile_id: current.profile_id,
+            expected_revision: params.expected_revision,
+            actual_revision: current.revision,
+        }
+    }
+    let affected: i64 = try {
+        db.exec_params(
+            "DELETE FROM worker_profiles WHERE profile_id = ?1 AND revision = ?2",
+            [daemon.storage.text(current.profile_id), daemon.storage.uint(params.expected_revision)],
+        )?
+    } catch {
+        e => { daemon.storage.rollback_quiet(mut db); fail e }
+    }
+    if affected != 1 {
+        daemon.storage.rollback_quiet(mut db)
+        fail WorkerProfileConflictError {
+            profile_id: current.profile_id,
+            expected_revision: params.expected_revision,
+            actual_revision: current.revision,
+        }
+    }
+    let payload = "{\"profile_id\":${std.json.encode(current.profile_id)},\"bot_id\":${std.json.encode(current.bot_id)},\"revision\":${current.revision}}"
+    let tx_err: Option<bsqlite.Error> = try {
+        let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_WORKER_PROFILE_DELETED,
+            entity_id: current.profile_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload.clone(),
+        })?
+        let _ = db.exec("COMMIT;")?
+        return WorkerProfileDeleted {
+            profile_id: current.profile_id.clone(),
+            bot_id: current.bot_id,
+            event: protocol.EventEnvelope {
+                seq,
+                event_type: protocol.EVENT_WORKER_PROFILE_DELETED,
+                entity_id: current.profile_id,
+                occurred_on: now.clone(),
+                payload_json: payload,
+            },
+        }
+    } catch {
+        e => .Some(e)
+    }
+    daemon.storage.rollback_quiet(mut db)
+    let .Some(err) = tx_err else { fail bsqlite.Error.Transaction }
+    fail err
+}

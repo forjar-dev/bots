@@ -1,0 +1,457 @@
+/// Unified Inbox popover (`Needs you` / `Updates` segmented toggle) synced live with Chat and Ticket.
+/// One clean unified card per item (no nested boxes).
+/// Inline Approve/Deny/Answer buttons are STRICTLY gated by `AppState.guards`
+/// (`SETTLE_NS = 500 ms` + fail-closed scroll-before-allow).
+namespace desktop.views
+
+/// Resolves Inbox popover header title and jump message, falling back to worker's ticket_id.
+pub fn approval_inbox_header_and_jump(s: desktop.state.AppState, apr: desktop.state.InboxApprovalItem) -> (str, Msg) {
+    let resolved_tid = s.approval_ticket_id(apr)
+    let header_title = match resolved_tid {
+        .Some(tid) => match s.ticket_index(tid) {
+            .Some(tix) => "${s.board.tickets[tix].key()} · ${s.board.tickets[tix].title}"
+            .None => "$tid · ${apr.title}"
+        }
+        .None => apr.title.clone()
+    }
+    let jump_msg: Msg = match resolved_tid {
+        .Some(tid) => .OpenTicket { ticket_id: tid.clone() }
+        .None => if !apr.chat_id.is_empty() {
+            .SelectChatId { chat_id: apr.chat_id.clone() }
+        } else {
+            .ToggleInbox
+        }
+    }
+    (header_title, jump_msg)
+}
+
+pub fn draw_inbox_popover(
+    s: desktop.state.AppState,
+    guards: desktop.state.CardGuards,
+    now_ns: u64,
+    p: desktop.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let pop_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        frost: 0.25,
+        bg: .Some(desktop.theme.color_of(p.popover)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 16.0,
+        squircle: true,
+        shadow_blur: 28.0,
+        shadow_dy: 10.0,
+        shadow_alpha: if p.mode == .Dark { 0.45 } else { 0.14 },
+        pad: ui.Insets.all(14.0),
+        fade_enter: true,
+        fade_exit: true,
+        enter_dy: 8.0,
+        transition: .Curve(motion.SWIFT.enter),
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(14.0, ui.FACE_SEMIBOLD, 1.3),
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(12.0, ui.FACE_REGULAR, 1.35),
+    })
+    let body_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_body)),
+        font: ui_font(12.5, ui.FACE_REGULAR, 1.4),
+    })
+    let item_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.surface)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 12.0,
+        pad: ui.Insets.all(14.0),
+    })
+    let item_title_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(12.5, ui.FACE_SEMIBOLD, 1.3),
+    })
+    let tab_bar_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        corners: .Capsule,
+        pad: ui.Insets.all(2.0),
+    })
+    let tab_active_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.surface)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        corners: .Capsule,
+        pad: ui.Insets.xy(9.0, 3.0),
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(11.5, ui.FACE_MEDIUM, 1.25),
+    })
+    let tab_idle_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.transparent)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(9.0, 3.0),
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(11.5, ui.FACE_REGULAR, 1.25),
+    })
+    let jump_btn_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.transparent)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        radius: 6.0,
+        pad: ui.Insets.xy(6.0, 3.0),
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(13.0, ui.FACE_MEDIUM, 1.0),
+    })
+    let code_box_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_2)),
+        radius: 8.0,
+        pad: ui.Insets.xy(11.0, 9.0),
+    })
+    let code_txt_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(11.5, ui.FACE_MONO, 1.4),
+    })
+    let allow_enabled_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.ember)),
+        hover_bg: .Some(desktop.theme.color_of(p.ember_hover)),
+        color: .Some(desktop.theme.color_of(p.ember_text_on)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(14.0, 6.0),
+        font: ui_font(12.0, ui.FACE_SEMIBOLD, 1.25),
+    })
+    let allow_disabled_box_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_2)),
+        corners: .Capsule,
+        pad: ui.Insets { left: 14.0, top: 6.0, right: 14.0, bottom: 7.0, specified: true },
+    })
+    let allow_disabled_lbl_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_4)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.25),
+    })
+    let deny_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.transparent)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(10.0, 6.0),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.25),
+    })
+    let deny_dis_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.transparent)),
+        color: .Some(desktop.theme.color_of(p.text_4)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(10.0, 6.0),
+    })
+    let answer_enabled_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_2)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_3)),
+        color: .Some(desktop.theme.color_of(p.text)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(12.0, 6.0),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.25),
+    })
+    let link_btn_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.transparent)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        color: .Some(desktop.theme.color_of(p.markdown_link)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(8.0, 4.0),
+        font: ui_font(11.5, ui.FACE_MEDIUM, 1.2),
+    })
+
+    let needs_n = if !s.inbox.needs_you.is_empty() { s.inbox.needs_you.len() } else { s.inbox.needs_you_count }
+    let upd_n = if !s.inbox.updates.is_empty() { s.inbox.updates.len() } else { s.inbox.updates_count }
+
+    v.col("inbox_popover", ui.Box { w: .Fixed { pt: 400.0 }, h: .Hug, gap: 10.0, style: pop_st }) { mut v =>
+        v.row("ib_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.text("ib_title", "Inbox", title_st)
+            v.spacer("ib_sp", .Fill, .Fixed { pt: 1.0 })
+            v.row("ib_tabs", ui.Box { w: .Hug, h: .Hug, gap: 2.0, style: tab_bar_st }) { mut v =>
+                v.button_styled("ib_tab_needs", "Needs you  $needs_n", if s.inbox.tab == .NeedsYou { tab_active_st } else { tab_idle_st }, .SetInboxTab { tab: .NeedsYou })
+                v.button_styled("ib_tab_upd", "Updates  $upd_n", if s.inbox.tab == .Updates { tab_active_st } else { tab_idle_st }, .SetInboxTab { tab: .Updates })
+            }
+        }
+
+        match s.inbox.load_state {
+            .Loading => {
+                draw_load_state_loading(mut v, "ib_loading", "Loading inbox…", p, true)
+                return
+            }
+            .Error { message } => {
+                let err_msg = if message.is_empty() { "Couldn't load inbox." } else { message }
+                draw_load_state_error(mut v, "ib_error", err_msg, p, true, .SetInboxTab { tab: s.inbox.tab })
+                return
+            }
+            _ => {}
+        }
+
+        if s.inbox.tab == .NeedsYou {
+            if s.inbox.needs_you.is_empty() {
+                if s.inbox.needs_you_count == 0 {
+                    v.text("ib_empty", "Nothing needs you right now.", sub_st)
+                } else {
+                    v.text("ib_count", "${s.inbox.needs_you_count} item(s) waiting for your approval.", sub_st)
+                }
+            } else {
+                let max_pop_h = std.num.max<f32>(s.window_h - 160.0, 220.0)
+                v.scroll("ib_needs_scroll", ui.Box { w: .Fill, h: .Hug, max_h: max_pop_h, gap: 10.0 }) { mut v =>
+                    for i in 0..s.inbox.needs_you.len() {
+                        let apr = s.inbox.needs_you[i]
+                        let ikey = "ib_apr_${apr.approval_id}"
+                        let bot_lbl = ticket_bot_name(s, apr.bot_id)
+                        let (header_title, jump_msg) = approval_inbox_header_and_jump(s, apr)
+
+                        // Single unified card per item
+                        v.col(ikey, ui.Box { w: .Fill, h: .Hug, gap: 9.0, style: item_st }) { mut v =>
+                            v.row("${ikey}_hdr", ui.Box { w: .Fill, h: .Hug, gap: 9.0, align: .Center }) { mut v =>
+                                let bot_color: desktop.theme.AnvilColor = match s.bot_index(apr.bot_id) {
+                                    .Some(bix) => s.sidebar.bots[bix].avatar_color
+                                    .None => .Ink
+                                }
+                                desktop.theme.draw_anvil_img(mut v, "${ikey}_bav", 22.0, .Asking, bot_color, p.mode, s.atlas)
+                                v.col("${ikey}_meta", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                                    v.text("${ikey}_title", header_title, item_title_st)
+                                    v.text("${ikey}_bot", bot_lbl, sub_st)
+                                }
+                                v.button_styled("${ikey}_jump", "↗", jump_btn_st, jump_msg)
+                            }
+
+                            if apr.kind == "question" {
+                                let settled = guards.is_settled(apr.approval_id, now_ns)
+                                let q_entries = question_entries_for_approval(s, guards, apr.approval_id, apr.questions)
+                                let is_multi = q_entries.len() > 1u64
+                                if is_multi {
+                                    let ans_n: u64 = 0u64
+                                    for qi in 0..q_entries.len() {
+                                        let entry = q_entries[qi]
+                                        let qkey = desktop.state.question_answer_key(apr.approval_id, qi)
+                                        let q_ok = if !entry.text_draft.trim().is_empty() {
+                                            true
+                                        } else {
+                                            match entry.selected_option {
+                                                .Some(opt) => !opt.trim().is_empty()
+                                                .None => false
+                                            }
+                                        }
+                                        if q_ok { ans_n += 1u64 }
+                                        v.col("${ikey}_mq_$qi", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                                            v.text("${ikey}_mqt_$qi", "${qi + 1u64}. ${entry.question}", item_title_st)
+                                            if !entry.options.is_empty() {
+                                                v.col("${ikey}_mopts_$qi", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                                                    let oi: u64 = 0u64
+                                                    let row_ix: u64 = 0u64
+                                                    while oi < entry.options.len() {
+                                                        v.row("${ikey}_mopt_r_${qi}_$row_ix", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                                            let col: u64 = 0u64
+                                                            while col < 3u64 && oi + col < entry.options.len() {
+                                                                let i = oi + col
+                                                                let opt = entry.options[i]
+                                                                let is_sel = entry.selected_option == .Some(opt.clone()) && entry.text_draft.trim().is_empty()
+                                                                let opt_st = v.style(ui.Style {
+                                                                    bg: .Some(desktop.theme.color_of(if is_sel { p.text } else { p.fill_1 })),
+                                                                    border: .Some(desktop.theme.color_of(if is_sel { p.text } else { p.hairline })),
+                                                                    border_w: 1.0,
+                                                                    corners: .Capsule,
+                                                                    pad: ui.Insets.xy(10.0, 4.0),
+                                                                    color: .Some(desktop.theme.color_of(if is_sel { p.text_on } else { p.text_2 })),
+                                                                    font: ui_font(11.5, if is_sel { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, 1.25),
+                                                                })
+                                                                v.button_styled("${ikey}_mopt_${qi}_$i", opt, opt_st, .SelectQuestionOption { approval_id: qkey.clone(), option: opt.clone() })
+                                                                col += 1u64
+                                                            }
+                                                        }
+                                                        oi += 3u64
+                                                        row_ix += 1u64
+                                                    }
+                                                }
+                                            }
+                                            let qkey_in = qkey.clone()
+                                            let q_in_st = input_field_st(mut v, p, entry.text_draft.is_empty())
+                                            let ph = if entry.options.is_empty() { "Type your answer…" } else { "Or type a custom answer…" }
+                                            v.field("${ikey}_mq_in_$qi", ph, entry.text_draft, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: q_in_st }, |move value| Msg.SetQuestionTextDraft { approval_id: qkey_in.clone(), value })
+                                        }
+                                    }
+                                    let all_ok = ans_n == q_entries.len()
+                                    v.row("${ikey}_actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                        if settled && all_ok {
+                                            v.button_styled("${ikey}_ans", "Submit answers", answer_enabled_st, .ResolveApproval { approval_id: apr.approval_id.clone(), allow: true })
+                                        } else {
+                                            let albl = if !settled { "Answer (wait…)" } else { "Answer all ($ans_n/${q_entries.len()})" }
+                                            v.col("${ikey}_ans_dis", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center, justify: .Center, style: allow_disabled_box_st }) { mut v =>
+                                                v.text("${ikey}_ans_dis_lbl", albl, allow_disabled_lbl_st)
+                                                if !settled {
+                                                    draw_settle_sweep_bar(mut v, "${ikey}_ans_sweep", 78.0, p, s.motion_pref)
+                                                }
+                                            }
+                                        }
+                                        if settled {
+                                            v.button_styled("${ikey}_deny", "Decline", deny_st, .ResolveApproval { approval_id: apr.approval_id.clone(), allow: false })
+                                        } else {
+                                            v.row("${ikey}_deny_dis", ui.Box { w: .Hug, h: .Hug, align: .Center, style: deny_dis_st }) { mut v =>
+                                                v.text("${ikey}_deny_dis_l", "Decline", allow_disabled_lbl_st)
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    let sel_opt = guards.selected_option(apr.approval_id)
+                                    let q_draft = s.question_text_draft(apr.approval_id)
+                                    let has_ans = if apr.options.is_empty() {
+                                        !q_draft.trim().is_empty()
+                                    } else {
+                                        match sel_opt {
+                                            .Some(opt) => !opt.trim().is_empty()
+                                            .None => !q_draft.trim().is_empty()
+                                        }
+                                    }
+                                    v.text("${ikey}_prompt", apr.command, body_st)
+                                    if apr.options.is_empty() {
+                                        let aid_in = apr.approval_id.clone()
+                                        let q_in_st = input_field_st(mut v, p, q_draft.is_empty())
+                                        v.field("${ikey}_q_in", "Type your answer…", q_draft, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, style: q_in_st }, |move value| Msg.SetQuestionTextDraft { approval_id: aid_in.clone(), value })
+                                    } else {
+                                        v.col("${ikey}_opts", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                                            let oi: u64 = 0u64
+                                            let row_ix: u64 = 0u64
+                                            while oi < apr.options.len() {
+                                                v.row("${ikey}_opt_r_$row_ix", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                                    let col: u64 = 0u64
+                                                    while col < 3u64 && oi + col < apr.options.len() {
+                                                        let i = oi + col
+                                                        let opt = apr.options[i]
+                                                        let is_sel = sel_opt == .Some(opt.clone()) && q_draft.trim().is_empty()
+                                                        let opt_st = v.style(ui.Style {
+                                                            bg: .Some(desktop.theme.color_of(if is_sel { p.text } else { p.fill_1 })),
+                                                            border: .Some(desktop.theme.color_of(if is_sel { p.text } else { p.hairline })),
+                                                            border_w: 1.0,
+                                                            corners: .Capsule,
+                                                            pad: ui.Insets.xy(10.0, 4.0),
+                                                            color: .Some(desktop.theme.color_of(if is_sel { p.text_on } else { p.text_2 })),
+                                                            font: ui_font(11.5, if is_sel { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, 1.25),
+                                                        })
+                                                        v.button_styled("${ikey}_opt_$i", opt, opt_st, .SelectQuestionOption { approval_id: apr.approval_id.clone(), option: opt.clone() })
+                                                        col += 1u64
+                                                    }
+                                                }
+                                                oi += 3u64
+                                                row_ix += 1u64
+                                            }
+                                        }
+                                    }
+                                    v.row("${ikey}_actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                        if settled && has_ans {
+                                            v.button_styled("${ikey}_ans", "Answer", answer_enabled_st, .ResolveApproval { approval_id: apr.approval_id.clone(), allow: true })
+                                        } else {
+                                            let albl = if !settled { "Answer (wait…)" } else if apr.options.is_empty() { "Type answer" } else { "Select option" }
+                                            v.col("${ikey}_ans_dis", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center, justify: .Center, style: allow_disabled_box_st }) { mut v =>
+                                                v.text("${ikey}_ans_dis_lbl", albl, allow_disabled_lbl_st)
+                                                if !settled {
+                                                    draw_settle_sweep_bar(mut v, "${ikey}_ans_sweep", 78.0, p, s.motion_pref)
+                                                }
+                                            }
+                                        }
+                                        if settled {
+                                            v.button_styled("${ikey}_deny", "Decline", deny_st, .ResolveApproval { approval_id: apr.approval_id.clone(), allow: false })
+                                        } else {
+                                            v.row("${ikey}_deny_dis", ui.Box { w: .Hug, h: .Hug, align: .Center, style: deny_dis_st }) { mut v =>
+                                                v.text("${ikey}_deny_dis_l", "Decline", allow_disabled_lbl_st)
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                let est_h = desktop.state.estimate_payload_height(apr.command)
+                                let overflows = est_h > desktop.state.COMPACT_PREVIEW_H
+                                let expanded = !guards.needs_scroll_guard(apr.approval_id)
+                                let allow_ok = guards.can_allow(apr.approval_id, false, now_ns)
+                                let settled = guards.is_settled(apr.approval_id, now_ns)
+                                let shown = desktop.text.visible(apr.command)
+                                let preview_h: ui.Sizing = if expanded || !overflows { .Hug } else { .Fixed { pt: desktop.state.COMPACT_PREVIEW_H } }
+                                if apr.knowledge is .Some(info) {
+                                    draw_knowledge_diff_card(mut v, "${ikey}_knowledge", KnowledgeDiffCardProps {
+                                        info: info.clone(),
+                                        status: knowledge_approval_status(s, info, false, ""),
+                                        show_diff: true,
+                                        diff_height: preview_h,
+                                    }, p)
+                                } else {
+                                    let prompt_txt = if !apr.summary.is_empty() { apr.summary.clone() } else { apr.title.clone() }
+                                    v.text("${ikey}_sum", prompt_txt, body_st)
+                                    draw_approval_details(mut v, ikey, apr.details, p)
+                                    if !shown.text.is_empty() {
+                                        v.scroll("${ikey}_cmd_sc", ui.Box { w: .Fill, h: preview_h, style: code_box_st }) { mut v =>
+                                            v.text("${ikey}_cmd_txt", shown.text, code_txt_st)
+                                        }
+                                    }
+                                }
+                                let preview: Option<desktop.state.KnowledgeDiffInfo> = match apr.knowledge {
+                                    .Some(info) if desktop.state.needs_full_diff(info) => .Some(info.clone())
+                                    _ => .None
+                                }
+                                v.row("${ikey}_actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                    let approve = desktop.state.approve_label(apr.kind, apr.knowledge.clone())
+                                    if preview is .Some(info) {
+                                        v.button_styled("${ikey}_load_full", load_full_diff_label(info), link_btn_st, .LoadFullKnowledgeDiff { approval_id: apr.approval_id.clone() })
+                                    } else if allow_ok {
+                                        v.button_styled("${ikey}_allow", approve, allow_enabled_st, .ResolveApproval { approval_id: apr.approval_id.clone(), allow: true })
+                                    } else {
+                                        let verb = if approve == "Allow once" { "Allow" } else { approve.clone() }
+                                        let lbl = if overflows && !expanded { "$verb (read first)" } else { "$verb (wait…)" }
+                                        v.col("${ikey}_allow_dis", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center, justify: .Center, style: allow_disabled_box_st }) { mut v =>
+                                            v.text("${ikey}_allow_dis_lbl", lbl, allow_disabled_lbl_st)
+                                            if !overflows || expanded {
+                                                draw_settle_sweep_bar(mut v, "${ikey}_allow_sweep", 74.0, p, s.motion_pref)
+                                            }
+                                        }
+                                    }
+                                    if settled || allow_ok {
+                                        v.button_styled("${ikey}_deny", "Deny", deny_st, .ResolveApproval { approval_id: apr.approval_id.clone(), allow: false })
+                                    } else {
+                                        v.row("${ikey}_deny_dis", ui.Box { w: .Hug, h: .Hug, align: .Center, style: deny_dis_st }) { mut v =>
+                                            v.text("${ikey}_deny_dis_l", "Deny", allow_disabled_lbl_st)
+                                        }
+                                    }
+                                    v.spacer("${ikey}_act_sp", .Fill, .Fixed { pt: 1.0 })
+                                    if preview is .None && overflows && !expanded {
+                                        let expand_label = if apr.knowledge is .Some(_) { "Expand full diff to review" } else { "Expand full command to review" }
+                                        v.button_styled("${ikey}_exp", expand_label, link_btn_st, .ExpandApproval { approval_id: apr.approval_id.clone() })
+                                    }
+                                }
+                                if preview is .Some(info) {
+                                    v.text("${ikey}_preview_hint", preview_only_hint(info), sub_st)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            if s.inbox.updates.is_empty() {
+                v.text("ib_upd_empty", "No recent updates.", sub_st)
+            } else {
+                let max_pop_h = std.num.max<f32>(s.window_h - 160.0, 220.0)
+                v.scroll("ib_upd_scroll", ui.Box { w: .Fill, h: .Hug, max_h: max_pop_h, gap: 8.0 }) { mut v =>
+                    for i in 0..s.inbox.updates.len() {
+                        let u = s.inbox.updates[i]
+                        let ukey = "ib_upd_${u.update_id}"
+                        v.col(ukey, ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: item_st }) { mut v =>
+                            if u.ticket_id is .Some(tid) {
+                                v.on_click(.OpenTicket { ticket_id: tid.clone() })
+                            } else if u.worker_id is .Some(wid) {
+                                v.on_click(.OpenWorker { worker_id: wid.clone() })
+                            }
+                            v.row("${ukey}_hdr", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                v.text("${ukey}_title", u.title, item_title_st)
+                                v.spacer("${ukey}_sp", .Fill, .Fixed { pt: 1.0 })
+                                v.text("${ukey}_age", u.age_label, sub_st)
+                            }
+                            if !u.body.is_empty() {
+                                v.text("${ukey}_body", u.body, sub_st)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

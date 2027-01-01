@@ -1,0 +1,1323 @@
+namespace daemon.tickets
+
+priv fn close_ticket(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    params: CloseTicketParams,
+    now: str,
+) -> TicketMutated needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { TicketNotFoundError, TicketHasActiveWorkersError, TicketDirtyWorktreeMismatchError, InvalidTicketInputError, bsqlite.Error } {
+    let (res, _stopped_ids, _pending_kills) = close_ticket_nonblocking(mut db, paths, params, now)?
+    res
+}
+
+fn open_test_env(prefix: str) -> (std.r#test.TempDir, daemon.storage.Paths, bsqlite.Database, str) needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, bsqlite.Error, daemon.bots.BotAlreadyExistsError, daemon.bots.InvalidBotInputError } {
+    let tmp = std.r#test.TempDir.with_prefix(prefix)?
+    errdefer { std.r#test.TempDir.close_quiet(move tmp) }
+    let paths = daemon.storage.Paths.at(tmp.path())
+    daemon.storage.prepare(paths)?
+    let db = daemon.storage.open(paths)?
+    errdefer bsqlite.Database.close(move db)
+    let bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+        bot_id: .Some("bot-t"),
+        name: "TicketBot",
+    }, "2026-12-30T15:00:00Z")?
+    (move tmp, paths, move db, bot.home_chat_id)
+}
+
+fn init_temp_git_repo(dir: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    daemon.storage.make_private_dir(dir)?
+    let c1 = std.sys.command("git")
+    std.sys.arg(mut c1, "-C"); std.sys.arg(mut c1, dir); std.sys.arg(mut c1, "init"); std.sys.arg(mut c1, "-q")
+    let _ = std.sys.Process.run(c1)?
+    let c2 = std.sys.command("git")
+    std.sys.arg(mut c2, "-C"); std.sys.arg(mut c2, dir); std.sys.arg(mut c2, "config"); std.sys.arg(mut c2, "user.email"); std.sys.arg(mut c2, "test@forjar.local")
+    let _ = std.sys.Process.run(c2)?
+    let c3 = std.sys.command("git")
+    std.sys.arg(mut c3, "-C"); std.sys.arg(mut c3, dir); std.sys.arg(mut c3, "config"); std.sys.arg(mut c3, "user.name"); std.sys.arg(mut c3, "Forjar Test")
+    let _ = std.sys.Process.run(c3)?
+    daemon.storage.write_private_atomic("$dir/file.txt", "v1\n")?
+    let c4 = std.sys.command("git")
+    std.sys.arg(mut c4, "-C"); std.sys.arg(mut c4, dir); std.sys.arg(mut c4, "add"); std.sys.arg(mut c4, "file.txt")
+    let _ = std.sys.Process.run(c4)?
+    let c5 = std.sys.command("git")
+    std.sys.arg(mut c5, "-C"); std.sys.arg(mut c5, dir); std.sys.arg(mut c5, "commit"); std.sys.arg(mut c5, "-q"); std.sys.arg(mut c5, "-m"); std.sys.arg(mut c5, "init")
+    let _ = std.sys.Process.run(c5)?
+}
+
+test "ticket CRUD covers all 5 statuses, priorities, numbering, comments, link_pr, history filters, and reopen" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-tkt-crud-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-30T15:00:00Z"
+        let t1 = create_ticket(mut db, CreateTicketParams {
+            ticket_id: .Some("tkt-1"),
+            key_prefix: "FB",
+            bot_id: "bot-t",
+            chat_id: .Some(chat_id.clone()),
+            title: "First",
+            priority: "high",
+        }, now)?.ticket
+        assert t1.number == 1
+        assert t1.display_key == "FB-1"
+        assert t1.status == "todo"
+        assert t1.priority == "high"
+
+        let t2 = create_ticket(mut db, CreateTicketParams {
+            ticket_id: .Some("tkt-2"),
+            key_prefix: "FB",
+            bot_id: "bot-t",
+            title: "Second",
+            priority: "low",
+        }, now)?.ticket
+        assert t2.number == 2
+        assert t2.display_key == "FB-2"
+
+        let t_no_prefix = create_ticket(mut db, CreateTicketParams {
+            ticket_id: .Some("tkt-3"),
+            key_prefix: "",
+            bot_id: "bot-t",
+            title: "No Prefix",
+            priority: "medium",
+        }, now)?.ticket
+        assert t_no_prefix.display_key == "#1"
+
+        // Cycle through active statuses via update_ticket; close safely via close_ticket.
+        for s in ["todo", "working", "waiting", "needs_you"] {
+            let u = update_ticket(mut db, UpdateTicketParams {
+                ticket_id: "tkt-1",
+                status: .Some(s.clone()),
+            }, "2026-12-30T15:01:00Z")?
+            assert u.ticket.status == s
+        }
+        let closed_1 = close_ticket(mut db, paths, CloseTicketParams {
+            ticket_id: "tkt-1",
+            close_note: "Done",
+        }, "2026-12-30T15:01:30Z")?
+        assert closed_1.ticket.status == "closed"
+
+        // Reopen with note restores open status and appends comment.
+        let reopened = reopen_ticket(mut db, ReopenTicketParams {
+            ticket_id: "tkt-1",
+            note: "Regression found",
+            status: "working",
+        }, "2026-12-30T15:02:00Z")?
+        assert reopened.ticket.status == "working"
+        assert list_ticket_comments(mut db, "tkt-1")?.len() == 1
+
+        // Bot comment + link merged PR (MUST NOT auto-close ticket!).
+        let _ = comment_ticket(mut db, CommentTicketParams {
+            ticket_id: "tkt-1",
+            author_kind: "bot",
+            author_name: "TicketBot",
+            body: "Patch pushed",
+        }, "2026-12-30T15:03:00Z")?
+        let _ = link_pr(mut db, LinkPrParams {
+            ticket_id: "tkt-1",
+            repo: "forjar/bots",
+            number: 42,
+            title: "Fix bug",
+            merged: true,
+        }, "2026-12-30T15:04:00Z")?
+        assert get_ticket(mut db, "tkt-1")?.status == "working"
+
+        // History filters: all, comments, bots_and_workers.
+        let d_all = get_ticket_detail(mut db, "tkt-1", "all")?
+        assert d_all.prs.len() == 1
+        assert d_all.comments.len() == 2
+        assert d_all.history.len() > 4
+
+        let d_comments = get_ticket_detail(mut db, "tkt-1", "comments")?
+        assert d_comments.history.len() == 2
+
+        let d_bots = get_ticket_detail(mut db, "tkt-1", "bots_and_workers")?
+        let saw_owner_comment = false
+        let saw_bot_comment = false
+        for item in d_bots.history {
+            if item.kind == "comment" && item.author_kind == "owner" {
+                saw_owner_comment = true
+            }
+            if item.kind == "comment" && item.author_kind == "bot" {
+                saw_bot_comment = true
+            }
+        }
+        assert !saw_owner_comment
+        assert saw_bot_comment
+    }
+}
+
+test "ticket.pending detects clean, dirty, untracked, unpushed, and unreadable worktrees" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-tkt-pend-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let repo = "${tmp.path()}/repo"
+        init_temp_git_repo(repo)?
+        let now = "2026-12-30T15:00:00Z"
+
+        let _ = create_ticket(mut db, CreateTicketParams {
+            ticket_id: .Some("tkt-p"),
+            bot_id: "bot-t",
+            chat_id: .Some(chat_id.clone()),
+            title: "Pending test",
+        }, now)?
+        let launched = daemon.workers.launch_worker(mut db, paths, daemon.workers.LaunchWorkerParams {
+            worker_id: .Some("w-p1"),
+            bot_id: "bot-t",
+            chat_id: chat_id.clone(),
+            ticket_id: .Some("tkt-p"),
+            title: "Worker P1",
+            repo_path: repo.clone(),
+        }, now)?
+        let wt = launched.worker.worktree_path.clone()
+
+        // Clean worktree.
+        let p_clean = ticket_pending(mut db, paths, "tkt-p")?
+        assert p_clean.has_active_workers
+        assert !p_clean.has_unreadable
+        assert !p_clean.has_dirty
+        assert !p_clean.worktrees[0].seen.is_empty()
+        let clean_seen = p_clean.worktrees[0].seen.clone()
+
+        // Dirty tracked file.
+        daemon.storage.write_private_atomic("$wt/file.txt", "v2\n")?
+        let p_dirty = ticket_pending(mut db, paths, "tkt-p")?
+        assert p_dirty.has_dirty
+        assert p_dirty.worktrees[0].dirty
+        assert !p_dirty.worktrees[0].untracked
+        assert p_dirty.worktrees[0].seen != clean_seen
+        let dirty_seen = p_dirty.worktrees[0].seen.clone()
+
+        // Untracked file changes seen hash.
+        daemon.storage.write_private_atomic("$wt/extra.txt", "untracked\n")?
+        let p_untr = ticket_pending(mut db, paths, "tkt-p")?
+        assert p_untr.worktrees[0].untracked
+        assert p_untr.worktrees[0].seen != dirty_seen
+
+        // Commit locally without remote -> unpushed_commits > 0.
+        let ga = std.sys.command("git")
+        std.sys.arg(mut ga, "-C"); std.sys.arg(mut ga, wt); std.sys.arg(mut ga, "add"); std.sys.arg(mut ga, ".")
+        let _ = std.sys.Process.run(ga)?
+        let gc = std.sys.command("git")
+        std.sys.arg(mut gc, "-C"); std.sys.arg(mut gc, wt); std.sys.arg(mut gc, "commit"); std.sys.arg(mut gc, "-q"); std.sys.arg(mut gc, "-m"); std.sys.arg(mut gc, "local")
+        let _ = std.sys.Process.run(gc)?
+        let p_unpushed = ticket_pending(mut db, paths, "tkt-p")?
+        assert !p_unpushed.worktrees[0].dirty
+        assert p_unpushed.worktrees[0].unpushed_commits >= 1
+        assert p_unpushed.has_dirty
+
+        // Missing worktree -> unreadable: true.
+        let _ = db.exec_params(
+            "INSERT INTO workers (worker_id, bot_id, chat_id, ticket_id, title, worktree_path, status, last_active_at, created_at) VALUES ('w-miss', 'bot-t', ?1, 'tkt-p', 'Missing', ?2, 'stopped', ?3, ?3)",
+            [daemon.storage.text(chat_id), daemon.storage.text("${paths.root}/worktrees/does-not-exist"), daemon.storage.text(now)],
+        )?
+        let p_miss = ticket_pending(mut db, paths, "tkt-p")?
+        assert p_miss.has_unreadable
+
+        // Symlink escape worktree -> unreadable: true.
+        let outside = "${tmp.path()}/outside"
+        daemon.storage.make_private_dir(outside)?
+        let sym_wt = "${paths.root}/worktrees/w-sym"
+        std.sys.Fs.symlink(outside, sym_wt)?
+        let _ = db.exec_params(
+            "INSERT INTO workers (worker_id, bot_id, chat_id, ticket_id, title, worktree_path, status, last_active_at, created_at) VALUES ('w-sym', 'bot-t', ?1, 'tkt-p', 'Symlink', ?2, 'stopped', ?3, ?3)",
+            [daemon.storage.text(chat_id), daemon.storage.text(sym_wt), daemon.storage.text(now)],
+        )?
+        let p_sym = ticket_pending(mut db, paths, "tkt-p")?
+        let sym_unreadable = false
+        for item in p_sym.worktrees {
+            if item.worker_id == "w-sym" && item.unreadable {
+                sym_unreadable = true
+            }
+        }
+        assert sym_unreadable
+    }
+}
+
+test "ticket.close enforces active worker, unreadable, and seen hash guards" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-tkt-close-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let repo = "${tmp.path()}/repo"
+        init_temp_git_repo(repo)?
+        let now = "2026-12-30T15:00:00Z"
+
+        let _ = create_ticket(mut db, CreateTicketParams {
+            ticket_id: .Some("tkt-c"),
+            bot_id: "bot-t",
+            chat_id: .Some(chat_id.clone()),
+            title: "Close Guard",
+        }, now)?
+        let w = daemon.workers.launch_worker(mut db, paths, daemon.workers.LaunchWorkerParams {
+            worker_id: .Some("w-c1"),
+            bot_id: "bot-t",
+            chat_id: chat_id.clone(),
+            ticket_id: .Some("tkt-c"),
+            title: "Worker C1",
+            repo_path: repo.clone(),
+        }, now)?.worker
+        let wt = w.worktree_path.clone()
+        daemon.storage.write_private_atomic("$wt/file.txt", "dirty\n")?
+
+        // 1. Active worker without stop_workers -> TicketHasActiveWorkersError.
+        let blocked_active = try {
+            let _ = close_ticket(mut db, paths, CloseTicketParams {
+                ticket_id: "tkt-c",
+                stop_workers: false,
+                delete_worktrees: false,
+            }, now)?
+            false
+        } catch {
+            TicketHasActiveWorkersError { active_count, .. } => active_count == 1
+            _ => ?
+        }
+        assert blocked_active
+
+        // 2. Dirty worktree with mismatched seen hash -> TicketDirtyWorktreeMismatchError.
+        let blocked_seen = try {
+            let _ = close_ticket(mut db, paths, CloseTicketParams {
+                ticket_id: "tkt-c",
+                stop_workers: true,
+                delete_worktrees: true,
+                seen_map: .Some("{\"w-c1\":\"wrong-hash\"}"),
+            }, now)?
+            false
+        } catch {
+            TicketDirtyWorktreeMismatchError { worker_id, .. } => worker_id == "w-c1"
+            _ => ?
+        }
+        assert blocked_seen
+        // Worker was NOT stopped because guard ran first.
+        assert daemon.workers.get_worker(mut db, "w-c1")?.status == "working"
+
+        // 3. Matching seen hash + stop_workers: true + delete_worktrees: true -> succeeds!
+        let pend = ticket_pending(mut db, paths, "tkt-c")?
+        let seen = pend.worktrees[0].seen.clone()
+        let closed = close_ticket(mut db, paths, CloseTicketParams {
+            ticket_id: "tkt-c",
+            close_note: "Shipped via PR #99",
+            stop_workers: true,
+            delete_worktrees: true,
+            seen_map: .Some("{\"w-c1\":${std.json.encode(seen)}}"),
+        }, "2026-12-30T15:05:00Z")?
+        assert closed.ticket.status == "closed"
+        assert closed.ticket.close_note == "Shipped via PR #99"
+        assert daemon.workers.get_worker(mut db, "w-c1")?.status == "stopped"
+        assert !std.sys.Fs.exists(wt)?
+
+        // 4. Unreadable worktree refuses delete_worktrees even with stop_workers: true.
+        let _ = create_ticket(mut db, CreateTicketParams {
+            ticket_id: .Some("tkt-u"),
+            bot_id: "bot-t",
+            chat_id: .Some(chat_id.clone()),
+            title: "Unreadable Close",
+        }, now)?
+        let _ = db.exec_params(
+            "INSERT INTO workers (worker_id, bot_id, chat_id, ticket_id, title, worktree_path, status, last_active_at, created_at) VALUES ('w-u1', 'bot-t', ?1, 'tkt-u', 'Ghost', ?2, 'stopped', ?3, ?3)",
+            [daemon.storage.text(chat_id), daemon.storage.text("${paths.root}/worktrees/ghost"), daemon.storage.text(now)],
+        )?
+        let blocked_unread = try {
+            let _ = close_ticket(mut db, paths, CloseTicketParams {
+                ticket_id: "tkt-u",
+                stop_workers: true,
+                delete_worktrees: true,
+            }, now)?
+            false
+        } catch {
+            TicketDirtyWorktreeMismatchError { worker_id, .. } => worker_id == "w-u1"
+            _ => ?
+        }
+        assert blocked_unread
+        assert get_ticket(mut db, "tkt-u")?.status == "todo"
+    }
+}
+
+test "ticket.pending seen hash detects tracked v2 vs v3 content edits and untracked edits" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-tkt-seen-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let repo = "${tmp.path()}/repo"
+        init_temp_git_repo(repo)?
+        let now = "2026-12-30T15:00:00Z"
+
+        let _ = create_ticket(mut db, CreateTicketParams {
+            ticket_id: .Some("tkt-s"),
+            bot_id: "bot-t",
+            chat_id: .Some(chat_id.clone()),
+            title: "Seen Content",
+        }, now)?
+        let w = daemon.workers.launch_worker(mut db, paths, daemon.workers.LaunchWorkerParams {
+            worker_id: .Some("w-s1"),
+            bot_id: "bot-t",
+            chat_id,
+            ticket_id: .Some("tkt-s"),
+            title: "Worker S1",
+            repo_path: repo,
+        }, now)?.worker
+        let wt = w.worktree_path.clone()
+
+        // Same porcelain (` M file.txt`), different tracked content v2 -> v3.
+        daemon.storage.write_private_atomic("$wt/file.txt", "v2\n")?
+        let p_v2 = ticket_pending(mut db, paths, "tkt-s")?
+        let seen_v2 = p_v2.worktrees[0].seen.clone()
+        assert !p_v2.has_unreadable
+
+        daemon.storage.write_private_atomic("$wt/file.txt", "v3\n")?
+        let p_v3 = ticket_pending(mut db, paths, "tkt-s")?
+        let seen_v3 = p_v3.worktrees[0].seen.clone()
+        assert !p_v3.has_unreadable
+        assert seen_v2 != seen_v3
+
+        // Closing with stale v2 seen hash MUST fail with TicketDirtyWorktreeMismatchError.
+        let stale_blocked = try {
+            let _ = close_ticket(mut db, paths, CloseTicketParams {
+                ticket_id: "tkt-s",
+                stop_workers: true,
+                delete_worktrees: true,
+                seen_map: .Some("{\"w-s1\":${std.json.encode(seen_v2)}}"),
+            }, now)?
+            false
+        } catch {
+            TicketDirtyWorktreeMismatchError { worker_id, .. } => worker_id == "w-s1"
+            _ => ?
+        }
+        assert stale_blocked
+        assert std.sys.Fs.exists(wt)?
+        assert get_ticket(mut db, "tkt-s")?.status == "todo"
+
+        // Untracked content edit u1 -> u2 changes seen hash.
+        daemon.storage.write_private_atomic("$wt/new.txt", "u1\n")?
+        let seen_u1 = ticket_pending(mut db, paths, "tkt-s")?.worktrees[0].seen.clone()
+        daemon.storage.write_private_atomic("$wt/new.txt", "u2\n")?
+        let seen_u2 = ticket_pending(mut db, paths, "tkt-s")?.worktrees[0].seen.clone()
+        assert seen_u1 != seen_u2
+
+        // Untracked symlink inside worktree fails closed to unreadable: true.
+        let outside_file = "${tmp.path()}/secret.txt"
+        daemon.storage.write_private_atomic(outside_file, "secret")?
+        std.sys.Fs.symlink(outside_file, "$wt/evil-link")?
+        let p_link = ticket_pending(mut db, paths, "tkt-s")?
+        assert p_link.has_unreadable
+        assert p_link.worktrees[0].unreadable
+    }
+}
+
+test "symlinked worktrees dir blocks pending and close(delete_worktrees) and preserves outside dir" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-tkt-symdir-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-30T15:00:00Z"
+        let outside = "${tmp.path()}/outside-wt"
+        let outside_child = "$outside/w-ext"
+        daemon.storage.make_private_dir(outside)?
+        daemon.storage.make_private_dir(outside_child)?
+        daemon.storage.write_private_atomic("$outside_child/keep.txt", "precious")?
+
+        let wt_root = daemon.workers.worktrees_dir(paths)
+        if std.sys.Fs.exists(wt_root)? {
+            std.sys.Fs.remove_tree(wt_root)?
+        }
+        std.sys.Fs.symlink(outside, wt_root)?
+
+        let _ = create_ticket(mut db, CreateTicketParams {
+            ticket_id: .Some("tkt-symdir"),
+            bot_id: "bot-t",
+            chat_id: .Some(chat_id.clone()),
+            title: "Symlink Root",
+        }, now)?
+        let _ = db.exec_params(
+            "INSERT INTO workers (worker_id, bot_id, chat_id, ticket_id, title, worktree_path, status, last_active_at, created_at) VALUES ('w-ext', 'bot-t', ?1, 'tkt-symdir', 'External', ?2, 'stopped', ?3, ?3)",
+            [daemon.storage.text(chat_id), daemon.storage.text("$wt_root/w-ext"), daemon.storage.text(now)],
+        )?
+
+        let pend = ticket_pending(mut db, paths, "tkt-symdir")?
+        assert pend.has_unreadable
+        assert pend.worktrees[0].unreadable
+
+        let blocked = try {
+            let _ = close_ticket(mut db, paths, CloseTicketParams {
+                ticket_id: "tkt-symdir",
+                stop_workers: true,
+                delete_worktrees: true,
+            }, now)?
+            false
+        } catch {
+            TicketDirtyWorktreeMismatchError { worker_id, .. } => worker_id == "w-ext"
+            _ => ?
+        }
+        assert blocked
+        assert std.sys.Fs.exists(outside_child)?
+        assert std.sys.Fs.exists("$outside_child/keep.txt")?
+        assert get_ticket(mut db, "tkt-symdir")?.status == "todo"
+    }
+}
+
+test "unreadable worktree fails close_ticket without calling safe_remove_worktree or closing" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-tkt-unpush-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let repo = "${tmp.path()}/repo"
+        init_temp_git_repo(repo)?
+        let now = "2026-12-30T15:00:00Z"
+
+        let _ = create_ticket(mut db, CreateTicketParams {
+            ticket_id: .Some("tkt-failrm"),
+            bot_id: "bot-t",
+            chat_id: .Some(chat_id.clone()),
+            title: "Fail Remove",
+        }, now)?
+        let w = daemon.workers.launch_worker(mut db, paths, daemon.workers.LaunchWorkerParams {
+            worker_id: .Some("w-fr1"),
+            bot_id: "bot-t",
+            chat_id,
+            ticket_id: .Some("tkt-failrm"),
+            title: "Worker FR1",
+            repo_path: repo,
+        }, now)?.worker
+        let wt = w.worktree_path.clone()
+
+        // Break worktree git metadata so git commands fail -> unreadable: true!
+        daemon.storage.write_private_atomic("$wt/.git", "gitdir: /nonexistent/forjar/gitdir\n")?
+        let pend = ticket_pending(mut db, paths, "tkt-failrm")?
+        assert pend.has_unreadable
+        assert pend.worktrees[0].unreadable
+
+        let blocked = try {
+            let _ = close_ticket(mut db, paths, CloseTicketParams {
+                ticket_id: "tkt-failrm",
+                stop_workers: true,
+                delete_worktrees: true,
+            }, now)?
+            false
+        } catch {
+            TicketDirtyWorktreeMismatchError { .. } => true
+            _ => ?
+        }
+        assert blocked
+        assert get_ticket(mut db, "tkt-failrm")?.status == "todo"
+        assert !safe_remove_worktree(paths, WorktreeRemovalSpec {
+            repo_path: "",
+            worker_id: "bad/id",
+            wt_path: wt,
+        })
+    }
+}
+
+test "fingerprint_untracked_file caps full reads and hashes metadata plus head/tail for oversized files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-tkt-cap-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let path = "${tmp.path()}/big-artifact.bin"
+        let body = ""
+        for _ in 0..400 {
+            body.push("0123456789")
+        }
+        daemon.storage.write_private_atomic(path, body)?
+        let st = std.sys.Fs.lstat(path)?
+
+        // Full hash when size <= cap.
+        let .Some(full_h) = fingerprint_untracked_file(path, st, 10_000) else {
+            assert false
+            return
+        }
+        assert !full_h.starts_with("capped:")
+
+        // Bounded metadata + head/tail fingerprint when size > cap.
+        let .Some(cap_h) = fingerprint_untracked_file(path, st, 100) else {
+            assert false
+            return
+        }
+        assert cap_h.starts_with("capped:${st.len}:")
+
+        // Editing tail bytes changes the capped fingerprint without reading the full file.
+        daemon.storage.write_private_atomic(path, "${body}Z")?
+        let st2 = std.sys.Fs.lstat(path)?
+        let .Some(cap_h2) = fingerprint_untracked_file(path, st2, 100) else {
+            assert false
+            return
+        }
+        assert cap_h2 != cap_h
+    }
+}
+
+test "update_ticket refuses closing directly and safe_remove_worktree preserves dir on git failure" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-tkt-close-guard-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let paths = daemon.storage.Paths.at("${tmp.path()}/.forjar-bots")
+        daemon.storage.prepare(paths)?
+        let db = daemon.storage.open(paths)?
+        defer bsqlite.Database.close(move db)
+
+        let bot_res = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams { bot_id: .Some("bot-g"), name: "Forge" }, "2026-12-30T10:00:00Z")?
+        let tkt_res = create_ticket(mut db, CreateTicketParams {
+            ticket_id: .Some("tkt-g1"),
+            bot_id: bot_res.bot.bot_id.clone(),
+            chat_id: .Some(bot_res.home_chat_id.clone()),
+            title: "Guard close",
+        }, "2026-12-30T10:00:00Z")?
+        let blocked = try {
+            let _ = update_ticket(mut db, UpdateTicketParams {
+                ticket_id: tkt_res.ticket.ticket_id.clone(),
+                status: .Some("closed"),
+            }, "2026-12-30T10:01:00Z")?
+            false
+        } catch {
+            InvalidTicketInputError { .. } => true
+            err => fail err
+        }
+        assert blocked
+
+        // safe_remove_worktree must NOT fall back to remove_tree when git worktree remove fails.
+        let fake_repo = "${tmp.path()}/not-a-repo"
+        daemon.storage.make_private_dir(fake_repo)?
+        let wt_dir = "${paths.root}/worktrees/w-keep"
+        daemon.storage.make_private_dir(wt_dir)?
+        let sentinel = "$wt_dir/keep.txt"
+        daemon.storage.write_private_atomic(sentinel, "precious work")?
+        let removed = safe_remove_worktree(paths, WorktreeRemovalSpec {
+            repo_path: fake_repo,
+            worker_id: "w-keep",
+            wt_path: wt_dir,
+        })
+        assert !removed
+        assert std.sys.Fs.exists(sentinel)?
+    }
+}
+
+test "gh_pr_merge_args pins expected head SHA when provided" {
+    let pinned = gh_pr_merge_args("acme/app", 42, "squash", "deadbeef1234")?
+    assert pinned.contains("--match-head-commit")
+    assert pinned.contains("deadbeef1234")
+    let unpinned = gh_pr_merge_args("acme/app", 42, "rebase", "")?
+    assert !unpinned.contains("--match-head-commit")
+}
+
+test "safe_remove_worktree fails closed when expected_mark is missing, pr_merge persists expected_head_sha, and ticket close stops queued before active" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-tkt-hardening-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let repo = "${tmp.path()}/repo"
+        init_temp_git_repo(repo)?
+        let now = "2026-12-30T16:00:00Z"
+
+        let _ = create_ticket(mut db, CreateTicketParams {
+            ticket_id: .Some("tkt-mark"),
+            bot_id: "bot-t",
+            chat_id: .Some(chat_id.clone()),
+            title: "Mark check",
+        }, now)?
+        let w = daemon.workers.launch_worker(mut db, paths, daemon.workers.LaunchWorkerParams {
+            worker_id: .Some("w-mark"),
+            bot_id: "bot-t",
+            chat_id: chat_id.clone(),
+            ticket_id: .Some("tkt-mark"),
+            title: "Marked",
+            repo_path: repo.clone(),
+        }, now)?.worker
+        assert !w.worktree_mark.is_empty()
+
+        // Delete <gitdir>/forjar-made so read_worktree_record returns .None -> must fail closed!
+        let git_file = std.sys.Fs.read_text("${w.worktree_path}/.git")?
+        let gitdir = git_file.replace("gitdir:", "").trim()
+        assert daemon.storage.remove_quiet("$gitdir/forjar-made")
+        assert !safe_remove_worktree(paths, WorktreeRemovalSpec {
+            repo_path: repo.clone(),
+            worker_id: "w-mark",
+            wt_path: w.worktree_path.clone(),
+            expected_mark: w.worktree_mark.clone(),
+        })
+        assert std.sys.Fs.exists(w.worktree_path)?
+
+        // Ticket helpers.
+        assert count_open_tickets_for_bot(mut db, "bot-t")? == 1
+
+        // Two-phase close: stops starting/queued BEFORE working, and preserves stopped events on worktree failure.
+        let _ = daemon.workers.launch_worker(mut db, paths, daemon.workers.LaunchWorkerParams {
+            worker_id: .Some("w-start"),
+            bot_id: "bot-t",
+            chat_id: chat_id.clone(),
+            ticket_id: .Some("tkt-mark"),
+            title: "Starting worker",
+        }, now)?
+        let _ = db.exec_params("UPDATE workers SET status = 'starting' WHERE worker_id = 'w-start'", [])?
+        let stop = stop_ticket_workers_only(mut db, paths, CloseTicketParams {
+            ticket_id: "tkt-mark",
+            stop_workers: true,
+            delete_worktrees: true,
+        }, "2026-12-30T16:01:00Z")?
+        assert stop.stopped_ids.len() == 2
+        assert stop.stopped_ids[0] == "w-start"
+        assert stop.stopped_ids[1] == "w-mark"
+        let finalize = finalize_ticket_close_after_stop(mut db, paths, CloseTicketParams {
+            ticket_id: "tkt-mark",
+            stop_workers: true,
+            delete_worktrees: true,
+        }, stop.workers.view_of(), stop.events.view_of(), "2026-12-30T16:01:00Z")?
+        assert finalize.mutated.is_none()
+        assert finalize.worktree_error.is_some()
+        assert finalize.failed_worker_id == "w-mark"
+        assert finalize.events.len() >= 3
+
+        // Ask-mode pr_merge persists expected_head_sha in approval payload.
+        let _ = daemon.bots.update_bot(mut db, daemon.bots.UpdateBotParams {
+            bot_id: "bot-t",
+            permission: .Some("ask"),
+        }, "2026-12-30T16:01:30Z")?
+        let merge_res = pr_merge_with_runner(mut db, PrMergeParams {
+            ticket_id: "tkt-mark",
+            repo: "acme/app",
+            number: 77,
+            method: "squash",
+            expected_head_sha: "cafebabe1234",
+        }, false, { _r, _n, _m => false }, "2026-12-30T16:02:00Z")?
+        assert merge_res.result.approval_required
+        let .Some(aid) = merge_res.result.approval_id else {
+            assert false
+            return
+        }
+        let aprs = daemon.approvals.list_approvals(mut db, daemon.approvals.ListApprovalsParams {})?
+        let found_sha = false
+        for a in aprs {
+            if a.approval_id == aid && a.payload_json.contains("\"expected_head_sha\":\"cafebabe1234\"") {
+                found_sha = true
+            }
+        }
+        assert found_sha
+    }
+}
+
+test "get_ticket_detail redacts worker cmdline in workers list and history payloads" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-tkt-redact-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-31T12:00:00Z"
+        let _ = create_ticket(mut db, CreateTicketParams {
+            ticket_id: .Some("tkt-red"),
+            bot_id: "bot-t",
+            chat_id: .Some(chat_id.clone()),
+            title: "Redact cmdline",
+        }, now)?
+        let _ = daemon.workers.launch_worker(mut db, paths, daemon.workers.LaunchWorkerParams {
+            worker_id: .Some("wrk-red"),
+            bot_id: "bot-t",
+            chat_id: chat_id.clone(),
+            ticket_id: .Some("tkt-red"),
+            title: "Worker Red",
+        }, now)?
+        let _ = daemon.workers.attach_worker_process(mut db, "wrk-red", daemon.workers.ProcIdentity {
+            pid: 9999,
+            proc_started_at: "Wed Dec 31 12:00:00 2026",
+            cmdline: "codex --secret supersecret123",
+        }, now)?
+        let _ = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_WORKER_UPDATED,
+            entity_id: "tkt-red",
+            occurred_on: now.clone(),
+            payload_json: "{\"worker_id\":\"wrk-red\",\"cmdline\":\"sha256:deadbeef\"}",
+        })?
+
+        let detail = get_ticket_detail(mut db, "tkt-red", "all")?
+        assert detail.workers.len() == 1
+        assert detail.workers[0].cmdline == ""
+        for item in detail.history {
+            assert !item.payload_json.contains("supersecret123")
+            assert !item.payload_json.contains("sha256:deadbeef")
+            if item.payload_json.contains("\"cmdline\"") {
+                assert item.payload_json.contains("\"cmdline\":\"\"")
+            }
+        }
+    }
+}
+
+test "blind review ticket detail strips report, comments, workers and history" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-tkt-blind-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-31T15:00:00Z"
+        let _ = create_ticket(mut db, CreateTicketParams {
+            ticket_id: .Some("tkt-blind"),
+            key_prefix: "FB",
+            bot_id: "bot-t",
+            chat_id: .Some(chat_id.clone()),
+            title: "Blind Review Target",
+            brief: "Verify the auth fix.",
+            priority: "high",
+            project: "forjar-bots",
+        }, now)?
+        let _ = update_ticket(mut db, UpdateTicketParams {
+            ticket_id: "tkt-blind",
+            report: .Some("IMPLEMENTER_CONCLUSION_MUST_NOT_LEAK"),
+            status: .Some("waiting"),
+        }, now)?
+        let _ = comment_ticket(mut db, CommentTicketParams {
+            ticket_id: "tkt-blind",
+            author_kind: "bot",
+            author_name: "TicketBot",
+            body: "COMMENT_MUST_NOT_LEAK",
+        }, now)?
+        let _ = link_pr(mut db, LinkPrParams {
+            ticket_id: "tkt-blind",
+            repo: "forjar/bots",
+            number: 99,
+            title: "Auth fix PR",
+        }, now)?
+        let _ = daemon.workers.launch_worker(mut db, paths, daemon.workers.LaunchWorkerParams {
+            worker_id: .Some("w-impl"),
+            bot_id: "bot-t",
+            chat_id,
+            ticket_id: .Some("tkt-blind"),
+            title: "Implementer",
+            brief: "WORKER_MUST_NOT_LEAK",
+        }, now)?
+
+        // Rejects missing SHA inputs.
+        let bad_sha = try {
+            let _ = get_ticket_blind_review_detail(mut db, "tkt-blind", "", "abc")?
+            false
+        } catch {
+            InvalidTicketInputError { .. } => true
+            _ => ?
+        }
+        assert bad_sha
+
+        let blind = get_ticket_blind_review_detail(mut db, "tkt-blind", "aaaaaaa", "bbbbbbb")?
+        assert blind.ticket.ticket_id == "tkt-blind"
+        assert blind.ticket.number == 1
+        assert blind.ticket.key_prefix == "FB"
+        assert blind.ticket.title == "Blind Review Target"
+        assert blind.ticket.brief == "Verify the auth fix."
+        assert blind.ticket.priority == "high"
+        assert blind.ticket.project == "forjar-bots"
+        assert blind.ticket.status == "waiting"
+        assert blind.ticket.report == ""
+        assert blind.ticket.close_note == ""
+        assert blind.ticket.bot_id == ""
+        assert blind.ticket.chat_id == ""
+        assert blind.prs.len() == 1
+        assert blind.prs[0].number == 99
+        assert blind.comments.is_empty()
+        assert blind.workers.is_empty()
+        assert blind.history.is_empty()
+        let encoded = std.json.encode(blind)
+        assert !encoded.contains("IMPLEMENTER_CONCLUSION_MUST_NOT_LEAK")
+        assert !encoded.contains("COMMENT_MUST_NOT_LEAK")
+        assert !encoded.contains("WORKER_MUST_NOT_LEAK")
+    }
+}
+
+fn three_stage_inputs(profile_id: str) -> Vec<protocol.TicketStageInput> {
+    [
+        protocol.TicketStageInput { stage_id: "st-plan", name: "  Plan  ", profile_id: profile_id.clone() },
+        protocol.TicketStageInput { stage_id: "st-build", name: "Build" },
+        protocol.TicketStageInput { stage_id: "st-review", name: "Review" },
+    ]
+}
+
+fn make_ticket(mut db: bsqlite.Database, ticket_id: str, bot_id: str) needs { std.sys.Fs, std.sys.Random } fails { InvalidTicketInputError, TicketAlreadyExistsError, daemon.bots.BotNotFoundError, daemon.chats.ChatNotFoundError, bsqlite.Error } {
+    let _ = create_ticket(mut db, CreateTicketParams {
+        ticket_id: .Some(ticket_id.clone()),
+        key_prefix: "FB",
+        bot_id: bot_id.clone(),
+        title: "Staged ticket",
+        brief: "Do the thing",
+    }, "2026-12-31T10:00:00Z")?
+}
+
+test "tickets without stages keep the legacy detail and set_ticket_stages validates input" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, _chat_id) = open_test_env("forjar-tkt-stages-set-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-31T10:00:00Z"
+        let _ = daemon.workers.create_worker_profile(mut db, protocol.CreateWorkerProfileParams {
+            profile_id: .Some("prf-t"),
+            bot_id: "bot-t",
+            name: "Builder",
+            engine: "claude",
+        }, now)?
+        let other = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-u"),
+            name: "Other Bot",
+        }, now)?
+        let _ = daemon.workers.create_worker_profile(mut db, protocol.CreateWorkerProfileParams {
+            profile_id: .Some("prf-u"),
+            bot_id: "bot-u",
+            name: "Foreign",
+            engine: "claude",
+        }, now)?
+        make_ticket(mut db, "tkt-s1", "bot-t")?
+
+        // 1. Zero stages: legacy behavior.
+        let legacy = get_ticket_detail(mut db, "tkt-s1", "all")?
+        assert legacy.stages.is_empty()
+        assert legacy.ticket.status == "todo"
+
+        // 2. Input validation.
+        let empty_name = try {
+            let _ = set_ticket_stages(mut db, protocol.SetTicketStagesParams {
+                ticket_id: "tkt-s1",
+                stages: [protocol.TicketStageInput { stage_id: "st-x", name: "   " }],
+            }, now)?
+            false
+        } catch {
+            InvalidTicketInputError { .. } => true
+            _ => ?
+        }
+        assert empty_name
+        let duplicate_ids = try {
+            let _ = set_ticket_stages(mut db, protocol.SetTicketStagesParams {
+                ticket_id: "tkt-s1",
+                stages: [
+                    protocol.TicketStageInput { stage_id: "st-x", name: "A" },
+                    protocol.TicketStageInput { stage_id: "st-x", name: "B" },
+                ],
+            }, now)?
+            false
+        } catch {
+            InvalidTicketInputError { .. } => true
+            _ => ?
+        }
+        assert duplicate_ids
+        let foreign_profile = try {
+            let _ = set_ticket_stages(mut db, protocol.SetTicketStagesParams {
+                ticket_id: "tkt-s1",
+                stages: [protocol.TicketStageInput { stage_id: "st-x", name: "A", profile_id: "prf-u" }],
+            }, now)?
+            false
+        } catch {
+            InvalidTicketInputError { .. } => true
+            _ => ?
+        }
+        assert foreign_profile
+        let unknown_profile = try {
+            let _ = set_ticket_stages(mut db, protocol.SetTicketStagesParams {
+                ticket_id: "tkt-s1",
+                stages: [protocol.TicketStageInput { stage_id: "st-x", name: "A", profile_id: "prf-missing" }],
+            }, now)?
+            false
+        } catch {
+            InvalidTicketInputError { .. } => true
+            _ => ?
+        }
+        assert unknown_profile
+        assert get_ticket_detail(mut db, "tkt-s1", "all")?.stages.is_empty()
+
+        // 3. Valid configuration: ordinals 0..n-1, trimmed names, configured event, hydrated in detail.
+        let set = set_ticket_stages(mut db, protocol.SetTicketStagesParams {
+            ticket_id: "tkt-s1",
+            stages: three_stage_inputs("prf-t"),
+        }, now)?
+        assert set.stages.len() == 3
+        assert set.stages[0].ordinal == 0 && set.stages[2].ordinal == 2
+        assert set.stages[0].name == "Plan"
+        assert set.stages[0].profile_id == "prf-t"
+        assert set.stages[1].profile_id == ""
+        assert set.stages[0].status == "pending" && set.stages[0].revision == 1
+        assert set.events.len() == 1
+        assert set.events[0].event_type == protocol.EVENT_TICKET_STAGES_CONFIGURED
+        assert set.events[0].entity_id == "tkt-s1"
+        assert get_ticket_detail(mut db, "tkt-s1", "all")?.stages.len() == 3
+
+        // 4. An untouched (all pending) configuration may be replaced, including by an empty list.
+        let replaced = set_ticket_stages(mut db, protocol.SetTicketStagesParams {
+            ticket_id: "tkt-s1",
+            stages: [protocol.TicketStageInput { stage_id: "st-only", name: "Only" }],
+        }, now)?
+        assert replaced.stages.len() == 1
+        let cleared = set_ticket_stages(mut db, protocol.SetTicketStagesParams { ticket_id: "tkt-s1" }, now)?
+        assert cleared.stages.is_empty()
+        let _ = set_ticket_stages(mut db, protocol.SetTicketStagesParams {
+            ticket_id: "tkt-s1",
+            stages: three_stage_inputs("prf-t"),
+        }, now)?
+
+        // 5. Stage history is never wiped.
+        let _ = update_ticket_stage(mut db, protocol.UpdateTicketStageParams {
+            ticket_id: "tkt-s1",
+            stage_id: "st-plan",
+            expected_revision: 1,
+            status: "active",
+        }, now)?
+        let wipe = try {
+            let _ = set_ticket_stages(mut db, protocol.SetTicketStagesParams { ticket_id: "tkt-s1" }, now)?
+            false
+        } catch {
+            TicketStageConflictError { .. } => true
+            _ => ?
+        }
+        assert wipe
+        assert get_ticket_detail(mut db, "tkt-s1", "all")?.stages.len() == 3
+
+        // 6. A stage id belongs to exactly one ticket; closed tickets cannot be configured.
+        make_ticket(mut db, "tkt-s2", "bot-t")?
+        let taken = try {
+            let _ = set_ticket_stages(mut db, protocol.SetTicketStagesParams {
+                ticket_id: "tkt-s2",
+                stages: [protocol.TicketStageInput { stage_id: "st-plan", name: "Dup" }],
+            }, now)?
+            false
+        } catch {
+            TicketStageConflictError { .. } => true
+            _ => ?
+        }
+        assert taken
+        let _ = close_ticket(mut db, paths, CloseTicketParams { ticket_id: "tkt-s2", close_note: "done" }, now)?
+        let closed_set = try {
+            let _ = set_ticket_stages(mut db, protocol.SetTicketStagesParams {
+                ticket_id: "tkt-s2",
+                stages: [protocol.TicketStageInput { stage_id: "st-closed", name: "Late" }],
+            }, now)?
+            false
+        } catch {
+            TicketStageConflictError { .. } => true
+            _ => ?
+        }
+        assert closed_set
+        let missing = try {
+            let _ = set_ticket_stages(mut db, protocol.SetTicketStagesParams { ticket_id: "tkt-none" }, now)?
+            false
+        } catch {
+            TicketNotFoundError { .. } => true
+            _ => ?
+        }
+        assert missing
+        assert other.bot.bot_id == "bot-u"
+    }
+}
+
+test "updating a ticket stage enforces revision, ownership, outcomes and owner-only skip, and never closes the ticket" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, _chat_id) = open_test_env("forjar-tkt-stages-upd-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-31T10:00:00Z"
+        let later = "2026-12-31T11:00:00Z"
+        make_ticket(mut db, "tkt-u1", "bot-t")?
+        make_ticket(mut db, "tkt-u2", "bot-t")?
+        let _ = set_ticket_stages(mut db, protocol.SetTicketStagesParams {
+            ticket_id: "tkt-u1",
+            stages: three_stage_inputs(""),
+        }, now)?
+        let _ = set_ticket_stages(mut db, protocol.SetTicketStagesParams {
+            ticket_id: "tkt-u2",
+            stages: [protocol.TicketStageInput { stage_id: "st-other", name: "Other" }],
+        }, now)?
+
+        // Active: started_at set, revision bumped, event emitted.
+        let active = update_ticket_stage(mut db, protocol.UpdateTicketStageParams {
+            ticket_id: "tkt-u1",
+            stage_id: "st-plan",
+            expected_revision: 1,
+            status: "active",
+            summary: .Some("planning"),
+        }, now)?
+        assert active.stage.status == "active"
+        assert active.stage.revision == 2
+        assert active.stage.started_at == now
+        assert active.stage.finished_at == ""
+        assert active.stage.summary == "planning"
+        assert active.events[0].event_type == protocol.EVENT_TICKET_STAGE_UPDATED
+
+        // Stale revision and foreign ticket.
+        let stale = try {
+            let _ = update_ticket_stage(mut db, protocol.UpdateTicketStageParams {
+                ticket_id: "tkt-u1", stage_id: "st-plan", expected_revision: 1, status: "needs_you",
+            }, now)?
+            false
+        } catch {
+            TicketStageConflictError { .. } => true
+            _ => ?
+        }
+        assert stale
+        let foreign = try {
+            let _ = update_ticket_stage(mut db, protocol.UpdateTicketStageParams {
+                ticket_id: "tkt-u1", stage_id: "st-other", expected_revision: 1, status: "active",
+            }, now)?
+            false
+        } catch {
+            TicketStageNotFoundError { .. } => true
+            _ => ?
+        }
+        assert foreign
+
+        // Status and outcome_reason validation.
+        let bad_status = try {
+            let _ = update_ticket_stage(mut db, protocol.UpdateTicketStageParams {
+                ticket_id: "tkt-u1", stage_id: "st-plan", expected_revision: 2, status: "done",
+            }, now)?
+            false
+        } catch {
+            InvalidTicketInputError { .. } => true
+            _ => ?
+        }
+        assert bad_status
+        let bad_reason = try {
+            let _ = update_ticket_stage(mut db, protocol.UpdateTicketStageParams {
+                ticket_id: "tkt-u1", stage_id: "st-plan", expected_revision: 2, status: "failed", outcome_reason: "because",
+            }, now)?
+            false
+        } catch {
+            InvalidTicketInputError { .. } => true
+            _ => ?
+        }
+        assert bad_reason
+        let failed_without_reason = try {
+            let _ = update_ticket_stage(mut db, protocol.UpdateTicketStageParams {
+                ticket_id: "tkt-u1", stage_id: "st-plan", expected_revision: 2, status: "failed",
+            }, now)?
+            false
+        } catch {
+            InvalidTicketInputError { .. } => true
+            _ => ?
+        }
+        assert failed_without_reason
+
+        // Owner-only skip.
+        let bot_skip = try {
+            let _ = update_ticket_stage(mut db, protocol.UpdateTicketStageParams {
+                ticket_id: "tkt-u1", stage_id: "st-plan", expected_revision: 2, status: "skipped", actor: "bot",
+            }, now)?
+            false
+        } catch {
+            TicketStageConflictError { .. } => true
+            _ => ?
+        }
+        assert bot_skip
+        let default_actor_skip = try {
+            let _ = update_ticket_stage(mut db, protocol.UpdateTicketStageParams {
+                ticket_id: "tkt-u1", stage_id: "st-plan", expected_revision: 2, status: "skipped",
+            }, now)?
+            false
+        } catch {
+            TicketStageConflictError { .. } => true
+            _ => ?
+        }
+        assert default_actor_skip
+        let skipped = update_ticket_stage(mut db, protocol.UpdateTicketStageParams {
+            ticket_id: "tkt-u1", stage_id: "st-build", expected_revision: 1, status: "skipped", actor: "owner",
+        }, later)?
+        assert skipped.stage.status == "skipped"
+        assert skipped.stage.outcome_reason == "skipped_by_owner"
+        assert skipped.stage.finished_at == later
+
+        // Passed is final and carries outcome 'ok'; failed carries a distinguishing reason.
+        let passed = update_ticket_stage(mut db, protocol.UpdateTicketStageParams {
+            ticket_id: "tkt-u1", stage_id: "st-plan", expected_revision: 2, status: "passed",
+        }, later)?
+        assert passed.stage.outcome_reason == "ok"
+        assert passed.stage.finished_at == later
+        let reopen_passed = try {
+            let _ = update_ticket_stage(mut db, protocol.UpdateTicketStageParams {
+                ticket_id: "tkt-u1", stage_id: "st-plan", expected_revision: 3, status: "active",
+            }, later)?
+            false
+        } catch {
+            TicketStageConflictError { .. } => true
+            _ => ?
+        }
+        assert reopen_passed
+        let failed = update_ticket_stage(mut db, protocol.UpdateTicketStageParams {
+            ticket_id: "tkt-u1", stage_id: "st-review", expected_revision: 1, status: "failed",
+            outcome_reason: "changes_requested", summary: .Some("missing tests"),
+        }, later)?
+        assert failed.stage.outcome_reason == "changes_requested"
+
+        // Every stage passed/failed/skipped and the ticket is still open: stages never close tickets.
+        let ticket = get_ticket(mut db, "tkt-u1")?
+        assert ticket.status == "todo"
+
+        // Worker attestation must match ticket and stage.
+        let bad_worker = try {
+            let _ = update_ticket_stage(mut db, protocol.UpdateTicketStageParams {
+                ticket_id: "tkt-u2", stage_id: "st-other", expected_revision: 1, status: "active", worker_id: "wrk-ghost",
+            }, later)?
+            false
+        } catch {
+            InvalidTicketInputError { .. } => true
+            _ => ?
+        }
+        assert bad_worker
+
+        // Closed tickets reject updates.
+        let _ = close_ticket(mut db, paths, CloseTicketParams { ticket_id: "tkt-u2", close_note: "done" }, later)?
+        let closed_update = try {
+            let _ = update_ticket_stage(mut db, protocol.UpdateTicketStageParams {
+                ticket_id: "tkt-u2", stage_id: "st-other", expected_revision: 1, status: "active",
+            }, later)?
+            false
+        } catch {
+            TicketStageConflictError { .. } => true
+            _ => ?
+        }
+        assert closed_update
+    }
+}
+
+test "retrying a ticket stage resets failed, needs_you and owner-skipped stages and rejects the rest" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, _chat_id) = open_test_env("forjar-tkt-stages-retry-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-31T10:00:00Z"
+        make_ticket(mut db, "tkt-r1", "bot-t")?
+        let _ = set_ticket_stages(mut db, protocol.SetTicketStagesParams {
+            ticket_id: "tkt-r1",
+            stages: three_stage_inputs(""),
+        }, now)?
+        let _ = update_ticket_stage(mut db, protocol.UpdateTicketStageParams {
+            ticket_id: "tkt-r1", stage_id: "st-plan", expected_revision: 1, status: "failed", outcome_reason: "execution_failed", summary: .Some("first attempt broke"),
+        }, now)?
+        let _ = update_ticket_stage(mut db, protocol.UpdateTicketStageParams {
+            ticket_id: "tkt-r1", stage_id: "st-build", expected_revision: 1, status: "needs_you", outcome_reason: "insufficient_evidence",
+        }, now)?
+        let _ = update_ticket_stage(mut db, protocol.UpdateTicketStageParams {
+            ticket_id: "tkt-r1", stage_id: "st-review", expected_revision: 1, status: "skipped", actor: "owner",
+        }, now)?
+
+        let stale = try {
+            let _ = retry_ticket_stage(mut db, protocol.RetryTicketStageParams { ticket_id: "tkt-r1", stage_id: "st-plan", expected_revision: 1 }, now)?
+            false
+        } catch {
+            TicketStageConflictError { .. } => true
+            _ => ?
+        }
+        assert stale
+        let retried = retry_ticket_stage(mut db, protocol.RetryTicketStageParams { ticket_id: "tkt-r1", stage_id: "st-plan", expected_revision: 2 }, now)?
+        assert retried.stage.status == "pending"
+        assert retried.stage.revision == 3
+        assert retried.stage.finished_at == ""
+        assert retried.stage.outcome_reason == ""
+        assert retried.stage.summary == "" && retried.stage.started_at == ""
+        assert retried.events[0].event_type == protocol.EVENT_TICKET_STAGE_UPDATED
+        let from_needs_you = retry_ticket_stage(mut db, protocol.RetryTicketStageParams { ticket_id: "tkt-r1", stage_id: "st-build", expected_revision: 2 }, now)?
+        assert from_needs_you.stage.status == "pending"
+
+        let bot_retry_skipped = try {
+            let _ = retry_ticket_stage(mut db, protocol.RetryTicketStageParams { ticket_id: "tkt-r1", stage_id: "st-review", expected_revision: 2, actor: "bot" }, now)?
+            false
+        } catch {
+            TicketStageConflictError { .. } => true
+            _ => ?
+        }
+        assert bot_retry_skipped
+        let owner_retry_skipped = retry_ticket_stage(mut db, protocol.RetryTicketStageParams { ticket_id: "tkt-r1", stage_id: "st-review", expected_revision: 2, actor: "owner" }, now)?
+        assert owner_retry_skipped.stage.status == "pending"
+
+        let pending_retry = try {
+            let _ = retry_ticket_stage(mut db, protocol.RetryTicketStageParams { ticket_id: "tkt-r1", stage_id: "st-plan", expected_revision: 3 }, now)?
+            false
+        } catch {
+            TicketStageConflictError { .. } => true
+            _ => ?
+        }
+        assert pending_retry
+        let foreign = try {
+            let _ = retry_ticket_stage(mut db, protocol.RetryTicketStageParams { ticket_id: "tkt-none", stage_id: "st-plan", expected_revision: 3 }, now)?
+            false
+        } catch {
+            TicketNotFoundError { .. } => true
+            _ => ?
+        }
+        assert foreign
+
+        // Failed stage on a closed ticket cannot be retried.
+        let _ = update_ticket_stage(mut db, protocol.UpdateTicketStageParams {
+            ticket_id: "tkt-r1", stage_id: "st-plan", expected_revision: 3, status: "failed", outcome_reason: "changes_requested",
+        }, now)?
+        let _ = close_ticket(mut db, paths, CloseTicketParams { ticket_id: "tkt-r1", close_note: "abandoned" }, now)?
+        let closed_retry = try {
+            let _ = retry_ticket_stage(mut db, protocol.RetryTicketStageParams { ticket_id: "tkt-r1", stage_id: "st-plan", expected_revision: 4 }, now)?
+            false
+        } catch {
+            TicketStageConflictError { .. } => true
+            _ => ?
+        }
+        assert closed_retry
+    }
+}
+
+test "transferring a ticket clears the old bot's stage profiles, and blind review detail hides stages and PR metadata" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, _chat_id) = open_test_env("forjar-tkt-stages-xfer-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-31T10:00:00Z"
+        let _ = daemon.workers.create_worker_profile(mut db, protocol.CreateWorkerProfileParams {
+            profile_id: .Some("prf-t"), bot_id: "bot-t", name: "Builder", engine: "claude",
+        }, now)?
+        let dest = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-dest"), name: "Dest Bot",
+        }, now)?
+        make_ticket(mut db, "tkt-x1", "bot-t")?
+        let _ = set_ticket_stages(mut db, protocol.SetTicketStagesParams {
+            ticket_id: "tkt-x1",
+            stages: three_stage_inputs("prf-t"),
+        }, now)?
+        let _ = update_ticket_stage(mut db, protocol.UpdateTicketStageParams {
+            ticket_id: "tkt-x1", stage_id: "st-plan", expected_revision: 1, status: "passed", summary: .Some("IMPLEMENTER-CONCLUSION"),
+        }, now)?
+        let _ = link_pr(mut db, LinkPrParams {
+            ticket_id: "tkt-x1", repo: "acme/app", number: 7, title: "Secret PR title", worker_id: .Some("wrk-author"),
+        }, now)?
+
+        // Blind review detail: no stages, no PR title/author.
+        let blind = get_ticket_blind_review_detail(mut db, "tkt-x1", "base", "subject")?
+        assert blind.stages.is_empty()
+        assert blind.prs.len() == 1
+        assert blind.prs[0].repo == "acme/app" && blind.prs[0].number == 7
+        assert blind.prs[0].title == ""
+        assert blind.prs[0].worker_id.is_none()
+        let blind_json = std.json.encode(blind)
+        assert !blind_json.contains("IMPLEMENTER-CONCLUSION")
+        assert !blind_json.contains("Secret PR title")
+        assert !blind_json.contains("wrk-author")
+        // The normal detail still has them.
+        let full = get_ticket_detail(mut db, "tkt-x1", "all")?
+        assert full.stages[0].summary == "IMPLEMENTER-CONCLUSION"
+
+        // Transfer to another bot: stage profiles from the old bot never leak onto the new owner.
+        let moved = reassign_ticket_in_tx(mut db, ReassignTicketSpec {
+            ticket_id: "tkt-x1", to_bot_id: "bot-dest", to_chat_id: dest.home_chat_id.clone(), now: now.clone(),
+        })?
+        assert moved.bot_id == "bot-dest"
+        let after = list_ticket_stages(mut db, "tkt-x1")?
+        assert after.len() == 3
+        assert after[0].profile_id == ""
+        assert after[0].status == "passed"
+        assert after[0].summary == "IMPLEMENTER-CONCLUSION"
+    }
+}

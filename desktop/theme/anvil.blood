@@ -1,0 +1,380 @@
+namespace desktop.theme
+
+/// Forjar forge orange accent for anvil eyes and sparks.
+pub const ANVIL_ACCENT_HEX: str = "#FF5A1F"
+pub const ANVIL_ACCENT_RGBA: u32 = 0xff5a1fffu32
+
+pub const ANVIL_WORK_PERIOD_NS: u64 = 900_000_000u64
+pub const ANVIL_ASK_PERIOD_NS: u64 = 1_600_000_000u64
+pub const ANVIL_THINK_PERIOD_NS: u64 = 3_200_000_000u64
+pub const ANVIL_DONE_DURATION_NS: u64 = 3_200_000_000u64
+pub const ANVIL_BLINK_DURATION_NS: u64 = 250_000_000u64
+pub const ANVIL_BLINK_INTERVAL_NS: u64 = 6_400_000_000u64
+
+@derive(Copy, std.Eq, std.Show)
+pub enum AnvilAnimState {
+    Static
+    Blinking
+    Working
+    Asking
+    Thinking
+    Done
+}
+
+/// Pure keyframe snapshot in SVG viewBox units (`0 -1.5 31 31`).
+@derive(Copy)
+pub struct AnvilFrame {
+    pub body_dy: f32 = 0.0
+    pub eye_dx: f32 = 0.0
+    pub eye_dy: f32 = 0.0
+    pub eye_scale_y: f32 = 1.0
+    pub happy_eyes: bool = false
+    pub spark_dy: [f32; 3] = [0.0, 0.0, 0.0]
+    pub spark_alpha: [f32; 3] = [0.0, 0.0, 0.0]
+    pub spark_scale: [f32; 3] = [1.0, 1.0, 1.0]
+}
+
+priv fn unit_phase(t_ns: u64, period_ns: u64) -> f32 {
+    if period_ns == 0u64 {
+        return 0.0
+    }
+    ((t_ns % period_ns).to_f64() / period_ns.to_f64()).to_f32()
+}
+
+priv fn ease_in_out_sine(u: f32) -> f32 {
+    0.5 - 0.5 * std.f32.cos(u * motion.TAU)
+}
+
+priv fn ease_out_quad(u: f32) -> f32 {
+    let inv = 1.0 - ui.clamp01(u)
+    1.0 - inv * inv
+}
+
+/// Computes the Forjar brand mascot keyframe offsets.
+pub fn compute_anvil_frame(anim: AnvilAnimState, t_ns: u64, phase_start_ns: u64) -> AnvilFrame {
+    match anim {
+        .Static => AnvilFrame {}
+        .Blinking => {
+            let elapsed = if t_ns >= phase_start_ns { t_ns - phase_start_ns } else { 0u64 }
+            let u = ui.clamp01(elapsed.to_f32() / ANVIL_BLINK_DURATION_NS.to_f32())
+            // Close quickly in first half, reopen smoothly in second half (min scale 0.14).
+            let closed = std.f32.sin(u * (motion.TAU * 0.5))
+            AnvilFrame { eye_scale_y: 1.0 - 0.86 * closed }
+        }
+        .Working => {
+            let u = unit_phase(t_ns, ANVIL_WORK_PERIOD_NS)
+            // 0.9s ease-out hammer dip (+0.7px) + 3 staggered flying diamond sparks (0s / 0.12s / 0.24s).
+            let dip = if u < 0.22 { ease_out_quad(u / 0.22) } else { 1.0 - ease_out_quad((u - 0.22) / 0.78) }
+            let dy = 0.7 * dip
+            let s_dy: [f32; 3] = [0.0, 0.0, 0.0]
+            let s_a: [f32; 3] = [0.0, 0.0, 0.0]
+            let s_sc: [f32; 3] = [1.0, 1.0, 1.0]
+            let offsets_ns: [u64; 3] = [0u64, 120_000_000u64, 240_000_000u64]
+            for i in 0u64..3u64 {
+                let shifted = if t_ns >= offsets_ns[i] { t_ns - offsets_ns[i] } else { t_ns }
+                let su = unit_phase(shifted, ANVIL_WORK_PERIOD_NS)
+                let arc = ease_out_quad(su)
+                s_dy[i] = -3.4 * arc
+                s_a[i] = if su < 0.15 { su / 0.15 } else { 1.0 - ui.clamp01((su - 0.15) / 0.85) }
+                s_sc[i] = 0.65 + 0.55 * (1.0 - arc)
+            }
+            AnvilFrame {
+                body_dy: dy,
+                eye_dy: dy,
+                spark_dy: s_dy,
+                spark_alpha: s_a,
+                spark_scale: s_sc,
+            }
+        }
+        .Asking => {
+            let u = unit_phase(t_ns, ANVIL_ASK_PERIOD_NS)
+            // 1.6s ease-in-out bobbing spark (+/- 0.8px).
+            let wave = std.f32.sin(u * motion.TAU)
+            AnvilFrame {
+                spark_dy: [0.8 * wave, 0.0, 0.0],
+                spark_alpha: [0.78 + 0.22 * (0.5 + 0.5 * wave), 0.0, 0.0],
+                spark_scale: [0.95 + 0.1 * (0.5 + 0.5 * wave), 1.0, 1.0],
+            }
+        }
+        .Thinking => {
+            let u = unit_phase(t_ns, ANVIL_THINK_PERIOD_NS)
+            let su = unit_phase(t_ns, ANVIL_ASK_PERIOD_NS)
+            // 3.2s ease-in-out eye glance (tx: -2.4px) + 1.6s pulsing side spark.
+            let glance = ease_in_out_sine(u)
+            let pulse = 0.5 + 0.5 * std.f32.sin(su * motion.TAU)
+            AnvilFrame {
+                eye_dx: -2.4 * glance,
+                spark_dy: [-0.4 * pulse, 0.0, 0.0],
+                spark_alpha: [0.35 + 0.65 * pulse, 0.0, 0.0],
+                spark_scale: [0.75 + 0.35 * pulse, 1.0, 1.0],
+            }
+        }
+        .Done => {
+            let elapsed = if t_ns >= phase_start_ns { t_ns - phase_start_ns } else { 0u64 }
+            let u = ui.clamp01(elapsed.to_f32() / ANVIL_DONE_DURATION_NS.to_f32())
+            // One-shot celebratory hop (-1.8px) early in the 3.2s window, happy `^ ^` eyes throughout.
+            let hop_u = ui.clamp01(u / 0.28)
+            let hop = -1.8 * std.f32.sin(hop_u * motion.TAU * 0.5)
+            let spark_fade = if u < 0.7 { 1.0 } else { 1.0 - ui.clamp01((u - 0.7) / 0.3) }
+            AnvilFrame {
+                body_dy: hop,
+                eye_dy: hop,
+                happy_eyes: true,
+                spark_dy: [hop - 1.2 * hop_u, 0.0, 0.0],
+                spark_alpha: [spark_fade, 0.0, 0.0],
+                spark_scale: [0.9 + 0.25 * (1.0 - hop_u), 1.0, 1.0],
+            }
+        }
+    }
+}
+
+/// Emits the anvil polygon body SVG with NO baked eyes or sparks (for GPU overlay animations).
+priv fn anvil_body_svg(color: AnvilColor, mode: ThemeMode) -> str {
+    let body = anvil_color_hex(color, mode)
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 -1.5 31 31\" class=\"forjar\"><g class=\"forjar-body\"><polygon points=\"$ANVIL_BODY_POINTS\" fill=\"$body\" stroke=\"$body\" stroke-width=\"0.9\" stroke-linejoin=\"round\"/></g></svg>"
+}
+
+priv fn svg_pt(x: f32, y: f32, size: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new((x / 31.0) * size, ((y + 1.5) / 31.0) * size)
+}
+
+priv fn paint_svg_rect(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, size: f32, ink: ui.Color) {
+    let p00 = svg_pt(x, y, size)
+    let p10 = svg_pt(x + w, y, size)
+    let p11 = svg_pt(x + w, y + h, size)
+    let p01 = svg_pt(x, y + h, size)
+    c.tri_solid(p00, p10, p11, ink, 0u32)
+    c.tri_solid(p00, p11, p01, ink, 0u32)
+}
+
+/// Paints a diamond spark using exactly 2 triangles (`<= 6 tris` across 3 sparks).
+priv fn paint_svg_diamond(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, size: f32, ink: ui.Color) {
+    let top = svg_pt(cx, cy - r, size)
+    let right = svg_pt(cx + r, cy, size)
+    let bot = svg_pt(cx, cy + r, size)
+    let left = svg_pt(cx - r, cy, size)
+    c.tri_solid(top, right, bot, ink, 0u32)
+    c.tri_solid(top, bot, left, ink, 0u32)
+}
+
+priv fn paint_anvil_fx(
+    mut c: ui.canvas.Ctx,
+    size: f32,
+    pose: AnvilPose,
+    anim: AnvilAnimState,
+    t_ns: u64,
+    phase_start_ns: u64,
+) {
+    let f = compute_anvil_frame(anim, t_ns, phase_start_ns)
+    let orange = rgba(ANVIL_ACCENT_RGBA)
+
+    if f.happy_eyes {
+        let stroke_w = std.num.max<f32>(1.25, (1.8 / 31.0) * size)
+        let st = ui.canvas.StrokeStyle { width: stroke_w, ink: orange }
+        let ey = f.eye_dy
+        c.line(svg_pt(14.3, 14.3 + ey, size), svg_pt(16.0, 11.4 + ey, size), st)
+        c.line(svg_pt(16.0, 11.4 + ey, size), svg_pt(17.7, 14.3 + ey, size), st)
+        c.line(svg_pt(20.7, 14.3 + ey, size), svg_pt(22.4, 11.4 + ey, size), st)
+        c.line(svg_pt(22.4, 11.4 + ey, size), svg_pt(24.1, 14.3 + ey, size), st)
+    } else {
+        let (x1, x2, y0, ew, eh): (f32, f32, f32, f32, f32) = match pose {
+            .Working => (14.2, 20.6, 12.4, 3.6, 1.7)
+            .Asking => (14.6, 21.0, 10.4, 2.8, 5.6)
+            .Idle => (14.6, 21.0, 10.8, 2.8, 4.8)
+        }
+        let h_eff = eh * f.eye_scale_y
+        let y_eff = y0 + (eh - h_eff) * 0.5 + f.eye_dy
+        paint_svg_rect(mut c, x1 + f.eye_dx, y_eff, ew, h_eff, size, orange)
+        paint_svg_rect(mut c, x2 + f.eye_dx, y_eff, ew, h_eff, size, orange)
+    }
+
+    match anim {
+        .Working => {
+            if f.spark_alpha[0] > 0.02 {
+                paint_svg_diamond(mut c, 17.0, 3.2 + f.spark_dy[0], 2.4 * f.spark_scale[0], size, orange.scale_alpha(f.spark_alpha[0]))
+            }
+            if f.spark_alpha[1] > 0.02 {
+                paint_svg_diamond(mut c, 9.0, 4.6 + f.spark_dy[1], 1.5 * f.spark_scale[1], size, orange.scale_alpha(f.spark_alpha[1]))
+            }
+            if f.spark_alpha[2] > 0.02 {
+                paint_svg_diamond(mut c, 24.5, 5.2 + f.spark_dy[2], 1.2 * f.spark_scale[2], size, orange.scale_alpha(f.spark_alpha[2]))
+            }
+        }
+        .Asking => {
+            if f.spark_alpha[0] > 0.02 {
+                paint_svg_diamond(mut c, 19.2, 3.4 + f.spark_dy[0], 2.6 * f.spark_scale[0], size, orange.scale_alpha(f.spark_alpha[0]))
+            }
+        }
+        .Thinking => {
+            if f.spark_alpha[0] > 0.02 {
+                paint_svg_diamond(mut c, 25.4, 5.8 + f.spark_dy[0], 1.9 * f.spark_scale[0], size, orange.scale_alpha(f.spark_alpha[0]))
+            }
+        }
+        .Done => {
+            if f.spark_alpha[0] > 0.02 {
+                paint_svg_diamond(mut c, 19.2, 3.0 + f.spark_dy[0], 2.4 * f.spark_scale[0], size, orange.scale_alpha(f.spark_alpha[0]))
+            }
+        }
+        .Static | .Blinking => {}
+    }
+}
+
+/// Anvil body polygon points of the Forjar mascot.
+pub const ANVIL_BODY_POINTS: str = "1.5,9 29,9 29,17.5 23.5,17.5 21,20 21,21.5 26,25 26,28 7,28 7,25 12,21.5 12,20 10.5,17.5 5.5,14.5 1.5,10.5"
+
+@derive(Copy, std.Eq, std.Show)
+pub enum AnvilColor {
+    Ink
+    Clay
+    Moss
+    Sky
+    Violet
+}
+
+pub fn AnvilColor.rgba(color: AnvilColor, mode: ThemeMode) -> u32 {
+    match (color, mode) {
+        (.Ink, .Light) => 0x1b130effu32
+        (.Ink, .Dark) => 0xf6f5f1ffu32
+        (.Clay, .Light) => 0x874933ffu32
+        (.Clay, .Dark) => 0xecad94ffu32
+        (.Moss, .Light) => 0x426150ffu32
+        (.Moss, .Dark) => 0xa7c7aeffu32
+        (.Sky, .Light) => 0x305b75ffu32
+        (.Sky, .Dark) => 0x96bed8ffu32
+        (.Violet, .Light) => 0x675178ffu32
+        (.Violet, .Dark) => 0xc7afd8ffu32
+    }
+}
+
+priv fn anvil_color_hex(color: AnvilColor, mode: ThemeMode) -> str {
+    match (color, mode) {
+        (.Ink, .Light) => "#1B130E"
+        (.Ink, .Dark) => "#F6F5F1"
+        (.Clay, .Light) => "#874933"
+        (.Clay, .Dark) => "#ecad94"
+        (.Moss, .Light) => "#426150"
+        (.Moss, .Dark) => "#a7c7ae"
+        (.Sky, .Light) => "#305b75"
+        (.Sky, .Dark) => "#96bed8"
+        (.Violet, .Light) => "#675178"
+        (.Violet, .Dark) => "#c7afd8"
+    }
+}
+
+pub fn AnvilColor.ui_color(color: AnvilColor, mode: ThemeMode) -> ui.Color {
+    rgba(color.rgba(mode))
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum AnvilPose {
+    Idle
+    Asking
+    Working
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum BotLiveStatus {
+    Available
+    NeedsYou
+    Working
+    Paused
+}
+
+/// Derives the live anvil pose:
+/// NeedsYou -> Asking, Working -> Working, otherwise Idle.
+pub fn auto_pose(status: BotLiveStatus) -> AnvilPose {
+    match status {
+        .NeedsYou => .Asking
+        .Working => .Working
+        .Available => .Idle
+        .Paused => .Idle
+    }
+}
+
+priv fn anvil_pose_name(pose: AnvilPose) -> str {
+    match pose {
+        .Idle => "idle"
+        .Asking => "asking"
+        .Working => "working"
+    }
+}
+
+/// Emits the anvil SVG document with the body color substituted.
+priv fn anvil_svg(pose: AnvilPose, color: AnvilColor, mode: ThemeMode) -> str {
+    let body = anvil_color_hex(color, mode)
+    let state = anvil_pose_name(pose)
+    let eyes = match pose {
+        .Idle => "<rect class=\"forjar-eye\" x=\"14.6\" y=\"10.8\" width=\"2.8\" height=\"4.8\" rx=\"0.9\"/><rect class=\"forjar-eye\" x=\"21\" y=\"10.8\" width=\"2.8\" height=\"4.8\" rx=\"0.9\"/>"
+        .Asking => "<rect class=\"forjar-eye\" x=\"14.6\" y=\"10.4\" width=\"2.8\" height=\"5.6\" rx=\"0.9\"/><rect class=\"forjar-eye\" x=\"21\" y=\"10.4\" width=\"2.8\" height=\"5.6\" rx=\"0.9\"/>"
+        .Working => "<rect class=\"forjar-eye\" x=\"14.2\" y=\"12.4\" width=\"3.6\" height=\"1.7\" rx=\"0.8\"/><rect class=\"forjar-eye\" x=\"20.6\" y=\"12.4\" width=\"3.6\" height=\"1.7\" rx=\"0.8\"/>"
+    }
+    let sparks = match pose {
+        .Idle => ""
+        .Asking => "<g fill=\"#FF5A1F\"><path class=\"forjar-spark\" d=\"M19.2 0.6L22 3.4L19.2 6.2L16.4 3.4Z\"/></g>"
+        .Working => "<g fill=\"#FF5A1F\"><path class=\"forjar-spark\" d=\"M17 0.6L19.6 3.2L17 5.8L14.4 3.2Z\"/><path class=\"forjar-spark\" d=\"M9 3.1L10.5 4.6L9 6.1L7.5 4.6Z\"/><path class=\"forjar-spark\" d=\"M24.5 4L25.7 5.2L24.5 6.4L23.3 5.2Z\"/></g>"
+    }
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 -1.5 31 31\" class=\"forjar\" data-state=\"$state\"><g class=\"forjar-body\"><polygon points=\"$ANVIL_BODY_POINTS\" fill=\"$body\" stroke=\"$body\" stroke-width=\"0.9\" stroke-linejoin=\"round\"/><g class=\"forjar-eyes\" fill=\"$ANVIL_ACCENT_HEX\">$eyes</g></g>$sparks</svg>"
+}
+
+/// Draws the exact Retina SVG anvil from `atlas`; falls back to a clean solid silhouette rect
+/// only when running headless without a GPU window (`atlas.loaded == false`).
+pub fn draw_anvil_img<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    size: f32,
+    pose: AnvilPose,
+    color: AnvilColor,
+    mode: ThemeMode,
+    atlas: IconAtlas,
+) {
+    let id = atlas.anvil_id(pose, color)
+    if !id.is_none() {
+        v.image(key, ui.Size { w: size, h: size }, id)
+        return
+    }
+    v.spacer(key, .Fixed { pt: size }, .Fixed { pt: size })
+}
+
+/// Hybrid animated anvil mascot:
+/// - Static/idle or `MotionPref.Reduced`/`.Instant` renders the crisp cached `anvils[15]` SVG.
+/// - Active animation states (`Working`, `Asking`, `Thinking`, `Done`, `Blinking`) under `.Full`
+///   stack the cached blank `anvil_bodies[5]` SVG with a zero-bloat GPU `v.canvas` overlay for
+///   animated `#FF5A1F` eyes and diamond sparks (`tri_solid`, <= 6 spark tris).
+/// - Both body and FX read the exact same `now_ns` so `body_dy` stays locked to eyes during
+///   `.Working` (+0.7) and `.Done` (-1.8).
+pub fn draw_anvil_animated<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    size: f32,
+    pose: AnvilPose,
+    anim: AnvilAnimState,
+    color: AnvilColor,
+    mode: ThemeMode,
+    atlas: IconAtlas,
+    phase_start_ns: u64,
+    motion_pref: ui.MotionPref,
+    now_ns: u64,
+) {
+    if anim == .Static || motion_pref != .Full {
+        draw_anvil_img(mut v, key, size, pose, color, mode, atlas)
+        return
+    }
+    let body_id = atlas.anvil_body_id(color)
+    if body_id.is_none() {
+        draw_anvil_img(mut v, key, size, pose, color, mode, atlas)
+        return
+    }
+    let f = compute_anvil_frame(anim, now_ns, phase_start_ns)
+    let body_dy_pt = (f.body_dy / 31.0) * size
+    let top_pad = std.num.max<f32>(0.0, body_dy_pt)
+    let bot_pad = std.num.max<f32>(0.0, -body_dy_pt)
+    let body_pad = ui.Insets { left: 0.0, top: top_pad, right: 0.0, bottom: bot_pad, specified: true }
+    v.stack(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size } }) { mut v =>
+        v.row("${key}_body_wrap", ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, pad: body_pad }) { mut v =>
+            v.image("${key}_body", ui.Size { w: size, h: size }, body_id)
+        }
+        v.canvas("${key}_fx", ui.Size { w: size, h: size }) { mut c, _t =>
+            paint_anvil_fx(mut c, size, pose, anim, now_ns, phase_start_ns)
+        }
+    }
+}

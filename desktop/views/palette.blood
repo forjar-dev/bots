@@ -1,0 +1,363 @@
+/// Fuzzy Command Palette (`⌘K`).
+/// Searches Bots, Chats, Workers, Tickets, and Actions via `pkg/fuzzy` (`fuzzy.Matcher`).
+namespace desktop.views
+
+const PALETTE_RESULT_LIMIT: u64 = 12u64
+
+@derive(Copy, std.Eq, std.Show)
+pub enum PaletteEntryKind {
+    Bot
+    Chat
+    Worker
+    Ticket
+    Action
+}
+
+@derive(std.Eq, std.Show)
+pub struct PaletteEntry {
+    pub id: str
+    pub kind: PaletteEntryKind
+    pub title: str
+    pub subtitle: str
+    pub target_id: str = ""
+}
+
+/// Builds the full ordered list of searchable palette entries (Bots, Chats, Workers, Tickets, Actions).
+pub fn collect_palette_entries(s: desktop.state.AppState) -> Vec<PaletteEntry> {
+    let out: Vec<PaletteEntry> = []
+
+    // Bots followed immediately by their chats.
+    for bot in s.sidebar.bots {
+        out.push(PaletteEntry {
+            id: "bot:${bot.bot_id}",
+            kind: .Bot,
+            title: bot.name.clone(),
+            subtitle: "Bot",
+            target_id: bot.bot_id.clone(),
+        })
+        for chat in s.sidebar.chats {
+            if chat.bot_id == bot.bot_id {
+                out.push(PaletteEntry {
+                    id: "chat:${chat.chat_id}",
+                    kind: .Chat,
+                    title: chat.title.clone(),
+                    subtitle: bot.name.clone(),
+                    target_id: chat.chat_id.clone(),
+                })
+            }
+        }
+    }
+
+    // Tickets
+    for t in s.board.tickets {
+        out.push(PaletteEntry {
+            id: "ticket:${t.ticket_id}",
+            kind: .Ticket,
+            title: t.title.clone(),
+            subtitle: t.key(),
+            target_id: t.ticket_id.clone(),
+        })
+    }
+
+    // Workers
+    for w in s.board.workers {
+        out.push(PaletteEntry {
+            id: "worker:${w.worker_id}",
+            kind: .Worker,
+            title: w.title.clone(),
+            subtitle: "Worker",
+            target_id: w.worker_id.clone(),
+        })
+    }
+
+    // Core actions
+    let theme_action = if s.settings.theme_mode == .Light {
+        "Switch to Dark theme"
+    } else {
+        "Switch to Light theme"
+    }
+    out.push(PaletteEntry { id: "act:home", kind: .Action, title: "New chat (Home)", subtitle: "Action", target_id: "home" })
+    out.push(PaletteEntry { id: "act:create_bot", kind: .Action, title: "Create bot", subtitle: "Action", target_id: "create_bot" })
+    out.push(PaletteEntry { id: "act:new_ticket", kind: .Action, title: "New ticket", subtitle: "Action", target_id: "new_ticket" })
+    out.push(PaletteEntry { id: "act:board", kind: .Action, title: "Open Board", subtitle: "Action", target_id: "board" })
+    out.push(PaletteEntry { id: "act:automations", kind: .Action, title: "Open Automations", subtitle: "Action", target_id: "automations" })
+    out.push(PaletteEntry { id: "act:terminals", kind: .Action, title: "Open Terminals", subtitle: "Action", target_id: "terminals" })
+    out.push(PaletteEntry { id: "act:settings", kind: .Action, title: "Open Settings", subtitle: "Action", target_id: "settings" })
+    out.push(PaletteEntry { id: "act:storybook", kind: .Action, title: "Open Component Storybook", subtitle: "Action", target_id: "storybook" })
+    out.push(PaletteEntry { id: "act:toggle_theme", kind: .Action, title: theme_action, subtitle: "Action", target_id: "toggle_theme" })
+    out
+}
+
+/// Ranks palette entries using `pkg/fuzzy` (`fuzzy.Matcher.rank_lines`).
+pub fn rank_palette_entries(s: desktop.state.AppState, query: str) -> Vec<PaletteEntry> {
+    let entries = collect_palette_entries(s)
+    let clean = query.trim()
+    if clean.is_empty() {
+        let cap = if entries.len() > PALETTE_RESULT_LIMIT { PALETTE_RESULT_LIMIT } else { entries.len() }
+        let out: Vec<PaletteEntry> = []
+        for i in 0..cap {
+            out.push(entries[i].clone())
+        }
+        return out
+    }
+    let hay: Vec<str> = Vec.with_capacity(entries.len())
+    for e in entries {
+        hay.push("${e.title} ${e.subtitle}")
+    }
+    let matcher = fuzzy.Matcher.new(.Insensitive)
+    let ranked = matcher.rank_lines(clean, hay.view_of(), PALETTE_RESULT_LIMIT, .Fuzzy)
+    let out: Vec<PaletteEntry> = Vec.with_capacity(ranked.len())
+    for r in ranked {
+        if r.index < entries.len() {
+            out.push(entries[r.index].clone())
+        }
+    }
+    out
+}
+
+/// Moves palette selection index by `delta` with wrap-around within `[0, count)`.
+pub fn palette_wrap_index(current: u64, delta: i64, count: u64) -> u64 {
+    if count == 0u64 {
+        return 0u64
+    }
+    let cur = (if current < count { current } else { 0u64 }).to_i64()
+    let n = count.to_i64()
+    let next = ((cur + delta) % n + n) % n
+    next.to_u64()
+}
+
+pub fn run_palette_entry(mut s: desktop.state.AppState, entry: PaletteEntry) {
+    s.active_modal = .None
+    s.palette.query = ""
+    s.palette.selected_index = 0u64
+    s.palette.rev += 1u64
+    match entry.kind {
+        .Bot => {
+            s.select_bot(entry.target_id)
+            if s.chat.active_chat_id is .Some(cid) {
+                let cid_owned = cid.clone()
+                let params = protocol.ChatBlocksParams { chat_id: cid_owned.clone(), since_seq: 0u64, limit: 500u64 }
+                s.enqueue_host_rpc(s.chat_machine_id(cid_owned), protocol.METHOD_CHAT_BLOCKS, std.json.encode(params))
+            }
+        }
+        .Chat => {
+            s.select_chat(entry.target_id)
+            let params = protocol.ChatBlocksParams { chat_id: entry.target_id.clone(), since_seq: 0u64, limit: 500u64 }
+            s.enqueue_host_rpc(s.chat_machine_id(entry.target_id), protocol.METHOD_CHAT_BLOCKS, std.json.encode(params))
+        }
+        .Ticket => {
+            s.open_ticket(entry.target_id)
+            let params = protocol.GetTicketParams { ticket_id: entry.target_id.clone(), filter: "all" }
+            s.enqueue_host_rpc(s.ticket_machine_id(entry.target_id), protocol.METHOD_TICKET_GET, std.json.encode(params))
+        }
+        .Worker => s.open_worker(entry.target_id)
+        .Action => match entry.target_id {
+            "home" => s.select_view(.Home)
+            "storybook" => s.select_view(.Storybook)
+            "create_bot" => init_create_bot_draft(mut s)
+            "new_ticket" => {
+                let bot_id = match s.sidebar.selected_bot {
+                    .Some(b) => b.clone()
+                    .None => if !s.sidebar.bots.is_empty() { s.sidebar.bots[0].bot_id.clone() } else { "" }
+                }
+                let chat_id = match s.sidebar.selected_chat {
+                    .Some(c) => c.clone()
+                    .None => ""
+                }
+                s.board.new_ticket_draft = desktop.state.NewTicketDraft {
+                    bot_id,
+                    chat_id,
+                    title: "",
+                    brief: "",
+                    project: "",
+                    priority: "none",
+                }
+                s.active_modal = .NewTicket
+                s.board.rev += 1u64
+            }
+            "board" => {
+                s.select_view(.Board)
+                s.observe_inbox_approvals_at(std.perf.now_ns())
+            }
+            "automations" => s.select_view(.Automations)
+            "terminals" => s.select_view(.Terminals)
+            "settings" => s.select_view(.Settings)
+            "toggle_theme" => {
+                s.toggle_theme()
+                s.settings.prefs_dirty = true
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn draw_command_palette_overlay(s: desktop.state.AppState, p: desktop.theme.Palette, mut v: ui.View<Msg>) {
+    let scrim_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: .Some(desktop.theme.color_of(p.scrim)),
+        fade_enter: true,
+        fade_exit: true,
+        transition: .Curve(motion.SWIFT.enter),
+    })
+    let backdrop_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.transparent)),
+    })
+    let sheet_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        frost: 0.25,
+        bg: .Some(desktop.theme.color_of(p.popover)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 16.0,
+        squircle: true,
+        shadow_blur: 32.0,
+        shadow_dy: 12.0,
+        shadow_alpha: if p.mode == .Dark { 0.45 } else { 0.14 },
+        clip_children: true,
+        fade_enter: true,
+        fade_exit: true,
+        enter_dy: 8.0,
+        transition: .Curve(motion.POP.enter),
+    })
+    let sep_st = v.style(ui.Style { bg: .Some(desktop.theme.color_of(p.hairline)) })
+    let field_st = bare_field_st(
+        mut v,
+        p,
+        s.palette.query.is_empty(),
+        ui.Insets.xy(4.0, 2.0),
+        ui_font(14.5, ui.FACE_REGULAR, 1.3),
+    )
+    let esc_btn_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.transparent)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+        pressed_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        border_w: 0.0,
+        radius: 6.0,
+        pad: ui.Insets.xy(6.0, 2.0),
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(11.5, ui.FACE_REGULAR, 1.25),
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(13.0, ui.FACE_MEDIUM, 1.3),
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(12.0, ui.FACE_REGULAR, 1.3),
+    })
+    let hint_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(11.5, ui.FACE_REGULAR, 1.25),
+    })
+    let ic_fb = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(13.0, ui.FACE_MEDIUM, 1.0),
+    })
+
+    let entries = rank_palette_entries(s, s.palette.query)
+    let active_ix = if entries.is_empty() {
+        0u64
+    } else if s.palette.selected_index < entries.len() {
+        s.palette.selected_index
+    } else {
+        0u64
+    }
+
+    v.stack("palette_scrim", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        style: scrim_st,
+    }) { mut v =>
+        v.rect("cp_backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st })
+        v.on_click(.CloseModal)
+        v.decorative()
+
+        v.key(.Up, ui.Mods {}, .PaletteMove { delta: -1 })
+        v.key(.Down, ui.Mods {}, .PaletteMove { delta: 1 })
+        v.key(.Enter, ui.Mods {}, .PaletteConfirm)
+
+        v.row("cp_center_row", ui.Box {
+            w: .Fill,
+            h: .Hug,
+            justify: .Center,
+            pad: ui.Insets { left: 0.0, top: 112.0, right: 0.0, bottom: 0.0, specified: true },
+        }) { mut v =>
+            v.col("cmd_palette_sheet", ui.Box { w: .Fixed { pt: 590.0 }, h: .Hug, gap: 0.0, style: sheet_st }) { mut v =>
+                // Search input row
+                v.row("cp_search_row", ui.Box { w: .Fill, h: .Fixed { pt: 52.0 }, gap: 10.0, align: .Center, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+                    desktop.theme.draw_icon(mut v, "cp_search_ic", 16.0, s.atlas.search, "⌕", ic_fb)
+                    v.field(
+                        "cp_query_field",
+                        "Search bots, chats, workers, tickets and actions...",
+                        s.palette.query,
+                        ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: field_st },
+                        |move value| Msg.SetPaletteQuery { value },
+                    )
+                    v.button_styled("cp_esc_hint", "esc", esc_btn_st, .CloseModal)
+                }
+                v.rect("cp_top_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+
+                // Ranked result rows
+                v.col("cp_items", ui.Box { w: .Fill, h: .Hug, gap: 2.0, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+                    if entries.is_empty() {
+                        v.row("cp_empty", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center }) { mut v =>
+                            v.text("cp_empty_lbl", "No matches for \"${s.palette.query}\"", sub_st)
+                        }
+                    } else {
+                        for i in 0..entries.len() {
+                            let e = entries[i]
+                            let is_sel = i == active_ix
+                            let row_st = v.style(ui.Style {
+                                bg: .Some(desktop.theme.color_of(if is_sel { p.fill_2 } else { p.transparent })),
+                                hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+                                radius: 8.0,
+                                pad: ui.Insets.xy(10.0, 7.0),
+                            })
+                            let rkey = "cp_row_$i"
+                            v.row(rkey, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: row_st }) { mut v =>
+                                v.on_click(.PaletteRunEntry { entry: e.clone() })
+                                match e.kind {
+                                    .Bot => {
+                                        let bot_color: desktop.theme.AnvilColor = match s.bot_index(e.target_id) {
+                                            .Some(bix) => s.sidebar.bots[bix].avatar_color
+                                            .None => .Ink
+                                        }
+                                        let bot_status: desktop.theme.BotLiveStatus = match s.bot_index(e.target_id) {
+                                            .Some(bix) => s.sidebar.bots[bix].live_status
+                                            .None => .Available
+                                        }
+                                        desktop.theme.draw_anvil_img(mut v, "${rkey}_av", 20.0, desktop.theme.auto_pose(bot_status), bot_color, p.mode, s.atlas)
+                                    }
+                                    .Chat => desktop.theme.draw_icon(mut v, "${rkey}_ic", 15.0, s.atlas.chat, "◦", ic_fb)
+                                    .Worker => desktop.theme.draw_icon(mut v, "${rkey}_ic", 15.0, s.atlas.branch, "⎇", ic_fb)
+                                    .Ticket => {
+                                        let status = match s.ticket_index(e.target_id) {
+                                            .Some(tix) => s.board.tickets[tix].status
+                                            .None => "todo"
+                                        }
+                                        draw_ticket_status_icon(mut v, "${rkey}_ic", status, s.atlas, ic_fb)
+                                    }
+                                    .Action => desktop.theme.draw_icon(mut v, "${rkey}_ic", 15.0, s.atlas.bolt, "⚡", ic_fb)
+                                }
+                                v.text("${rkey}_t", e.title, title_st)
+                                v.text("${rkey}_sub", e.subtitle, sub_st)
+                                v.spacer("${rkey}_sp", .Fill, .Fixed { pt: 1.0 })
+                            }
+                        }
+                    }
+                }
+
+                // Footer keyboard hint bar
+                v.rect("cp_foot_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                v.row("cp_footer", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, gap: 14.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                    v.text("cp_hint_nav", "↑↓ Navigate", hint_st)
+                    v.text("cp_hint_open", "↵ Open", hint_st)
+                    v.spacer("cp_foot_sp", .Fill, .Fixed { pt: 1.0 })
+                    v.text("cp_hint_close", "esc Close", hint_st)
+                }
+            }
+        }
+    }
+}

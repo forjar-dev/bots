@@ -1,0 +1,689 @@
+/// Knowledge changes on the wire: review runs, bot memory writes and their `knowledge_diff` approvals, the
+/// owner's decision, opt-in triggers (ticket close, daily meditate) and startup reconciliation. `daemon.skills` owns every
+/// rule and write; this file only routes.
+namespace daemon.server
+
+const DAY_NS: i64 = 86_400_000_000_000
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct KnowledgeReviewRunResult {
+    pub change: Option<protocol.KnowledgeChangeDto> = .None
+    pub approval_id: str = ""
+    pub requires_owner_approval: bool = false
+    pub already_proposed: bool = false
+    pub no_proposal_reason: str = ""
+}
+
+/// A review after routing: its wire result, the events to broadcast and, when it could not be completed,
+/// the protocol error.
+struct RoutedReview {
+    result: KnowledgeReviewRunResult
+    events: Vec<protocol.EventEnvelope> = []
+    error_code: str = ""
+    error_message: str = ""
+}
+
+fn failed_review(code: str, message: str) -> RoutedReview {
+    RoutedReview { result: KnowledgeReviewRunResult {}, error_code: code.clone(), error_message: message.clone() }
+}
+
+/// Runs one `reflect` / `meditate` / `ruminate` review and sends its proposal where it belongs: to the
+/// owner (`knowledge_diff` approval) or straight to disk when `daemon.skills` says no approval is needed.
+fn run_knowledge_review(
+    mut db: bsqlite.Database,
+    params: protocol.KnowledgeReviewRunParams,
+    now: str,
+) -> RoutedReview needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let kind = params.kind.trim()
+    if kind != "reflect" && kind != "meditate" && kind != "ruminate" {
+        return failed_review(protocol.ERR_INVALID_FRAME, "invalid knowledge.review.run kind '$kind' (expected reflect|meditate|ruminate)")
+    }
+    try {
+        let bot = daemon.bots.get_bot(mut db, params.bot_id)?
+        let request = daemon.skills.KnowledgeReviewRequest {
+            bot_id: bot.bot_id.clone(),
+            bot_home_dir: bot.home_dir.clone(),
+            ticket_id: params.ticket_id.trim(),
+            target: params.target.trim(),
+            dedup_key: params.dedup_key.trim(),
+        }
+        let review = if kind == "reflect" {
+            daemon.skills.run_reflect_review(mut db, request, now)?
+        } else if kind == "meditate" {
+            daemon.skills.run_meditate_review(mut db, request, now)?
+        } else {
+            daemon.skills.run_ruminate_review(mut db, request, now)?
+        }
+        route_knowledge_review(mut db, bot, review, now)?
+    } catch {
+        daemon.bots.BotNotFoundError { bot_id } => failed_review(protocol.ERR_BOT_NOT_FOUND, "bot not found: $bot_id")
+        daemon.tickets.TicketNotFoundError { ticket_id } => failed_review(protocol.ERR_TICKET_NOT_FOUND, "ticket not found: $ticket_id")
+        daemon.skills.KnowledgeChangeConflictError { reason, .. } => failed_review(protocol.ERR_KNOWLEDGE_CHANGE_CONFLICT, reason)
+        std.sys.IoError { path, .. } => failed_review(protocol.ERR_IO, "filesystem error ($path)")
+        err => fail err
+    }
+}
+
+fn route_knowledge_review(
+    mut db: bsqlite.Database,
+    bot: daemon.bots.Bot,
+    review: daemon.skills.KnowledgeReview,
+    now: str,
+) -> RoutedReview needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let events: Vec<protocol.EventEnvelope> = []
+    for ev in review.events {
+        events.push(ev.clone())
+    }
+    let result = KnowledgeReviewRunResult {
+        change: review.change.clone(),
+        requires_owner_approval: review.requires_owner_approval,
+        already_proposed: review.already_proposed,
+        no_proposal_reason: review.no_proposal_reason.clone(),
+    }
+    let .Some(change) = review.change else {
+        return RoutedReview { result, events }
+    }
+    result.approval_id = change.approval_id.clone()
+    // An empty payload means there is nothing left to route (already sent, applied or rejected).
+    if review.approval_payload_json.is_empty() {
+        return RoutedReview { result, events }
+    }
+    let error_code = ""
+    let error_message = ""
+    let conflicted_id = change.change_id.clone()
+    try {
+        if review.requires_owner_approval {
+            let requested = request_knowledge_approval(mut db, change, review.approval_payload_json, now)?
+            result.approval_id = requested.approval.approval_id.clone()
+            for ev in requested.events {
+                events.push(ev.clone())
+            }
+            result.change = .Some(daemon.skills.get_knowledge_change(mut db, protocol.KnowledgeChangeIdParams {
+                change_id: change.change_id.clone(),
+                bot_id: change.bot_id.clone(),
+            })?)
+        } else {
+            let applied = daemon.skills.apply_authorized_knowledge_change(mut db, bot.home_dir, change.change_id, now)?
+            result.change = .Some(applied.change.clone())
+            for ev in applied.events {
+                events.push(ev.clone())
+            }
+        }
+    } catch {
+        daemon.skills.KnowledgeChangeNotFoundError { change_id } => {
+            error_code = protocol.ERR_KNOWLEDGE_CHANGE_NOT_FOUND
+            error_message = "knowledge change not found: $change_id"
+        }
+        daemon.skills.KnowledgeChangeConflictError { reason, .. } => {
+            error_code = protocol.ERR_KNOWLEDGE_CHANGE_CONFLICT
+            error_message = reason
+        }
+        daemon.approvals.ApprovalAlreadyExistsError { approval_id } => {
+            error_code = protocol.ERR_DATABASE
+            error_message = "approval already exists: $approval_id"
+        }
+        daemon.bots.BotNotFoundError { bot_id } => {
+            error_code = protocol.ERR_BOT_NOT_FOUND
+            error_message = "bot not found: $bot_id"
+        }
+        daemon.chats.InvalidChatInputError { reason } => {
+            error_code = protocol.ERR_INVALID_CHAT_INPUT
+            error_message = reason
+        }
+        std.sys.IoError { path, .. } => {
+            error_code = protocol.ERR_IO
+            error_message = "filesystem error ($path)"
+        }
+        err => fail err
+    }
+    if !error_code.is_empty() && daemon.skills.unapplied_knowledge_event(mut db, conflicted_id)? is .Some(ev) {
+        events.push(ev)
+    }
+    RoutedReview { result, events, error_code, error_message }
+}
+
+struct RequestedKnowledgeApproval {
+    approval: daemon.approvals.Approval
+    events: Vec<protocol.EventEnvelope>
+}
+
+/// Approval, its chat block and the link to the change commit together. The approval carries no
+/// `ticket_id`, so a ticket transfer can never move it away from the bot that owns the change.
+fn request_knowledge_approval(
+    mut db: bsqlite.Database,
+    change: protocol.KnowledgeChangeDto,
+    payload_json: str,
+    now: str,
+) -> RequestedKnowledgeApproval needs { std.sys.Fs, std.sys.Random } fails { daemon.bots.BotNotFoundError, daemon.approvals.ApprovalAlreadyExistsError, daemon.chats.InvalidChatInputError, daemon.skills.KnowledgeChangeNotFoundError, daemon.skills.KnowledgeChangeConflictError, bsqlite.Error } {
+    let chat_id = daemon.bots.home_chat_id(mut db, change.bot_id)?
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    defer daemon.storage.rollback_quiet(mut db)
+    let created = daemon.approvals.request_approval_in_tx(mut db, daemon.approvals.CreateApprovalParams {
+        bot_id: change.bot_id.clone(),
+        chat_id: chat_id.clone(),
+        ticket_id: .None,
+        worker_id: .None,
+        kind: protocol.APPROVAL_KIND_KNOWLEDGE_DIFF,
+        payload_json: payload_json.clone(),
+    }, now)?
+    let appended = daemon.chats.append_block_in_tx(mut db, daemon.chats.NewBlock {
+        chat_id: chat_id.clone(),
+        block_id: daemon.bots.new_id("blk"),
+        kind: "Approval",
+        payload_json: std.json.encode(created.approval),
+        created_at: now.clone(),
+    })?
+    daemon.skills.attach_knowledge_change_approval(mut db, change.change_id, created.approval.approval_id)?
+    let _ = db.exec("COMMIT;")?
+    RequestedKnowledgeApproval {
+        approval: created.approval.clone(),
+        events: [created.event.clone(), appended.event.clone()],
+    }
+}
+
+/// A validated `bot.memory.write` sent by the bot itself.
+struct BotMemoryWrite {
+    bot: daemon.bots.Bot
+    rel_path: str
+    content: str
+}
+
+/// Every write of a bot is a knowledge change (private snapshots, crash recovery, `Revert`): an `ask` bot,
+/// and anyone's `SOUL.md`, waits for the owner on a `knowledge_diff` approval; a `full` bot's write is
+/// applied at once. No document text reaches the approval, its chat block or `event_log`.
+fn dispatch_bot_memory_write(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    req_id: str,
+    write: BotMemoryWrite,
+    now: str,
+) -> DispatchResult needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { bsqlite.Error } {
+    let bot = write.bot
+    let broadcasts: Vec<protocol.EventEnvelope> = []
+    let change_id = ""
+    let body = ""
+    let error_code = ""
+    let error_message = ""
+    try {
+        let stored = daemon.skills.store_memory_write(mut db, daemon.skills.MemoryWriteRequest {
+            bot_id: bot.bot_id.clone(),
+            bot_home_dir: bot.home_dir.clone(),
+            target: write.rel_path.clone(),
+            content: write.content.clone(),
+            permission: bot.permission.clone(),
+        }, now)?
+        change_id = stored.change.change_id.clone()
+        for ev in stored.events {
+            broadcasts.push(ev.clone())
+        }
+        if stored.requires_owner_approval {
+            let requested = request_knowledge_approval(mut db, stored.change, stored.approval_payload_json, now)?
+            for ev in requested.events {
+                broadcasts.push(ev.clone())
+            }
+            body = "{\"status\":\"needs_approval\",\"approval_id\":${std.json.encode(requested.approval.approval_id)},\"approval\":${std.json.encode(requested.approval)}}"
+        } else {
+            let applied = daemon.skills.apply_authorized_knowledge_change(mut db, bot.home_dir, change_id, now)?
+            for ev in applied.events {
+                broadcasts.push(ev.clone())
+            }
+            daemon.storage.append_log(paths, "knowledge_write bot=${bot.bot_id} actor=bot target=${write.rel_path} base_hash=${applied.change.base_hash} proposed_hash=${applied.change.proposed_hash} change=$change_id")
+            let ev_payload = std.json.encode(bot)
+            let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+                event_type: protocol.EVENT_BOT_UPDATED,
+                entity_id: bot.bot_id.clone(),
+                occurred_on: now.clone(),
+                payload_json: ev_payload.clone(),
+            })?
+            broadcasts.push(protocol.EventEnvelope {
+                seq,
+                event_type: protocol.EVENT_BOT_UPDATED,
+                entity_id: bot.bot_id.clone(),
+                occurred_on: now.clone(),
+                payload_json: ev_payload,
+            })
+            body = std.json.encode(daemon.bots.MemoryFile {
+                bot_id: bot.bot_id.clone(),
+                file: write.rel_path.clone(),
+                content: write.content.clone(),
+            })
+        }
+    } catch {
+        daemon.skills.KnowledgeChangeNotFoundError { change_id: missing } => {
+            error_code = protocol.ERR_KNOWLEDGE_CHANGE_NOT_FOUND
+            error_message = "knowledge change not found: $missing"
+        }
+        daemon.skills.KnowledgeChangeConflictError { reason, .. } => {
+            error_code = protocol.ERR_KNOWLEDGE_CHANGE_CONFLICT
+            error_message = reason
+        }
+        daemon.skills.InvalidSkillInputError { reason } => {
+            error_code = protocol.ERR_INVALID_MEMORY_PATH
+            error_message = "invalid memory path '${write.rel_path}': $reason"
+        }
+        daemon.approvals.ApprovalAlreadyExistsError { approval_id } => {
+            error_code = protocol.ERR_DATABASE
+            error_message = "approval already exists: $approval_id"
+        }
+        daemon.bots.BotNotFoundError { bot_id } => {
+            error_code = protocol.ERR_BOT_NOT_FOUND
+            error_message = "bot not found: $bot_id"
+        }
+        daemon.chats.InvalidChatInputError { reason } => {
+            error_code = protocol.ERR_INVALID_CHAT_INPUT
+            error_message = reason
+        }
+        std.sys.IoError { path, .. } => {
+            error_code = protocol.ERR_IO
+            error_message = "filesystem error ($path)"
+        }
+        err => fail err
+    }
+    if !error_code.is_empty() && !change_id.is_empty() && daemon.skills.unapplied_knowledge_event(mut db, change_id)? is .Some(ev) {
+        broadcasts.push(ev)
+    }
+    let response = if error_code.is_empty() {
+        protocol.RpcResponse.success(req_id, body)
+    } else {
+        protocol.RpcResponse.failure(req_id, error_code, error_message)
+    }
+    DispatchResult { response, followups: [], broadcasts, action: .None, should_stop: false }
+}
+
+/// `approval.resolve` of a `knowledge_diff` bound to a change. `allow` commits the answer and the
+/// authorization together, then writes outside the transaction; `deny` rejects and never touches the file.
+fn resolve_knowledge_change_approval(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    req_id: str,
+    params: daemon.approvals.ResolveApprovalParams,
+    change_id: str,
+    now: str,
+) -> DispatchResult needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let allow = is_decision_allow(params.decision_json)
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    defer daemon.storage.rollback_quiet(mut db)
+    let resolved_opt: Option<daemon.approvals.ApprovalMutated> = .None
+    let rejected_event: Option<protocol.EventEnvelope> = .None
+    let error_code = ""
+    let error_message = ""
+    try {
+        let resolved = daemon.approvals.resolve_approval_in_tx(mut db, params.approval_id, params.decision_json, now)?
+        if allow {
+            daemon.skills.authorize_knowledge_change_in_tx(mut db, change_id, params.approval_id)?
+        } else {
+            rejected_event = reject_knowledge_change(mut db, paths, change_id, now)?
+        }
+        let _ = db.exec("COMMIT;")?
+        resolved_opt = .Some(resolved)
+    } catch {
+        daemon.approvals.ApprovalNotFoundError { approval_id } => {
+            error_code = protocol.ERR_APPROVAL_NOT_FOUND
+            error_message = "approval not found: $approval_id"
+        }
+        daemon.approvals.ApprovalAlreadyResolvedError { approval_id } => {
+            error_code = protocol.ERR_APPROVAL_ALREADY_RESOLVED
+            error_message = "approval already resolved: $approval_id"
+        }
+        daemon.approvals.InvalidApprovalDecisionError { reason } => {
+            error_code = protocol.ERR_INVALID_APPROVAL_DECISION
+            error_message = "invalid decision_json: $reason"
+        }
+        daemon.skills.KnowledgeChangeNotFoundError { change_id: missing } => {
+            error_code = protocol.ERR_KNOWLEDGE_CHANGE_NOT_FOUND
+            error_message = "knowledge change not found: $missing"
+        }
+        daemon.skills.KnowledgeChangeConflictError { reason, .. } => {
+            error_code = protocol.ERR_KNOWLEDGE_CHANGE_CONFLICT
+            error_message = reason
+        }
+        err => fail err
+    }
+    let .Some(resolved) = resolved_opt else {
+        return plain_result(protocol.RpcResponse.failure(req_id, error_code, error_message))
+    }
+    let broadcasts: Vec<protocol.EventEnvelope> = [resolved.event.clone()]
+    if rejected_event is .Some(ev) {
+        broadcasts.push(ev.clone())
+    }
+    let response = protocol.RpcResponse.success(req_id, std.json.encode(resolved.approval))
+    if allow {
+        try {
+            let bot = daemon.bots.get_bot(mut db, resolved.approval.bot_id)?
+            let applied = daemon.skills.apply_authorized_knowledge_change(mut db, bot.home_dir, change_id, now)?
+            for ev in applied.events {
+                broadcasts.push(ev.clone())
+            }
+            daemon.storage.append_log(paths, "approval=${params.approval_id} knowledge_diff allow bot=${bot.bot_id} change=$change_id target=${applied.change.target}")
+        } catch {
+            daemon.bots.BotNotFoundError { bot_id } => {
+                response = protocol.RpcResponse.failure(req_id, protocol.ERR_BOT_NOT_FOUND, "bot not found: $bot_id")
+            }
+            daemon.skills.KnowledgeChangeNotFoundError { change_id: missing } => {
+                response = protocol.RpcResponse.failure(req_id, protocol.ERR_KNOWLEDGE_CHANGE_NOT_FOUND, "knowledge change not found: $missing")
+            }
+            daemon.skills.KnowledgeChangeConflictError { reason, .. } => {
+                daemon.storage.append_log(paths, "approval=${params.approval_id} knowledge_diff change=$change_id not applied: $reason")
+                response = protocol.RpcResponse.failure(req_id, protocol.ERR_KNOWLEDGE_CHANGE_CONFLICT, reason)
+            }
+            std.sys.IoError { path, .. } => {
+                response = protocol.RpcResponse.failure(req_id, protocol.ERR_IO, "filesystem error ($path)")
+            }
+            err => fail err
+        }
+        if !response.ok && daemon.skills.unapplied_knowledge_event(mut db, change_id)? is .Some(ev) {
+            broadcasts.push(ev)
+        }
+    }
+    DispatchResult { response, followups: [], broadcasts, action: .None, should_stop: false }
+}
+
+/// The owner's `deny` always closes the approval, even if the change already left `proposed`.
+fn reject_knowledge_change(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    change_id: str,
+    now: str,
+) -> Option<protocol.EventEnvelope> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    try {
+        daemon.skills.mark_knowledge_change_rejected(mut db, change_id, now)?
+    } catch {
+        daemon.skills.KnowledgeChangeNotFoundError { .. } => {
+            daemon.storage.append_log(paths, "knowledge_diff deny: change=$change_id no longer exists")
+            .None
+        }
+        daemon.skills.KnowledgeChangeConflictError { reason, .. } => {
+            daemon.storage.append_log(paths, "knowledge_diff deny: change=$change_id not rejected: $reason")
+            .None
+        }
+        err => fail err
+    }
+}
+
+fn dispatch_knowledge_rpc(
+    mut db: bsqlite.Database,
+    req: protocol.RpcRequest,
+    now: str,
+) -> Option<DispatchResult> needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    if req.method == protocol.METHOD_KNOWLEDGE_REVIEW_RUN {
+        let params = std.json.decode<protocol.KnowledgeReviewRunParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid knowledge.review.run params JSON")))
+        }
+        let routed = run_knowledge_review(mut db, params, now)?
+        let response = if routed.error_code.is_empty() {
+            protocol.RpcResponse.success(req.id, std.json.encode(routed.result))
+        } else {
+            protocol.RpcResponse.failure(req.id, routed.error_code, routed.error_message)
+        }
+        return .Some(DispatchResult { response, followups: [], broadcasts: routed.events, action: .None, should_stop: false })
+    }
+    if req.method == protocol.METHOD_KNOWLEDGE_CHANGE_LIST {
+        let params = std.json.decode<protocol.KnowledgeChangeListParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid knowledge.change.list params JSON")))
+        }
+        let res = protocol.KnowledgeChangeListResult { changes: daemon.skills.list_knowledge_changes(mut db, params)? }
+        return .Some(plain_result(protocol.RpcResponse.success(req.id, std.json.encode(res))))
+    }
+    if req.method == protocol.METHOD_KNOWLEDGE_CHANGE_GET {
+        let params = std.json.decode<protocol.KnowledgeChangeIdParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid knowledge.change.get params JSON")))
+        }
+        if params.include_full && params.change_id.is_empty() {
+            return .Some(full_memory_approval_diff(mut db, req.id, params)?)
+        }
+        return .Some(try {
+            let change = if params.include_full {
+                daemon.skills.get_knowledge_change_full(mut db, params)?
+            } else {
+                daemon.skills.get_knowledge_change(mut db, params)?
+            }
+            plain_result(protocol.RpcResponse.success(req.id, std.json.encode(change)))
+        } catch {
+            daemon.skills.KnowledgeChangeNotFoundError { change_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_KNOWLEDGE_CHANGE_NOT_FOUND, "knowledge change not found: $change_id"))
+            daemon.skills.KnowledgeChangeConflictError { reason, .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_KNOWLEDGE_CHANGE_CONFLICT, reason))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_KNOWLEDGE_CHANGE_REVERT {
+        let params = std.json.decode<protocol.KnowledgeChangeIdParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid knowledge.change.revert params JSON")))
+        }
+        return .Some(try {
+            // Fails as "not found" when the change belongs to another bot.
+            let owned = daemon.skills.get_knowledge_change(mut db, params)?
+            let bot = daemon.bots.get_bot(mut db, params.bot_id)?
+            let reverted = daemon.skills.revert_knowledge_change(mut db, bot.home_dir, owned.change_id, now)?
+            DispatchResult {
+                response: protocol.RpcResponse.success(req.id, std.json.encode(reverted.change)),
+                followups: [],
+                broadcasts: reverted.events,
+                action: .None,
+                should_stop: false,
+            }
+        } catch {
+            daemon.skills.KnowledgeChangeNotFoundError { change_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_KNOWLEDGE_CHANGE_NOT_FOUND, "knowledge change not found: $change_id"))
+            daemon.skills.KnowledgeChangeConflictError { reason, .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_KNOWLEDGE_CHANGE_CONFLICT, reason))
+            daemon.bots.BotNotFoundError { bot_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_BOT_NOT_FOUND, "bot not found: $bot_id"))
+            std.sys.IoError { path, .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_IO, "filesystem error ($path)"))
+            err => fail err
+        })
+    }
+    .None
+}
+
+/// The whole diff of a `bot.memory.write` approval requested before those writes were knowledge changes: its
+/// payload still carries the proposed content, compared with the file on disk while it is still the base.
+fn full_memory_approval_diff(
+    mut db: bsqlite.Database,
+    req_id: str,
+    params: protocol.KnowledgeChangeIdParams,
+) -> DispatchResult needs { std.sys.Fs } fails { bsqlite.Error } {
+    let approvals = daemon.approvals.list_approvals(mut db, daemon.approvals.ListApprovalsParams {
+        bot_id: .Some(params.bot_id.clone()),
+    })?
+    let found: Option<str> = .None
+    for apr in approvals {
+        if apr.approval_id == params.approval_id && apr.kind == protocol.APPROVAL_KIND_KNOWLEDGE_DIFF {
+            found = .Some(apr.payload_json.clone())
+        }
+    }
+    let .Some(payload) = found else {
+        return plain_result(protocol.RpcResponse.failure(req_id, protocol.ERR_KNOWLEDGE_CHANGE_NOT_FOUND, "knowledge diff approval not found: ${params.approval_id}"))
+    }
+    let target = extract_json_str(payload, "target") ?? ""
+    let base_hash = extract_json_str(payload, "base_hash") ?? ""
+    let .Some(content) = extract_json_str(payload, "content") else {
+        return plain_result(protocol.RpcResponse.failure(req_id, protocol.ERR_KNOWLEDGE_CHANGE_NOT_FOUND, "knowledge diff approval carries no proposed content"))
+    }
+    try {
+        let (current, exists) = daemon.bots.read_memory_file_if_present(mut db, params.bot_id, target)?
+        let current_hash = if exists { daemon.storage.sha256_hex(current.content) } else { "" }
+        if current_hash != base_hash {
+            return plain_result(protocol.RpcResponse.failure(req_id, protocol.ERR_KNOWLEDGE_CHANGE_CONFLICT, "'$target' changed on disk since approval was requested"))
+        }
+        let diff = daemon.skills.full_knowledge_diff(target, current.content, content)
+        let change = protocol.KnowledgeChangeDto {
+            change_id: "",
+            bot_id: params.bot_id.clone(),
+            approval_id: params.approval_id.clone(),
+            target: target.clone(),
+            base_hash: base_hash.clone(),
+            proposed_hash: daemon.storage.sha256_hex(content),
+            review_kind: "",
+            diff: diff.text.clone(),
+            total_bytes: diff.total_bytes,
+            total_lines: diff.total_lines,
+        }
+        plain_result(protocol.RpcResponse.success(req_id, std.json.encode(change)))
+    } catch {
+        daemon.bots.BotNotFoundError { bot_id } =>
+            plain_result(protocol.RpcResponse.failure(req_id, protocol.ERR_BOT_NOT_FOUND, "bot not found: $bot_id"))
+        daemon.bots.InvalidMemoryPathError { path, reason } =>
+            plain_result(protocol.RpcResponse.failure(req_id, protocol.ERR_INVALID_MEMORY_PATH, "invalid memory path '$path': $reason"))
+        std.sys.IoError { path, .. } =>
+            plain_result(protocol.RpcResponse.failure(req_id, protocol.ERR_IO, "filesystem error ($path)"))
+        std.Malformed { .. } =>
+            plain_result(protocol.RpcResponse.failure(req_id, protocol.ERR_INVALID_ENCODING, "memory file is not valid UTF-8"))
+        err => fail err
+    }
+}
+
+/// Read before closing: re-closing a closed ticket emits another `ticket.closed` that must not be reviewed.
+fn is_ticket_closed(mut db: bsqlite.Database, ticket_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    try {
+        daemon.tickets.get_ticket(mut db, ticket_id)?.status == "closed"
+    } catch {
+        daemon.tickets.TicketNotFoundError { .. } => false
+        err => fail err
+    }
+}
+
+/// Opt-in (`nightly_memory_review`) `reflect` after a ticket closed. It never fails the close: a review
+/// with nothing to propose is silent and a refused one is only logged.
+fn reflect_on_ticket_close(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    ticket_id: str,
+    now: str,
+) -> Vec<protocol.EventEnvelope> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { bsqlite.Error } {
+    let bot_opt: Option<daemon.bots.Bot> = try {
+        let ticket = daemon.tickets.get_ticket(mut db, ticket_id)?
+        .Some(daemon.bots.get_bot(mut db, ticket.bot_id)?)
+    } catch {
+        daemon.tickets.TicketNotFoundError { .. } => .None
+        daemon.bots.BotNotFoundError { .. } => .None
+        err => fail err
+    }
+    let .Some(bot) = bot_opt else { return [] }
+    if !bot.nightly_memory_review || bot.paused {
+        return []
+    }
+    let routed = run_knowledge_review(mut db, protocol.KnowledgeReviewRunParams {
+        bot_id: bot.bot_id.clone(),
+        kind: "reflect",
+        ticket_id: ticket_id.clone(),
+    }, now)?
+    if !routed.error_code.is_empty() {
+        daemon.storage.append_log(paths, "reflect on close ticket=$ticket_id skipped: ${routed.error_message}")
+    }
+    routed.events
+}
+
+struct NightlyReview {
+    events: Vec<protocol.EventEnvelope> = []
+    /// Wall clock of the next UTC day, or `.None` while no bot has opted in (the daemon stays asleep).
+    next_due_ns: Option<i64> = .None
+}
+
+/// One `meditate` per opted-in bot and UTC date. A still-pending consolidation is not stacked with another.
+fn run_nightly_reviews_if_due(
+    mut state: ServerState,
+    mut db: bsqlite.Database,
+    now_ns: i64,
+    now: str,
+) -> NightlyReview needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { bsqlite.Error } {
+    let opted: Vec<str> = []
+    for bot in daemon.bots.list_bots(mut db)? {
+        if bot.nightly_memory_review && !bot.paused {
+            opted.push(bot.bot_id.clone())
+        }
+    }
+    if opted.is_empty() {
+        return NightlyReview {}
+    }
+    let next_due_ns: Option<i64> = .Some(now_ns - (now_ns % DAY_NS) + DAY_NS)
+    let events: Vec<protocol.EventEnvelope> = []
+    let today = now[0..now.floor_char_boundary(std.num.min(now.len(), 10))].clone()
+    if state.last_nightly_review_date == today {
+        return NightlyReview { events, next_due_ns }
+    }
+    state.last_nightly_review_date = today.clone()
+    for bot_id in opted {
+        if has_pending_meditate(mut db, bot_id)? {
+            continue
+        }
+        let routed = run_knowledge_review(mut db, protocol.KnowledgeReviewRunParams {
+            bot_id: bot_id.clone(),
+            kind: "meditate",
+            dedup_key: today.clone(),
+        }, now)?
+        if !routed.error_code.is_empty() {
+            daemon.storage.append_log(state.paths, "nightly meditate bot=$bot_id skipped: ${routed.error_message}")
+        }
+        for ev in routed.events {
+            events.push(ev.clone())
+        }
+    }
+    NightlyReview { events, next_due_ns }
+}
+
+fn has_pending_meditate(mut db: bsqlite.Database, bot_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let pending = daemon.skills.list_knowledge_changes(mut db, protocol.KnowledgeChangeListParams {
+        bot_id: bot_id.clone(),
+        status: "proposed",
+    })?
+    for change in pending {
+        if change.review_kind == "meditate" && !change.approval_id.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+/// Daemon startup, before the first sweep: settles changes cut mid-write, retries the ones allowed to apply,
+/// flags interrupted PR merges and marks leftover `running` wake runs `uncertain`.
+fn reconcile_on_startup(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    now: str,
+) -> Vec<protocol.EventEnvelope> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let events: Vec<protocol.EventEnvelope> = []
+    for transition in daemon.skills.reconcile_applying_knowledge_changes(mut db, now)? {
+        for ev in transition.events {
+            events.push(ev.clone())
+        }
+    }
+    for bot in daemon.bots.list_bots(mut db)? {
+        let authorized = daemon.skills.list_knowledge_changes(mut db, protocol.KnowledgeChangeListParams {
+            bot_id: bot.bot_id.clone(),
+            status: "authorized",
+        })?
+        for change in authorized {
+            let applied_ok = false
+            try {
+                let applied = daemon.skills.apply_authorized_knowledge_change(mut db, bot.home_dir, change.change_id, now)?
+                for ev in applied.events {
+                    events.push(ev.clone())
+                }
+                applied_ok = true
+            } catch {
+                daemon.skills.KnowledgeChangeNotFoundError { .. } => {
+                    daemon.storage.append_log(paths, "startup retry: change=${change.change_id} no longer exists")
+                }
+                daemon.skills.KnowledgeChangeConflictError { reason, .. } => {
+                    daemon.storage.append_log(paths, "startup retry: change=${change.change_id} not applied: $reason")
+                }
+                std.sys.IoError { path, .. } => {
+                    daemon.storage.append_log(paths, "startup retry: change=${change.change_id} filesystem error ($path)")
+                }
+                err => fail err
+            }
+            if !applied_ok && daemon.skills.unapplied_knowledge_event(mut db, change.change_id)? is .Some(ev) {
+                events.push(ev)
+            }
+        }
+    }
+    for ev in daemon.tickets.mark_interrupted_pr_merges_uncertain(mut db, now)? {
+        events.push(ev.clone())
+    }
+    for finished in daemon.wakes.mark_interrupted_wake_runs_uncertain(mut db, now)? {
+        events.push(finished.event.clone())
+    }
+    events
+}

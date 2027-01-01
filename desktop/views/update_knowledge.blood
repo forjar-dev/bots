@@ -1,0 +1,33 @@
+namespace desktop.views
+
+fn handle_toggle_nightly_review(mut s: desktop.state.AppState, bot_id: str) {
+    if !s.guard_mutation_for_machine(s.bot_machine_id(bot_id), "change automatic review") {
+        return
+    }
+    let .Some(bix) = s.bot_index(bot_id) else { return }
+    s.sidebar.bots[bix].nightly_memory_review = !s.sidebar.bots[bix].nightly_memory_review
+    s.settings.rev += 1u64
+    s.enqueue_bot_update(bot_id)
+}
+
+fn handle_run_knowledge_review(mut s: desktop.state.AppState, bot_id: str, kind: str) {
+    if !s.guard_mutation_for_machine(s.bot_machine_id(bot_id), "run a memory review") {
+        s.set_knowledge_feedback(bot_id, "Review not started — ${s.machine_unavailable_reason(s.bot_machine_id(bot_id)) ?? ""}", true)
+        return
+    }
+    s.request_knowledge_review(bot_id, kind)
+}
+
+fn handle_revert_knowledge_change(mut s: desktop.state.AppState, change_id: str) {
+    let machine_id = for c in s.knowledge.changes {
+        if c.change_id == change_id {
+            break c.machine_id.clone()
+        }
+    } else {
+        ""
+    }
+    if machine_id.is_empty() || !s.guard_mutation_for_machine(machine_id, "revert a memory change") {
+        return
+    }
+    s.request_knowledge_revert(change_id)
+}

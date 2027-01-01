@@ -1,0 +1,206 @@
+namespace desktop.views
+
+pub const DRAFT_PAD_X: f32 = 4.0
+pub const DRAFT_PAD_Y: f32 = 4.0
+
+fn is_composer_editing_cmd(ch: u32) -> bool {
+    ch == 97u32 || ch == 65u32       // Cmd+A
+        || ch == 99u32 || ch == 67u32 // Cmd+C
+        || ch == 118u32 || ch == 86u32 // Cmd+V
+        || ch == 120u32 || ch == 88u32 // Cmd+X
+        || ch == 122u32 || ch == 90u32 // Cmd+Z
+}
+
+/// Translates a `ui.InputEvent` delivered to a multiline `desktop.text.Draft` field into a
+/// `ComposerEvent`. Returns `.None` for global shortcuts (`Tab`, non-editing `Cmd` chords like
+/// `⌘K`/`⌘,`/`⌘\`/`⌘.`) so they pass through to `root_stack` handlers.
+pub fn translate_draft_input(ev: ui.InputEvent) -> Option<ComposerEvent> {
+    match ev.kind {
+        .Text { text } => .Some(.Text { text: text.clone() })
+        .Composing { text, caret } => .Some(.Composing { text: text.clone(), caret })
+        .Key { key: .Tab, .. } => .None
+        .Key { key: .Char { ch }, .. } if ev.mods.cmd && !is_composer_editing_cmd(ch) => .None
+        .Key { key, .. } => .Some(.Key { key, mods: ev.mods })
+        .Down { button: .Left, clicks } => .Some(.Press { x: ev.x - DRAFT_PAD_X, y: ev.y - DRAFT_PAD_Y, clicks, shift: ev.mods.shift })
+        .Move => .Some(.Drag { x: ev.x - DRAFT_PAD_X, y: ev.y - DRAFT_PAD_Y })
+        .Up { .. } => .Some(.Release)
+        .Cancel => .Some(.Release)
+        .Wheel { dy, .. } => .Some(.Wheel { dy })
+        .Focus => .Some(.Focus { focused: true })
+        .Blur => .Some(.Focus { focused: false })
+        _ => .None
+    }
+}
+
+/// Returns `true` when a `.Wheel` event at the top/bottom bound (or non-overflowing text)
+/// should pass through to the parent `v.scroll` container instead of being trapped.
+pub fn should_pass_draft_wheel(dy: f32, top: u64, total_lines: u64, max_lines: u64) -> bool {
+    if total_lines <= max_lines {
+        return true
+    }
+    (dy < 0.0 && top == 0u64) || (dy > 0.0 && top + max_lines >= total_lines)
+}
+
+/// Computes pixel height for a multiline `Draft`, auto-growing smoothly between `min_lines` and
+/// `max_lines` (default up to `desktop.text.DRAFT_LINES = 8`).
+pub fn multiline_draft_height(draft: desktop.text.Draft, min_lines: u64, max_lines: u64) -> f32 {
+    let lines: u64 = if !draft.layout.lines.is_empty() {
+        draft.layout.lines.len()
+    } else {
+        let count: u64 = 1u64
+        for b in std.bytes.of_str(draft.text) {
+            if b == '\n' { count += 1u64 }
+        }
+        count
+    }
+    let clamped = std.num.clamp(lines, min_lines, max_lines)
+    clamped.to_f32() * desktop.text.LINE_H + DRAFT_PAD_Y * 2.0
+}
+
+/// Reusable dark-mode-safe multiline `desktop.text.Draft` body renderer for the chat composer and
+/// P4b editors (`Instructions`, `MEMORY.md`, `Wake prompt`). Attach `v.on_input_masked` around it.
+pub fn draw_multiline_draft_content(
+    mut v: ui.View<Msg>,
+    key: str,
+    placeholder: str,
+    draft: desktop.text.Draft,
+    focused: bool,
+    min_lines: u64,
+    max_lines: u64,
+    p: desktop.theme.Palette,
+) {
+    let h = multiline_draft_height(draft, min_lines, max_lines)
+    let tr = desktop.theme.color_of(p.transparent)
+    let host_st = v.style(ui.Style {
+        bg: .Some(tr),
+        pad: ui.Insets.xy(DRAFT_PAD_X, DRAFT_PAD_Y),
+        clip_children: true,
+    })
+    let draft_font = ui_font(13.5, ui.FACE_REGULAR, 1.48)
+    let body_color = desktop.theme.color_of(p.text)
+    let placeholder_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: draft_font,
+    })
+    let body_st = v.style(ui.Style {
+        color: .Some(body_color),
+        font: draft_font,
+    })
+    let sel_color = desktop.theme.color_of(p.selection)
+    let ime_bar_color = desktop.theme.color_of(p.markdown_link)
+    let total_lines = draft.layout.lines.len()
+    let end_row = std.num.min(draft.top + max_lines, total_lines)
+    let above: f32 = if draft.top < total_lines {
+        draft.layout.lines[draft.top].top
+    } else {
+        draft.top.to_f32() * desktop.text.LINE_H
+    }
+
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: h }, style: host_st }) { mut v =>
+        // All paint_rect / paint_text marks MUST precede any child node inside this group.
+        // 1. Selection highlight rectangles
+        if draft.composing.is_empty() && !draft.highlights.is_empty() {
+            for r in draft.highlights {
+                let rel_y = DRAFT_PAD_Y + r.y - above
+                if rel_y + r.h > 0.0 && rel_y < h {
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect {
+                            x: DRAFT_PAD_X + std.num.max(r.x, 0.0),
+                            y: rel_y,
+                            w: std.num.max(r.w, 2.0),
+                            h: r.h,
+                        },
+                        fill: sel_color,
+                        radius: 2.0,
+                    })
+                }
+            }
+        }
+
+        // 2. IME preedit underline rectangles
+        for area in draft.composing_areas {
+            let rel_y = DRAFT_PAD_Y + area.y + area.h - above - 3.0
+            if rel_y + 2.0 > 0.0 && rel_y < h {
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect {
+                        x: DRAFT_PAD_X + area.x,
+                        y: rel_y,
+                        w: std.num.max(area.w, 2.0),
+                        h: 1.5,
+                    },
+                    fill: ime_bar_color,
+                })
+            }
+        }
+
+        // 3. Caret indicator when focused and inside the visible row window
+        if focused && draft.caret_row >= draft.top && draft.caret_row < draft.top + max_lines {
+            let caret_top = DRAFT_PAD_Y + (draft.caret_row - draft.top).to_f32() * desktop.text.LINE_H + 1.0
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect {
+                    x: DRAFT_PAD_X + std.num.max(draft.caret_x, 0.0),
+                    y: caret_top,
+                    w: 1.5,
+                    h: desktop.text.LINE_H - 2.0,
+                },
+                fill: body_color,
+                radius: 0.75,
+            })
+        }
+
+        // 4. Right-edge scrollbar track & thumb when content overflows max_lines
+        if total_lines > max_lines {
+            let track_h = std.num.max(h - DRAFT_PAD_Y * 2.0, 8.0)
+            let thumb_h = std.num.clamp(track_h * (max_lines.to_f32() / total_lines.to_f32()), 16.0, track_h)
+            let max_top = (total_lines - max_lines).to_f32()
+            let frac = if max_top > 0.0 {
+                std.num.clamp(draft.top.to_f32() / max_top, 0.0, 1.0)
+            } else {
+                0.0
+            }
+            let thumb_y = DRAFT_PAD_Y + frac * (track_h - thumb_h)
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: -2.0, y: DRAFT_PAD_Y, w: 3.0, h: track_h },
+                fill: desktop.theme.color_of(p.fill_2),
+                radius: 1.5,
+                pin_x: .End,
+            })
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: -2.0, y: thumb_y, w: 3.0, h: thumb_h },
+                fill: desktop.theme.color_of(p.text_4),
+                radius: 1.5,
+                pin_x: .End,
+            })
+        }
+
+        // 5. Exact per-line painted text runs (never reflowed into a single v.text)
+        if !draft.text.is_empty() || !draft.composing.is_empty() {
+            if draft.top < end_row {
+                for row in draft.top..end_row {
+                    let line = draft.layout.lines[row]
+                    let ly = DRAFT_PAD_Y + line.top - above
+                    for run in line.runs {
+                        let shown_run = run.text.trim_end()
+                        if !shown_run.is_empty() {
+                            let _ = v.paint_text(shown_run, ui.PaintText {
+                                at: ui.Rect {
+                                    x: DRAFT_PAD_X + run.x,
+                                    y: ly,
+                                    w: std.num.max(run.w + 8.0, 20.0),
+                                    h: line.height,
+                                },
+                                color: body_color,
+                                font: draft_font,
+                            })
+                        }
+                    }
+                }
+            } else if total_lines == 0u64 {
+                v.text("${key}_fb", draft.text, body_st)
+            }
+        } else {
+            v.text("${key}_ph", placeholder, placeholder_st)
+        }
+    }
+}
+

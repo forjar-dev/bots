@@ -1,0 +1,9 @@
+Workspace {
+    toolchain: "0.0.28"
+    members: ["protocol", "daemon", "desktop"]
+    grants: [
+        Grant { via: ["ui.terminal", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["ui.terminal", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["ui.terminal", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

@@ -1,0 +1,731 @@
+/// CLI entrypoints for `forjar-botsd`: `version`, `serve`, `ping`, `shutdown`, `bots`, `say`, `tickets`, `workers`, `inbox`, `mcp`, `install-systemd`.
+namespace daemon.cli
+
+pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Poll, std.sys.Net, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, pty.PtySys, std.os.Libc } {
+    if args.len() == 0 {
+        return print_usage()
+    }
+    let cmd = args[0]
+    match cmd {
+        "version" | "--version" | "-V" => {
+            println_out("forjar-botsd ${daemon.storage.DAEMON_VERSION} (protocol ${protocol.PROTOCOL_VERSION})")
+            0
+        }
+        "serve" => cmd_serve(args[1..args.len()])
+        "ping" => cmd_ping(args[1..args.len()])
+        "shutdown" => cmd_shutdown(args[1..args.len()])
+        "bots" => cmd_bots(args[1..args.len()])
+        "say" => cmd_say(args[1..args.len()])
+        "tickets" => cmd_tickets(args[1..args.len()])
+        "workers" => cmd_workers(args[1..args.len()])
+        "inbox" => cmd_inbox(args[1..args.len()])
+        "mcp" => cmd_mcp(args[1..args.len()])
+        "install-systemd" => cmd_install_systemd(args[1..args.len()])
+        "help" | "--help" | "-h" => print_usage()
+        _ => {
+            std.sys.Stdio.eprintln("forjar-botsd: unknown command '$cmd'")
+            let _ = print_usage()
+            2
+        }
+    }
+}
+
+struct Flags {
+    home: Option<str> = .None
+    sock: Option<str> = .None
+    positional: Vec<str> = []
+}
+
+struct FlagError {
+    message: str
+}
+
+fn parse_flags(args: [str]) -> Flags fails { FlagError } {
+    let flags = Flags {}
+    let i: u64 = 0
+    while i < args.len() {
+        match args[i] {
+            "--home" => {
+                if i + 1 >= args.len() {
+                    fail FlagError { message: "missing value for --home" }
+                }
+                flags.home = .Some(args[i + 1].clone())
+                i += 2
+            }
+            "--sock" => {
+                if i + 1 >= args.len() {
+                    fail FlagError { message: "missing value for --sock" }
+                }
+                flags.sock = .Some(args[i + 1].clone())
+                i += 2
+            }
+            other => {
+                if other.starts_with("--") {
+                    fail FlagError { message: "unknown flag '$other'" }
+                }
+                flags.positional.push(other.clone())
+                i += 1
+            }
+        }
+    }
+    flags
+}
+
+fn cmd_serve(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Poll, std.sys.Net, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, pty.PtySys, std.os.Libc } {
+    let flags = parse_flags(args) catch {
+        FlagError { message } => {
+            std.sys.Stdio.eprintln("forjar-botsd serve: $message")
+            return 2
+        }
+    }
+    if flags.positional.len() > 0 {
+        std.sys.Stdio.eprintln("forjar-botsd serve: unexpected argument '${flags.positional[0]}'")
+        return 2
+    }
+    let paths = daemon.storage.resolve_paths(flags.home, flags.sock) catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("forjar-botsd serve: failed to resolve paths ($path)")
+            return 1
+        }
+    }
+    try {
+        daemon.server.serve(paths)?
+        0
+    } catch {
+        daemon.server.AlreadyRunningError {} => {
+            std.sys.Stdio.eprintln("forjar-botsd serve: already running at ${paths.socket()}")
+            1
+        }
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("forjar-botsd serve: I/O error ($path)")
+            1
+        }
+        err => {
+            std.sys.Stdio.eprintln("forjar-botsd serve: database error (${bsqlite.error_text(err)})")
+            1
+        }
+    }
+}
+
+fn cmd_ping(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+    cmd_simple_rpc(args, "ping", protocol.METHOD_SYSTEM_PING)
+}
+
+fn cmd_shutdown(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+    cmd_simple_rpc(args, "shutdown", protocol.METHOD_SYSTEM_SHUTDOWN)
+}
+
+fn cmd_bots(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+    let flags = parse_flags(args) catch {
+        FlagError { message } => {
+            std.sys.Stdio.eprintln("forjar-botsd bots: $message")
+            return 2
+        }
+    }
+    let sock = daemon.storage.resolve_socket_only(flags.sock) catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("forjar-botsd bots: failed to resolve socket ($path)")
+            return 1
+        }
+    }
+    let resp = try {
+        daemon.server.call_rpc(sock, protocol.RpcRequest { id: "cli-bots", method: protocol.METHOD_BOT_LIST, params_json: "{}" })?
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("forjar-botsd bots: cannot reach daemon at $path")
+            return 1
+        }
+        protocol.InvalidFrameError { reason } => {
+            std.sys.Stdio.eprintln("forjar-botsd bots: invalid response ($reason)")
+            return 1
+        }
+    }
+    if !resp.ok {
+        std.sys.Stdio.eprintln("forjar-botsd bots: ${resp.error_message ?? "request failed"}")
+        return 1
+    }
+    let bots = std.json.decode<Vec<daemon.bots.Bot>>(resp.result_json) catch {
+        std.json.Bad { .. } => {
+            println_out(resp.result_json)
+            return 0
+        }
+    }
+    if bots.len() == 0 {
+        println_out("No bots yet.")
+        return 0
+    }
+    for b in bots {
+        let state = if b.paused { "paused" } else { "active" }
+        println_out("${b.bot_id}\t${b.name}\t${b.engine}\t${b.permission}\t$state")
+    }
+    0
+}
+
+fn cmd_say(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Stdio } {
+    // Support the inter-bot syntax:
+    //   forjar-botsd say --to <bot> --type question|handoff|status <text> [--from <bot>] [--ticket ID] [--chat ID] [--sock PATH]
+    // while keeping legacy syntax working:
+    //   forjar-botsd say <bot> <text> [--sock PATH]
+    let to_bot: Option<str> = .None
+    let from_bot: Option<str> = .None
+    let msg_type: str = "question"
+    let ticket_id: Option<str> = .None
+    let chat_id: Option<str> = .None
+    let sock_flag: Option<str> = .None
+    let positional: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        match args[i] {
+            "--to" => {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("forjar-botsd say: missing value for --to")
+                    return 2
+                }
+                to_bot = .Some(args[i + 1].clone())
+                i += 2
+            }
+            "--from" => {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("forjar-botsd say: missing value for --from")
+                    return 2
+                }
+                from_bot = .Some(args[i + 1].clone())
+                i += 2
+            }
+            "--type" => {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("forjar-botsd say: missing value for --type")
+                    return 2
+                }
+                msg_type = args[i + 1].clone()
+                i += 2
+            }
+            "--ticket" => {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("forjar-botsd say: missing value for --ticket")
+                    return 2
+                }
+                ticket_id = .Some(args[i + 1].clone())
+                i += 2
+            }
+            "--chat" => {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("forjar-botsd say: missing value for --chat")
+                    return 2
+                }
+                chat_id = .Some(args[i + 1].clone())
+                i += 2
+            }
+            "--sock" => {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("forjar-botsd say: missing value for --sock")
+                    return 2
+                }
+                sock_flag = .Some(args[i + 1].clone())
+                i += 2
+            }
+            "--home" => {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("forjar-botsd say: missing value for --home")
+                    return 2
+                }
+                i += 2
+            }
+            other => {
+                if other.starts_with("--") {
+                    std.sys.Stdio.eprintln("forjar-botsd say: unknown flag '$other'")
+                    return 2
+                }
+                positional.push(other.clone())
+                i += 1
+            }
+        }
+    }
+
+    if to_bot is .Some(target_ref) {
+        if positional.is_empty() {
+            std.sys.Stdio.eprintln("usage: forjar-botsd say --to <bot> --type question|handoff|status <text> [--from <bot>] [--sock PATH]")
+            return 2
+        }
+        let type_err: Option<str> = try {
+            daemon.bots.validate_bot_message_type(msg_type)?
+            .None
+        } catch {
+            daemon.bots.InvalidBotInputError { reason } => .Some(reason)
+        }
+        if type_err is .Some(msg) {
+            std.sys.Stdio.eprintln("forjar-botsd say: $msg")
+            return 2
+        }
+        let sender_ref = match from_bot {
+            .Some(f) if !f.trim().is_empty() => f.trim()
+            _ => std.sys.Env.var("FORJAR_BOT_ID") ?? ""
+        }
+        if sender_ref.is_empty() {
+            std.sys.Stdio.eprintln("forjar-botsd say: --from <bot> (or FORJAR_BOT_ID) is required with --to")
+            return 2
+        }
+        let text = std.text.join(positional, " ")
+        let sock = daemon.storage.resolve_socket_only(sock_flag) catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("forjar-botsd say: failed to resolve socket ($path)")
+                return 1
+            }
+        }
+        let params = daemon.bots.BotMessageParams {
+            from_bot_id: sender_ref,
+            to_bot_id: target_ref,
+            message_type: msg_type,
+            text,
+            ticket_id,
+            chat_id: match chat_id {
+                .Some(c) => .Some(c)
+                .None => {
+                    let env_chat = std.sys.Env.var("FORJAR_CHAT_ID") ?? ""
+                    if env_chat.is_empty() { .None } else { .Some(env_chat) }
+                }
+            },
+        }
+        let resp = try {
+            daemon.server.call_rpc(sock, protocol.RpcRequest {
+                id: "cli-bot-msg",
+                method: protocol.METHOD_BOT_MESSAGE,
+                params_json: std.json.encode(params),
+            })?
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("forjar-botsd say: cannot reach daemon at $path")
+                return 1
+            }
+            protocol.InvalidFrameError { reason } => {
+                std.sys.Stdio.eprintln("forjar-botsd say: invalid response ($reason)")
+                return 1
+            }
+        }
+        if !resp.ok {
+            std.sys.Stdio.eprintln("forjar-botsd say: ${resp.error_message ?? "failed to send bot message"}")
+            return 1
+        }
+        println_out(resp.result_json)
+        return 0
+    }
+
+    if positional.len() < 2 {
+        std.sys.Stdio.eprintln("usage: forjar-botsd say <bot> <text> [--sock PATH]")
+        std.sys.Stdio.eprintln("   or: forjar-botsd say --to <bot> --type question|handoff|status <text> [--from <bot>] [--sock PATH]")
+        return 2
+    }
+    let bot_ref = positional[0].clone()
+    let text = std.text.join(positional[1..positional.len()].to_vec(), " ")
+    let sock = daemon.storage.resolve_socket_only(sock_flag) catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("forjar-botsd say: failed to resolve socket ($path)")
+            return 1
+        }
+    }
+    let bots_resp = try {
+        daemon.server.call_rpc(sock, protocol.RpcRequest { id: "cli-say-1", method: protocol.METHOD_BOT_LIST, params_json: "{}" })?
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("forjar-botsd say: cannot reach daemon at $path")
+            return 1
+        }
+        protocol.InvalidFrameError { reason } => {
+            std.sys.Stdio.eprintln("forjar-botsd say: invalid response ($reason)")
+            return 1
+        }
+    }
+    if !bots_resp.ok {
+        std.sys.Stdio.eprintln("forjar-botsd say: ${bots_resp.error_message ?? "failed to list bots"}")
+        return 1
+    }
+    let bots = std.json.decode<Vec<daemon.bots.Bot>>(bots_resp.result_json) catch {
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("forjar-botsd say: invalid bots JSON")
+            return 1
+        }
+    }
+    let bot_id = ""
+    for b in bots {
+        if b.bot_id == bot_ref || std.text.eq_ignore_ascii_case(b.name, bot_ref) {
+            bot_id = b.bot_id.clone()
+            break
+        }
+    }
+    if bot_id.is_empty() {
+        std.sys.Stdio.eprintln("forjar-botsd say: bot not found '$bot_ref'")
+        return 1
+    }
+    let chats_resp = try {
+        daemon.server.call_rpc(sock, protocol.RpcRequest {
+            id: "cli-say-2",
+            method: protocol.METHOD_CHAT_LIST,
+            params_json: "{\"bot_id\":${std.json.encode(bot_id)}}",
+        })?
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("forjar-botsd say: cannot reach daemon at $path")
+            return 1
+        }
+        protocol.InvalidFrameError { reason } => {
+            std.sys.Stdio.eprintln("forjar-botsd say: invalid response ($reason)")
+            return 1
+        }
+    }
+    let chats = std.json.decode<Vec<daemon.chats.Chat>>(chats_resp.result_json) catch {
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("forjar-botsd say: invalid chats JSON")
+            return 1
+        }
+    }
+    let chat_id = ""
+    for c in chats {
+        if c.is_home {
+            chat_id = c.chat_id.clone()
+            break
+        }
+    }
+    if chat_id.is_empty() && chats.len() > 0 {
+        chat_id = chats[0].chat_id.clone()
+    }
+    if chat_id.is_empty() {
+        std.sys.Stdio.eprintln("forjar-botsd say: no chat found for bot '$bot_ref'")
+        return 1
+    }
+    let message_id = daemon.bots.new_id("msg")
+    let send_params = "{\"chat_id\":${std.json.encode(chat_id)},\"message_id\":${std.json.encode(message_id)},\"text\":${std.json.encode(text)}}"
+    let send_resp = try {
+        daemon.server.call_rpc(sock, protocol.RpcRequest {
+            id: "cli-say-3",
+            method: protocol.METHOD_CHAT_SEND,
+            params_json: send_params,
+        })?
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("forjar-botsd say: cannot reach daemon at $path")
+            return 1
+        }
+        protocol.InvalidFrameError { reason } => {
+            std.sys.Stdio.eprintln("forjar-botsd say: invalid response ($reason)")
+            return 1
+        }
+    }
+    if !send_resp.ok {
+        std.sys.Stdio.eprintln("forjar-botsd say: ${send_resp.error_message ?? "failed to send message"}")
+        return 1
+    }
+    println_out(send_resp.result_json)
+    0
+}
+
+fn cmd_simple_rpc(
+    args: [str],
+    label: str,
+    method: str,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+    let flags = parse_flags(args) catch {
+        FlagError { message } => {
+            std.sys.Stdio.eprintln("forjar-botsd $label: $message")
+            return 2
+        }
+    }
+    let sock = daemon.storage.resolve_socket_only(flags.sock) catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("forjar-botsd $label: failed to resolve socket ($path)")
+            return 1
+        }
+    }
+    let resp = try {
+        daemon.server.call_rpc(sock, protocol.RpcRequest { id: "cli-1", method: method.clone(), params_json: "{}" })?
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("forjar-botsd $label: cannot reach daemon at $path")
+            return 1
+        }
+        protocol.InvalidFrameError { reason } => {
+            std.sys.Stdio.eprintln("forjar-botsd $label: invalid response ($reason)")
+            return 1
+        }
+    }
+    if !resp.ok {
+        let msg = resp.error_message ?? "request failed"
+        std.sys.Stdio.eprintln("forjar-botsd $label: $msg")
+        return 1
+    }
+    println_out(resp.result_json)
+    0
+}
+
+fn println_out(line: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_out("$line\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn cmd_tickets(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+    cmd_simple_rpc(args, "tickets", protocol.METHOD_TICKET_LIST)
+}
+
+fn cmd_workers(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+    cmd_simple_rpc(args, "workers", protocol.METHOD_WORKER_LIST)
+}
+
+fn cmd_inbox(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+    cmd_simple_rpc(args, "inbox", protocol.METHOD_INBOX_LIST)
+}
+
+fn print_usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: forjar-botsd <version|serve|ping|shutdown|bots|say|tickets|workers|inbox|mcp|install-systemd> [--home DIR] [--sock PATH]")
+    0
+}
+
+pub struct SystemdFlags {
+    pub home: Option<str> = .None
+    pub sock: Option<str> = .None
+    pub bin: Option<str> = .None
+    pub out: Option<str> = .None
+    pub dry_run: bool = false
+}
+
+pub fn parse_systemd_flags(args: [str]) -> SystemdFlags fails { FlagError } {
+    let flags = SystemdFlags {}
+    let i: u64 = 0
+    while i < args.len() {
+        match args[i] {
+            "--home" => {
+                if i + 1 >= args.len() {
+                    fail FlagError { message: "missing value for --home" }
+                }
+                flags.home = .Some(args[i + 1].clone())
+                i += 2
+            }
+            "--sock" => {
+                if i + 1 >= args.len() {
+                    fail FlagError { message: "missing value for --sock" }
+                }
+                flags.sock = .Some(args[i + 1].clone())
+                i += 2
+            }
+            "--bin" => {
+                if i + 1 >= args.len() {
+                    fail FlagError { message: "missing value for --bin" }
+                }
+                flags.bin = .Some(args[i + 1].clone())
+                i += 2
+            }
+            "--out" => {
+                if i + 1 >= args.len() {
+                    fail FlagError { message: "missing value for --out" }
+                }
+                flags.out = .Some(args[i + 1].clone())
+                i += 2
+            }
+            "--dry-run" => {
+                flags.dry_run = true
+                i += 1
+            }
+            other => {
+                if other.starts_with("--") {
+                    fail FlagError { message: "unknown flag '$other'" }
+                }
+                fail FlagError { message: "unexpected argument '$other'" }
+            }
+        }
+    }
+    flags
+}
+
+fn validate_systemd_path(raw: str, label: str) -> str fails { FlagError } {
+    if raw.trim().is_empty() {
+        fail FlagError { message: "$label must not be empty" }
+    }
+    if !raw.starts_with("/") {
+        fail FlagError { message: "$label must be an absolute path: '$raw'" }
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            fail FlagError { message: "$label must not contain control characters or newlines" }
+        }
+        if b == '"' || b == '\\' || b == '\'' || b == '%' || b == '$' || b == ';' || b == '`' {
+            fail FlagError { message: "$label contains forbidden character" }
+        }
+    }
+    raw.clone()
+}
+
+fn quote_systemd_arg(path: str) -> str {
+    if path.contains(" ") || path.contains("\t") {
+        return "\"$path\""
+    }
+    path.clone()
+}
+
+pub fn render_systemd_unit(bin_path: str, home_dir: str, sock_path: str) -> str fails { FlagError } {
+    let bin = validate_systemd_path(bin_path, "--bin")?
+    let home = validate_systemd_path(home_dir, "--home")?
+    let sock = validate_systemd_path(sock_path, "--sock")?
+    let q_bin = quote_systemd_arg(bin)
+    let q_home = quote_systemd_arg(home)
+    let q_sock = quote_systemd_arg(sock)
+    "[Unit]\nDescription=Forjar Bots Daemon (forjar-botsd)\nAfter=network.target\n\n[Service]\nType=simple\nExecStart=$q_bin serve --home $q_home --sock $q_sock\nRestart=on-failure\nRestartSec=3\nUMask=0077\nNoNewPrivileges=true\nPrivateTmp=true\n\n[Install]\nWantedBy=default.target\n"
+}
+
+fn resolve_systemd_bin(flag: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } fails { FlagError } {
+    if flag is .Some(b) {
+        return validate_systemd_path(b, "--bin")?
+    }
+    if std.os.argv0_bytes() is .Some(raw) {
+        let argv0 = std.text.from_utf8_lossy(raw.view_of()).trim()
+        if !argv0.is_empty() && argv0.contains("/") {
+            let resolved = try {
+                std.sys.Fs.resolve(argv0)?
+            } catch {
+                std.sys.IoError { .. } => argv0.clone()
+            }
+            return validate_systemd_path(resolved, "--bin")?
+        }
+    }
+    if std.sys.Env.var("PATH") is .Some(path_env) {
+        for dir in path_env.split(":") {
+            if dir.is_empty() || !dir.starts_with("/") {
+                continue
+            }
+            let cand = "$dir/forjar-botsd"
+            let exists = try { std.sys.Fs.exists(cand)? } catch { std.sys.IoError { .. } => false }
+            if exists {
+                return validate_systemd_path(cand, "--bin")?
+            }
+        }
+    }
+    fail FlagError { message: "could not determine absolute daemon binary path; pass --bin /abs/path/to/forjar-botsd" }
+}
+
+fn default_systemd_out() -> str needs { std.sys.Env } fails { FlagError } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.trim().is_empty() {
+        fail FlagError { message: "HOME is not set; pass --out /abs/path/to/forjar-botsd.service" }
+    }
+    let clean = validate_systemd_path(home.trim_end(), "HOME")?
+    "$clean/.config/systemd/user/forjar-botsd.service"
+}
+
+fn is_os_root_symlink(path: str) -> bool needs { std.sys.Fs } {
+    if path != "/var" && path != "/tmp" && path != "/etc" {
+        return false
+    }
+    let expected = "/private$path"
+    try {
+        std.sys.Fs.resolve(path)? == expected
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn reject_systemd_symlink(path: str) needs { std.sys.Fs } fails { FlagError, std.sys.IoError } {
+    let norm = daemon.storage.trim_trailing_slashes(path)
+    for seg in norm.split("/") {
+        if seg == "." || seg == ".." {
+            fail FlagError { message: "--out must not contain '.' or '..' segments: '$path'" }
+        }
+    }
+    let cur = ""
+    for seg in norm.split("/") {
+        if seg.is_empty() {
+            continue
+        }
+        cur = "$cur/$seg"
+        let st_opt: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.lstat(cur)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .NotFound { .None } else { fail std.sys.IoError { kind, path: cur.clone() } }
+            }
+        }
+        if st_opt is .None {
+            break
+        }
+        if st_opt is .Some(st) && st.kind == .Symlink {
+            if cur == norm || !is_os_root_symlink(cur) {
+                fail FlagError { message: "refusing to overwrite or traverse symlink at '$cur'" }
+            }
+        }
+    }
+}
+
+pub fn write_systemd_unit(out_path: str, unit: str) needs { std.sys.Fs } fails { FlagError, std.sys.IoError } {
+    let clean_out = validate_systemd_path(out_path, "--out")?
+    reject_systemd_symlink(clean_out)?
+    if std.path.parent_view_in(std.path.host_flavor(), clean_out) is .Some(parent) {
+        let parent_str = parent.to_owned()
+        if !parent_str.is_empty() && parent_str != clean_out {
+            reject_systemd_symlink(parent_str)?
+            daemon.storage.make_private_dir(parent_str)?
+        }
+    }
+    reject_systemd_symlink(clean_out)?
+    daemon.storage.write_private_atomic(clean_out, unit)?
+}
+
+fn cmd_install_systemd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let flags = parse_systemd_flags(args) catch {
+        FlagError { message } => {
+            std.sys.Stdio.eprintln("forjar-botsd install-systemd: $message")
+            return 2
+        }
+    }
+    let paths = daemon.storage.resolve_paths(flags.home, flags.sock) catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("forjar-botsd install-systemd: failed to resolve paths ($path)")
+            return 1
+        }
+    }
+    let bin_path = resolve_systemd_bin(flags.bin) catch {
+        FlagError { message } => {
+            std.sys.Stdio.eprintln("forjar-botsd install-systemd: $message")
+            return 2
+        }
+    }
+    let unit = render_systemd_unit(bin_path, paths.root, paths.socket()) catch {
+        FlagError { message } => {
+            std.sys.Stdio.eprintln("forjar-botsd install-systemd: $message")
+            return 2
+        }
+    }
+    if flags.dry_run {
+        let _ = try {
+            std.sys.Stdio.write_out(unit)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        return 0
+    }
+    let out_path = match flags.out {
+        .Some(p) => p.clone()
+        .None => default_systemd_out() catch {
+            FlagError { message } => {
+                std.sys.Stdio.eprintln("forjar-botsd install-systemd: $message")
+                return 2
+            }
+        }
+    }
+    try {
+        write_systemd_unit(out_path, unit)?
+    } catch {
+        FlagError { message } => {
+            std.sys.Stdio.eprintln("forjar-botsd install-systemd: $message")
+            return 2
+        }
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("forjar-botsd install-systemd: failed to write unit ($path)")
+            return 1
+        }
+    }
+    println_out("wrote $out_path")
+    println_out("next: systemctl --user daemon-reload && systemctl --user enable --now forjar-botsd")
+    0
+}

@@ -1,0 +1,37 @@
+namespace desktop.hosts
+
+test "Keychain helpers round-trip via ui.desktop.CredentialHost.Memory" {
+    provide { ui.desktop.CredentialHost.Memory, ui.desktop.Host.Memory } {
+        assert !check_connector_secret_ref("{{secret:LINEAR_API_KEY}}")
+        store_connector_secret("LINEAR_API_KEY", std.bytes.of_str("tok"))?
+        assert check_connector_secret_ref("{{secret:LINEAR_API_KEY}}")
+        let got = read_connector_secret("LINEAR_API_KEY")?
+        assert got.view_of() == std.bytes.of_str("tok")
+        delete_connector_secret("LINEAR_API_KEY")?
+        assert !check_connector_secret_ref("{{secret:LINEAR_API_KEY}}")
+    }
+}
+
+test "notification deep-link format/parse and secret status labels" {
+    let payload = format_notification_payload("forge", "forge-home", "t-42")
+    assert payload == "bot:forge|chat:forge-home|ticket:t-42"
+    let parsed = parse_notification_payload(payload)
+    assert parsed == .Some(NotificationDeepLink { bot_id: "forge", chat_id: "forge-home", ticket_id: "t-42" })
+
+    // Partial deep-link (no ticket) parses cleanly.
+    let partial = parse_notification_payload(format_notification_payload("scout", "scout-home", ""))
+    assert partial == .Some(NotificationDeepLink { bot_id: "scout", chat_id: "scout-home", ticket_id: "" })
+
+    // Non-deep-link identifiers and malformed payloads return None.
+    assert parse_notification_payload("settings-test") is .None
+    assert parse_notification_payload("") is .None
+    assert parse_notification_payload("bot:|chat:|ticket:") is .None
+    assert parse_notification_payload("bot:forge|bogus:1") is .None
+
+    assert connector_secret_status_label(true) == "Mac Keychain: Saved"
+    assert connector_secret_status_label(false) == "Mac Keychain: Missing"
+    assert METHOD_SECRETS_SET == "secrets.set"
+    assert METHOD_SECRETS_DELETE == "secrets.delete"
+    assert encode_secret_set_params("MY_KEY", "val").contains("\"key\":\"MY_KEY\"")
+    assert encode_secret_delete_params("MY_KEY") == "{\"key\":\"MY_KEY\"}"
+}

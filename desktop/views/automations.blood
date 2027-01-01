@@ -1,0 +1,756 @@
+/// Automations Overview, Detail & New/Edit Sheet.
+namespace desktop.views
+
+fn wake_kind_label(kind: str) -> str {
+    match desktop.state.normalize_wake_kind_wire(kind) {
+        "pr_watch" => "PR watch"
+        "once_at" => "Once at"
+        _ => "Cron"
+    }
+}
+
+/// Cron expressions are evaluated by the daemon in UTC, so the label says so.
+fn trigger_label(kind: str) -> str {
+    if desktop.state.normalize_wake_kind_wire(kind) == "cron" { "Trigger (UTC)" } else { "Trigger" }
+}
+
+fn wake_next_label(w: desktop.state.WakeItem) -> str {
+    if !w.enabled {
+        return "Paused"
+    }
+    if !w.next_run_at.is_empty() {
+        return w.next_run_at.clone()
+    }
+    if desktop.state.normalize_wake_kind_wire(w.kind) == "pr_watch" {
+        "Next GitHub event"
+    } else {
+        "Scheduled"
+    }
+}
+
+fn wake_health_colors(health: desktop.state.WakeHealth, p: desktop.theme.Palette) -> (u32, u32) {
+    match health {
+        .Healthy => (p.fill_2, p.success_text)
+        .Failed => (p.danger_bg, p.failed_text)
+        .Uncertain => (p.fill_2, p.waiting_text)
+        .Paused => (p.fill_2, p.text_2)
+        .Offline | .NeverRan => (p.fill_1, p.text_3)
+    }
+}
+
+fn wake_run_status_look(status: str, p: desktop.theme.Palette) -> (str, u32, u32) {
+    match status {
+        "succeeded" => ("Succeeded", p.fill_2, p.success_text)
+        "failed" => ("Failed", p.danger_bg, p.failed_text)
+        "running" => ("Running", p.fill_2, p.working)
+        "uncertain" => ("Uncertain", p.fill_2, p.waiting_text)
+        "skipped" => ("Skipped", p.fill_1, p.text_3)
+        _ => ("Unknown", p.fill_1, p.text_3)
+    }
+}
+
+/// `Recent runs` timeline, shared with the Storybook. `runs` come newest first.
+pub fn draw_wake_run_timeline(
+    mut v: ui.View<Msg>,
+    key: str,
+    runs: Vec<desktop.state.WakeRunItem>,
+    p: desktop.theme.Palette,
+) {
+    let time_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(11.0, ui.FACE_MONO, 1.3),
+    })
+    let note_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(11.5, ui.FACE_REGULAR, 1.35),
+    })
+    let fail_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.failed_text)),
+        font: ui_font(11.5, ui.FACE_REGULAR, 1.35),
+    })
+    v.col("${key}_timeline", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        if runs.is_empty() {
+            v.text("${key}_no_runs", "No runs recorded.", time_st)
+        }
+        for i in 0..runs.len() {
+            let run = runs[i]
+            let (label, bg, fg) = wake_run_status_look(run.status, p)
+            v.col("${key}_run_${run.run_id}", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                v.row("${key}_run_hdr_${run.run_id}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    draw_status_pill(mut v, "${key}_run_st_${run.run_id}", label, bg, fg)
+                    v.spacer("${key}_run_sp_${run.run_id}", .Fill, .Fixed { pt: 1.0 })
+                    let when = if run.started_at.is_empty() { run.finished_at.clone() } else { run.started_at.clone() }
+                    v.text("${key}_run_at_${run.run_id}", when, time_st)
+                }
+                if !run.failure_reason.is_empty() {
+                    v.text("${key}_run_why_${run.run_id}", desktop.text.visible(run.failure_reason).text.clone(), fail_st)
+                } else if !run.summary.is_empty() {
+                    v.text("${key}_run_sum_${run.run_id}", desktop.text.visible(run.summary).text.clone(), note_st)
+                }
+            }
+        }
+    }
+}
+
+fn draw_wake_card(
+    s: desktop.state.AppState,
+    w: desktop.state.WakeItem,
+    is_detail: bool,
+    p: desktop.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let key = if is_detail { "wake_det_${w.wake_id}" } else { "wake_card_${w.wake_id}" }
+    let card_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.card)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 14.0,
+        clip_children: true,
+    })
+    let sep_st = v.style(ui.Style { bg: .Some(desktop.theme.color_of(p.hairline)) })
+    let title_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(13.5, ui.FACE_SEMIBOLD, 1.3),
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(11.5, ui.FACE_REGULAR, 1.3),
+    })
+    let lbl_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(12.5, ui.FACE_REGULAR, 1.35),
+    })
+    let val_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(12.5, ui.FACE_MEDIUM, 1.35),
+    })
+    let link_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.transparent)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+        radius: 5.0,
+        pad: ui.Insets.zero(),
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(12.5, ui.FACE_MEDIUM, 1.35),
+    })
+    let prompt_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(12.0, ui.FACE_REGULAR, 1.45),
+    })
+    let primary_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.text)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(14.0, 6.0),
+        color: .Some(desktop.theme.color_of(p.text_on)),
+        font: ui_font(12.0, ui.FACE_SEMIBOLD, 1.25),
+    })
+    let pill_btn_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.surface)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        corners: .Capsule,
+        pad: ui.Insets.xy(12.0, 6.0),
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.25),
+    })
+    let subtle_btn_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.transparent)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(10.0, 6.0),
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.25),
+    })
+    let run_btn_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.transparent)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(10.0, 6.0),
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.2),
+    })
+
+    let bot_name = ticket_bot_name(s, w.bot_id)
+    let bot_color: desktop.theme.AnvilColor = match s.bot_index(w.bot_id) {
+        .Some(bix) => s.sidebar.bots[bix].avatar_color
+        .None => .Ink
+    }
+    let bot_status: desktop.theme.BotLiveStatus = match s.bot_index(w.bot_id) {
+        .Some(bix) => s.sidebar.bots[bix].live_status
+        .None => .Available
+    }
+    let creator_lbl = if w.created_by.is_empty() { "You" } else { w.created_by.clone() }
+    let target_chat_id = match w.chat_id {
+        .Some(cid) if !cid.is_empty() => cid.clone()
+        _ => match s.home_chat_for_bot(w.bot_id) {
+            .Some(c) => c.chat_id.clone()
+            .None => ""
+        }
+    }
+    let chat_label = match s.chat_index(target_chat_id) {
+        .Some(cix) => "$bot_name · ${s.sidebar.chats[cix].title}"
+        .None => "$bot_name · Home Chat"
+    }
+    let trigger_txt = if !w.trigger_label.is_empty() {
+        w.trigger_label.clone()
+    } else {
+        desktop.state.format_wake_trigger(w.kind, w.config_json)
+    }
+    let run_label = if desktop.state.normalize_wake_kind_wire(w.kind) == "pr_watch" { "Check now" } else { "Run now" }
+    let card_box = if is_detail {
+        ui.Box { w: .Fixed { pt: 680.0 }, h: .Hug, gap: 0.0, style: card_st }
+    } else {
+        ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: card_st }
+    }
+
+    v.col(key, card_box) { mut v =>
+        // Header: Anvil + Name + Bot · Created by + pill pause/resume switch
+        v.row("${key}_hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, pad: ui.Insets.xy(16.0, 14.0) }) { mut v =>
+            desktop.theme.draw_anvil_img(mut v, "${key}_av", 32.0, desktop.theme.auto_pose(bot_status), bot_color, p.mode, s.atlas)
+            v.col("${key}_meta", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                v.text("${key}_name", w.name, title_st)
+                v.text("${key}_by", "$bot_name · Created by $creator_lbl", sub_st)
+            }
+            let health = s.wake_health(w)
+            let (health_bg, health_fg) = wake_health_colors(health, p)
+            draw_status_pill(mut v, "${key}_health", health.label(), health_bg, health_fg)
+            draw_toggle_btn(mut v, "${key}_sw", w.enabled, p, .ToggleWake { wake_id: w.wake_id.clone() })
+        }
+        v.rect("${key}_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+
+        // Key-value rows: Trigger · Last check · Next run · Continue in · optional Ticket
+        v.col("${key}_body", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets.all(16.0) }) { mut v =>
+            v.row("${key}_r_trig", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                v.text("${key}_l_trig", trigger_label(w.kind), lbl_st)
+                v.spacer("${key}_sp_trig", .Fill, .Fixed { pt: 1.0 })
+                v.text("${key}_v_trig", trigger_txt, val_st)
+            }
+            let last_check_txt = if w.last_event.trim().is_empty() { "Never" } else { w.last_event.trim().clone() }
+            v.row("${key}_r_last", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                v.text("${key}_l_last", "Last check", lbl_st)
+                v.spacer("${key}_sp_last", .Fill, .Fixed { pt: 1.0 })
+                v.text("${key}_v_last", last_check_txt, val_st)
+            }
+            v.row("${key}_r_next", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                v.text("${key}_l_next", "Next run", lbl_st)
+                v.spacer("${key}_sp_next", .Fill, .Fixed { pt: 1.0 })
+                v.text("${key}_v_next", wake_next_label(w), val_st)
+            }
+            v.row("${key}_r_chat", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                v.text("${key}_l_chat", "Continue in", lbl_st)
+                v.spacer("${key}_sp_chat", .Fill, .Fixed { pt: 1.0 })
+                if !target_chat_id.is_empty() {
+                    v.button_styled("${key}_v_chat", chat_label, link_st, .SelectChatId { chat_id: target_chat_id })
+                } else {
+                    v.text("${key}_v_chat_t", chat_label, val_st)
+                }
+            }
+            if w.ticket_id is .Some(tid) {
+                if !tid.is_empty() {
+                    let t_key = match s.ticket_index(tid) {
+                        .Some(tix) => s.board.tickets[tix].key()
+                        .None => tid.clone()
+                    }
+                    v.row("${key}_r_tkt", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                        v.text("${key}_l_tkt", "Ticket", lbl_st)
+                        v.spacer("${key}_sp_tkt", .Fill, .Fixed { pt: 1.0 })
+                        v.button_styled("${key}_v_tkt", t_key, link_st, .OpenTicket { ticket_id: tid.clone() })
+                    }
+                }
+            }
+            let st_low = w.status.trim().lower()
+            let has_note = !w.last_note.trim().is_empty()
+            if !w.enabled || st_low == "failed" || st_low == "auth_required" || st_low == "needs_approval" || st_low == "denied" || has_note {
+                let is_err = st_low == "failed"
+                let is_warn = st_low == "auth_required" || st_low == "needs_approval" || st_low == "denied" || st_low == "needs_you"
+                let diag_lbl = if is_err || is_warn { "Last error: " } else { "" }
+                let why_txt = if has_note {
+                    "$diag_lbl${w.last_note.trim()}"
+                } else if st_low == "auth_required" {
+                    "Last error: Sign-in required before this automation can run."
+                } else if st_low == "failed" {
+                    "Last error: Last run failed. Open Recent events or click Run now."
+                } else if st_low == "needs_approval" {
+                    "Waiting for owner approval before enabling."
+                } else if st_low == "denied" {
+                    "Denied by owner."
+                } else {
+                    "Paused."
+                }
+                let why_rgba = if is_err { p.failed_text } else if is_warn { p.waiting_text } else { p.text_3 }
+                let why_st = v.style(ui.Style {
+                    color: .Some(desktop.theme.color_of(why_rgba)),
+                    font: ui_font(12.0, ui.FACE_MEDIUM, 1.35),
+                })
+                v.text("${key}_why", why_txt, why_st)
+            }
+            if !w.prompt.is_empty() {
+                v.text("${key}_prompt", w.prompt, prompt_st)
+            }
+
+            let runs_open = is_detail || s.automations.expanded_run_wake_ids.contains(w.wake_id)
+            if is_detail {
+                v.text("${key}_runs_lbl", "Recent runs", lbl_st)
+            } else {
+                let toggle_lbl = if runs_open { "Recent runs ▾" } else { "Recent runs ▸" }
+                v.button_styled("${key}_runs_toggle", toggle_lbl, link_st, .ToggleWakeRuns { wake_id: w.wake_id.clone() })
+            }
+            if runs_open {
+                draw_wake_run_timeline(mut v, key, s.wake_runs_for(w.machine_id, w.wake_id), p)
+            }
+
+            // Action row
+            v.row("${key}_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                if is_detail {
+                    v.button_styled("${key}_back", "Back to automations", primary_st, .CloseWakeDetail)
+                } else {
+                    v.button_styled("${key}_open", "Open", primary_st, .OpenWakeDetail { wake_id: w.wake_id.clone() })
+                }
+                v.button_styled("${key}_edit", "Edit", pill_btn_st, .OpenEditWake { wake_id: w.wake_id.clone() })
+                if is_detail {
+                    v.button_styled("${key}_del", "Delete", subtle_btn_st, .OpenDeleteWake { wake_id: w.wake_id.clone() })
+                }
+                v.spacer("${key}_act_sp", .Fill, .Fixed { pt: 1.0 })
+                v.button_styled("${key}_run", run_label, run_btn_st, .RunWakeNow { wake_id: w.wake_id.clone() })
+            }
+        }
+    }
+}
+
+fn draw_wake_grid_section(
+    s: desktop.state.AppState,
+    key_prefix: str,
+    title: str,
+    items: Vec<desktop.state.WakeItem>,
+    p: desktop.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    if items.is_empty() {
+        return
+    }
+    let sec_lbl_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.3),
+    })
+    v.col(key_prefix, ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+        v.text("${key_prefix}_hdr", "$title ${items.len()}", sec_lbl_st)
+        let row_ix: u64 = 0u64
+        let i: u64 = 0u64
+        while i < items.len() {
+            v.row("${key_prefix}_row_$row_ix", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Start }) { mut v =>
+                for col in 0u64..3u64 {
+                    let ix = i + col
+                    if ix < items.len() {
+                        draw_wake_card(s, items[ix], false, p, mut v)
+                    } else {
+                        v.spacer("${key_prefix}_pad_${row_ix}_$col", .Fill, .Fixed { pt: 1.0 })
+                    }
+                }
+            }
+            i += 3u64
+            row_ix += 1u64
+        }
+    }
+}
+
+/// Complete Automations Overview & Detail view.
+pub fn draw_automations_view(s: desktop.state.AppState, p: desktop.theme.Palette, mut v: ui.View<Msg>) {
+    let page_st = v.style(ui.Style { bg: .Some(desktop.theme.color_of(p.page)) })
+    let bar_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.surface)),
+        pad: ui.Insets {
+            left: if s.sidebar.collapsed { COLLAPSED_BAR_LEFT_PAD } else { 20.0 },
+            top: 0.0,
+            right: 20.0,
+            bottom: 0.0,
+            specified: true,
+        },
+    })
+    let sep_st = sep_st(mut v, p)
+    let title_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(14.5, ui.FACE_SEMIBOLD, 1.25),
+    })
+    let bc_btn_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.transparent)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+        radius: 6.0,
+        pad: ui.Insets.xy(6.0, 4.0),
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(14.0, ui.FACE_MEDIUM, 1.25),
+    })
+    let bc_sep_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_4)),
+        font: ui_font(13.0, ui.FACE_REGULAR, 1.25),
+    })
+    let primary_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.text)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(14.0, 7.0),
+        color: .Some(desktop.theme.color_of(p.text_on)),
+        font: ui_font(12.5, ui.FACE_MEDIUM, 1.25),
+    })
+    let stat_card_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.card)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 12.0,
+        pad: ui.Insets.xy(18.0, 14.0),
+    })
+    let stat_lbl_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(12.0, ui.FACE_REGULAR, 1.3),
+    })
+    let stat_val_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(18.0, ui.FACE_SEMIBOLD, 1.25),
+    })
+    let sec_lbl_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.3),
+    })
+    let ev_card_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.card)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 12.0,
+        pad: ui.Insets.xy(16.0, 12.0),
+    })
+    let ev_title_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(13.0, ui.FACE_MEDIUM, 1.3),
+    })
+    let ev_sub_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(12.0, ui.FACE_REGULAR, 1.3),
+    })
+    let empty_title_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(15.0, ui.FACE_SEMIBOLD, 1.35),
+    })
+    let ic_fb = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(12.0, ui.FACE_REGULAR, 1.0),
+    })
+
+    let selected_wake: Option<desktop.state.WakeItem> = match s.automations.selected_wake_id {
+        .Some(wid) => match s.wake_index(wid) {
+            .Some(ix) => .Some(s.automations.wakes[ix].clone())
+            .None => .None
+        }
+        .None => .None
+    }
+
+    let auto_rev = s.automations.rev * 3u64 + s.sidebar.rev * 7u64 + s.board.rev * 13u64 + s.settings.rev * 19u64 + (if s.atlas.loaded { 101u64 } else { 0u64 }) + (if p.mode == .Dark { 53u64 } else { 0u64 })
+    v.col_rev("automations_root", auto_rev, ui.Box { w: .Fill, h: .Fill, style: page_st }) { mut v =>
+        // Top bar (left_pad = 108.0 when sidebar collapsed)
+        v.row("auto_topbar", ui.Box { w: .Fill, h: .Fixed { pt: 52.0 }, gap: 6.0, align: .Center, style: bar_st }) { mut v =>
+            if selected_wake is .Some(sw) {
+                v.button_styled("auto_bc_root", "Automations", bc_btn_st, .CloseWakeDetail)
+                v.text("auto_bc_sep", "›", bc_sep_st)
+                v.text("auto_bc_cur", sw.name, title_st)
+            } else {
+                v.text("auto_bar_title", "Automations", title_st)
+            }
+            v.spacer("auto_hdr_sp", .Fill, .Fixed { pt: 1.0 })
+            v.button_styled("auto_new_btn", "+ New automation", primary_st, .OpenNewWake)
+        }
+        v.rect("auto_hdr_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+
+        if !s.automations.error_banner.is_empty() {
+            let err_bar_st = v.style(ui.Style {
+                bg: .Some(desktop.theme.color_of(p.danger_tint)),
+                pad: ui.Insets.xy(20.0, 8.0),
+            })
+            let err_lbl_st = v.style(ui.Style {
+                color: .Some(desktop.theme.color_of(p.failed_text)),
+                font: ui_font(12.0, ui.FACE_MEDIUM, 1.35),
+            })
+            let dismiss_st = v.style(ui.Style {
+                bg: .Some(desktop.theme.color_of(p.fill_2)),
+                hover_bg: .Some(desktop.theme.color_of(p.fill_3)),
+                color: .Some(desktop.theme.color_of(p.text_2)),
+                corners: .Capsule,
+                pad: ui.Insets.xy(10.0, 4.0),
+                font: ui_font(12.0, ui.FACE_MEDIUM, 1.2),
+            })
+            v.row("auto_error_banner", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: err_bar_st }) { mut v =>
+                v.text("auto_error_banner_txt", s.automations.error_banner, err_lbl_st)
+                v.spacer("auto_error_banner_sp", .Fill, .Fixed { pt: 1.0 })
+                v.button_styled("auto_error_banner_dismiss", "Dismiss", dismiss_st, .DismissAutomationsError)
+            }
+        }
+
+        match s.automations.load_state {
+            .Loading => {
+                draw_load_state_loading(mut v, "auto_loading", "Loading automations…", p, false)
+                return
+            }
+            .Error { message } => {
+                let err_msg = if message.is_empty() { "Couldn't load automations." } else { message }
+                draw_load_state_error(mut v, "auto_error", err_msg, p, false, .SelectAutomations)
+                return
+            }
+            _ => {}
+        }
+
+        if selected_wake is .Some(sw) {
+            // Detail view
+            let events = s.wake_events_for(sw.wake_id)
+            v.scroll("auto_detail_scroll", ui.Box { w: .Fill, h: .Fill, gap: 18.0, pad: ui.Insets.all(22.0) }) { mut v =>
+                draw_wake_card(s, sw, true, p, mut v)
+                v.col("auto_events_sec", ui.Box { w: .Fixed { pt: 680.0 }, h: .Hug, gap: 10.0 }) { mut v =>
+                    v.text("auto_events_lbl", "Recent events", sec_lbl_st)
+                    if events.is_empty() {
+                        v.row("auto_ev_empty", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: ev_card_st }) { mut v =>
+                            desktop.theme.draw_icon(mut v, "auto_eve_ic", 15.0, s.atlas.clock, "◷", ic_fb)
+                            v.text("auto_eve_txt", "No recent events recorded yet.", ev_sub_st)
+                        }
+                    } else {
+                        for ei in 0..events.len() {
+                            let ev = events[ei]
+                            v.row("auto_ev_${ev.event_id}", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: ev_card_st }) { mut v =>
+                                desktop.theme.draw_icon(mut v, "auto_evi_$ei", 16.0, s.atlas.clock, "◷", ic_fb)
+                                v.col("auto_evc_$ei", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                    v.text("auto_evt_$ei", ev.title, ev_title_st)
+                                    let sub_txt = if !ev.detail.is_empty() { ev.detail } else { ev.occurred_at }
+                                    v.text("auto_evs_$ei", sub_txt, ev_sub_st)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // Overview view
+            let (active_n, total_n, _, needs_n) = s.automations_counts()
+            let failed_7d = s.automations_failed_7d()
+            let active_items: Vec<desktop.state.WakeItem> = []
+            let paused_items: Vec<desktop.state.WakeItem> = []
+            for w in s.automations.wakes {
+                if s.sidebar.machine_filter is .Some(mid) {
+                    if w.machine_id != mid {
+                        continue
+                    }
+                }
+                if w.enabled {
+                    active_items.push(w.clone())
+                } else {
+                    paused_items.push(w.clone())
+                }
+            }
+            v.scroll("auto_overview_scroll", ui.Box { w: .Fill, h: .Fill, gap: 18.0, pad: ui.Insets.all(20.0) }) { mut v =>
+                // 3 Summary cards
+                v.row("auto_summary_row", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+                    v.col("stat_active", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: stat_card_st }) { mut v =>
+                        v.text("stat_active_l", "Enabled", stat_lbl_st)
+                        v.text("stat_active_v", "$active_n of $total_n", stat_val_st)
+                    }
+                    v.col("stat_failed", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: stat_card_st }) { mut v =>
+                        v.text("stat_failed_l", "Failed · 7 days", stat_lbl_st)
+                        v.text("stat_failed_v", "$failed_7d", stat_val_st)
+                    }
+                    v.col("stat_needs", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: stat_card_st }) { mut v =>
+                        v.text("stat_needs_l", "Needs you", stat_lbl_st)
+                        v.text("stat_needs_v", "$needs_n", stat_val_st)
+                    }
+                }
+
+                if total_n == 0u64 {
+                    v.col("auto_empty", ui.Box { w: .Fill, h: .Fixed { pt: 260.0 }, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
+                        desktop.theme.draw_icon(mut v, "auto_empty_ic", 28.0, s.atlas.clock, "◷", ic_fb)
+                        v.text("auto_empty_t", "No automations yet", empty_title_st)
+                        v.text("auto_empty_s", "Schedule a recurring summary or watch a pull request.", ev_sub_st)
+                        v.button_styled("auto_empty_btn", "+ New automation", primary_st, .OpenNewWake)
+                    }
+                } else {
+                    draw_wake_grid_section(s, "auto_active_grid", "Active", active_items, p, mut v)
+                    draw_wake_grid_section(s, "auto_paused_grid", "Paused", paused_items, p, mut v)
+                }
+            }
+        }
+    }
+}
+
+/// New / Edit automation modal sheet.
+pub fn draw_wake_editor_modal(s: desktop.state.AppState, p: desktop.theme.Palette, mut v: ui.View<Msg>) {
+    let sheet_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.popover)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 16.0,
+        squircle: true,
+        shadow_blur: 28.0,
+        shadow_dy: 10.0,
+        shadow_alpha: if p.mode == .Dark { 0.45 } else { 0.14 },
+        pad: ui.Insets.all(24.0),
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(16.0, ui.FACE_SEMIBOLD, 1.3),
+    })
+    let label_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(12.5, ui.FACE_MEDIUM, 1.3),
+    })
+    let btn_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.transparent)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(14.0, 7.0),
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(12.5, ui.FACE_MEDIUM, 1.25),
+    })
+    let primary_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.text)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(16.0, 7.0),
+        color: .Some(desktop.theme.color_of(p.text_on)),
+        font: ui_font(12.5, ui.FACE_MEDIUM, 1.25),
+    })
+
+    let d = s.automations.draft
+    let is_edit = d.editing_wake_id is .Some(_)
+
+    v.col("wake_editor_sheet", ui.Box { w: .Fixed { pt: 480.0 }, h: .Hug, gap: 14.0, style: sheet_st }) { mut v =>
+        v.row("we_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+            v.text("we_title", if is_edit { "Edit automation" } else { "New automation" }, title_st)
+            v.spacer("we_sp", .Fill, .Fixed { pt: 1.0 })
+            draw_icon_btn(mut v, "we_close", 28.0, 14.0, s.atlas.close, "×", false, p, .CloseModal)
+        }
+
+        v.col("we_name_c", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            v.text("we_name_l", "Name", label_st)
+            v.field("we_name_in", "Name this automation", d.name, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, style: v.style(ui.Style {
+                bg: .Some(desktop.theme.color_of(p.fill_1)),
+                hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+                pressed_bg: .Some(desktop.theme.color_of(p.fill_2)),
+                border: .Some(desktop.theme.color_of(p.hairline)),
+                border_w: 1.0,
+                radius: 8.0,
+                pad: ui.Insets.xy(12.0, 8.0),
+                color: .Some(desktop.theme.color_of(if d.name.is_empty() { p.text_3 } else { p.text })),
+                font: ui_font(13.0, ui.FACE_REGULAR, 1.35),
+            }) }, |move value| Msg.SetWakeDraftName { value })
+        }
+
+        v.col("we_owner_c", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            v.text("we_owner_l", "Owner", label_st)
+            v.col("we_owner_rows", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                let bi: u64 = 0u64
+                let row_ix: u64 = 0u64
+                while bi < s.sidebar.bots.len() {
+                    v.row("we_owner_r_$row_ix", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                        let col: u64 = 0u64
+                        while col < 3u64 && bi + col < s.sidebar.bots.len() {
+                            let b = s.sidebar.bots[bi + col]
+                            let active = d.bot_id == b.bot_id
+                            let chip_st = v.style(ui.Style {
+                                bg: .Some(desktop.theme.color_of(if active { p.text } else { p.fill_1 })),
+                                hover_bg: .Some(desktop.theme.color_of(if active { p.text } else { p.fill_2 })),
+                                corners: .Capsule,
+                                pad: ui.Insets.xy(10.0, 5.0),
+                            })
+                            let name_st = v.style(ui.Style {
+                                color: .Some(desktop.theme.color_of(if active { p.text_on } else { p.text_2 })),
+                                font: ui_font(12.0, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, 1.25),
+                            })
+                            v.row("we_owner_${b.bot_id}", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: chip_st }) { mut v =>
+                                if !is_edit {
+                                    v.on_click(.SetWakeDraftBot { bot_id: b.bot_id.clone() })
+                                }
+                                desktop.theme.draw_anvil_img(mut v, "we_oav_${b.bot_id}", 16.0, desktop.theme.auto_pose(b.live_status), b.avatar_color, p.mode, s.atlas)
+                                v.text("we_onm_${b.bot_id}", b.name, name_st)
+                            }
+                            col += 1u64
+                        }
+                    }
+                    bi += 3u64
+                    row_ix += 1u64
+                }
+            }
+        }
+
+        v.col("we_kind_c", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            v.text("we_kind_l", "Kind", label_st)
+            v.row("we_kind_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                choice_chip_btn(mut v, "we_k_cron", wake_kind_label("cron"), d.kind == "cron", p, .SetWakeDraftKind { kind: "cron" })
+                choice_chip_btn(mut v, "we_k_once", wake_kind_label("once_at"), d.kind == "once_at", p, .SetWakeDraftKind { kind: "once_at" })
+                choice_chip_btn(mut v, "we_k_pr", wake_kind_label("pr_watch"), d.kind == "pr_watch", p, .SetWakeDraftKind { kind: "pr_watch" })
+            }
+        }
+
+        v.col("we_trig_c", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            v.text("we_trig_l", trigger_label(d.kind), label_st)
+            let trig_ph = desktop.state.default_wake_config_json(d.kind)
+            v.field("we_trig_in", trig_ph, d.config_json, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, style: v.style(ui.Style {
+                bg: .Some(desktop.theme.color_of(p.fill_1)),
+                hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+                pressed_bg: .Some(desktop.theme.color_of(p.fill_2)),
+                border: .Some(desktop.theme.color_of(p.hairline)),
+                border_w: 1.0,
+                radius: 8.0,
+                pad: ui.Insets.xy(12.0, 8.0),
+                color: .Some(desktop.theme.color_of(if d.config_json.is_empty() { p.text_3 } else { p.text })),
+                font: ui_font(13.0, ui.FACE_REGULAR, 1.35),
+            }) }, |move value| Msg.SetWakeDraftConfig { value })
+        }
+
+        v.col("we_prompt_c", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            v.text("we_prompt_l", "Instructions", label_st)
+            let p_draft = if !d.prompt_draft.text.is_empty() || d.prompt.is_empty() {
+                d.prompt_draft.clone()
+            } else {
+                let nd = desktop.text.Draft.new()
+                nd.set_text(d.prompt.clone())
+                nd
+            }
+            let p_box_st = v.style(ui.Style {
+                bg: .Some(desktop.theme.color_of(p.fill_1)),
+                border: .Some(desktop.theme.color_of(p.hairline)),
+                border_w: 1.0,
+                radius: 8.0,
+                pad: ui.Insets.xy(10.0, 8.0),
+            })
+            let p_dragging = p_draft.is_dragging()
+            let p_top = p_draft.top
+            let p_total_lines = p_draft.layout.lines.len()
+            let base_p_mask = ui.InputMask.keys().union(ui.InputMask.ime()).union(ui.InputMask.pointer()).union(ui.InputMask.focus_change())
+            let p_mask = if p_total_lines > 8u64 {
+                base_p_mask.with(.Wheel)
+            } else {
+                base_p_mask
+            }
+            v.col("we_prompt_box", ui.Box { w: .Fill, h: .Hug, style: p_box_st }) { mut v =>
+                v.col("we_prompt_host", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                    draw_multiline_draft_content(mut v, "we_prompt_in", "What should the bot do?", p_draft, p_draft.focused, 3u64, 8u64, p)
+                    v.on_input_masked(p_mask, |move ev| {
+                        if ev.kind is .Wheel { dy, .. } && should_pass_draft_wheel(dy, p_top, p_total_lines, 8u64) {
+                            return ui.Reply.Pass
+                        }
+                        if ev.kind is .Move && !p_dragging {
+                            return ui.Reply.Pass
+                        }
+                        match translate_draft_input(ev) {
+                            .Some(event) => ui.Reply.Send(Msg.WakePromptInput { event, rect: ev.rect })
+                            .None => ui.Reply.Pass
+                        }
+                    })
+                }
+            }
+        }
+
+        if !d.error.is_empty() {
+            let we_err_st = v.style(ui.Style {
+                color: .Some(desktop.theme.color_of(p.failed_text)),
+                font: ui_font(12.0, ui.FACE_MEDIUM, 1.35),
+            })
+            v.text("we_error", d.error, we_err_st)
+        }
+
+        v.row("we_footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+            v.button_styled("we_cancel", "Cancel", btn_st, .CloseModal)
+            v.button_styled("we_save", "Save", primary_st, .SubmitWakeEditor)
+        }
+    }
+}

@@ -1,0 +1,589 @@
+/// Approvals: single source of truth across Inbox, Chat, and Ticket with atomic at-most-once resolution.
+namespace daemon.approvals
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Approval {
+    pub approval_id: str
+    pub bot_id: str
+    pub chat_id: str
+    pub ticket_id: Option<str> = .None
+    pub worker_id: Option<str> = .None
+    pub kind: str
+    pub payload_json: str = "{}"
+    pub status: str = "pending"
+    pub decision_json: str = "{}"
+    pub created_at: str = ""
+    pub resolved_at: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ListApprovalsParams {
+    pub status: Option<str> = .None
+    pub bot_id: Option<str> = .None
+    pub chat_id: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ResolveApprovalParams {
+    pub approval_id: str
+    pub decision_json: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CreateApprovalParams {
+    pub approval_id: Option<str> = .None
+    pub bot_id: str
+    pub chat_id: str
+    pub ticket_id: Option<str> = .None
+    pub worker_id: Option<str> = .None
+    pub kind: str
+    pub payload_json: str = "{}"
+}
+
+@derive(std.Eq, std.Show)
+pub struct ApprovalNotFoundError {
+    pub approval_id: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct ApprovalAlreadyResolvedError {
+    pub approval_id: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct ApprovalAlreadyExistsError {
+    pub approval_id: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct InvalidApprovalDecisionError {
+    pub reason: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct ApprovalMutated {
+    pub approval: Approval
+    pub event: protocol.EventEnvelope
+}
+
+const APPROVAL_COLUMNS: str = "approval_id, bot_id, chat_id, ticket_id, worker_id, kind, payload_json, status, decision_json, created_at, resolved_at"
+
+fn approval_from_row(rows: bsqlite.RowSet, i: u64) -> Approval {
+    Approval {
+        approval_id: daemon.storage.cell_text(rows, i, 0),
+        bot_id: daemon.storage.cell_text(rows, i, 1),
+        chat_id: daemon.storage.cell_text(rows, i, 2),
+        ticket_id: daemon.storage.opt_text(rows, i, 3),
+        worker_id: daemon.storage.opt_text(rows, i, 4),
+        kind: daemon.storage.cell_text(rows, i, 5),
+        payload_json: daemon.storage.cell_text(rows, i, 6),
+        status: daemon.storage.cell_text(rows, i, 7),
+        decision_json: daemon.storage.cell_text(rows, i, 8),
+        created_at: daemon.storage.cell_text(rows, i, 9),
+        resolved_at: daemon.storage.opt_text(rows, i, 10),
+    }
+}
+
+pub fn reassign_for_chat_in_tx(
+    mut db: bsqlite.Database,
+    from_chat_id: str,
+    to_chat_id: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "UPDATE approvals SET chat_id = ?1 WHERE chat_id = ?2",
+        [daemon.storage.text(to_chat_id), daemon.storage.text(from_chat_id)],
+    )?
+}
+
+pub fn reassign_for_ticket_in_tx(
+    mut db: bsqlite.Database,
+    ticket_id: str,
+    to_bot_id: str,
+    to_chat_id: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "UPDATE approvals SET bot_id = ?1, chat_id = ?2 WHERE ticket_id = ?3 AND status = 'pending'",
+        [daemon.storage.text(to_bot_id), daemon.storage.text(to_chat_id), daemon.storage.text(ticket_id)],
+    )?
+}
+
+pub fn reassign_for_bot_in_tx(
+    mut db: bsqlite.Database,
+    from_bot_id: str,
+    to_bot_id: str,
+    to_chat_id: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "UPDATE approvals SET bot_id = ?1, chat_id = ?2 WHERE bot_id = ?3",
+        [daemon.storage.text(to_bot_id), daemon.storage.text(to_chat_id), daemon.storage.text(from_bot_id)],
+    )?
+}
+
+pub fn delete_for_bot_in_tx(
+    mut db: bsqlite.Database,
+    bot_id: str,
+    ticket_ids: [str],
+    worker_ids: [str],
+    chat_ids: [str],
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "DELETE FROM approvals WHERE bot_id = ?1",
+        [daemon.storage.text(bot_id)],
+    )?
+    for tid in ticket_ids {
+        let _ = db.exec_params(
+            "DELETE FROM approvals WHERE ticket_id = ?1",
+            [daemon.storage.text(tid)],
+        )?
+    }
+    for wid in worker_ids {
+        let _ = db.exec_params(
+            "DELETE FROM approvals WHERE worker_id = ?1",
+            [daemon.storage.text(wid)],
+        )?
+    }
+    for cid in chat_ids {
+        let _ = db.exec_params(
+            "DELETE FROM approvals WHERE chat_id = ?1",
+            [daemon.storage.text(cid)],
+        )?
+    }
+}
+
+/// Strictly validates `decision_json`: must be a JSON object containing either
+/// `decision: "allow"|"deny"` or a non-empty string array `answers`.
+pub fn validate_decision_json(raw: str) fails { InvalidApprovalDecisionError } {
+    let value = std.json.decode<std.json.Value>(raw) catch {
+        std.json.Bad { .. } => fail InvalidApprovalDecisionError { reason: "decision_json must be valid JSON" }
+    }
+    let .Object { keys, values } = value else {
+        fail InvalidApprovalDecisionError { reason: "decision_json must be a JSON object" }
+    }
+    let has_valid = false
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        let v = values.get(i)
+        if key == "decision" {
+            let .Str { value: d } = v else {
+                fail InvalidApprovalDecisionError { reason: "decision must be a string ('allow' or 'deny')" }
+            }
+            if d != "allow" && d != "deny" {
+                fail InvalidApprovalDecisionError { reason: "decision must be 'allow' or 'deny'" }
+            }
+            has_valid = true
+        } else if key == "answers" {
+            let .List { items } = v else {
+                fail InvalidApprovalDecisionError { reason: "answers must be an array of strings" }
+            }
+            if items.len() == 0 {
+                fail InvalidApprovalDecisionError { reason: "answers array must not be empty" }
+            }
+            for i in 0..items.len() {
+                if !(items.get(i) is .Str { .. }) {
+                    fail InvalidApprovalDecisionError { reason: "every answer must be a string" }
+                }
+            }
+            has_valid = true
+        }
+    }
+    if !has_valid {
+        fail InvalidApprovalDecisionError { reason: "decision_json must contain decision ('allow'|'deny') or answers array" }
+    }
+}
+
+pub fn list_approvals(
+    mut db: bsqlite.Database,
+    params: ListApprovalsParams,
+) -> Vec<Approval> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let clauses: Vec<str> = []
+    let bound: Vec<bsqlite.OwnedVal> = []
+    if params.status is .Some(s) && !s.is_empty() {
+        let idx = bound.len() + 1
+        clauses.push("status = ?$idx")
+        bound.push(daemon.storage.text(s))
+    }
+    if params.bot_id is .Some(b) && !b.is_empty() {
+        let idx = bound.len() + 1
+        clauses.push("bot_id = ?$idx")
+        bound.push(daemon.storage.text(b))
+    }
+    if params.chat_id is .Some(c) && !c.is_empty() {
+        let idx = bound.len() + 1
+        clauses.push("chat_id = ?$idx")
+        bound.push(daemon.storage.text(c))
+    }
+    let sql = if clauses.is_empty() {
+        "SELECT $APPROVAL_COLUMNS FROM approvals ORDER BY created_at DESC, approval_id ASC"
+    } else {
+        "SELECT $APPROVAL_COLUMNS FROM approvals WHERE ${std.text.join(clauses, " AND ")} ORDER BY created_at DESC, approval_id ASC"
+    }
+    let rows = if bound.is_empty() {
+        db.query(sql)?
+    } else {
+        db.query_params(sql, bound.view_of())?
+    }
+    let out: Vec<Approval> = []
+    for i in 0..rows.len() {
+        out.push(approval_from_row(rows, i))
+    }
+    out
+}
+
+/// Inserts a pending approval and its `forjar.approvals.approval.requested` event inside an open transaction.
+pub fn request_approval_in_tx(
+    mut db: bsqlite.Database,
+    params: CreateApprovalParams,
+    now: str,
+) -> ApprovalMutated needs { std.sys.Fs, std.sys.Random } fails { ApprovalAlreadyExistsError, bsqlite.Error } {
+    let approval_id = match params.approval_id {
+        .Some(id) if !id.trim().is_empty() => id.trim()
+        _ => daemon.bots.new_id("apr")
+    }
+    let approval = Approval {
+        approval_id: approval_id.clone(),
+        bot_id: params.bot_id.clone(),
+        chat_id: params.chat_id.clone(),
+        ticket_id: params.ticket_id.clone(),
+        worker_id: params.worker_id.clone(),
+        kind: params.kind.clone(),
+        payload_json: params.payload_json.clone(),
+        status: "pending",
+        decision_json: "{}",
+        created_at: now.clone(),
+        resolved_at: .None,
+    }
+    let dup = db.query_params(
+        "SELECT approval_id FROM approvals WHERE approval_id = ?1 LIMIT 1",
+        [daemon.storage.text(approval.approval_id)],
+    )?
+    if dup.len() > 0 {
+        fail ApprovalAlreadyExistsError { approval_id: approval.approval_id.clone() }
+    }
+    let payload = std.json.encode(approval)
+    let _ = db.exec_params(
+        "INSERT INTO approvals (approval_id, bot_id, chat_id, ticket_id, worker_id, kind, payload_json, status, decision_json, created_at, resolved_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', '{}', ?8, NULL)",
+        [
+            daemon.storage.text(approval.approval_id),
+            daemon.storage.text(approval.bot_id),
+            daemon.storage.text(approval.chat_id),
+            daemon.storage.opt_str_param(approval.ticket_id),
+            daemon.storage.opt_str_param(approval.worker_id),
+            daemon.storage.text(approval.kind),
+            daemon.storage.text(approval.payload_json),
+            daemon.storage.text(now),
+        ],
+    )?
+    let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+        event_type: protocol.EVENT_APPROVAL_REQUESTED,
+        entity_id: approval.approval_id.clone(),
+        occurred_on: now.clone(),
+        payload_json: payload.clone(),
+    })?
+    let event = protocol.EventEnvelope {
+        seq,
+        event_type: protocol.EVENT_APPROVAL_REQUESTED,
+        entity_id: approval.approval_id.clone(),
+        occurred_on: now.clone(),
+        payload_json: payload,
+    }
+    ApprovalMutated { approval, event }
+}
+
+pub fn request_approval(
+    mut db: bsqlite.Database,
+    params: CreateApprovalParams,
+    now: str,
+) -> ApprovalMutated needs { std.sys.Fs, std.sys.Random } fails { ApprovalAlreadyExistsError, bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let res: Option<ApprovalMutated> = .None
+    let dup_err: Option<ApprovalAlreadyExistsError> = .None
+    let db_err: Option<bsqlite.Error> = try {
+        let created = request_approval_in_tx(mut db, params, now)?
+        let _ = db.exec("COMMIT;")?
+        res = .Some(created)
+        .None
+    } catch {
+        ApprovalAlreadyExistsError { approval_id } => {
+            dup_err = .Some(ApprovalAlreadyExistsError { approval_id })
+            .None
+        }
+        e => .Some(e)
+    }
+    if res is .Some(created) {
+        return created
+    }
+    daemon.storage.rollback_quiet(mut db)
+    if dup_err is .Some(de) {
+        fail de
+    }
+    let .Some(err) = db_err else {
+        fail bsqlite.Error.Transaction
+    }
+    if err is bsqlite.Error.Constraint {
+        if params.approval_id is .Some(id) && !id.trim().is_empty() {
+            let check_existing = db.query_params(
+                "SELECT approval_id FROM approvals WHERE approval_id = ?1 LIMIT 1",
+                [daemon.storage.text(id.trim())],
+            )?
+            if check_existing.len() > 0 {
+                fail ApprovalAlreadyExistsError { approval_id: id.trim() }
+            }
+        }
+    }
+    fail err
+}
+
+fn payload_matches_wake_id(payload_json: str, wake_id: str) -> bool {
+    let doc = std.json.decode<std.json.Value>(payload_json) catch {
+        std.json.Bad { .. } => return false
+    }
+    let .Object { keys, values } = doc else { return false }
+    for i in 0..keys.len() {
+        if keys.get(i) == "wake_id" {
+            if values.get(i) is .Str { value } {
+                return value == wake_id
+            }
+            return false
+        }
+    }
+    false
+}
+
+/// Atomically transitions a pending approval to `answered` inside an open transaction
+/// so callers can commit the resolution together with its domain side effect.
+pub fn resolve_approval_in_tx(
+    mut db: bsqlite.Database,
+    approval_id: str,
+    decision_json: str,
+    now: str,
+) -> ApprovalMutated needs { std.sys.Fs } fails { ApprovalNotFoundError, ApprovalAlreadyResolvedError, InvalidApprovalDecisionError, bsqlite.Error } {
+    validate_decision_json(decision_json)?
+    let affected = db.exec_params(
+        "UPDATE approvals SET status = 'answered', decision_json = ?1, resolved_at = ?2 WHERE approval_id = ?3 AND status = 'pending'",
+        [daemon.storage.text(decision_json), daemon.storage.text(now), daemon.storage.text(approval_id)],
+    )?
+    if affected != 1 {
+        let existing = db.query_params(
+            "SELECT status FROM approvals WHERE approval_id = ?1 LIMIT 1",
+            [daemon.storage.text(approval_id)],
+        )?
+        if existing.len() == 0 {
+            fail ApprovalNotFoundError { approval_id: approval_id.clone() }
+        }
+        fail ApprovalAlreadyResolvedError { approval_id: approval_id.clone() }
+    }
+    let rows = db.query_params(
+        "SELECT $APPROVAL_COLUMNS FROM approvals WHERE approval_id = ?1 LIMIT 1",
+        [daemon.storage.text(approval_id)],
+    )?
+    let approval = approval_from_row(rows, 0)
+    let payload = std.json.encode(approval)
+    let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+        event_type: protocol.EVENT_APPROVAL_RESOLVED,
+        entity_id: approval.approval_id.clone(),
+        occurred_on: now.clone(),
+        payload_json: payload.clone(),
+    })?
+    let event = protocol.EventEnvelope {
+        seq,
+        event_type: protocol.EVENT_APPROVAL_RESOLVED,
+        entity_id: approval.approval_id.clone(),
+        occurred_on: now.clone(),
+        payload_json: payload,
+    }
+    ApprovalMutated { approval, event }
+}
+
+/// Withdraws all pending `wake_activation` approvals for `(bot_id, wake_id)` inside an open transaction
+/// and appends `forjar.approvals.approval.resolved` events for each withdrawn approval.
+pub fn withdraw_pending_wake_approvals_in_tx(
+    mut db: bsqlite.Database,
+    bot_id: str,
+    wake_id: str,
+    now: str,
+) -> Vec<protocol.EventEnvelope> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT $APPROVAL_COLUMNS FROM approvals WHERE bot_id = ?1 AND kind = 'wake_activation' AND status = 'pending' ORDER BY created_at ASC, approval_id ASC",
+        [daemon.storage.text(bot_id)],
+    )?
+    let events: Vec<protocol.EventEnvelope> = []
+    for i in 0..rows.len() {
+        let raw_payload = daemon.storage.cell_text(rows, i, 6)
+        if !payload_matches_wake_id(raw_payload, wake_id) {
+            continue
+        }
+        let aid = daemon.storage.cell_text(rows, i, 0)
+        let affected = db.exec_params(
+            "UPDATE approvals SET status = 'withdrawn', resolved_at = ?1 WHERE approval_id = ?2 AND status = 'pending'",
+            [daemon.storage.text(now), daemon.storage.text(aid)],
+        )?
+        if affected != 1 {
+            continue
+        }
+        let updated_rows = db.query_params(
+            "SELECT $APPROVAL_COLUMNS FROM approvals WHERE approval_id = ?1 LIMIT 1",
+            [daemon.storage.text(aid)],
+        )?
+        let approval = approval_from_row(updated_rows, 0)
+        let payload = std.json.encode(approval)
+        let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_APPROVAL_RESOLVED,
+            entity_id: approval.approval_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload.clone(),
+        })?
+        events.push(protocol.EventEnvelope {
+            seq,
+            event_type: protocol.EVENT_APPROVAL_RESOLVED,
+            entity_id: approval.approval_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload,
+        })
+    }
+    events
+}
+
+/// Withdraws all pending approvals matching `(ticket_id, kind)` inside an open transaction
+/// and appends `forjar.approvals.approval.resolved` events for each withdrawn approval.
+pub fn withdraw_pending_ticket_approvals_in_tx(
+    mut db: bsqlite.Database,
+    ticket_id: str,
+    kind: str,
+    now: str,
+) -> Vec<protocol.EventEnvelope> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT $APPROVAL_COLUMNS FROM approvals WHERE ticket_id = ?1 AND kind = ?2 AND status = 'pending' ORDER BY created_at ASC, approval_id ASC",
+        [daemon.storage.text(ticket_id), daemon.storage.text(kind)],
+    )?
+    let events: Vec<protocol.EventEnvelope> = []
+    for i in 0..rows.len() {
+        let aid = daemon.storage.cell_text(rows, i, 0)
+        let affected = db.exec_params(
+            "UPDATE approvals SET status = 'withdrawn', resolved_at = ?1 WHERE approval_id = ?2 AND status = 'pending'",
+            [daemon.storage.text(now), daemon.storage.text(aid)],
+        )?
+        if affected != 1 {
+            continue
+        }
+        let updated_rows = db.query_params(
+            "SELECT $APPROVAL_COLUMNS FROM approvals WHERE approval_id = ?1 LIMIT 1",
+            [daemon.storage.text(aid)],
+        )?
+        let approval = approval_from_row(updated_rows, 0)
+        let payload = std.json.encode(approval)
+        let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_APPROVAL_RESOLVED,
+            entity_id: approval.approval_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload.clone(),
+        })?
+        events.push(protocol.EventEnvelope {
+            seq,
+            event_type: protocol.EVENT_APPROVAL_RESOLVED,
+            entity_id: approval.approval_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload,
+        })
+    }
+    events
+}
+
+/// Withdraws a bot's pending `knowledge_diff` approvals inside an open transaction and appends their
+/// `forjar.approvals.approval.resolved` events. A proposal is about that bot's own documents, so it is never
+/// handed to another bot as pending work.
+pub fn withdraw_pending_knowledge_approvals_in_tx(
+    mut db: bsqlite.Database,
+    bot_id: str,
+    now: str,
+) -> Vec<protocol.EventEnvelope> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT $APPROVAL_COLUMNS FROM approvals WHERE bot_id = ?1 AND kind = 'knowledge_diff' AND status = 'pending' ORDER BY created_at ASC, approval_id ASC",
+        [daemon.storage.text(bot_id)],
+    )?
+    let events: Vec<protocol.EventEnvelope> = []
+    for i in 0..rows.len() {
+        let aid = daemon.storage.cell_text(rows, i, 0)
+        let affected = db.exec_params(
+            "UPDATE approvals SET status = 'withdrawn', resolved_at = ?1 WHERE approval_id = ?2 AND status = 'pending'",
+            [daemon.storage.text(now), daemon.storage.text(aid)],
+        )?
+        if affected != 1 {
+            continue
+        }
+        let updated_rows = db.query_params(
+            "SELECT $APPROVAL_COLUMNS FROM approvals WHERE approval_id = ?1 LIMIT 1",
+            [daemon.storage.text(aid)],
+        )?
+        let approval = approval_from_row(updated_rows, 0)
+        let payload = std.json.encode(approval)
+        let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_APPROVAL_RESOLVED,
+            entity_id: approval.approval_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload.clone(),
+        })?
+        events.push(protocol.EventEnvelope {
+            seq,
+            event_type: protocol.EVENT_APPROVAL_RESOLVED,
+            entity_id: approval.approval_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload,
+        })
+    }
+    events
+}
+
+/// Atomically marks a pending approval as `withdrawn` (e.g. on `control_cancel_request`) and records `forjar.approvals.approval.resolved`.
+/// Returns `.None` if the approval was already resolved or withdrawn.
+pub fn withdraw_approval(
+    mut db: bsqlite.Database,
+    approval_id: str,
+    now: str,
+) -> Option<ApprovalMutated> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let affected = try {
+        db.exec_params(
+            "UPDATE approvals SET status = 'withdrawn', resolved_at = ?1 WHERE approval_id = ?2 AND status = 'pending'",
+            [daemon.storage.text(now), daemon.storage.text(approval_id)],
+        )?
+    } catch {
+        e => {
+            daemon.storage.rollback_quiet(mut db)
+            fail e
+        }
+    }
+    if affected != 1 {
+        daemon.storage.rollback_quiet(mut db)
+        return .None
+    }
+    let tx_err: Option<bsqlite.Error> = try {
+        let rows = db.query_params(
+            "SELECT $APPROVAL_COLUMNS FROM approvals WHERE approval_id = ?1 LIMIT 1",
+            [daemon.storage.text(approval_id)],
+        )?
+        let approval = approval_from_row(rows, 0)
+        let payload = std.json.encode(approval)
+        let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_APPROVAL_RESOLVED,
+            entity_id: approval.approval_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload.clone(),
+        })?
+        let _ = db.exec("COMMIT;")?
+        let event = protocol.EventEnvelope {
+            seq,
+            event_type: protocol.EVENT_APPROVAL_RESOLVED,
+            entity_id: approval.approval_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload,
+        }
+        return .Some(ApprovalMutated { approval, event })
+    } catch {
+        e => .Some(e)
+    }
+    daemon.storage.rollback_quiet(mut db)
+    let .Some(err) = tx_err else {
+        fail bsqlite.Error.Transaction
+    }
+    fail err
+}

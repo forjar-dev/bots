@@ -1,0 +1,695 @@
+/// Board & List view for Tickets: exact 5 columns (`todo`, `working`, `waiting`, `needs_you`, `closed`),
+/// folding empty or manually collapsed columns to 52 px vertical strips.
+namespace desktop.views
+
+pub const BOARD_COLLAPSED_COL_W: f32 = 52.0
+
+pub fn ticket_status_label(wire: str) -> str {
+    match desktop.state.normalize_ticket_status_wire(wire) {
+        "working" => "Working"
+        "waiting" => "Waiting"
+        "needs_you" => "Needs you"
+        "closed" => "Closed"
+        _ => "To do"
+    }
+}
+
+pub fn ticket_priority_label(wire: str) -> str {
+    match desktop.state.normalize_ticket_priority_wire(wire) {
+        "high" => "High"
+        "medium" => "Medium"
+        "low" => "Low"
+        _ => "No priority"
+    }
+}
+
+pub fn ticket_status_text_color(wire: str, p: desktop.theme.Palette) -> u32 {
+    match desktop.state.normalize_ticket_status_wire(wire) {
+        "working" => p.working
+        "waiting" => p.waiting_text
+        "needs_you" => p.waiting_text
+        "closed" => p.success_text
+        _ => p.text_2
+    }
+}
+
+pub fn ticket_bot_name(s: desktop.state.AppState, bot_id: str) -> str {
+    match s.bot_index(bot_id) {
+        .Some(ix) => s.sidebar.bots[ix].name.clone()
+        .None => if bot_id.is_empty() { "Unassigned" } else { bot_id.clone() }
+    }
+}
+
+fn board_col_statuses() -> Vec<str> {
+    ["todo", "working", "waiting", "needs_you", "closed"]
+}
+
+fn draw_board_ticket_card(
+    s: desktop.state.AppState,
+    t: desktop.state.TicketItem,
+    p: desktop.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let key = "bt_${t.ticket_id}"
+    let workers = s.workers_for_ticket(t.ticket_id)
+    let pending_apr: Option<desktop.state.InboxApprovalItem> = s.pending_approval_for_ticket(t.ticket_id)
+    let failed_worker_id: Option<str> = for w in workers {
+        if w.status == "failed" || w.status == "error" {
+            break .Some(w.worker_id.clone())
+        }
+    } else {
+        .None
+    }
+    let is_needs = t.status == "needs_you" || pending_apr is .Some(_)
+    let now_ns = std.perf.now_ns()
+    let card_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.card)),
+        hover_bg: .Some(desktop.theme.color_of(p.card_raised)),
+        border: .Some(if is_needs { desktop.theme.color_of(p.ember_border) } else { desktop.theme.color_of(p.hairline) }),
+        border_w: 1.0,
+        radius: 12.0,
+        shadow_blur: 4.0,
+        shadow_dy: 1.0,
+        shadow_alpha: if p.mode == .Dark { 0.2 } else { 0.03 },
+        pad: ui.Insets.all(13.0),
+    })
+    let key_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(11.0, ui.FACE_MONO, 1.25),
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(13.0, ui.FACE_MEDIUM, 1.35),
+    })
+    let meta_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(11.5, ui.FACE_REGULAR, 1.3),
+    })
+    let code_box_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_2)),
+        radius: 7.0,
+        pad: ui.Insets.xy(9.0, 6.0),
+    })
+    let code_txt_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(11.0, ui.FACE_MONO, 1.35),
+    })
+    let allow_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.ember)),
+        hover_bg: .Some(desktop.theme.color_of(p.ember_hover)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(11.0, 4.0),
+        color: .Some(desktop.theme.color_of(p.ember_text_on)),
+        font: ui_font(11.5, ui.FACE_SEMIBOLD, 1.2),
+    })
+    let allow_dis_box_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_2)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(11.0, 4.0),
+    })
+    let allow_dis_lbl_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_4)),
+        font: ui_font(11.5, ui.FACE_MEDIUM, 1.2),
+    })
+    let deny_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.transparent)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(8.0, 4.0),
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(11.5, ui.FACE_MEDIUM, 1.2),
+    })
+    let deny_dis_box_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.transparent)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(8.0, 4.0),
+    })
+    let opt_btn_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        corners: .Capsule,
+        pad: ui.Insets.xy(9.0, 4.0),
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(11.0, ui.FACE_MEDIUM, 1.2),
+    })
+    let pr_box_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(7.0, 2.0),
+    })
+    let pr_lbl_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.merged_text)),
+        font: ui_font(10.5, ui.FACE_MEDIUM, 1.25),
+    })
+    let ic_fb = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(11.0, ui.FACE_REGULAR, 1.0),
+    })
+
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 7.0, style: card_st }) { mut v =>
+        v.on_click(.OpenTicket { ticket_id: t.ticket_id.clone() })
+        v.row("${key}_hdr", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.text("${key}_key", t.key(), key_st)
+            v.spacer("${key}_sp", .Fill, .Fixed { pt: 1.0 })
+            if s.bot_index(t.bot_id) is .Some(bix) {
+                let b = s.sidebar.bots[bix]
+                desktop.theme.draw_anvil_img(mut v, "${key}_bav", 16.0, desktop.theme.auto_pose(b.live_status), b.avatar_color, p.mode, s.atlas)
+                v.text("${key}_bot_top", b.name, meta_st)
+            }
+        }
+        v.text("${key}_title", t.title, title_st)
+        let prio = desktop.state.normalize_ticket_priority_wire(t.priority)
+        if prio != "none" {
+            let (p_bg, p_fg) = match prio {
+                "high" => (p.danger_bg, p.failed_text)
+                "medium" => (p.ember_bg, p.waiting_text)
+                _ => (p.fill_2, p.text_3)
+            }
+            draw_status_pill(mut v, "${key}_prio", ticket_priority_label(prio), p_bg, p_fg)
+        }
+        if t.status == "waiting" && pending_apr is .None {
+            let reason_txt = s.ticket_waiting_reason(t)
+            let reason_st = v.style(ui.Style {
+                color: .Some(desktop.theme.color_of(p.waiting_text)),
+                font: ui_font(11.5, ui.FACE_MEDIUM, 1.3),
+            })
+            v.text("${key}_waiting_reason", reason_txt, reason_st)
+        }
+        if !t.report.is_empty() {
+            v.text("${key}_report", t.report, meta_st)
+        }
+        // Inline Needs you controls directly inside board cards
+        if pending_apr is .Some(apr) {
+            if apr.kind == "question" {
+                let settled = s.guards.is_settled(apr.approval_id, now_ns)
+                let q_entries = question_entries_for_approval(s, s.guards, apr.approval_id, apr.questions)
+                if q_entries.len() > 1u64 {
+                    let ans_n: u64 = 0u64
+                    for qi in 0..q_entries.len() {
+                        let entry = q_entries[qi]
+                        let qkey = desktop.state.question_answer_key(apr.approval_id, qi)
+                        let q_ok = if !entry.text_draft.trim().is_empty() {
+                            true
+                        } else {
+                            match entry.selected_option {
+                                .Some(opt) => !opt.trim().is_empty()
+                                .None => false
+                            }
+                        }
+                        if q_ok { ans_n += 1u64 }
+                        v.text("${key}_mq_t_$qi", "${qi + 1u64}. ${entry.question}", meta_st)
+                        for oi in 0..entry.options.len() {
+                            let opt = entry.options[oi]
+                            let is_sel = entry.selected_option == .Some(opt.clone()) && entry.text_draft.trim().is_empty()
+                            let chip_st = v.style(ui.Style {
+                                bg: .Some(desktop.theme.color_of(if is_sel { p.fill_3 } else { p.fill_1 })),
+                                hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+                                border: .Some(desktop.theme.color_of(if is_sel { p.text_2 } else { p.hairline })),
+                                border_w: 1.0,
+                                corners: .Capsule,
+                                pad: ui.Insets.xy(10.0, 4.0),
+                                color: .Some(desktop.theme.color_of(if is_sel { p.text } else { p.text_2 })),
+                                font: ui_font(11.0, ui.FACE_MEDIUM, 1.2),
+                            })
+                            v.button_styled("${key}_mq_opt_${qi}_$oi", opt, chip_st, .SelectQuestionOption { approval_id: qkey.clone(), option: opt.clone() })
+                        }
+                        let qkey_in = qkey.clone()
+                        let q_in_st = input_field_st(mut v, p, entry.text_draft.is_empty())
+                        let ph = if entry.options.is_empty() { "Type your answer…" } else { "Or custom answer…" }
+                        v.field("${key}_mq_in_$qi", ph, entry.text_draft, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 }, style: q_in_st }, |move value| Msg.SetQuestionTextDraft { approval_id: qkey_in.clone(), value })
+                    }
+                    let all_ok = ans_n == q_entries.len()
+                    v.row("${key}_q_actions", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                        if settled && all_ok {
+                            v.button_styled("${key}_q_ans", "Submit", opt_btn_st, .ResolveApproval { approval_id: apr.approval_id.clone(), allow: true })
+                        } else {
+                            let albl = if !settled { "Wait…" } else { "$ans_n/${q_entries.len()} answered" }
+                            v.col("${key}_q_wait", ui.Box { w: .Hug, h: .Hug, style: allow_dis_box_st }) { mut v =>
+                                v.text("${key}_q_wait_l", albl, allow_dis_lbl_st)
+                            }
+                        }
+                        if settled {
+                            v.button_styled("${key}_q_deny", "Decline", deny_st, .ResolveApproval { approval_id: apr.approval_id.clone(), allow: false })
+                        } else {
+                            v.row("${key}_q_deny_dis", ui.Box { w: .Hug, h: .Hug, align: .Center, style: deny_dis_box_st }) { mut v =>
+                                v.text("${key}_q_deny_dis_l", "Decline", allow_dis_lbl_st)
+                            }
+                        }
+                    }
+                } else {
+                    let sel_opt = s.guards.selected_option(apr.approval_id)
+                    let q_draft = s.question_text_draft(apr.approval_id)
+                    let has_ans = if apr.options.is_empty() {
+                        !q_draft.trim().is_empty()
+                    } else {
+                        match sel_opt {
+                            .Some(opt) => !opt.trim().is_empty()
+                            .None => !q_draft.trim().is_empty()
+                        }
+                    }
+                    let show_prompt = !apr.command.is_empty() && apr.command.trim() != t.report.trim()
+                    if show_prompt {
+                        v.text("${key}_q_prompt", apr.command, meta_st)
+                    }
+                    if apr.options.is_empty() {
+                        let aid_in = apr.approval_id.clone()
+                        let q_in_st = input_field_st(mut v, p, q_draft.is_empty())
+                        v.field("${key}_q_in", "Type your answer…", q_draft, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: q_in_st }, |move value| Msg.SetQuestionTextDraft { approval_id: aid_in.clone(), value })
+                    } else {
+                        for oi in 0..apr.options.len() {
+                            let opt = apr.options[oi]
+                            let is_sel = sel_opt == .Some(opt.clone()) && q_draft.trim().is_empty()
+                            let chip_st = v.style(ui.Style {
+                                bg: .Some(desktop.theme.color_of(if is_sel { p.fill_3 } else { p.fill_1 })),
+                                hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+                                border: .Some(desktop.theme.color_of(if is_sel { p.text_2 } else { p.hairline })),
+                                border_w: 1.0,
+                                corners: .Capsule,
+                                pad: ui.Insets.xy(10.0, 4.0),
+                                color: .Some(desktop.theme.color_of(if is_sel { p.text } else { p.text_2 })),
+                                font: ui_font(11.0, ui.FACE_MEDIUM, 1.2),
+                            })
+                            v.button_styled("${key}_q_opt_$oi", opt, chip_st, .SelectQuestionOption { approval_id: apr.approval_id.clone(), option: opt.clone() })
+                        }
+                    }
+                    v.row("${key}_q_actions", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                        if settled && has_ans {
+                            v.button_styled("${key}_q_ans", "Answer", opt_btn_st, .ResolveApproval { approval_id: apr.approval_id.clone(), allow: true })
+                        } else {
+                            let albl = if !settled { "Wait…" } else if apr.options.is_empty() { "Type answer" } else { "Select option" }
+                            v.col("${key}_q_wait", ui.Box { w: .Hug, h: .Hug, style: allow_dis_box_st }) { mut v =>
+                                v.text("${key}_q_wait_l", albl, allow_dis_lbl_st)
+                            }
+                        }
+                        if settled {
+                            v.button_styled("${key}_q_deny", "Decline", deny_st, .ResolveApproval { approval_id: apr.approval_id.clone(), allow: false })
+                        } else {
+                            v.row("${key}_q_deny_dis", ui.Box { w: .Hug, h: .Hug, align: .Center, style: deny_dis_box_st }) { mut v =>
+                                v.text("${key}_q_deny_dis_l", "Decline", allow_dis_lbl_st)
+                            }
+                        }
+                    }
+                }
+            } else {
+                let est_h = desktop.state.estimate_payload_height(apr.command)
+                let overflows = est_h > desktop.state.COMPACT_PREVIEW_H
+                let allow_ok = s.guards.can_allow(apr.approval_id, false, now_ns)
+                let settled = s.guards.is_settled(apr.approval_id, now_ns)
+                let shown = desktop.text.visible(apr.command)
+                if apr.kind != "permission" && !apr.title.is_empty() {
+                    v.text("${key}_apr_title", apr.title, meta_st)
+                }
+                draw_approval_details(mut v, key, apr.details, p)
+                if !shown.text.is_empty() {
+                    v.col("${key}_cmd_box", ui.Box { w: .Fill, h: .Hug, style: code_box_st }) { mut v =>
+                        v.text("${key}_cmd_txt", shown.text, code_txt_st)
+                    }
+                }
+                v.row("${key}_p_actions", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                    if allow_ok {
+                        v.button_styled("${key}_allow", desktop.state.approve_label(apr.kind, apr.knowledge.clone()), allow_st, .ResolveApproval { approval_id: apr.approval_id.clone(), allow: true })
+                    } else {
+                        let preview_only = match apr.knowledge {
+                            .Some(info) => desktop.state.needs_full_diff(info)
+                            .None => false
+                        }
+                        let lbl = if overflows || preview_only { "Open to read" } else { "Wait…" }
+                        v.col("${key}_allow_dis", ui.Box { w: .Hug, h: .Hug, style: allow_dis_box_st }) { mut v =>
+                            v.text("${key}_allow_dis_l", lbl, allow_dis_lbl_st)
+                        }
+                    }
+                    if settled || allow_ok {
+                        v.button_styled("${key}_deny", "Deny", deny_st, .ResolveApproval { approval_id: apr.approval_id.clone(), allow: false })
+                    } else {
+                        v.row("${key}_deny_dis", ui.Box { w: .Hug, h: .Hug, align: .Center, style: deny_dis_box_st }) { mut v =>
+                            v.text("${key}_deny_dis_l", "Deny", allow_dis_lbl_st)
+                        }
+                    }
+                }
+            }
+        } else if failed_worker_id is .Some(fwid) {
+            v.row("${key}_retry_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.button_styled("${key}_retry_btn", "Retry", opt_btn_st, .RetryWorker { worker_id: fwid })
+            }
+        }
+        v.row("${key}_foot", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+            desktop.theme.draw_icon(mut v, "${key}_proj_ic", 11.0, s.atlas.folder, "□", ic_fb)
+            let foot_meta = if t.project.is_empty() { ticket_bot_name(s, t.bot_id) } else { t.project.clone() }
+            v.text("${key}_bot", foot_meta, meta_st)
+            v.spacer("${key}_fsp", .Fill, .Fixed { pt: 1.0 })
+            if !workers.is_empty() {
+                let w_lbl = if !workers[0].age_label.is_empty() {
+                    workers[0].age_label.clone()
+                } else if workers.len() == 1u64 {
+                    "1 worker"
+                } else {
+                    "${workers.len()} workers"
+                }
+                v.text("${key}_wk", w_lbl, meta_st)
+            } else if !t.updated_at.is_empty() {
+                v.text("${key}_age", t.updated_at, meta_st)
+            }
+            if !t.prs.is_empty() {
+                v.row("${key}_pr_cnt_wrap", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: pr_box_st }) { mut v =>
+                    v.text("${key}_pr_cnt", "${t.prs.len()} PR", pr_lbl_st)
+                }
+            }
+        }
+    }
+}
+
+fn draw_board_column(
+    s: desktop.state.AppState,
+    status_wire: str,
+    col_tickets: Vec<desktop.state.TicketItem>,
+    p: desktop.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let count = col_tickets.len()
+    let folded = s.is_board_col_folded(status_wire, count)
+    let ckey = "board_col_$status_wire"
+    let label = ticket_status_label(status_wire)
+    let count_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(11.5, ui.FACE_MEDIUM, 1.3),
+    })
+
+    if folded {
+        let strip_st = v.style(ui.Style {
+            bg: .Some(desktop.theme.color_of(p.fill_1)),
+            hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+            radius: 12.0,
+            pad: ui.Insets.xy(4.0, 12.0),
+            clip_children: true,
+        })
+        let strip_lbl_st = v.style(ui.Style {
+            color: .Some(desktop.theme.color_of(p.text_3)),
+            font: ui_font(10.0, ui.FACE_MEDIUM, 1.25),
+        })
+        v.col("${ckey}_folded", ui.Box { w: .Fixed { pt: BOARD_COLLAPSED_COL_W }, h: .Fill, gap: 8.0, align: .Center, style: strip_st }) { mut v =>
+            v.on_click(.ToggleBoardCol { status: status_wire.clone() })
+            draw_ticket_status_icon(mut v, "${ckey}_fic", status_wire, s.atlas, strip_lbl_st)
+            v.text("${ckey}_fcnt", "$count", count_st)
+            v.text("${ckey}_flbl", label, strip_lbl_st)
+        }
+        return
+    }
+
+    let col_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        radius: 12.0,
+        pad: ui.Insets.all(10.0),
+        clip_children: true,
+    })
+    let hdr_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(12.5, ui.FACE_SEMIBOLD, 1.3),
+    })
+    let fold_btn_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.transparent)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        radius: 5.0,
+        pad: ui.Insets.xy(5.0, 2.0),
+        font: ui_font(11.0, ui.FACE_MEDIUM, 1.2),
+    })
+
+    v.col(ckey, ui.Box { w: .Fill, min_w: 0.0, max_w: 292.0, h: .Fill, gap: 8.0, style: col_st }) { mut v =>
+        v.row("${ckey}_hdr", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            draw_ticket_status_icon(mut v, "${ckey}_ic", status_wire, s.atlas, count_st)
+            v.text("${ckey}_title", label, hdr_st)
+            v.text("${ckey}_cnt", "$count", count_st)
+            v.spacer("${ckey}_sp", .Fill, .Fixed { pt: 1.0 })
+            if desktop.state.normalize_ticket_status_wire(status_wire) == "todo" {
+                v.button_styled("${ckey}_add_btn", "+", fold_btn_st, .OpenNewTicket)
+            }
+            v.button_styled("${ckey}_fold_btn", "‹", fold_btn_st, .ToggleBoardCol { status: status_wire.clone() })
+        }
+        v.scroll("${ckey}_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+            for i in 0..col_tickets.len() {
+                draw_board_ticket_card(s, col_tickets[i], p, mut v)
+            }
+        }
+    }
+}
+
+fn draw_board_list_view(
+    s: desktop.state.AppState,
+    tickets: Vec<desktop.state.TicketItem>,
+    p: desktop.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let hdr_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(11.0, ui.FACE_MEDIUM, 1.3),
+        pad: ui.Insets.xy(12.0, 6.0),
+    })
+    let row_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.card)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets.xy(12.0, 9.0),
+    })
+    let key_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(11.5, ui.FACE_MONO, 1.3),
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(13.0, ui.FACE_MEDIUM, 1.3),
+    })
+    let cell_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(12.0, ui.FACE_REGULAR, 1.3),
+    })
+
+    v.scroll("board_list_scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+        v.row("board_list_hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: hdr_st }) { mut v =>
+            v.text("blh_key", "KEY", hdr_st)
+            v.text("blh_title", "TITLE", hdr_st)
+            v.spacer("blh_sp", .Fill, .Fixed { pt: 1.0 })
+            v.text("blh_status", "STATUS", hdr_st)
+            v.text("blh_owner", "OWNER", hdr_st)
+            v.text("blh_prio", "PRIORITY", hdr_st)
+        }
+        for i in 0..tickets.len() {
+            let t = tickets[i]
+            let rkey = "bl_row_${t.ticket_id}"
+            let st_badge_box = v.style(ui.Style {
+                bg: .Some(desktop.theme.color_of(p.fill_1)),
+                corners: .Capsule,
+                pad: ui.Insets.xy(8.0, 2.0),
+            })
+            let st_badge_lbl = v.style(ui.Style {
+                color: .Some(desktop.theme.color_of(ticket_status_text_color(t.status, p))),
+                font: ui_font(11.0, ui.FACE_MEDIUM, 1.25),
+            })
+            v.row(rkey, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: row_st }) { mut v =>
+                v.on_click(.OpenTicket { ticket_id: t.ticket_id.clone() })
+                v.text("${rkey}_key", t.key(), key_st)
+                v.text("${rkey}_title", t.title, title_st)
+                v.spacer("${rkey}_sp", .Fill, .Fixed { pt: 1.0 })
+                v.row("${rkey}_st_wrap", ui.Box { w: .Hug, h: .Hug, align: .Center, style: st_badge_box }) { mut v =>
+                    v.text("${rkey}_st", ticket_status_label(t.status), st_badge_lbl)
+                }
+                v.text("${rkey}_bot", ticket_bot_name(s, t.bot_id), cell_st)
+                v.text("${rkey}_prio", ticket_priority_label(t.priority), cell_st)
+            }
+        }
+    }
+}
+
+pub fn draw_board_view(s: desktop.state.AppState, p: desktop.theme.Palette, mut v: ui.View<Msg>) {
+    let surface_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.page)),
+    })
+    let bar_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.surface)),
+        pad: ui.Insets {
+            left: if s.sidebar.collapsed { COLLAPSED_BAR_LEFT_PAD } else { 20.0 },
+            top: 8.0,
+            right: 20.0,
+            bottom: 8.0,
+            specified: true,
+        },
+    })
+    let sep_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.separator)),
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(16.0, ui.FACE_SEMIBOLD, 1.3),
+    })
+    let btn_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 6.0,
+        pad: ui.Insets.xy(10.0, 5.0),
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.3),
+    })
+    let primary_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.text)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(14.0, 6.0),
+        color: .Some(desktop.theme.color_of(p.text_on)),
+        font: ui_font(12.0, ui.FACE_SEMIBOLD, 1.25),
+    })
+    let empty_title_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(15.0, ui.FACE_SEMIBOLD, 1.35),
+    })
+    let empty_sub_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(12.5, ui.FACE_REGULAR, 1.4),
+    })
+
+    let (all_n, active_n, todo_n) = s.board_tab_counts()
+    let visible = s.filtered_tickets()
+    let bot_filter_lbl = match s.board.bot_filter {
+        .None => "Filter"
+        .Some(bid) => ticket_bot_name(s, bid)
+    }
+    let ui_theme = p.mode.to_ui_theme()
+    let search_pill_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        corners: .Capsule,
+        pad: ui.Insets.xy(11.0, 4.0),
+    })
+    let pill_lbl_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.25),
+    })
+    let pill_on_dark_lbl = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_on)),
+        font: ui_font(12.0, ui.FACE_SEMIBOLD, 1.25),
+    })
+    let new_pill_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.text)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(12.0, 5.0),
+    })
+    let filter_pill_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.transparent)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(9.0, 4.0),
+    })
+    let ic_bar_fb = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.0),
+    })
+
+    let board_rev = s.board.rev * 3u64 + s.sidebar.rev * 7u64 + s.settings.rev * 13u64 + (if s.atlas.loaded { 101u64 } else { 0u64 }) + (if p.mode == .Dark { 53u64 } else { 0u64 })
+    v.col_rev("board_root", board_rev, ui.Box { w: .Fill, h: .Fill, style: surface_st }) { mut v =>
+        // Board keyboard shortcuts: N (new ticket), F (bot filter), / (search) — disabled while typing in search
+        if !s.board.search_open {
+            v.key(.Char { ch: 110u32 }, ui.Mods {}, .OpenNewTicket)
+            v.key(.Char { ch: 102u32 }, ui.Mods {}, .CycleBoardBotFilter)
+            v.key(.Char { ch: 47u32 }, ui.Mods {}, .ToggleBoardSearch)
+        }
+
+        // Top bar: Board · [Search tickets  /] ··· Filter [F] · Display · [+ New  N]
+        v.row("board_topbar", ui.Box { w: .Fill, h: .Fixed { pt: 46.0 }, gap: 10.0, align: .Center, style: bar_st }) { mut v =>
+            v.text("board_title", "Board", title_st)
+            v.row("board_search_btn", ui.Box { w: .Fixed { pt: 220.0 }, h: .Fixed { pt: 29.0 }, gap: 7.0, align: .Center, style: search_pill_st }) { mut v =>
+                v.on_click(.ToggleBoardSearch)
+                desktop.theme.draw_icon(mut v, "bs_ic", 12.0, s.atlas.search, "⌕", ic_bar_fb)
+                let slbl = if !s.board.search_query.is_empty() { s.board.search_query } else { "Search tickets" }
+                v.text("bs_lbl", slbl, pill_lbl_st)
+                v.spacer("bs_sp", .Fill, .Fixed { pt: 1.0 })
+                ui.kit.kbd(mut v, "board_search_kbd", "/", ui_theme)
+            }
+            v.spacer("board_hdr_sp", .Fill, .Fixed { pt: 1.0 })
+            v.row("board_filter_btn", ui.Box { w: .Hug, h: .Fixed { pt: 29.0 }, gap: 5.0, align: .Center, style: filter_pill_st }) { mut v =>
+                v.on_click(.CycleBoardBotFilter)
+                v.text("bf_lbl", bot_filter_lbl, pill_lbl_st)
+                ui.kit.kbd(mut v, "board_filter_kbd", "F", ui_theme)
+            }
+            choice_chip_btn(mut v, "board_mode_board", "Board", s.board.display_mode == .Board, p, .SetBoardDisplayMode { mode: .Board })
+            choice_chip_btn(mut v, "board_mode_list", "List", s.board.display_mode == .List, p, .SetBoardDisplayMode { mode: .List })
+            v.row("board_new_btn", ui.Box { w: .Hug, h: .Fixed { pt: 29.0 }, gap: 6.0, align: .Center, style: new_pill_st }) { mut v =>
+                v.on_click(.OpenNewTicket)
+                v.text("bn_lbl", "+ New", pill_on_dark_lbl)
+                ui.kit.kbd(mut v, "board_new_kbd", "N", ui_theme)
+            }
+        }
+        v.rect("board_hdr_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+
+        if s.board.search_open {
+            let search_st = v.style(ui.Style {
+                bg: .Some(desktop.theme.color_of(p.surface)),
+                pad: ui.Insets.xy(20.0, 8.0),
+            })
+            let input_st = input_field_st(mut v, p, s.board.search_query.is_empty())
+            v.row("board_search_bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: search_st }) { mut v =>
+                v.field("board_search_val", "Search tickets by key, title, or project…", s.board.search_query, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, style: input_st }, |move query| Msg.SetBoardSearch { query })
+                if !s.board.search_query.is_empty() {
+                    v.button_styled("board_search_clear", "Clear", btn_st, .SetBoardSearch { query: "" })
+                }
+                v.button_styled("board_search_close", "Done", btn_st, .ToggleBoardSearch)
+            }
+            v.rect("board_search_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+        }
+
+        // Filter tabs: All tickets · Active · To do (with counts)
+        v.row("board_tabs", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, pad: ui.Insets.xy(20.0, 10.0) }) { mut v =>
+            choice_chip_btn(mut v, "btab_all", "All tickets  $all_n", s.board.filter_tab == .All, p, .SetBoardFilterTab { tab: .All })
+            choice_chip_btn(mut v, "btab_active", "Active  $active_n", s.board.filter_tab == .Active, p, .SetBoardFilterTab { tab: .Active })
+            choice_chip_btn(mut v, "btab_todo", "To do  $todo_n", s.board.filter_tab == .ToDo, p, .SetBoardFilterTab { tab: .ToDo })
+        }
+
+        // Content: LoadState gate OR 5-column Board OR List view
+        v.col("board_body", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 20.0, top: 0.0, right: 20.0, bottom: 20.0, specified: true } }) { mut v =>
+            match s.board.load_state {
+                .Loading => {
+                    draw_load_state_loading(mut v, "board_loading", "Loading…", p, false)
+                    return
+                }
+                .Error { message } => {
+                    let err_msg = if message.is_empty() { "Couldn't load board." } else { message }
+                    draw_load_state_error(mut v, "board_error", err_msg, p, false, .SelectBoard)
+                    return
+                }
+                _ => {}
+            }
+            if s.board.display_mode == .List {
+                if visible.is_empty() {
+                    v.col("board_list_empty", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+                        v.text("ble_t", "No matching tickets", empty_title_st)
+                        v.text("ble_s", "Create a new ticket or adjust the filter.", empty_sub_st)
+                        v.button_styled("ble_new", "New ticket", primary_st, .OpenNewTicket)
+                    }
+                } else {
+                    draw_board_list_view(s, visible, p, mut v)
+                }
+            } else {
+                let statuses = board_col_statuses()
+                // Open columns share available width evenly (`w: .Fill, min_w: 0.0, max_w: 292.0`) so
+                // narrow windows never clip the 5th column; `Closed` auto-folds below 1160 pt unless expanded.
+                let row_st = v.style(ui.Style { bg: .Some(desktop.theme.color_of(p.page)), clip_children: true })
+                v.row("board_columns", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Start, style: row_st }) { mut v =>
+                    for si in 0..statuses.len() {
+                        let st_wire = statuses[si]
+                        let col_tickets: Vec<desktop.state.TicketItem> = []
+                        for t in visible {
+                            if t.status == st_wire {
+                                col_tickets.push(t.clone())
+                            }
+                        }
+                        draw_board_column(s, st_wire, col_tickets, p, mut v)
+                    }
+                }
+            }
+        }
+    }
+}

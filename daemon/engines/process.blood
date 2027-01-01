@@ -1,0 +1,325 @@
+/// ONLY file isolating `std.sys.IoChild`'s missing stdout FD (`v0.0.28`):
+/// non-blocking stdin buffer + FIFO stdout registered on `Poller` + 500 ms `try_wait` heartbeat
+/// + process-group cleanup (`kill -TERM/-KILL` on PGID and `IoChild.abort`).
+namespace daemon.engines
+
+/// Active-turn heartbeat (100 ms): catches FIFO EOF when the last writer exits and breaks
+/// macOS XNU's >8 KiB FIFO `kqueue` silence (writers blocking above 8 KiB never trigger `EVFILT_READ`).
+/// Never scheduled when all engines are idle, so idle CPU remains 0.0%.
+pub const HEARTBEAT_NS: u64 = 100_000_000
+/// Max trailing stderr bytes surfaced in a SystemNotice when an engine exits non-zero or fails a turn.
+pub const STDERR_TAIL_MAX_BYTES: u64 = 1024
+
+pub struct ChildProcess {
+    pub chat_id: str
+    pub fifo_path: str
+    pub output_fd: i32 = -1
+    pub pid: u32 = 0
+    pub poll_token: u64
+    pub exit_code: Option<i32> = .None
+    priv child: Option<std.sys.IoChild> = .None
+    priv buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv input: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv written: u64 = 0
+    priv stalls: u32 = 0
+}
+
+pub struct DrainResult {
+    pub lines: Vec<str>
+    pub ended: bool
+}
+
+pub fn ChildProcess.has_unsaid(p: ChildProcess) -> bool {
+    p.written < p.input.len()
+}
+
+fn drop_input(mut p: ChildProcess) {
+    p.input.clear()
+    p.written = 0
+    p.stalls = 0
+}
+
+fn put_child(mut p: ChildProcess, move c: std.sys.IoChild) needs { std.sys.Process } {
+    match move std.mem.replace(mut p.child, .Some(move c)) {
+        .Some(old) => std.sys.IoChild.abort(move old)
+        .None => {}
+    }
+}
+
+/// Spawns `cmd` inside its own process group with stdout redirected to a `0600` FIFO
+/// and registered on `poll` under `poll_token`.
+pub fn spawn_child(
+    mut poll: std.sys.Poller,
+    chat_id: str,
+    poll_token: u64,
+    cmd: std.sys.Command,
+    fifo_path: str,
+) -> ChildProcess needs { std.sys.Process, std.sys.Fs, std.sys.Poll } fails { std.sys.IoError, std.sys.Nonzero } {
+    if std.sys.Fs.exists(fifo_path)? {
+        std.sys.Fs.remove(fifo_path)?
+    }
+    let err_path = "$fifo_path.err"
+    let _ = daemon.storage.remove_quiet(err_path)
+    let make = std.sys.command("mkfifo")
+    std.sys.arg(mut make, "-m")
+    std.sys.arg(mut make, "600")
+    std.sys.arg(mut make, fifo_path)
+    let _ = std.sys.Process.run(make)?
+
+    let shell = std.sys.command("sh")
+    std.sys.arg(mut shell, "-c")
+    std.sys.arg(mut shell, "umask 077; exec \"$$@\" >\"$$0\" 2>>\"$$0.err\"")
+    std.sys.arg(mut shell, fifo_path)
+    std.sys.arg(mut shell, cmd.program)
+    for a in cmd.args {
+        std.sys.arg(mut shell, a)
+    }
+    shell.cwd = cmd.cwd.clone()
+    shell.env = cmd.env.clone()
+
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(shell, opts)?
+    errdefer {
+        std.sys.IoChild.abort(move child)
+        let _ = daemon.storage.remove_quiet(fifo_path)
+        let _ = daemon.storage.remove_quiet(err_path)
+    }
+    let pid = child.pid()
+    let f = std.sys.Fs.open(fifo_path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    let output_fd = std.os.into_raw(move f)
+    std.sys.Poll.register(
+        mut poll,
+        output_fd,
+        std.sys.Token { raw: poll_token },
+        std.sys.Interest.of(.Readable),
+    )?
+    ChildProcess {
+        chat_id: chat_id.clone(),
+        fifo_path: fifo_path.clone(),
+        output_fd,
+        pid,
+        poll_token,
+        child: .Some(move child),
+    }
+}
+
+/// Writes as much pending stdin as currently fits without blocking.
+/// Returns `false` if the child's stdin pipe is broken.
+pub fn pour(mut p: ChildProcess) -> bool needs { std.sys.Process } {
+    let .Some(c) = move std.mem.replace(mut p.child, .None) else {
+        drop_input(mut p)
+        return false
+    }
+    let alive = true
+    while p.has_unsaid() {
+        let view = p.input.view_of()
+        try {
+            p.written += c.write_some(view[p.written..view.len])?
+            p.stalls = 0
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) {
+                    alive = false
+                    break
+                }
+                p.stalls += 1
+                break
+            }
+        }
+    }
+    if !p.has_unsaid() || !alive {
+        drop_input(mut p)
+    }
+    put_child(mut p, move c)
+    alive
+}
+
+/// Queues a newline-terminated JSON line on the child's non-blocking stdin and flushes immediately.
+pub fn say(mut p: ChildProcess, line: str) -> bool needs { std.sys.Process } {
+    p.input.push_str(line)
+    p.input.push_byte('\n')
+    pour(mut p)
+}
+
+/// Max bytes drained from a child FIFO in a single `drain_ready` call (prevents unbounded stall on runaway output).
+const MAX_DRAIN_BYTES: u64 = 4_194_304
+
+/// Drains all currently buffered bytes from the FIFO until `WouldBlock`, EOF, or `MAX_DRAIN_BYTES`.
+/// Required because Blood's `Poller` uses edge-triggered `kqueue` (`EV_CLEAR`) / `epoll`.
+pub fn drain_ready(mut p: ChildProcess) -> DrainResult needs { std.sys.Fs } {
+    if p.output_fd < 0 {
+        return DrainResult { lines: [], ended: true }
+    }
+    let f = std.os.from_raw(p.output_fd)
+    let ended = false
+    let total_read: u64 = 0
+    while total_read < MAX_DRAIN_BYTES {
+        let stop = false
+        try {
+            let n = std.sys.Fs.read_some(f, mut p.buffer)?
+            if n == 0 {
+                ended = true
+                stop = true
+            } else {
+                total_read += n
+            }
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) && !(kind is .TimedOut) {
+                    ended = true
+                }
+                stop = true
+            }
+        }
+        if stop {
+            break
+        }
+    }
+    let _ = std.os.into_raw(move f)
+    DrainResult { lines: take_lines(mut p.buffer), ended }
+}
+
+/// Reads up to the last `max_bytes` from `err_path` without following symlinks.
+/// Returns `""` if the file is missing, unreadable, empty, or not a regular file.
+pub fn read_stderr_tail(err_path: str, max_bytes: u64) -> str needs { std.sys.Fs } {
+    if err_path.trim().is_empty() || max_bytes == 0 {
+        return ""
+    }
+    let st = std.sys.Fs.lstat(err_path) catch {
+        std.sys.IoError { .. } => return ""
+    }
+    if !(st.kind is .File) {
+        return ""
+    }
+    let fd = std.sys.Fs.open(err_path, std.sys.OpenHow.ReadNonBlockNoFollow) catch {
+        std.sys.IoError { .. } => return ""
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let start: u64 = if st.len > max_bytes { st.len - max_bytes } else { 0 }
+    let buf = std.bytes.Bytes.with_capacity(max_bytes)
+    let n = std.sys.Fs.read_at(fd, start, max_bytes, mut buf) catch {
+        std.sys.IoError { .. } => return ""
+    }
+    if n == 0 {
+        return ""
+    }
+    let text = std.text.from_utf8_lossy(buf.view_of())
+    let trimmed = text.trim()
+    if trimmed.len() <= max_bytes {
+        trimmed.clone()
+    } else {
+        let end = trimmed.floor_char_boundary(max_bytes)
+        trimmed[0..end].clone()
+    }
+}
+
+/// Reads a bounded UTF-8-safe tail from the child's `*.fifo.err` capture file before cleanup.
+pub fn child_stderr_tail(p: ChildProcess) -> str needs { std.sys.Fs } {
+    if p.fifo_path.is_empty() {
+        return ""
+    }
+    read_stderr_tail("${p.fifo_path}.err", STDERR_TAIL_MAX_BYTES)
+}
+
+/// Non-blocking exit check (called on the 500 ms heartbeat).
+pub fn has_exited(mut p: ChildProcess) -> bool needs { std.sys.Process } {
+    let .Some(c) = move std.mem.replace(mut p.child, .None) else {
+        return true
+    }
+    let io_failed = false
+    let maybe_exit: Option<std.sys.Exit> = try {
+        c.try_wait()?
+    } catch {
+        std.sys.IoError { .. } => {
+            io_failed = true
+            .None
+        }
+    }
+    put_child(mut p, move c)
+    if io_failed {
+        p.exit_code = .Some(-1)
+        return true
+    }
+    match maybe_exit {
+        .Some(std.sys.Exit.Code { code }) => {
+            p.exit_code = .Some(code.to_i32())
+            true
+        }
+        .Some(_) => {
+            p.exit_code = .Some(-1)
+            true
+        }
+        .None => false
+    }
+}
+
+fn send_pgid_signal(pid: u32, sig: str) needs { std.sys.Process } {
+    if pid == 0 {
+        return
+    }
+    let cmd = std.sys.command("kill")
+    std.sys.arg(mut cmd, sig)
+    // `--` is required: procps `kill` reads `-19999` without it as pid -1, every process of the user.
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, "-$pid")
+    let _ = try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => false
+    }
+}
+
+/// Sends `SIGINT` to the child's process group (best-effort interrupt).
+pub fn signal_interrupt(p: ChildProcess) needs { std.sys.Process } {
+    send_pgid_signal(p.pid, "-INT")
+}
+
+/// Cleanly stops the child and its entire process group (`TERM` -> brief wait -> `KILL` -> `IoChild.abort`),
+/// deregisters the FIFO fd, and removes temporary FIFO files.
+pub fn stop_child(mut p: ChildProcess, mut poll: std.sys.Poller) needs { std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Fs } {
+    drop_input(mut p)
+    if p.output_fd >= 0 {
+        let _ = daemon.storage.deregister_quiet(mut poll, p.output_fd)
+        std.sys.Net.close_quiet(std.os.from_raw(p.output_fd))
+        p.output_fd = -1
+    }
+    if move std.mem.replace(mut p.child, .None) is .Some(c) {
+        send_pgid_signal(p.pid, "-TERM")
+        let exited = try {
+            c.wait_within(200_000_000)?.is_some()
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !exited {
+            send_pgid_signal(p.pid, "-KILL")
+        }
+        std.sys.IoChild.abort(move c)
+    }
+    p.pid = 0
+    if !p.fifo_path.is_empty() {
+        let _ = daemon.storage.remove_quiet(p.fifo_path)
+        let _ = daemon.storage.remove_quiet("${p.fifo_path}.err")
+    }
+}
+
+/// Consumes `p`, terminating its process group, deregistering the FIFO fd, and removing temp files.
+pub fn close_child(move p: ChildProcess, mut poll: std.sys.Poller) needs { std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Fs } {
+    stop_child(mut p, mut poll)
+    abort_child(move p)
+}
+
+/// Consumes `p` and aborts its underlying process handle if still present.
+pub fn abort_child(move p: ChildProcess) needs { std.sys.Process } {
+    let ChildProcess { child, .. } = move p
+    if move child is .Some(c) {
+        std.sys.IoChild.abort(move c)
+    }
+}

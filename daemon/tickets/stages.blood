@@ -1,0 +1,488 @@
+/// Optional per-ticket stages (`ticket_stages`): an ordered checklist such as Plan -> Build -> Review -> Verify.
+/// A ticket with zero stages behaves exactly as before; stage updates NEVER close or reopen the ticket.
+namespace daemon.tickets
+
+pub const MAX_TICKET_STAGES: u64 = 16
+const MAX_STAGE_NAME_LEN: u64 = 128
+const STAGE_COLUMNS: str = "stage_id, ticket_id, ordinal, name, profile_id, status, summary, outcome_reason, revision, started_at, finished_at"
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TicketStage {
+    pub stage_id: str
+    pub ticket_id: str
+    pub ordinal: u64
+    pub name: str
+    pub profile_id: str = ""
+    pub status: str = "pending"
+    pub summary: str = ""
+    pub outcome_reason: str = ""
+    pub revision: u64 = 1
+    pub started_at: str = ""
+    pub finished_at: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TicketStagesPayload {
+    pub ticket_id: str
+    pub stages: Vec<TicketStage>
+}
+
+@derive(std.Eq, std.Show)
+pub struct TicketStageNotFoundError {
+    pub ticket_id: str
+    pub stage_id: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct TicketStageConflictError {
+    pub stage_id: str
+    pub reason: str
+}
+
+/// Result of `set_ticket_stages`; broadcast `events` (`forjar.tickets.stages.configured`).
+@derive(std.Eq, std.Show)
+pub struct TicketStagesMutated {
+    pub ticket_id: str
+    pub stages: Vec<TicketStage>
+    pub events: Vec<protocol.EventEnvelope>
+}
+
+/// Result of `update_ticket_stage` / `retry_ticket_stage`; broadcast `events` (`forjar.tickets.stage.updated`).
+@derive(std.Eq, std.Show)
+pub struct TicketStageMutated {
+    pub stage: TicketStage
+    pub events: Vec<protocol.EventEnvelope>
+}
+
+pub fn validate_stage_status(status: str) fails { InvalidTicketInputError } {
+    match status {
+        "pending" | "active" | "needs_you" | "passed" | "failed" | "skipped" => {}
+        _ => fail InvalidTicketInputError { reason: "invalid stage status '$status' (expected pending|active|needs_you|passed|failed|skipped)" }
+    }
+}
+
+/// Validates `outcome_reason` against the allowed set and its coherence with `status`; returns the stored reason.
+pub fn normalize_stage_outcome(status: str, outcome_reason: str) -> str fails { InvalidTicketInputError } {
+    let reason = outcome_reason.trim()
+    match reason {
+        "" | "ok" | "changes_requested" | "execution_failed" | "insufficient_evidence" | "skipped_by_owner" => {}
+        _ => fail InvalidTicketInputError { reason: "invalid stage outcome_reason '$reason' (expected ok|changes_requested|execution_failed|insufficient_evidence|skipped_by_owner or empty)" }
+    }
+    match status {
+        "pending" | "active" => {
+            if !reason.is_empty() {
+                fail InvalidTicketInputError { reason: "stage status '$status' takes no outcome_reason" }
+            }
+            ""
+        }
+        "needs_you" => {
+            if !reason.is_empty() && reason != "insufficient_evidence" && reason != "changes_requested" {
+                fail InvalidTicketInputError { reason: "stage status 'needs_you' accepts only insufficient_evidence or changes_requested" }
+            }
+            reason
+        }
+        "passed" => {
+            if !reason.is_empty() && reason != "ok" {
+                fail InvalidTicketInputError { reason: "stage status 'passed' accepts only outcome_reason 'ok'" }
+            }
+            "ok"
+        }
+        "failed" => {
+            if reason != "changes_requested" && reason != "execution_failed" && reason != "insufficient_evidence" {
+                fail InvalidTicketInputError { reason: "stage status 'failed' requires outcome_reason changes_requested|execution_failed|insufficient_evidence" }
+            }
+            reason
+        }
+        _ => {
+            if !reason.is_empty() && reason != "skipped_by_owner" {
+                fail InvalidTicketInputError { reason: "stage status 'skipped' accepts only outcome_reason 'skipped_by_owner'" }
+            }
+            "skipped_by_owner"
+        }
+    }
+}
+
+fn text_or_empty(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
+    match daemon.storage.opt_text(rows, row, col) {
+        .Some(v) => v
+        .None => ""
+    }
+}
+
+fn stage_from_row(rows: bsqlite.RowSet, i: u64) -> TicketStage {
+    TicketStage {
+        stage_id: daemon.storage.cell_text(rows, i, 0),
+        ticket_id: daemon.storage.cell_text(rows, i, 1),
+        ordinal: daemon.storage.cell_u64(rows, i, 2),
+        name: daemon.storage.cell_text(rows, i, 3),
+        profile_id: text_or_empty(rows, i, 4),
+        status: daemon.storage.cell_text(rows, i, 5),
+        summary: daemon.storage.cell_text(rows, i, 6),
+        outcome_reason: daemon.storage.cell_text(rows, i, 7),
+        revision: daemon.storage.cell_u64(rows, i, 8),
+        started_at: text_or_empty(rows, i, 9),
+        finished_at: text_or_empty(rows, i, 10),
+    }
+}
+
+pub fn list_ticket_stages(mut db: bsqlite.Database, ticket_id: str) -> Vec<TicketStage> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT $STAGE_COLUMNS FROM ticket_stages WHERE ticket_id = ?1 ORDER BY ordinal ASC",
+        [daemon.storage.text(ticket_id)],
+    )?
+    let out: Vec<TicketStage> = []
+    for i in 0..rows.len() {
+        out.push(stage_from_row(rows, i))
+    }
+    out
+}
+
+fn find_stage(mut db: bsqlite.Database, ticket_id: str, stage_id: str) -> Option<TicketStage> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT $STAGE_COLUMNS FROM ticket_stages WHERE ticket_id = ?1 AND stage_id = ?2 LIMIT 1",
+        [daemon.storage.text(ticket_id), daemon.storage.text(stage_id)],
+    )?
+    if rows.len() == 0 {
+        return .None
+    }
+    .Some(stage_from_row(rows, 0))
+}
+
+fn validate_stage_id(raw: str) -> str fails { InvalidTicketInputError } {
+    try {
+        daemon.bots.validate_identifier(raw.trim(), "stage_id")?
+    } catch {
+        daemon.bots.InvalidBotInputError { reason } => fail InvalidTicketInputError { reason }
+    }
+}
+
+/// `""` when `stage_id` exists on `ticket_id` and the ticket is open (a worker may be launched for it);
+/// otherwise a human-readable reason. Fails closed on unknown stage, foreign stage and closed ticket.
+pub fn stage_launch_block_reason(
+    mut db: bsqlite.Database,
+    ticket_id: str,
+    stage_id: str,
+) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ticket = try {
+        get_ticket(mut db, ticket_id)?
+    } catch {
+        TicketNotFoundError { .. } => return "ticket '$ticket_id' not found"
+        _ => ?
+    }
+    if find_stage(mut db, ticket_id, stage_id)? is .None {
+        return "stage '$stage_id' does not belong to ticket '$ticket_id'"
+    }
+    if ticket.status == "closed" {
+        return "ticket '$ticket_id' is closed; cannot launch a worker for stage '$stage_id'"
+    }
+    ""
+}
+
+/// Clears every stage profile of `ticket_id`: stage profiles always belong to the ticket's current bot,
+/// so they must not leak onto another bot when the ticket moves. Runs inside the caller's transaction.
+pub fn clear_stage_profiles_for_ticket_in_tx(
+    mut db: bsqlite.Database,
+    ticket_id: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "UPDATE ticket_stages SET profile_id = NULL WHERE ticket_id = ?1 AND profile_id IS NOT NULL",
+        [daemon.storage.text(ticket_id)],
+    )?
+}
+
+/// Same as `clear_stage_profiles_for_ticket_in_tx` for every ticket currently owned by `bot_id`.
+pub fn clear_stage_profiles_for_bot_in_tx(
+    mut db: bsqlite.Database,
+    bot_id: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "UPDATE ticket_stages SET profile_id = NULL WHERE profile_id IS NOT NULL AND ticket_id IN (SELECT ticket_id FROM tickets WHERE bot_id = ?1)",
+        [daemon.storage.text(bot_id)],
+    )?
+}
+
+fn require_open_ticket(mut db: bsqlite.Database, ticket_id: str, stage_id: str) -> Ticket needs { std.sys.Fs } fails { TicketNotFoundError, TicketStageConflictError, bsqlite.Error } {
+    let ticket = get_ticket(mut db, ticket_id)?
+    if ticket.status == "closed" {
+        fail TicketStageConflictError { stage_id: stage_id.clone(), reason: "ticket '$ticket_id' is closed" }
+    }
+    ticket
+}
+
+struct StageEventSpec {
+    event_type: str
+    ticket_id: str
+    payload_json: str
+    now: str
+}
+
+fn append_stage_event(
+    mut db: bsqlite.Database,
+    spec: StageEventSpec,
+) -> protocol.EventEnvelope needs { std.sys.Fs } fails { bsqlite.Error } {
+    let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+        event_type: spec.event_type.clone(),
+        entity_id: spec.ticket_id.clone(),
+        occurred_on: spec.now.clone(),
+        payload_json: spec.payload_json.clone(),
+    })?
+    protocol.EventEnvelope {
+        seq,
+        event_type: spec.event_type.clone(),
+        entity_id: spec.ticket_id.clone(),
+        occurred_on: spec.now.clone(),
+        payload_json: spec.payload_json.clone(),
+    }
+}
+
+fn set_ticket_stages_in_tx(
+    mut db: bsqlite.Database,
+    params: protocol.SetTicketStagesParams,
+    now: str,
+) -> TicketStagesMutated needs { std.sys.Fs } fails { TicketNotFoundError, InvalidTicketInputError, TicketStageConflictError, bsqlite.Error } {
+    let ticket = require_open_ticket(mut db, params.ticket_id, "")?
+    if params.stages.len() > MAX_TICKET_STAGES {
+        fail InvalidTicketInputError { reason: "a ticket supports at most $MAX_TICKET_STAGES stages" }
+    }
+    let seen: Vec<str> = []
+    let clean: Vec<protocol.TicketStageInput> = []
+    for input in params.stages {
+        let stage_id = validate_stage_id(input.stage_id)?
+        if seen.contains(stage_id) {
+            fail InvalidTicketInputError { reason: "duplicate stage_id '$stage_id'" }
+        }
+        seen.push(stage_id.clone())
+        let name = input.name.trim()
+        if name.is_empty() {
+            fail InvalidTicketInputError { reason: "stage name must not be empty (stage '$stage_id')" }
+        }
+        if name.len() > MAX_STAGE_NAME_LEN || name.contains("\0") {
+            fail InvalidTicketInputError { reason: "stage name is too long or contains a null byte (stage '$stage_id')" }
+        }
+        let profile_id = input.profile_id.trim()
+        if !profile_id.is_empty() {
+            let profile = try {
+                daemon.workers.get_worker_profile(mut db, profile_id)?
+            } catch {
+                daemon.workers.WorkerProfileNotFoundError { .. } => fail InvalidTicketInputError { reason: "worker profile '$profile_id' not found (stage '$stage_id')" }
+                _ => ?
+            }
+            if profile.bot_id != ticket.bot_id {
+                fail InvalidTicketInputError { reason: "worker profile '$profile_id' does not belong to the ticket's bot (stage '$stage_id')" }
+            }
+        }
+        clean.push(protocol.TicketStageInput { stage_id, name, profile_id })
+    }
+
+    // Never silently wipe history: only an untouched (all pending, revision 1, no worker) configuration may be replaced.
+    let existing = list_ticket_stages(mut db, ticket.ticket_id)?
+    if !existing.is_empty() {
+        for st in existing {
+            if st.status != "pending" || st.revision != 1 {
+                fail TicketStageConflictError { stage_id: st.stage_id.clone(), reason: "ticket already has stage history; stages can no longer be reconfigured" }
+            }
+        }
+        let used = daemon.workers.count_workers_with_stage_for_ticket(mut db, ticket.ticket_id)?
+        if used > 0 {
+            fail TicketStageConflictError { stage_id: "", reason: "workers already ran for this ticket's stages; stages can no longer be reconfigured" }
+        }
+        let _ = db.exec_params(
+            "DELETE FROM ticket_stages WHERE ticket_id = ?1",
+            [daemon.storage.text(ticket.ticket_id)],
+        )?
+    }
+    for input in clean {
+        let taken = db.query_params(
+            "SELECT ticket_id FROM ticket_stages WHERE stage_id = ?1 LIMIT 1",
+            [daemon.storage.text(input.stage_id)],
+        )?
+        if taken.len() > 0 {
+            fail TicketStageConflictError { stage_id: input.stage_id.clone(), reason: "stage_id is already used by another ticket" }
+        }
+    }
+    let ordinal: u64 = 0
+    for input in clean {
+        let _ = db.exec_params(
+            "INSERT INTO ticket_stages (stage_id, ticket_id, ordinal, name, profile_id, status, summary, outcome_reason, revision, started_at, finished_at) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', '', '', 1, NULL, NULL)",
+            [
+                daemon.storage.text(input.stage_id),
+                daemon.storage.text(ticket.ticket_id),
+                daemon.storage.uint(ordinal),
+                daemon.storage.text(input.name),
+                daemon.storage.opt_str_param(.Some(input.profile_id.clone())),
+            ],
+        )?
+        ordinal = ordinal + 1
+    }
+    let stages = list_ticket_stages(mut db, ticket.ticket_id)?
+    let payload = std.json.encode(TicketStagesPayload { ticket_id: ticket.ticket_id.clone(), stages: stages.clone() })
+    let event = append_stage_event(mut db, StageEventSpec { event_type: protocol.EVENT_TICKET_STAGES_CONFIGURED, ticket_id: ticket.ticket_id.clone(), payload_json: payload, now: now.clone() })?
+    TicketStagesMutated { ticket_id: ticket.ticket_id.clone(), stages, events: [event] }
+}
+
+/// Configures (or clears with an empty list) the ordered stages of an open ticket.
+/// Ordinals are `0..n-1` in input order. Fails with `TicketStageConflictError` when stage history already exists.
+pub fn set_ticket_stages(
+    mut db: bsqlite.Database,
+    params: protocol.SetTicketStagesParams,
+    now: str,
+) -> TicketStagesMutated needs { std.sys.Fs } fails { TicketNotFoundError, InvalidTicketInputError, TicketStageConflictError, bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let out = try {
+        let r = set_ticket_stages_in_tx(mut db, params, now)?
+        let _ = db.exec("COMMIT;")?
+        r
+    } catch {
+        e => {
+            daemon.storage.rollback_quiet(mut db)
+            fail e
+        }
+    }
+    out
+}
+
+fn check_actor(actor: str) -> str fails { InvalidTicketInputError } {
+    let a = actor.trim()
+    if a.is_empty() {
+        return "bot"
+    }
+    match a {
+        "owner" | "bot" | "worker" => a
+        _ => fail InvalidTicketInputError { reason: "invalid actor '$a' (expected owner|bot|worker)" }
+    }
+}
+
+fn update_ticket_stage_in_tx(
+    mut db: bsqlite.Database,
+    params: protocol.UpdateTicketStageParams,
+    now: str,
+) -> TicketStageMutated needs { std.sys.Fs } fails { TicketNotFoundError, InvalidTicketInputError, TicketStageNotFoundError, TicketStageConflictError, bsqlite.Error } {
+    let status = params.status.trim()
+    validate_stage_status(status)?
+    let actor = check_actor(params.actor)?
+    let reason = normalize_stage_outcome(status, params.outcome_reason)?
+    let _ = require_open_ticket(mut db, params.ticket_id, params.stage_id)?
+    let current = match find_stage(mut db, params.ticket_id, params.stage_id)? {
+        .Some(st) => st
+        .None => fail TicketStageNotFoundError { ticket_id: params.ticket_id.clone(), stage_id: params.stage_id.clone() }
+    }
+    if current.revision != params.expected_revision {
+        fail TicketStageConflictError { stage_id: current.stage_id.clone(), reason: "revision conflict: expected ${params.expected_revision}, actual ${current.revision}" }
+    }
+    if status == "skipped" && actor != "owner" {
+        fail TicketStageConflictError { stage_id: current.stage_id.clone(), reason: "only the owner may skip a stage" }
+    }
+    if current.status == "passed" || current.status == "failed" || current.status == "skipped" {
+        fail TicketStageConflictError { stage_id: current.stage_id.clone(), reason: "stage is '${current.status}'; use ticket.stage.retry to run it again" }
+    }
+    let worker_id = params.worker_id.trim()
+    if !worker_id.is_empty() {
+        let worker = try {
+            daemon.workers.get_worker(mut db, worker_id)?
+        } catch {
+            daemon.workers.WorkerNotFoundError { .. } => fail InvalidTicketInputError { reason: "worker '$worker_id' not found" }
+            _ => ?
+        }
+        if worker.ticket_id != .Some(params.ticket_id.clone()) || worker.stage_id != current.stage_id {
+            fail InvalidTicketInputError { reason: "worker '$worker_id' does not run stage '${current.stage_id}'" }
+        }
+    }
+    let summary = match params.summary {
+        .Some(text) => text
+        .None => current.summary.clone()
+    }
+    let started_at = if status == "active" && current.started_at.is_empty() { now.clone() } else { current.started_at.clone() }
+    let finished_at = if status == "passed" || status == "failed" || status == "skipped" { now.clone() } else { "" }
+    let _ = db.exec_params(
+        "UPDATE ticket_stages SET status = ?1, summary = ?2, outcome_reason = ?3, revision = revision + 1, started_at = ?4, finished_at = ?5 WHERE stage_id = ?6 AND ticket_id = ?7",
+        [
+            daemon.storage.text(status),
+            daemon.storage.text(summary),
+            daemon.storage.text(reason),
+            daemon.storage.opt_str_param(.Some(started_at)),
+            daemon.storage.opt_str_param(.Some(finished_at)),
+            daemon.storage.text(current.stage_id),
+            daemon.storage.text(params.ticket_id),
+        ],
+    )?
+    let updated = match find_stage(mut db, params.ticket_id, params.stage_id)? {
+        .Some(st) => st
+        .None => fail TicketStageNotFoundError { ticket_id: params.ticket_id.clone(), stage_id: params.stage_id.clone() }
+    }
+    let event = append_stage_event(mut db, StageEventSpec { event_type: protocol.EVENT_TICKET_STAGE_UPDATED, ticket_id: params.ticket_id.clone(), payload_json: std.json.encode(updated), now: now.clone() })?
+    TicketStageMutated { stage: updated, events: [event] }
+}
+
+/// Updates one stage with optimistic `expected_revision`. Never closes the ticket. `skipped` is owner-only.
+pub fn update_ticket_stage(
+    mut db: bsqlite.Database,
+    params: protocol.UpdateTicketStageParams,
+    now: str,
+) -> TicketStageMutated needs { std.sys.Fs } fails { TicketNotFoundError, InvalidTicketInputError, TicketStageNotFoundError, TicketStageConflictError, bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let out = try {
+        let r = update_ticket_stage_in_tx(mut db, params, now)?
+        let _ = db.exec("COMMIT;")?
+        r
+    } catch {
+        e => {
+            daemon.storage.rollback_quiet(mut db)
+            fail e
+        }
+    }
+    out
+}
+
+fn retry_ticket_stage_in_tx(
+    mut db: bsqlite.Database,
+    params: protocol.RetryTicketStageParams,
+    now: str,
+) -> TicketStageMutated needs { std.sys.Fs } fails { TicketNotFoundError, InvalidTicketInputError, TicketStageNotFoundError, TicketStageConflictError, bsqlite.Error } {
+    let actor = check_actor(params.actor)?
+    let _ = require_open_ticket(mut db, params.ticket_id, params.stage_id)?
+    let current = match find_stage(mut db, params.ticket_id, params.stage_id)? {
+        .Some(st) => st
+        .None => fail TicketStageNotFoundError { ticket_id: params.ticket_id.clone(), stage_id: params.stage_id.clone() }
+    }
+    if current.revision != params.expected_revision {
+        fail TicketStageConflictError { stage_id: current.stage_id.clone(), reason: "revision conflict: expected ${params.expected_revision}, actual ${current.revision}" }
+    }
+    if current.status == "skipped" && actor != "owner" {
+        fail TicketStageConflictError { stage_id: current.stage_id.clone(), reason: "only the owner may retry a skipped stage" }
+    }
+    if current.status != "failed" && current.status != "needs_you" && current.status != "skipped" {
+        fail TicketStageConflictError { stage_id: current.stage_id.clone(), reason: "only failed, needs_you or skipped stages can be retried (stage is '${current.status}')" }
+    }
+    let _ = db.exec_params(
+        "UPDATE ticket_stages SET status = 'pending', summary = '', outcome_reason = '', revision = revision + 1, started_at = NULL, finished_at = NULL WHERE stage_id = ?1 AND ticket_id = ?2",
+        [daemon.storage.text(current.stage_id), daemon.storage.text(params.ticket_id)],
+    )?
+    let updated = match find_stage(mut db, params.ticket_id, params.stage_id)? {
+        .Some(st) => st
+        .None => fail TicketStageNotFoundError { ticket_id: params.ticket_id.clone(), stage_id: params.stage_id.clone() }
+    }
+    let event = append_stage_event(mut db, StageEventSpec { event_type: protocol.EVENT_TICKET_STAGE_UPDATED, ticket_id: params.ticket_id.clone(), payload_json: std.json.encode(updated), now: now.clone() })?
+    TicketStageMutated { stage: updated, events: [event] }
+}
+
+/// Moves a `failed` / `needs_you` (or owner-only `skipped`) stage back to `pending`, bumping `revision`
+/// and clearing the previous attempt (`summary`, `started_at`, `finished_at`; `event_log` keeps its history).
+/// Rejected on a closed ticket.
+pub fn retry_ticket_stage(
+    mut db: bsqlite.Database,
+    params: protocol.RetryTicketStageParams,
+    now: str,
+) -> TicketStageMutated needs { std.sys.Fs } fails { TicketNotFoundError, InvalidTicketInputError, TicketStageNotFoundError, TicketStageConflictError, bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let out = try {
+        let r = retry_ticket_stage_in_tx(mut db, params, now)?
+        let _ = db.exec("COMMIT;")?
+        r
+    } catch {
+        e => {
+            daemon.storage.rollback_quiet(mut db)
+            fail e
+        }
+    }
+    out
+}

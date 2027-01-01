@@ -1,0 +1,165 @@
+name: release
+
+# A `v*` tag publishes a GitHub Release. A manual run is a dry run unless `dry_run`
+# is unchecked AND it runs on a `v*` tag.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and upload artifacts without publishing
+        type: boolean
+        default: true
+      version:
+        description: X.Y.Z for a dry run on a branch (defaults to VERSION)
+        type: string
+        required: false
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: resolve
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          file_version=$(cat VERSION)
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version="${GITHUB_REF_NAME#v}"
+            # The binaries report VERSION, so a tag must match it.
+            if [ "$version" != "$file_version" ]; then
+              echo "::error::tag $GITHUB_REF_NAME does not match VERSION $file_version"
+              exit 1
+            fi
+          else
+            version="${INPUT_VERSION:-$file_version}"
+          fi
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::version '$version' is not X.Y.Z"
+            exit 1
+          fi
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+
+  verify:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            mode: ""
+          - runner: ubuntu-24.04
+            mode: --daemon-only
+          - runner: ubuntu-24.04-arm
+            mode: --daemon-only
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-blood
+      - run: ./scripts/check ${{ matrix.mode }}
+
+  package-macos:
+    needs: [version, verify]
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-blood
+      - name: Package
+        env:
+          VER: ${{ needs.version.outputs.version }}
+        run: ./scripts/package-macos.sh --skip-check --release-archives --version "$VER"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: out/release/*
+          if-no-files-found: error
+
+  package-linux:
+    needs: [version, verify]
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-blood
+      - name: Package
+        env:
+          VER: ${{ needs.version.outputs.version }}
+        run: ./scripts/package-linux.sh --version "$VER"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: out/release/*
+          if-no-files-found: error
+
+  publish:
+    needs: [version, package-macos, package-linux]
+    if: startsWith(github.ref, 'refs/tags/v') && (github.event_name != 'workflow_dispatch' || !inputs.dry_run)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: release-*
+
+      - name: Merge and verify checksums
+        run: |
+          mkdir release
+          find dist -type f ! -name SHA256SUMS.txt -exec cp {} release/ \;
+          cat dist/*/SHA256SUMS.txt | LC_ALL=C sort -k2 >release/SHA256SUMS.txt
+          (cd release && sha256sum -c SHA256SUMS.txt)
+          # dmg, zip, macOS daemon and two Linux daemons, each with a checksum.
+          assets=$(find release -type f ! -name SHA256SUMS.txt | wc -l)
+          sums=$(wc -l <release/SHA256SUMS.txt)
+          if [ "$assets" -ne 5 ] || [ "$sums" -ne 5 ]; then
+            echo "::error::expected 5 assets with checksums, got $assets assets and $sums checksums"
+            exit 1
+          fi
+
+      - name: Release notes from CHANGELOG.md
+        env:
+          VER: ${{ needs.version.outputs.version }}
+        run: |
+          awk -v heading="## [$VER]" '
+            index($0, heading) == 1 { found = 1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md >notes.md
+          if ! grep -q '[^[:space:]]' notes.md; then
+            echo "Forjar Bots $VER. See CHANGELOG.md." >notes.md
+          fi
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ needs.version.outputs.version }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Forjar Bots $VER" \
+            --notes-file notes.md \
+            --verify-tag

@@ -1,0 +1,1895 @@
+/// Safe per-bot skills and connectors management with strict `lstat` symlink checks and secret isolation.
+namespace daemon.skills
+
+const MAX_SKILL_NAME_LEN: u64 = 64
+const MAX_CONNECTOR_NAME_LEN: u64 = 64
+const MAX_SKILL_FILE_BYTES: u64 = 1_048_576
+const MAX_DISCOVER_READ_BYTES: u64 = 4096
+const SKILLS_META_FILE: str = "skills-meta.json"
+const CONNECTORS_FILE: str = "connectors.json"
+
+@derive(std.Eq, std.Show)
+pub struct InvalidSkillInputError {
+    pub reason: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct SkillNotFoundError {
+    pub bot_id: str
+    pub name: str
+}
+
+/// `SKILL.md` no longer holds the bytes the owner previewed.
+@derive(std.Eq, std.Show)
+pub struct SkillContentConflictError {
+    pub name: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct InvalidConnectorInputError {
+    pub reason: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SkillRecord {
+    pub bot_id: str
+    pub name: str
+    pub description: str = ""
+    pub source: str = "manual"
+    pub status: str = "pending"
+    pub path: str = ""
+    pub content_hash: str = ""
+    pub updated_at: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct DiscoveredSkill {
+    pub name: str
+    pub description: str = ""
+    pub source: str = ""
+    pub source_path: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SkillBotParams {
+    pub bot_id: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SkillNameParams {
+    pub bot_id: str
+    pub name: str
+    pub expected_content_hash: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct DiscoverSkillsParams {
+    pub extra_dirs: Vec<str> = []
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ImportSkillParams {
+    pub bot_id: str
+    pub name: str
+    pub description: str = ""
+    pub content: str = ""
+    pub source: str = "manual"
+    pub source_path: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SkillRemovedResult {
+    pub bot_id: str
+    pub name: str
+    pub removed: bool
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SecretEntry {
+    pub key: str
+    pub value: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ConnectorRecord {
+    pub name: str
+    pub command: str = ""
+    pub args: Vec<str> = []
+    pub url: str = ""
+    pub env_refs: Vec<str> = []
+    pub secret_refs: Vec<str> = []
+    pub has_secret: bool = false
+    pub created_at: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AddConnectorParams {
+    pub bot_id: str
+    pub name: str
+    pub command: str = ""
+    pub args: Vec<str> = []
+    pub url: str = ""
+    pub env_refs: Vec<str> = []
+    pub secrets: Vec<SecretEntry> = []
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ConnectorNameParams {
+    pub bot_id: str
+    pub name: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ConnectorRemovedResult {
+    pub bot_id: str
+    pub name: str
+    pub removed: bool
+}
+
+/// Validates a skill or connector identifier (`[A-Za-z0-9][A-Za-z0-9_-]*`, no traversal).
+fn validate_entry_name(raw: str, max_len: u64, label: str) -> str fails { InvalidSkillInputError } {
+    let s = raw.trim()
+    if s.is_empty() {
+        fail InvalidSkillInputError { reason: "$label must not be empty" }
+    }
+    if s.len() > max_len {
+        fail InvalidSkillInputError { reason: "$label exceeds $max_len bytes" }
+    }
+    if s == "." || s == ".." || s.contains("/") || s.contains("\\") || s.contains("\0") {
+        fail InvalidSkillInputError { reason: "$label contains forbidden path characters" }
+    }
+    let first = s.byte(0)
+    let first_ok = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || (first >= '0' && first <= '9')
+    if !first_ok {
+        fail InvalidSkillInputError { reason: "$label must start with an ASCII letter or digit" }
+    }
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok {
+            fail InvalidSkillInputError { reason: "$label may contain only ASCII letters, digits, '-' and '_'" }
+        }
+    }
+    s.clone()
+}
+
+pub fn validate_skill_name(raw: str) -> str fails { InvalidSkillInputError } {
+    validate_entry_name(raw, MAX_SKILL_NAME_LEN, "skill name")?
+}
+
+fn validate_connector_name(raw: str) -> str fails { InvalidConnectorInputError } {
+    try {
+        validate_entry_name(raw, MAX_CONNECTOR_NAME_LEN, "connector name")?
+    } catch {
+        InvalidSkillInputError { reason } => fail InvalidConnectorInputError { reason }
+    }
+}
+
+fn reject_symlink_at(path: str, reason: str) needs { std.sys.Fs } fails { InvalidSkillInputError, std.sys.IoError } {
+    if lstat_maybe(path)? is .Some(st) && st.kind == .Symlink {
+        fail InvalidSkillInputError { reason: reason.clone() }
+    }
+}
+
+/// Checks `root` and every segment under `root` in `rel` with `lstat`, and confirms `resolve` stays inside `root`.
+fn ensure_safe_under(root: str, rel: str) needs { std.sys.Fs } fails { InvalidSkillInputError, std.sys.IoError } {
+    reject_symlink_at(root, "bot home directory must not be a symlink")?
+    let cur = root.clone()
+    let deepest = if lstat_maybe(root)?.is_some() { root.clone() } else { "" }
+    for seg in rel.split("/") {
+        if seg.is_empty() {
+            continue
+        }
+        if seg == "." || seg == ".." || seg.contains("\\") || seg.contains("\0") {
+            fail InvalidSkillInputError { reason: "path traversal is forbidden" }
+        }
+        cur = "$cur/$seg"
+        reject_symlink_at(cur, "symlinks are forbidden inside bot directory")?
+        if lstat_maybe(cur)?.is_some() {
+            deepest = cur.clone()
+        }
+    }
+    if !deepest.is_empty() && lstat_maybe(root)?.is_some() {
+        let resolved_root = std.sys.Fs.resolve(root)?
+        let resolved_target = std.sys.Fs.resolve(deepest)?
+        if resolved_target != resolved_root && !resolved_target.starts_with("$resolved_root/") {
+            fail InvalidSkillInputError { reason: "resolved path escapes bot home directory" }
+        }
+    }
+}
+
+fn read_skills_meta_checked(home_dir: str) -> (Vec<SkillRecord>, bool) needs { std.sys.Fs } fails { InvalidSkillInputError, std.sys.IoError, std.Malformed } {
+    ensure_safe_under(home_dir, SKILLS_META_FILE)?
+    let path = "$home_dir/$SKILLS_META_FILE"
+    if lstat_maybe(path)?.is_none() {
+        return ([], false)
+    }
+    let raw = std.sys.Fs.read_text(path)?
+    let parsed = std.json.decode<Vec<SkillRecord>>(raw) catch {
+        std.json.Bad { .. } => return ([], true)
+    }
+    (parsed, false)
+}
+
+fn read_skills_meta(home_dir: str) -> Vec<SkillRecord> needs { std.sys.Fs } fails { InvalidSkillInputError, std.sys.IoError, std.Malformed } {
+    let (records, _corrupt) = read_skills_meta_checked(home_dir)?
+    records
+}
+
+fn write_skills_meta(home_dir: str, records: Vec<SkillRecord>) needs { std.sys.Fs } fails { InvalidSkillInputError, std.sys.IoError } {
+    ensure_safe_under(home_dir, SKILLS_META_FILE)?
+    daemon.storage.write_private_atomic("$home_dir/$SKILLS_META_FILE", std.json.encode(records))?
+}
+
+fn extract_frontmatter_field(content: str, key: str) -> str {
+    let prefix = "$key:"
+    let lines = content.split("\n")
+    let limit = std.num.min(lines.len(), 40)
+    for i in 0..limit {
+        let line = lines[i].trim()
+        if line.starts_with(prefix) {
+            let val = line[prefix.len()..line.len()].trim()
+            if val.starts_with("\"") && val.ends_with("\"") && val.len() >= 2 {
+                return val[1..val.len() - 1].clone()
+            }
+            if val.starts_with("'") && val.ends_with("'") && val.len() >= 2 {
+                return val[1..val.len() - 1].clone()
+            }
+            return val
+        }
+    }
+    ""
+}
+
+fn read_prefix_text(path: str, max_bytes: u64) -> str needs { std.sys.Fs } {
+    let f = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { .. } => return ""
+    }
+    defer std.sys.Fs.close_quiet(move f)
+    let buf = std.bytes.Bytes.with_capacity(max_bytes)
+    let _ = try {
+        std.sys.Fs.read_at(f, 0, max_bytes, mut buf)?
+    } catch {
+        std.sys.IoError { .. } => 0
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+/// Reads a regular UTF-8 file once, refusing a symlink at the final component and anything above `max_bytes`.
+fn read_document_nofollow(path: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)?
+    std.text.from_utf8_slice(bytes.view_of())?
+}
+
+/// The one guarded read of a skill's `SKILL.md`: what the owner previews and what gets approved.
+fn read_skill_document(home_dir: str, name: str) -> str needs { std.sys.Fs } fails { InvalidSkillInputError, std.sys.IoError, std.Malformed } {
+    let rel = "skills/$name/SKILL.md"
+    ensure_safe_under(home_dir, rel)?
+    read_document_nofollow("$home_dir/$rel", MAX_SKILL_FILE_BYTES)?
+}
+
+/// `list_skills` as the owner reviews it: size, prompt-budget warning and, for skills awaiting approval,
+/// the part that would reach a prompt with the hash of the whole file.
+pub fn list_skill_previews(
+    mut db: bsqlite.Database,
+    bot_id: str,
+) -> Vec<protocol.SkillDto> needs { std.sys.Fs } fails { daemon.bots.BotNotFoundError, InvalidSkillInputError, bsqlite.Error, std.sys.IoError, std.Malformed } {
+    let bot = daemon.bots.get_bot(mut db, bot_id)?
+    let out: Vec<protocol.SkillDto> = []
+    for rec in list_skills(mut db, bot_id)? {
+        // A file that cannot be read safely shows no preview and no hash, so it cannot be approved.
+        let body: Option<str> = try {
+            .Some(read_skill_document(bot.home_dir, validate_skill_name(rec.name)?)?)
+        } catch {
+            InvalidSkillInputError { .. } | std.sys.IoError { .. } | std.Malformed { .. } => .None
+        }
+        let content = body ?? ""
+        let approved = rec.status == "approved"
+        let cut = content.floor_char_boundary(std.num.min(content.len(), MAX_SINGLE_SKILL_PROMPT_BYTES))
+        out.push(protocol.SkillDto {
+            bot_id: rec.bot_id.clone(),
+            name: rec.name.clone(),
+            description: rec.description.clone(),
+            source: rec.source.clone(),
+            status: rec.status.clone(),
+            path: rec.path.clone(),
+            updated_at: rec.updated_at.clone(),
+            content_hash: if approved {
+                rec.content_hash.clone()
+            } else if content.is_empty() {
+                ""
+            } else {
+                daemon.storage.sha256_hex(content)
+            },
+            preview: if approved { "" } else { content[0..cut].clone() },
+            size_bytes: content.len(),
+            over_budget: content.len() > MAX_SINGLE_SKILL_PROMPT_BYTES,
+        })
+    }
+    out
+}
+
+/// Current approval hash of skill `name`, or `.None` when it is not recorded as approved.
+fn approved_skill_hash(home_dir: str, name: str) -> Option<str> needs { std.sys.Fs } fails { InvalidSkillInputError, std.sys.IoError, std.Malformed } {
+    for rec in read_skills_meta(home_dir)? {
+        if rec.name == name && rec.status == "approved" && !rec.content_hash.is_empty() {
+            return .Some(rec.content_hash.clone())
+        }
+    }
+    .None
+}
+
+struct SkillHashRebind {
+    name: str
+    from_hash: str
+    to_hash: str
+    now: str
+}
+
+/// Moves an approved skill's `content_hash` from `from_hash` to `to_hash` atomically. Deliberately not `pub`:
+/// only an authorized `knowledge_diff` apply or revert may call it, with the hash of the bytes it wrote
+/// (never a hash re-read from disk, which would bless out-of-band tampering).
+/// Returns `false` without writing when the skill is no longer approved at either hash.
+fn rebind_approved_skill_hash(home_dir: str, rebind: SkillHashRebind) -> bool needs { std.sys.Fs } fails { InvalidSkillInputError, std.sys.IoError, std.Malformed } {
+    let next: Vec<SkillRecord> = []
+    let found = false
+    for rec in read_skills_meta(home_dir)? {
+        if rec.name == rebind.name && rec.status == "approved" && (rec.content_hash == rebind.from_hash || rec.content_hash == rebind.to_hash) {
+            found = true
+            next.push(SkillRecord {
+                bot_id: rec.bot_id.clone(),
+                name: rec.name.clone(),
+                description: rec.description.clone(),
+                source: rec.source.clone(),
+                status: rec.status.clone(),
+                path: rec.path.clone(),
+                content_hash: rebind.to_hash.clone(),
+                updated_at: rebind.now.clone(),
+            })
+        } else {
+            next.push(rec.clone())
+        }
+    }
+    if found {
+        write_skills_meta(home_dir, next)?
+    }
+    found
+}
+
+/// Lists all skills recorded or present in `<bot.home_dir>/skills/` safely (ignoring symlinks).
+pub fn list_skills(
+    mut db: bsqlite.Database,
+    bot_id: str,
+) -> Vec<SkillRecord> needs { std.sys.Fs } fails { daemon.bots.BotNotFoundError, InvalidSkillInputError, bsqlite.Error, std.sys.IoError, std.Malformed } {
+    let bot = daemon.bots.get_bot(mut db, bot_id)?
+    ensure_safe_under(bot.home_dir, "skills")?
+    let meta = read_skills_meta(bot.home_dir)?
+    let out: Vec<SkillRecord> = []
+    let seen: Vec<str> = []
+    for rec in meta {
+        out.push(rec.clone())
+        seen.push(rec.name.clone())
+    }
+    let skills_dir = "${bot.home_dir}/skills"
+    if lstat_maybe(skills_dir)?.is_some() {
+        let entries = std.sys.Fs.list(skills_dir)?
+        for entry in entries {
+            let valid_opt: Option<str> = try {
+                .Some(validate_skill_name(entry.name)?)
+            } catch {
+                InvalidSkillInputError { .. } => .None
+            }
+            let .Some(name) = valid_opt else { continue }
+            if seen.contains(name) {
+                continue
+            }
+            let dir_path = "$skills_dir/$name"
+            let st_opt = lstat_maybe(dir_path)?
+            if st_opt is .Some(st) && st.kind is .Dir {
+                let skill_file = "$dir_path/SKILL.md"
+                let desc = match lstat_maybe(skill_file)? {
+                    .Some(fst) if fst.kind is .File => extract_frontmatter_field(read_prefix_text(skill_file, MAX_DISCOVER_READ_BYTES), "description")
+                    _ => ""
+                }
+                out.push(SkillRecord {
+                    bot_id: bot.bot_id.clone(),
+                    name,
+                    description: desc,
+                    source: "local",
+                    status: "pending",
+                    path: skill_file,
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Scans standard Mac skill directories read-only without copying or executing anything.
+pub fn discover_mac_skills(
+    extra_dirs: Vec<str>,
+) -> Vec<DiscoveredSkill> needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let sources: Vec<(str, str)> = []
+    if !home.is_empty() {
+        sources.push(("claude", "$home/.claude/skills"))
+        sources.push(("agents", "$home/.agents/skills"))
+        sources.push(("codex", "$home/.codex/skills"))
+    }
+    for dir in extra_dirs {
+        if !dir.trim().is_empty() && !dir.contains("\0") {
+            sources.push(("custom", dir.trim()))
+        }
+    }
+    let out: Vec<DiscoveredSkill> = []
+    for (source, dir) in sources {
+        let dir_st: Option<std.sys.Stat> = try {
+            lstat_maybe(dir)?
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(st) = dir_st else { continue }
+        if st.kind != .Dir {
+            continue
+        }
+        let entries: Vec<std.sys.DirEntry> = try {
+            std.sys.Fs.list(dir)?
+        } catch {
+            std.sys.IoError { .. } => []
+        }
+        for entry in entries {
+            let valid_opt: Option<str> = try {
+                .Some(validate_skill_name(entry.name)?)
+            } catch {
+                InvalidSkillInputError { .. } => .None
+            }
+            let .Some(name) = valid_opt else { continue }
+            let skill_dir = "$dir/$name"
+            let entry_st: Option<std.sys.Stat> = try {
+                lstat_maybe(skill_dir)?
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            if !(entry_st is .Some(est) && est.kind is .Dir) {
+                continue
+            }
+            let skill_md = "$skill_dir/SKILL.md"
+            let file_st: Option<std.sys.Stat> = try {
+                lstat_maybe(skill_md)?
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            if !(file_st is .Some(fst) && fst.kind is .File) {
+                continue
+            }
+            let preview = read_prefix_text(skill_md, MAX_DISCOVER_READ_BYTES)
+            let desc = extract_frontmatter_field(preview, "description")
+            out.push(DiscoveredSkill {
+                name,
+                description: desc,
+                source: source.clone(),
+                source_path: skill_md,
+            })
+        }
+    }
+    out
+}
+
+fn default_skill_roots() -> Vec<str> needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() {
+        return []
+    }
+    ["$home/.claude/skills", "$home/.agents/skills", "$home/.codex/skills"]
+}
+
+fn read_skill_source_file(
+    raw_src: str,
+    allowed_roots: Vec<str>,
+) -> str needs { std.sys.Fs } fails { InvalidSkillInputError, std.sys.IoError, std.Malformed } {
+    let src = raw_src.trim()
+    if src.contains("\0") {
+        fail InvalidSkillInputError { reason: "source_path contains null byte" }
+    }
+    if !src.starts_with("/") {
+        fail InvalidSkillInputError { reason: "source_path must be an absolute path inside an allowed local skill directory" }
+    }
+    if src.ends_with("/") {
+        fail InvalidSkillInputError { reason: "source_path must be a regular file" }
+    }
+    for seg in src.split("/") {
+        if seg == "." || seg == ".." || seg.contains("\\") {
+            fail InvalidSkillInputError { reason: "source_path traversal is forbidden" }
+        }
+    }
+    let matched_root: Option<str> = .None
+    for raw_root in allowed_roots {
+        let root = daemon.storage.trim_trailing_slashes(raw_root.trim())
+        if root.is_empty() || root == "/" || !root.starts_with("/") || root.contains("\0") {
+            continue
+        }
+        if src.starts_with("$root/") {
+            matched_root = .Some(root)
+            break
+        }
+    }
+    let .Some(root) = matched_root else {
+        fail InvalidSkillInputError { reason: "source_path must reside inside an allowed local skill directory" }
+    }
+    let .Some(root_st) = lstat_maybe(root)? else {
+        fail InvalidSkillInputError { reason: "allowed skill root does not exist" }
+    }
+    if root_st.kind == .Symlink {
+        fail InvalidSkillInputError { reason: "allowed skill root must not be a symlink" }
+    }
+    if !(root_st.kind is .Dir) {
+        fail InvalidSkillInputError { reason: "allowed skill root must be a directory" }
+    }
+    let rel = src[root.len() + 1..src.len()].clone()
+    let parts = rel.split("/")
+    let cur = root.clone()
+    let last_st: Option<std.sys.Stat> = .None
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains("\\") || seg.contains("\0") {
+            fail InvalidSkillInputError { reason: "source_path traversal is forbidden" }
+        }
+        cur = "$cur/$seg"
+        let .Some(st) = lstat_maybe(cur)? else {
+            fail InvalidSkillInputError { reason: "source_path does not exist" }
+        }
+        if st.kind == .Symlink {
+            fail InvalidSkillInputError { reason: "source_path and its parent directories must not be symlinks" }
+        }
+        if i + 1 < parts.len() && !(st.kind is .Dir) {
+            fail InvalidSkillInputError { reason: "source_path parent is not a directory" }
+        }
+        last_st = .Some(st)
+    }
+    let .Some(final_st) = last_st else {
+        fail InvalidSkillInputError { reason: "source_path does not exist" }
+    }
+    if !(final_st.kind is .File) {
+        fail InvalidSkillInputError { reason: "source_path must be a regular file" }
+    }
+    if final_st.len > MAX_SKILL_FILE_BYTES {
+        fail InvalidSkillInputError { reason: "source_path exceeds 1 MiB limit" }
+    }
+    let resolved_root = std.sys.Fs.resolve(root)?
+    let resolved_src = std.sys.Fs.resolve(src)?
+    let resolved_prefix = if resolved_root == "/" { "/" } else { "$resolved_root/" }
+    if !resolved_src.starts_with(resolved_prefix) {
+        fail InvalidSkillInputError { reason: "resolved source_path escapes allowed local skill directory" }
+    }
+    std.sys.Fs.read_text(resolved_src)?
+}
+
+/// Imports a skill into `<bot.home_dir>/skills/<name>/SKILL.md` (`0600`) in `pending` state.
+/// Restricts `source_path` strictly to `~/.claude/skills`, `~/.agents/skills`, and `~/.codex/skills`.
+pub fn import_skill(
+    mut db: bsqlite.Database,
+    params: ImportSkillParams,
+    now: str,
+) -> SkillRecord needs { std.sys.Fs, std.sys.Env } fails { daemon.bots.BotNotFoundError, InvalidSkillInputError, bsqlite.Error, std.sys.IoError, std.Malformed } {
+    import_skill_with_roots(mut db, params, now, default_skill_roots())?
+}
+
+fn import_skill_with_roots(
+    mut db: bsqlite.Database,
+    params: ImportSkillParams,
+    now: str,
+    allowed_roots: Vec<str>,
+) -> SkillRecord needs { std.sys.Fs } fails { daemon.bots.BotNotFoundError, InvalidSkillInputError, bsqlite.Error, std.sys.IoError, std.Malformed } {
+    let bot = daemon.bots.get_bot(mut db, params.bot_id)?
+    let name = validate_skill_name(params.name)?
+    let rel_dir = "skills/$name"
+    let rel_file = "$rel_dir/SKILL.md"
+    ensure_safe_under(bot.home_dir, rel_file)?
+
+    let body = if !params.content.is_empty() {
+        if params.content.len() > MAX_SKILL_FILE_BYTES {
+            fail InvalidSkillInputError { reason: "skill content exceeds 1 MiB limit" }
+        }
+        params.content.clone()
+    } else if !params.source_path.trim().is_empty() {
+        read_skill_source_file(params.source_path, allowed_roots)?
+    } else {
+        fail InvalidSkillInputError { reason: "either content or source_path is required" }
+    }
+
+    let skills_root = "${bot.home_dir}/skills"
+    ensure_safe_under(bot.home_dir, "skills")?
+    daemon.storage.make_private_dir(skills_root)?
+    let skill_dir = "${bot.home_dir}/$rel_dir"
+    ensure_safe_under(bot.home_dir, rel_dir)?
+    daemon.storage.make_private_dir(skill_dir)?
+    ensure_safe_under(bot.home_dir, rel_file)?
+    let target = "${bot.home_dir}/$rel_file"
+    daemon.storage.write_private_atomic(target, body)?
+
+    let desc = if !params.description.trim().is_empty() {
+        params.description.trim()
+    } else {
+        extract_frontmatter_field(body, "description")
+    }
+    let rec = SkillRecord {
+        bot_id: bot.bot_id.clone(),
+        name: name.clone(),
+        description: desc,
+        source: if params.source.trim().is_empty() { "manual" } else { params.source.trim() },
+        status: "pending",
+        path: target,
+        updated_at: now.clone(),
+    }
+    let meta = read_skills_meta(bot.home_dir)?
+    let next: Vec<SkillRecord> = []
+    for existing in meta {
+        if existing.name != name {
+            next.push(existing.clone())
+        }
+    }
+    next.push(rec.clone())
+    write_skills_meta(bot.home_dir, next)?
+    rec
+}
+
+struct SkillStatusUpdate {
+    bot_id: str
+    name: str
+    status: str
+    now: str
+    /// `""` when the caller approves content it wrote itself.
+    expected_content_hash: str = ""
+}
+
+fn set_skill_status(
+    mut db: bsqlite.Database,
+    update: SkillStatusUpdate,
+) -> SkillRecord needs { std.sys.Fs } fails { daemon.bots.BotNotFoundError, InvalidSkillInputError, SkillNotFoundError, SkillContentConflictError, bsqlite.Error, std.sys.IoError, std.Malformed } {
+    let bot = daemon.bots.get_bot(mut db, update.bot_id)?
+    let name = validate_skill_name(update.name)?
+    ensure_safe_under(bot.home_dir, "skills/$name")?
+    let meta = read_skills_meta(bot.home_dir)?
+    let next: Vec<SkillRecord> = []
+    let updated: Option<SkillRecord> = .None
+    for existing in meta {
+        if existing.name == name {
+            let content_hash = if update.status == "approved" {
+                let body = try {
+                    read_skill_document(bot.home_dir, name)?
+                } catch {
+                    std.sys.IoError { .. } | std.Malformed { .. } => fail InvalidSkillInputError { reason: "SKILL.md of '$name' cannot be read safely; nothing was approved" }
+                    _ => ?
+                }
+                if body.is_empty() {
+                    fail InvalidSkillInputError { reason: "SKILL.md of '$name' is empty; nothing was approved" }
+                }
+                let hash = daemon.storage.sha256_hex(body)
+                if !update.expected_content_hash.is_empty() && update.expected_content_hash != hash {
+                    fail SkillContentConflictError { name: name.clone() }
+                }
+                hash
+            } else {
+                ""
+            }
+            let rec = SkillRecord {
+                bot_id: existing.bot_id.clone(),
+                name: existing.name.clone(),
+                description: existing.description.clone(),
+                source: existing.source.clone(),
+                status: update.status.clone(),
+                path: existing.path.clone(),
+                content_hash,
+                updated_at: update.now.clone(),
+            }
+            updated = .Some(rec.clone())
+            next.push(rec)
+        } else {
+            next.push(existing.clone())
+        }
+    }
+    let .Some(found) = updated else {
+        fail SkillNotFoundError { bot_id: bot.bot_id.clone(), name }
+    }
+    write_skills_meta(bot.home_dir, next)?
+    found
+}
+
+pub fn approve_skill(
+    mut db: bsqlite.Database,
+    bot_id: str,
+    name: str,
+    now: str,
+) -> SkillRecord needs { std.sys.Fs } fails { daemon.bots.BotNotFoundError, InvalidSkillInputError, SkillNotFoundError, bsqlite.Error, std.sys.IoError, std.Malformed } {
+    try {
+        set_skill_status(mut db, SkillStatusUpdate { bot_id: bot_id.clone(), name: name.clone(), status: "approved", now: now.clone() })?
+    } catch {
+        SkillContentConflictError { name: changed } => fail InvalidSkillInputError { reason: "SKILL.md of '$changed' changed while approving" }
+        _ => ?
+    }
+}
+
+/// Owner approval of a previewed skill: rejected without the previewed hash, or when the file is no longer
+/// the one previewed.
+pub fn approve_reviewed_skill(
+    mut db: bsqlite.Database,
+    params: SkillNameParams,
+    now: str,
+) -> SkillRecord needs { std.sys.Fs } fails { daemon.bots.BotNotFoundError, InvalidSkillInputError, SkillNotFoundError, SkillContentConflictError, bsqlite.Error, std.sys.IoError, std.Malformed } {
+    if params.expected_content_hash.is_empty() {
+        fail SkillContentConflictError { name: params.name.clone() }
+    }
+    set_skill_status(mut db, SkillStatusUpdate {
+        bot_id: params.bot_id.clone(),
+        name: params.name.clone(),
+        status: "approved",
+        now: now.clone(),
+        expected_content_hash: params.expected_content_hash.clone(),
+    })?
+}
+
+pub fn reject_skill(
+    mut db: bsqlite.Database,
+    bot_id: str,
+    name: str,
+    now: str,
+) -> SkillRecord needs { std.sys.Fs } fails { daemon.bots.BotNotFoundError, InvalidSkillInputError, SkillNotFoundError, bsqlite.Error, std.sys.IoError, std.Malformed } {
+    try {
+        set_skill_status(mut db, SkillStatusUpdate { bot_id: bot_id.clone(), name: name.clone(), status: "rejected", now: now.clone() })?
+    } catch {
+        SkillContentConflictError { name: changed } => fail InvalidSkillInputError { reason: "SKILL.md of '$changed' changed while rejecting" }
+        _ => ?
+    }
+}
+
+/// Safely removes `<bot.home_dir>/skills/<name>` after strict `lstat` symlink verification.
+pub fn remove_skill(
+    mut db: bsqlite.Database,
+    bot_id: str,
+    raw_name: str,
+) -> SkillRemovedResult needs { std.sys.Fs } fails { daemon.bots.BotNotFoundError, InvalidSkillInputError, bsqlite.Error, std.sys.IoError, std.Malformed } {
+    let bot = daemon.bots.get_bot(mut db, bot_id)?
+    let name = validate_skill_name(raw_name)?
+    let rel_dir = "skills/$name"
+    ensure_safe_under(bot.home_dir, rel_dir)?
+    let full_dir = "${bot.home_dir}/$rel_dir"
+    let removed = false
+    if lstat_maybe(full_dir)?.is_some() {
+        std.sys.Fs.remove_tree(full_dir)?
+        removed = true
+    }
+    let meta = read_skills_meta(bot.home_dir)?
+    let next: Vec<SkillRecord> = []
+    for existing in meta {
+        if existing.name == name {
+            removed = true
+        } else {
+            next.push(existing.clone())
+        }
+    }
+    write_skills_meta(bot.home_dir, next)?
+    SkillRemovedResult { bot_id: bot.bot_id.clone(), name, removed }
+}
+
+// --- Connectors (`<bot.home_dir>/connectors.json`, mode `0600`, zero raw secrets stored) ---
+
+fn ensure_connectors_safe(home_dir: str) needs { std.sys.Fs } fails { InvalidConnectorInputError, std.sys.IoError } {
+    try {
+        ensure_safe_under(home_dir, CONNECTORS_FILE)?
+    } catch {
+        InvalidSkillInputError { reason } => fail InvalidConnectorInputError { reason }
+        _ => ?
+    }
+}
+
+fn read_connectors_checked(home_dir: str) -> (Vec<ConnectorRecord>, bool) needs { std.sys.Fs } fails { InvalidConnectorInputError, std.sys.IoError, std.Malformed } {
+    ensure_connectors_safe(home_dir)?
+    let path = "$home_dir/$CONNECTORS_FILE"
+    if lstat_maybe(path)?.is_none() {
+        return ([], false)
+    }
+    let raw = std.sys.Fs.read_text(path)?
+    let parsed = std.json.decode<Vec<ConnectorRecord>>(raw) catch {
+        std.json.Bad { .. } => return ([], true)
+    }
+    (parsed, false)
+}
+
+fn read_connectors(home_dir: str) -> Vec<ConnectorRecord> needs { std.sys.Fs } fails { InvalidConnectorInputError, std.sys.IoError, std.Malformed } {
+    let (items, _corrupt) = read_connectors_checked(home_dir)?
+    items
+}
+
+fn write_connectors(home_dir: str, items: Vec<ConnectorRecord>) needs { std.sys.Fs } fails { InvalidConnectorInputError, std.sys.IoError } {
+    ensure_connectors_safe(home_dir)?
+    daemon.storage.write_private_atomic("$home_dir/$CONNECTORS_FILE", std.json.encode(items))?
+}
+
+/// Lists connectors for a bot, returning ONLY masked key references (`has_secret`, `secret_refs`, `env_refs`).
+pub fn list_connectors(
+    mut db: bsqlite.Database,
+    bot_id: str,
+) -> Vec<ConnectorRecord> needs { std.sys.Fs } fails { daemon.bots.BotNotFoundError, InvalidConnectorInputError, bsqlite.Error, std.sys.IoError, std.Malformed } {
+    let bot = daemon.bots.get_bot(mut db, bot_id)?
+    read_connectors(bot.home_dir)?
+}
+
+/// Returns `true` when `raw` is a security-sensitive environment variable name that connectors must never override.
+pub fn is_forbidden_env_ref_name(raw: str) -> bool {
+    let upper = std.text.ascii_upper_str(raw.trim())
+    let exact: [str; 14] = [
+        "PATH", "HOME", "SHELL", "USER", "LOGNAME", "TERM", "TMPDIR",
+        "IFS", "ENV", "BASH_ENV", "NODE_OPTIONS", "PYTHONPATH", "RUBYOPT", "PERL5OPT",
+    ]
+    for name in exact {
+        if upper == name {
+            return true
+        }
+    }
+    let prefixes: [str; 6] = ["LD_", "DYLD_", "CLAUDE", "GIT_SSH", "SSH_", "FORJAR_"]
+    for prefix in prefixes {
+        if upper.starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates a connector `env_refs` variable name: must be a valid secret key and not security-sensitive.
+pub fn validate_env_ref_name(raw: str) -> str fails { InvalidConnectorInputError } {
+    let key = try {
+        validate_secret_key(raw)?
+    } catch {
+        InvalidSecretKeyError { key, reason } => fail InvalidConnectorInputError { reason: "invalid env_ref '$key': $reason" }
+    }
+    if is_forbidden_env_ref_name(key) {
+        fail InvalidConnectorInputError { reason: "env_ref '$key' is forbidden because it is a security-sensitive environment variable" }
+    }
+    key
+}
+
+fn check_no_raw_secret_leak(haystack: str, secrets: Vec<SecretEntry>, field: str) fails { InvalidConnectorInputError } {
+    for entry in secrets {
+        if !entry.value.is_empty() && haystack.contains(entry.value) {
+            fail InvalidConnectorInputError { reason: "raw secret value for '${entry.key}' must not appear in connector $field; use {{secret:${entry.key}}}" }
+        }
+    }
+    if protocol.contains_raw_secret_pattern(haystack) {
+        fail InvalidConnectorInputError { reason: "raw secret pattern must not appear in connector $field; reference {{secret:KEY}} instead" }
+    }
+}
+
+/// Adds or replaces a connector. Any supplied secret values are written ONLY to `<FORJAR_HOME>/secrets` (`0600`).
+pub fn add_connector(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    params: AddConnectorParams,
+    now: str,
+) -> ConnectorRecord needs { std.sys.Fs } fails { daemon.bots.BotNotFoundError, InvalidConnectorInputError, InvalidSecretKeyError, InvalidSecretValueError, SecretSymlinkError, bsqlite.Error, std.sys.IoError, std.Malformed } {
+    let bot = daemon.bots.get_bot(mut db, params.bot_id)?
+    let name = validate_connector_name(params.name)?
+    ensure_connectors_safe(bot.home_dir)?
+
+    if params.command.trim().is_empty() && params.url.trim().is_empty() {
+        fail InvalidConnectorInputError { reason: "connector requires either command or url" }
+    }
+
+    let env_refs: Vec<str> = []
+    for raw_k in params.env_refs {
+        let k = validate_env_ref_name(raw_k)?
+        if !env_refs.contains(k) {
+            env_refs.push(k)
+        }
+    }
+    let secret_refs: Vec<str> = []
+    for k in extract_secret_refs(params.command) {
+        if !secret_refs.contains(k) { secret_refs.push(k.clone()) }
+    }
+    for arg in params.args {
+        for k in extract_secret_refs(arg) {
+            if !secret_refs.contains(k) { secret_refs.push(k.clone()) }
+        }
+    }
+    for k in extract_secret_refs(params.url) {
+        if !secret_refs.contains(k) { secret_refs.push(k.clone()) }
+    }
+    for k in env_refs {
+        if !secret_refs.contains(k) { secret_refs.push(k.clone()) }
+    }
+
+    let existing_secrets = load_secrets(paths)?
+    let check_secrets: Vec<SecretEntry> = []
+    let param_keys: Vec<str> = []
+    for entry in params.secrets {
+        check_secrets.push(entry.clone())
+        if !param_keys.contains(entry.key) {
+            param_keys.push(entry.key.clone())
+        }
+    }
+    for k in secret_refs {
+        if !param_keys.contains(k) {
+            if existing_secrets.get_view(k) is .Some(val) && !val.is_empty() {
+                check_secrets.push(SecretEntry { key: k.clone(), value: val.to_owned() })
+            }
+        }
+    }
+
+    check_no_raw_secret_leak(params.command, check_secrets, "command")?
+    check_no_raw_secret_leak(params.url, check_secrets, "url")?
+    for arg in params.args {
+        check_no_raw_secret_leak(arg, check_secrets, "args")?
+    }
+
+    // Validate and store raw secret values ONLY in the 0600 secrets file (never in connectors.json or data.db).
+    for entry in params.secrets {
+        let k = validate_secret_key(entry.key)?
+        set_secret(paths, k, entry.value)?
+        if !secret_refs.contains(k) {
+            secret_refs.push(k)
+        }
+    }
+
+    let rec = ConnectorRecord {
+        name: name.clone(),
+        command: params.command.trim(),
+        args: params.args.clone(),
+        url: params.url.trim(),
+        env_refs,
+        has_secret: !secret_refs.is_empty(),
+        secret_refs,
+        created_at: now.clone(),
+    }
+    let current = read_connectors(bot.home_dir)?
+    let next: Vec<ConnectorRecord> = []
+    for existing in current {
+        if existing.name != name {
+            next.push(existing.clone())
+        }
+    }
+    next.push(rec.clone())
+    write_connectors(bot.home_dir, next)?
+    rec
+}
+
+pub fn remove_connector(
+    mut db: bsqlite.Database,
+    bot_id: str,
+    raw_name: str,
+) -> ConnectorRemovedResult needs { std.sys.Fs } fails { daemon.bots.BotNotFoundError, InvalidConnectorInputError, bsqlite.Error, std.sys.IoError, std.Malformed } {
+    let bot = daemon.bots.get_bot(mut db, bot_id)?
+    let name = validate_connector_name(raw_name)?
+    let current = read_connectors(bot.home_dir)?
+    let next: Vec<ConnectorRecord> = []
+    let removed = false
+    for existing in current {
+        if existing.name == name {
+            removed = true
+        } else {
+            next.push(existing.clone())
+        }
+    }
+    write_connectors(bot.home_dir, next)?
+    ConnectorRemovedResult { bot_id: bot.bot_id.clone(), name, removed }
+}
+
+/// Resolves in-memory environment key/value pairs for a bot's connector `env_refs` from the `0600` secrets file.
+/// Secret values are NEVER persisted to SQLite, `connectors.json`, `event_log`, or logs.
+pub fn resolve_connector_env(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    bot_id: str,
+) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let connectors = list_connectors(mut db, bot_id) catch {
+        daemon.bots.BotNotFoundError { .. }
+        | InvalidConnectorInputError { .. }
+        | bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader
+        | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage
+        | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full
+        | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch
+        | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom
+        | std.sys.IoError { .. }
+        | std.Malformed { .. } => return []
+    }
+    if connectors.is_empty() {
+        return []
+    }
+    let secrets = load_secrets(paths) catch {
+        InvalidSecretKeyError { .. }
+        | SecretSymlinkError { .. }
+        | std.sys.IoError { .. }
+        | std.Malformed { .. } => return []
+    }
+    let out: Vec<(str, str)> = []
+    let seen_keys: Vec<str> = []
+    for conn in connectors {
+        let all_keys: Vec<str> = []
+        for k in conn.env_refs {
+            all_keys.push(k.clone())
+        }
+        for k in conn.secret_refs {
+            all_keys.push(k.clone())
+        }
+        for key in all_keys {
+            let valid_opt: Option<str> = try {
+                .Some(validate_env_ref_name(key)?)
+            } catch {
+                InvalidConnectorInputError { .. } => .None
+            }
+            let .Some(safe_key) = valid_opt else { continue }
+            if seen_keys.contains(safe_key) {
+                continue
+            }
+            let resolved_opt: Option<str> = try {
+                .Some(resolve_secrets_text("{{secret:$safe_key}}", secrets)?)
+            } catch {
+                InvalidSecretKeyError { .. } | MissingSecretError { .. } => .None
+            }
+            if resolved_opt is .Some(val) {
+                seen_keys.push(safe_key.clone())
+                out.push((safe_key, val))
+            }
+        }
+    }
+    out
+}
+
+pub const MAX_SINGLE_SKILL_PROMPT_BYTES: u64 = 8_192
+pub const MAX_TOTAL_SKILLS_PROMPT_BYTES: u64 = 32_768
+
+/// Inputs used to construct engine MCP config JSON (`--mcp-config` for Claude, `mcpServers` for ACP).
+@derive(std.Eq, std.Show)
+pub struct McpConfigSpec {
+    pub daemon_exe: str
+    pub sock: str
+    pub bot_id: str
+    pub chat_id: str = ""
+    pub worker_id: str = ""
+    pub role: str = "bot"
+    pub connectors: Vec<ConnectorRecord> = []
+    pub resolved_env: Vec<(str, str)> = []
+}
+
+fn mcp_env_entries_json(spec: McpConfigSpec) -> str {
+    let pairs: Vec<str> = [
+        "\"FORJAR_SOCK\":${std.json.encode(spec.sock)}",
+        "\"FORJAR_BOT_ID\":${std.json.encode(spec.bot_id)}",
+        "\"FORJAR_ROLE\":${std.json.encode(spec.role)}",
+    ]
+    if !spec.chat_id.is_empty() {
+        pairs.push("\"FORJAR_CHAT_ID\":${std.json.encode(spec.chat_id)}")
+    }
+    if !spec.worker_id.is_empty() {
+        pairs.push("\"FORJAR_WORKER_ID\":${std.json.encode(spec.worker_id)}")
+    }
+    "{${std.text.join(pairs, ",")}}"
+}
+
+/// Builds a Claude-compatible `--mcp-config` JSON document containing the scoped `forjar-bots` stdio bridge
+/// plus all configured connectors from `connectors.json` (never writing raw secret values to disk).
+pub fn build_mcp_config_json(spec: McpConfigSpec) -> str {
+    let servers: Vec<str> = []
+    let args_json = "[\"mcp\",\"--sock\",${std.json.encode(spec.sock)}]"
+    servers.push("\"forjar-bots\":{\"command\":${std.json.encode(spec.daemon_exe)},\"args\":$args_json,\"env\":${mcp_env_entries_json(spec)}}")
+    for conn in spec.connectors {
+        if conn.name == "forjar-bots" {
+            continue
+        }
+        if !conn.command.trim().is_empty() {
+            let env_pairs: Vec<str> = []
+            for key in conn.env_refs {
+                if !is_forbidden_env_ref_name(key) {
+                    let ref_val = "$${$key}"
+                    env_pairs.push("${std.json.encode(key)}:${std.json.encode(ref_val)}")
+                }
+            }
+            let env_field = if env_pairs.is_empty() {
+                ""
+            } else {
+                ",\"env\":{${std.text.join(env_pairs, ",")}}"
+            }
+            servers.push("${std.json.encode(conn.name)}:{\"command\":${std.json.encode(conn.command)},\"args\":${std.json.encode(conn.args)}$env_field}")
+        } else if !conn.url.trim().is_empty() {
+            servers.push("${std.json.encode(conn.name)}:{\"type\":\"http\",\"url\":${std.json.encode(conn.url)}}")
+        }
+    }
+    "{\"mcpServers\":{${std.text.join(servers, ",")}}}"
+}
+
+/// Substitutes `{{secret:KEY}}` placeholders in memory using `resolved_env` (never written to disk).
+fn substitute_connector_secrets(raw: str, resolved_env: [(str, str)]) -> str {
+    let out = raw.clone()
+    let refs = extract_secret_refs(raw)
+    for key in refs {
+        if is_forbidden_env_ref_name(key) {
+            continue
+        }
+        for (rk, rv) in resolved_env {
+            if rk == key {
+                out = out.replace("{{secret:$key}}", rv)
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Builds an ACP `session/new` / `session/load` `mcpServers` JSON array containing `forjar-bots`,
+/// stdio connectors, and HTTP/URL connectors with in-memory `{{secret:KEY}}` substitution.
+pub fn build_acp_mcp_servers_json(spec: McpConfigSpec) -> str {
+    let servers: Vec<str> = []
+    let forjar_env: Vec<str> = [
+        "{\"name\":\"FORJAR_SOCK\",\"value\":${std.json.encode(spec.sock)}}",
+        "{\"name\":\"FORJAR_BOT_ID\",\"value\":${std.json.encode(spec.bot_id)}}",
+        "{\"name\":\"FORJAR_ROLE\",\"value\":${std.json.encode(spec.role)}}",
+    ]
+    if !spec.chat_id.is_empty() {
+        forjar_env.push("{\"name\":\"FORJAR_CHAT_ID\",\"value\":${std.json.encode(spec.chat_id)}}")
+    }
+    if !spec.worker_id.is_empty() {
+        forjar_env.push("{\"name\":\"FORJAR_WORKER_ID\",\"value\":${std.json.encode(spec.worker_id)}}")
+    }
+    servers.push("{\"name\":\"forjar-bots\",\"command\":${std.json.encode(spec.daemon_exe)},\"args\":[\"mcp\",\"--sock\",${std.json.encode(spec.sock)}],\"env\":[${std.text.join(forjar_env, ",")}]}")
+    for conn in spec.connectors {
+        if conn.name == "forjar-bots" {
+            continue
+        }
+        if !conn.command.trim().is_empty() {
+            let cmd = substitute_connector_secrets(conn.command.trim(), spec.resolved_env.view_of())
+            let args: Vec<str> = []
+            for a in conn.args {
+                args.push(substitute_connector_secrets(a, spec.resolved_env.view_of()))
+            }
+            let conn_env: Vec<str> = []
+            for key in conn.env_refs {
+                if is_forbidden_env_ref_name(key) {
+                    continue
+                }
+                for (rk, rv) in spec.resolved_env {
+                    if rk == key {
+                        conn_env.push("{\"name\":${std.json.encode(key)},\"value\":${std.json.encode(rv)}}")
+                        break
+                    }
+                }
+            }
+            servers.push("{\"name\":${std.json.encode(conn.name)},\"command\":${std.json.encode(cmd)},\"args\":${std.json.encode(args)},\"env\":[${std.text.join(conn_env, ",")}]}")
+        } else if !conn.url.trim().is_empty() {
+            let url = substitute_connector_secrets(conn.url.trim(), spec.resolved_env.view_of())
+            servers.push("{\"type\":\"http\",\"name\":${std.json.encode(conn.name)},\"url\":${std.json.encode(url)}}")
+        }
+    }
+    "[${std.text.join(servers, ",")}]"
+}
+
+fn contains_secret_template_or_value(text: str, resolved_env: [(str, str)]) -> bool {
+    if text.contains("{{secret:") || protocol.contains_raw_secret_pattern(text) {
+        return true
+    }
+    let trimmed = text.trim()
+    for (_k, v) in resolved_env {
+        if v.is_empty() {
+            continue
+        }
+        if v.len() >= 6 {
+            if text.contains(v) {
+                return true
+            }
+        } else if trimmed == v
+            || text.contains("=$v")
+            || text.contains(":$v")
+            || text.contains(" $v")
+            || text.contains("$v ")
+            || text.contains("?$v")
+            || text.contains("&$v")
+            || text.contains("\"$v\"")
+            || text.contains("'$v'")
+        {
+            return true
+        }
+    }
+    false
+}
+
+fn first_safe_bearer_env_var(conn: ConnectorRecord) -> Option<str> {
+    for key in conn.env_refs {
+        let valid_opt: Option<str> = try {
+            .Some(validate_env_ref_name(key)?)
+        } catch {
+            InvalidConnectorInputError { .. } => .None
+        }
+        if valid_opt is .Some(safe_key) {
+            return .Some(safe_key)
+        }
+    }
+    for key in conn.secret_refs {
+        let valid_opt: Option<str> = try {
+            .Some(validate_env_ref_name(key)?)
+        } catch {
+            InvalidConnectorInputError { .. } => .None
+        }
+        if valid_opt is .Some(safe_key) {
+            return .Some(safe_key)
+        }
+    }
+    .None
+}
+
+/// Builds Codex `-c mcp_servers.<name>...` CLI flag pairs for configured connectors.
+/// NEVER puts raw secret values or expanded `{{secret:KEY}}` templates into argv:
+/// - stdio connectors with `env_refs` emit `env_vars=["KEY1","KEY2"]` (names only);
+/// - stdio connectors whose command or args contain secret templates/values are skipped;
+/// - HTTP connectors omit URLs containing secret templates/values and emit `bearer_token_env_var="KEY"`.
+pub fn build_codex_mcp_flags(connectors: Vec<ConnectorRecord>, resolved_env: [(str, str)]) -> Vec<str> {
+    let flags: Vec<str> = []
+    for conn in connectors {
+        if conn.name == "forjar-bots" {
+            continue
+        }
+        let name_ok: Option<str> = try {
+            .Some(validate_connector_name(conn.name)?)
+        } catch {
+            InvalidConnectorInputError { .. } => .None
+        }
+        let .Some(safe_name) = name_ok else { continue }
+        if !conn.command.trim().is_empty() {
+            let cmd = conn.command.trim()
+            if contains_secret_template_or_value(cmd, resolved_env) {
+                continue
+            }
+            let arg_has_secret = for a in conn.args {
+                if contains_secret_template_or_value(a, resolved_env) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if arg_has_secret {
+                continue
+            }
+            flags.push("-c")
+            flags.push("mcp_servers.$safe_name.command=${std.json.encode(cmd)}")
+            if !conn.args.is_empty() {
+                flags.push("-c")
+                flags.push("mcp_servers.$safe_name.args=${std.json.encode(conn.args)}")
+            }
+            let env_var_names: Vec<str> = []
+            for key in conn.env_refs {
+                let valid_opt: Option<str> = try {
+                    .Some(validate_env_ref_name(key)?)
+                } catch {
+                    InvalidConnectorInputError { .. } => .None
+                }
+                if valid_opt is .Some(safe_key) && !env_var_names.contains(safe_key) {
+                    env_var_names.push(safe_key)
+                }
+            }
+            if !env_var_names.is_empty() {
+                flags.push("-c")
+                flags.push("mcp_servers.$safe_name.env_vars=${std.json.encode(env_var_names)}")
+            }
+        } else if !conn.url.trim().is_empty() {
+            let url = conn.url.trim()
+            if contains_secret_template_or_value(url, resolved_env) {
+                continue
+            }
+            flags.push("-c")
+            flags.push("mcp_servers.$safe_name.url=${std.json.encode(url)}")
+            if first_safe_bearer_env_var(conn) is .Some(bearer_key) {
+                flags.push("-c")
+                flags.push("mcp_servers.$safe_name.bearer_token_env_var=${std.json.encode(bearer_key)}")
+            }
+        }
+    }
+    flags
+}
+
+/// Splits a single command string (e.g. `npx -y "@scope/pkg"`) into `(command, args)` respecting quotes and UTF-8 bytes.
+pub fn split_command_args(raw: str) -> (str, Vec<str>) {
+    let tokens: Vec<str> = []
+    let cur: Vec<u8> = []
+    let in_single = false
+    let in_double = false
+    let escaped = false
+    for i in 0..raw.len() {
+        let ch = raw.byte(i)
+        if escaped {
+            cur.push(ch)
+            escaped = false
+            continue
+        }
+        if ch == '\\' && !in_single {
+            escaped = true
+            continue
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single
+            continue
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double
+            continue
+        }
+        if (ch == ' ' || ch == '\t') && !in_single && !in_double {
+            if !cur.is_empty() {
+                tokens.push(std.text.from_utf8_lossy(cur.view_of()))
+                cur = []
+            }
+            continue
+        }
+        cur.push(ch)
+    }
+    if !cur.is_empty() {
+        tokens.push(std.text.from_utf8_lossy(cur.view_of()))
+    }
+    if tokens.is_empty() {
+        return ("", [])
+    }
+    let cmd = tokens[0].clone()
+    let args: Vec<str> = []
+    for i in 1..tokens.len() {
+        args.push(tokens[i].clone())
+    }
+    (cmd, args)
+}
+
+/// Returns the list of required `env_refs` / `secret_refs` keys missing from `resolved_env`.
+pub fn connector_missing_keys(conn: ConnectorRecord, resolved_env: [(str, str)]) -> Vec<str> {
+    let missing: Vec<str> = []
+    for k in conn.env_refs {
+        let found = for (rk, rv) in resolved_env {
+            if rk == k && !rv.is_empty() { break true }
+        } else {
+            false
+        }
+        if !found && !missing.contains(k) {
+            missing.push(k.clone())
+        }
+    }
+    for k in conn.secret_refs {
+        let found = for (rk, rv) in resolved_env {
+            if rk == k && !rv.is_empty() { break true }
+        } else {
+            false
+        }
+        if !found && !missing.contains(k) {
+            missing.push(k.clone())
+        }
+    }
+    missing
+}
+
+/// Safely scans known macOS MCP config files (`~/.claude.json`, `~/.cursor/mcp.json`) for connector specs.
+/// Never returns raw secret values — only env var key names!
+pub fn discover_mac_connectors() -> Vec<protocol.DiscoveredConnectorDto> needs { std.sys.Env, std.sys.Fs } {
+    let home = (std.sys.Env.var("HOME") ?? "").trim()
+    if home.is_empty() {
+        return []
+    }
+    let candidates: [str; 2] = ["$home/.claude.json", "$home/.cursor/mcp.json"]
+    let out: Vec<protocol.DiscoveredConnectorDto> = []
+    let seen: Vec<str> = []
+    for path in candidates {
+        let raw_opt: Option<std.bytes.Bytes> = try {
+            .Some(std.sys.Fs.read_regular_bounded_nofollow(path, 262_144u64)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(bytes) = raw_opt else { continue }
+        let doc = std.json.decode_bytes<std.json.Value>(bytes.view_of()) catch {
+            std.json.Bad { .. } => continue
+        }
+        let .Object { keys, values } = doc else { continue }
+        for i in 0..keys.len() {
+            if keys.get(i) != "mcpServers" {
+                continue
+            }
+            let .Object { keys: sks, values: svs } = values.get(i) else { continue }
+            for si in 0..sks.len() {
+                let sname = sks.get(si).trim()
+                if sname.is_empty() || seen.contains(sname) {
+                    continue
+                }
+                let .Object { keys: fk, values: fv } = svs.get(si) else { continue }
+                let command = ""
+                let args: Vec<str> = []
+                let url = ""
+                let env_keys: Vec<str> = []
+                for fi in 0..fk.len() {
+                    let k = fk.get(fi)
+                    let v = fv.get(fi)
+                    if k == "command" {
+                        if v is .Str { value } { command = value.trim() }
+                    } else if k == "url" {
+                        if v is .Str { value } { url = value.trim() }
+                    } else if k == "args" {
+                        if v is .List { items } {
+                            for ai in 0..items.len() {
+                                if items.get(ai) is .Str { value } {
+                                    args.push(value.clone())
+                                }
+                            }
+                        }
+                    } else if k == "env" {
+                        if v is .Object { keys: ek, .. } {
+                            for ei in 0..ek.len() {
+                                env_keys.push(ek.get(ei).clone())
+                            }
+                        }
+                    }
+                }
+                if !command.is_empty() || !url.is_empty() {
+                    seen.push(sname.clone())
+                    out.push(protocol.DiscoveredConnectorDto {
+                        name: sname,
+                        transport: if !url.is_empty() { "url" } else { "command" },
+                        command,
+                        args,
+                        url,
+                        env_keys,
+                        source_file: path.clone(),
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Loads ONLY approved skills' markdown bodies for prompt injection, strictly rejecting symlinks
+/// and capping both per-skill and total byte length on UTF-8 boundaries.
+pub struct SkillsPromptLoadResult {
+    pub prompt: str = ""
+    pub warnings: Vec<str> = []
+    pub missing_or_invalid: bool = false
+}
+
+fn load_verified_approved_skill_body(
+    home_dir: str,
+    sk: SkillRecord,
+) -> (Option<str>, Option<str>) needs { std.sys.Fs } {
+    let rel_file = "skills/${sk.name}/SKILL.md"
+    let safe_ok: bool = try {
+        ensure_safe_under(home_dir, rel_file)?
+        true
+    } catch {
+        InvalidSkillInputError { .. } | std.sys.IoError { .. } => false
+    }
+    if !safe_ok {
+        return (.None, .Some("Skill '${sk.name}' skipped (unsafe symlink or path)."))
+    }
+    let full = "$home_dir/$rel_file"
+    let st_opt: Option<std.sys.Stat> = try {
+        lstat_maybe(full)?
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if !(st_opt is .Some(st) && st.kind is .File) {
+        return (.None, .Some("Skill '${sk.name}' could not be loaded (missing or not a file)."))
+    }
+    // Reject unhashed or tampered skills edited on disk after approval (content_hash invariant).
+    let expected_hash = sk.content_hash.trim()
+    if expected_hash.is_empty() {
+        return (.None, .Some("Skill '${sk.name}' skipped (missing approval hash)."))
+    }
+    // Single read: the bytes that are hashed are exactly the bytes injected (no TOCTOU window).
+    let disk_opt: Option<str> = try { .Some(read_document_nofollow(full, MAX_SKILL_FILE_BYTES)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+    let .Some(disk_full) = disk_opt else {
+        return (.None, .Some("Skill '${sk.name}' could not be read."))
+    }
+    if disk_full.is_empty() || daemon.storage.sha256_hex(disk_full) != expected_hash {
+        return (.None, .Some("Skill '${sk.name}' skipped (file modified after approval)."))
+    }
+    let cut = disk_full.floor_char_boundary(std.num.min(disk_full.len(), MAX_SINGLE_SKILL_PROMPT_BYTES))
+    let raw = disk_full[0..cut].trim()
+    if raw.is_empty() {
+        return (.None, .None)
+    }
+    (.Some(raw), .None)
+}
+
+/// Loads approved skills' markdown bodies along with concise diagnostic warnings for any degraded load.
+pub fn load_approved_skills_prompt_checked(
+    mut db: bsqlite.Database,
+    bot_id: str,
+) -> SkillsPromptLoadResult needs { std.sys.Fs } {
+    let warnings: Vec<str> = []
+    let bot_opt: Option<daemon.bots.Bot> = try {
+        .Some(daemon.bots.get_bot(mut db, bot_id)?)
+    } catch {
+        daemon.bots.BotNotFoundError { .. }
+        | bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader
+        | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage
+        | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full
+        | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch
+        | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => .None
+    }
+    let .Some(bot) = bot_opt else {
+        return SkillsPromptLoadResult {}
+    }
+    let meta_opt: Option<(Vec<SkillRecord>, bool)> = try {
+        .Some(read_skills_meta_checked(bot.home_dir)?)
+    } catch {
+        InvalidSkillInputError { .. } | std.sys.IoError { .. } | std.Malformed { .. } => {
+            warnings.push("Skills metadata could not be read — approved skills skipped.")
+            .None
+        }
+    }
+    let .Some((skills, meta_corrupt)) = meta_opt else {
+        return SkillsPromptLoadResult { warnings }
+    }
+    if meta_corrupt {
+        warnings.push("Skills metadata is corrupt — approved skills skipped.")
+        return SkillsPromptLoadResult { warnings }
+    }
+    let sections: Vec<str> = []
+    let total_bytes: u64 = 0
+    for sk in skills {
+        if sk.status != "approved" {
+            continue
+        }
+        if total_bytes >= MAX_TOTAL_SKILLS_PROMPT_BYTES {
+            break
+        }
+        let (body_opt, warn_opt) = load_verified_approved_skill_body(bot.home_dir, sk)
+        if warn_opt is .Some(w) {
+            warnings.push(w)
+            continue
+        }
+        let .Some(raw) = body_opt else {
+            continue
+        }
+        let remaining = MAX_TOTAL_SKILLS_PROMPT_BYTES - total_bytes
+        let clipped = if raw.len() > remaining {
+            raw[0..raw.floor_char_boundary(remaining)].clone()
+        } else {
+            raw
+        }
+        sections.push("### Skill: ${sk.name}\n$clipped")
+        total_bytes += clipped.len()
+    }
+    let prompt = if sections.is_empty() {
+        ""
+    } else {
+        "## Approved Skills\n\n${std.text.join(sections, "\n\n")}"
+    }
+    SkillsPromptLoadResult { prompt, warnings }
+}
+
+/// When `required_names` is non-empty, loads ONLY those approved skills in order and sets
+/// `missing_or_invalid = true` (with a diagnostic warning) if any required skill is missing,
+/// unapproved, symlinked, unhashed, or tampered after approval.
+/// When `required_names` is empty, delegates to `load_approved_skills_prompt_checked`.
+pub fn load_selected_approved_skills_prompt_checked(
+    mut db: bsqlite.Database,
+    bot_id: str,
+    required_names: [str],
+) -> SkillsPromptLoadResult needs { std.sys.Fs } {
+    if required_names.len() == 0 {
+        return load_approved_skills_prompt_checked(mut db, bot_id)
+    }
+    let warnings: Vec<str> = []
+    let bot_opt: Option<daemon.bots.Bot> = try {
+        .Some(daemon.bots.get_bot(mut db, bot_id)?)
+    } catch {
+        daemon.bots.BotNotFoundError { .. }
+        | bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader
+        | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage
+        | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full
+        | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch
+        | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => .None
+    }
+    let .Some(bot) = bot_opt else {
+        warnings.push("Bot '$bot_id' not found — required skills unavailable.")
+        return SkillsPromptLoadResult { warnings, missing_or_invalid: true }
+    }
+    let meta_opt: Option<(Vec<SkillRecord>, bool)> = try {
+        .Some(read_skills_meta_checked(bot.home_dir)?)
+    } catch {
+        InvalidSkillInputError { .. } | std.sys.IoError { .. } | std.Malformed { .. } => {
+            warnings.push("Skills metadata could not be read — required skills unavailable.")
+            .None
+        }
+    }
+    let .Some((skills, meta_corrupt)) = meta_opt else {
+        return SkillsPromptLoadResult { warnings, missing_or_invalid: true }
+    }
+    if meta_corrupt {
+        warnings.push("Skills metadata is corrupt — required skills unavailable.")
+        return SkillsPromptLoadResult { warnings, missing_or_invalid: true }
+    }
+    let sections: Vec<str> = []
+    let total_bytes: u64 = 0
+    let seen: Vec<str> = []
+    let missing_or_invalid = false
+    for raw_name in required_names {
+        let valid_opt: Option<str> = try {
+            .Some(validate_skill_name(raw_name)?)
+        } catch {
+            InvalidSkillInputError { .. } => .None
+        }
+        let .Some(name) = valid_opt else {
+            warnings.push("Required skill '$raw_name' is invalid.")
+            missing_or_invalid = true
+            continue
+        }
+        if seen.contains(name) {
+            continue
+        }
+        seen.push(name.clone())
+        let matched: Option<SkillRecord> = for sk in skills {
+            if sk.name == name {
+                break .Some(sk.clone())
+            }
+        } else {
+            .None
+        }
+        let .Some(sk) = matched else {
+            warnings.push("Required skill '$name' is missing.")
+            missing_or_invalid = true
+            continue
+        }
+        if sk.status != "approved" {
+            warnings.push("Required skill '$name' is not approved (status: ${sk.status}).")
+            missing_or_invalid = true
+            continue
+        }
+        let (body_opt, warn_opt) = load_verified_approved_skill_body(bot.home_dir, sk)
+        if warn_opt is .Some(w) {
+            warnings.push(w)
+            missing_or_invalid = true
+            continue
+        }
+        let .Some(raw) = body_opt else {
+            warnings.push("Required skill '$name' is empty.")
+            missing_or_invalid = true
+            continue
+        }
+        if total_bytes >= MAX_TOTAL_SKILLS_PROMPT_BYTES {
+            warnings.push("Required skill '$name' exceeded total skills prompt limit.")
+            missing_or_invalid = true
+            continue
+        }
+        let remaining = MAX_TOTAL_SKILLS_PROMPT_BYTES - total_bytes
+        let clipped = if raw.len() > remaining {
+            raw[0..raw.floor_char_boundary(remaining)].clone()
+        } else {
+            raw
+        }
+        sections.push("### Skill: $name\n$clipped")
+        total_bytes += clipped.len()
+    }
+    let prompt = if sections.is_empty() {
+        ""
+    } else {
+        "## Approved Skills\n\n${std.text.join(sections, "\n\n")}"
+    }
+    SkillsPromptLoadResult { prompt, warnings, missing_or_invalid }
+}
+
+/// Result of loading a bot's connectors and resolving their referenced secrets for an engine launch.
+pub struct ConnectorsLoadResult {
+    pub connectors: Vec<ConnectorRecord> = []
+    pub resolved_env: Vec<(str, str)> = []
+    pub warnings: Vec<str> = []
+}
+
+fn str_bytes_lt(a: str, b: str) -> bool {
+    let min_len = std.num.min(a.len(), b.len())
+    for i in 0..min_len {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab != bb {
+            return ab < bb
+        }
+    }
+    a.len() < b.len()
+}
+
+fn sort_strings_lex(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        out.push(item.clone())
+    }
+    for i in 1..out.len() {
+        let cur = out[i].clone()
+        let j = i
+        while j > 0 && str_bytes_lt(cur, out[j - 1]) {
+            out[j] = out[j - 1].clone()
+            j -= 1
+        }
+        out[j] = cur
+    }
+    out
+}
+
+fn sort_connectors_by_name(items: [ConnectorRecord]) -> Vec<ConnectorRecord> {
+    let out: Vec<ConnectorRecord> = []
+    for item in items {
+        out.push(item.clone())
+    }
+    for i in 1..out.len() {
+        let cur = out[i].clone()
+        let j = i
+        while j > 0 && str_bytes_lt(cur.name, out[j - 1].name) {
+            out[j] = out[j - 1].clone()
+            j -= 1
+        }
+        out[j] = cur
+    }
+    out
+}
+
+/// Loads connectors and referenced secrets with concise diagnostic warnings on degraded loads.
+/// Secret values are NEVER placed in `warnings`.
+pub fn load_connectors_for_engine(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    bot_id: str,
+) -> ConnectorsLoadResult needs { std.sys.Fs } {
+    let warnings: Vec<str> = []
+    let bot_opt: Option<daemon.bots.Bot> = try {
+        .Some(daemon.bots.get_bot(mut db, bot_id)?)
+    } catch {
+        daemon.bots.BotNotFoundError { .. }
+        | bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader
+        | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage
+        | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full
+        | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch
+        | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => .None
+    }
+    let .Some(bot) = bot_opt else {
+        return ConnectorsLoadResult {}
+    }
+    let loaded_opt: Option<(Vec<ConnectorRecord>, bool)> = try {
+        .Some(read_connectors_checked(bot.home_dir)?)
+    } catch {
+        InvalidConnectorInputError { .. } | std.sys.IoError { .. } | std.Malformed { .. } => {
+            warnings.push("Connectors config could not be read — loaded without connectors.")
+            .None
+        }
+    }
+    let .Some((connectors, corrupt)) = loaded_opt else {
+        return ConnectorsLoadResult { warnings }
+    }
+    if corrupt {
+        warnings.push("Connectors config is corrupt — loaded without connectors.")
+        return ConnectorsLoadResult { warnings }
+    }
+    if connectors.is_empty() {
+        return ConnectorsLoadResult {}
+    }
+    let secrets_ok = true
+    let secrets: Map<str, str> = load_secrets(paths) catch {
+        InvalidSecretKeyError { .. } | SecretSymlinkError { .. } | std.sys.IoError { .. } | std.Malformed { .. } => {
+            secrets_ok = false
+            warnings.push("Secrets store could not be read — connectors loaded without secrets.")
+            Map.new()
+        }
+    }
+    let resolved_env: Vec<(str, str)> = []
+    let seen_keys: Vec<str> = []
+    if secrets_ok {
+        for conn in connectors {
+            let all_keys: Vec<str> = []
+            for k in conn.env_refs {
+                all_keys.push(k.clone())
+            }
+            for k in conn.secret_refs {
+                all_keys.push(k.clone())
+            }
+            for key in all_keys {
+                let valid_opt: Option<str> = try {
+                    .Some(validate_env_ref_name(key)?)
+                } catch {
+                    InvalidConnectorInputError { .. } => .None
+                }
+                let .Some(safe_key) = valid_opt else { continue }
+                if seen_keys.contains(safe_key) {
+                    continue
+                }
+                let resolved_opt: Option<str> = try {
+                    .Some(resolve_secrets_text("{{secret:$safe_key}}", secrets)?)
+                } catch {
+                    InvalidSecretKeyError { .. } | MissingSecretError { .. } => .None
+                }
+                if resolved_opt is .Some(val) {
+                    seen_keys.push(safe_key.clone())
+                    resolved_env.push((safe_key, val))
+                }
+            }
+        }
+    }
+    for conn in connectors {
+        let missing = connector_missing_keys(conn, resolved_env.view_of())
+        if !missing.is_empty() && secrets_ok {
+            let keys_str = std.text.join(missing, ", ")
+            warnings.push("Connector '${conn.name}' missing secret $keys_str — loaded without it.")
+        }
+    }
+    ConnectorsLoadResult {
+        connectors,
+        resolved_env,
+        warnings,
+    }
+}
+
+/// Computes a deterministic SHA-256 fingerprint of a bot's non-sensitive connector specs
+/// (`name`, `command`, `args`, `url`, `env_refs`, `secret_refs`) plus the SHA-256 digest of each
+/// referenced secret value. Raw secret values are NEVER stored in or returned by this function.
+pub fn connectors_config_fingerprint(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    bot_id: str,
+) -> str needs { std.sys.Fs } {
+    let material = ""
+    let bot_opt: Option<daemon.bots.Bot> = try {
+        .Some(daemon.bots.get_bot(mut db, bot_id)?)
+    } catch {
+        daemon.bots.BotNotFoundError { .. }
+        | bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader
+        | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage
+        | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full
+        | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch
+        | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => .None
+    }
+    let .Some(bot) = bot_opt else {
+        return daemon.storage.sha256_hex("NO_BOT\n")
+    }
+    let loaded_opt: Option<(Vec<ConnectorRecord>, bool)> = try {
+        .Some(read_connectors_checked(bot.home_dir)?)
+    } catch {
+        InvalidConnectorInputError { .. } | std.sys.IoError { .. } | std.Malformed { .. } => {
+            material.push("CE_IO\n")
+            .None
+        }
+    }
+    let .Some((raw_connectors, corrupt)) = loaded_opt else {
+        return daemon.storage.sha256_hex(material)
+    }
+    if corrupt {
+        return daemon.storage.sha256_hex("CE_BAD_JSON\n")
+    }
+    let sorted = sort_connectors_by_name(raw_connectors.view_of())
+    let ref_keys: Vec<str> = []
+    for conn in sorted {
+        let env_sorted = sort_strings_lex(conn.env_refs.view_of())
+        let sec_sorted = sort_strings_lex(conn.secret_refs.view_of())
+        for k in env_sorted {
+            if !ref_keys.contains(k) { ref_keys.push(k.clone()) }
+        }
+        for k in sec_sorted {
+            if !ref_keys.contains(k) { ref_keys.push(k.clone()) }
+        }
+        material.push("C\0${conn.name}\0${conn.command}\0${conn.args.len()}")
+        for arg in conn.args {
+            material.push("\0${arg.len()}:$arg")
+        }
+        material.push("\0${conn.url}\0${std.text.join(env_sorted, ",")}\0${std.text.join(sec_sorted, ",")}\n")
+    }
+    if !ref_keys.is_empty() {
+        let secrets_ok = true
+        let secrets: Map<str, str> = load_secrets(paths) catch {
+            InvalidSecretKeyError { .. } | SecretSymlinkError { .. } | std.sys.IoError { .. } | std.Malformed { .. } => {
+                secrets_ok = false
+                material.push("SE_IO\n")
+                Map.new()
+            }
+        }
+        if secrets_ok {
+            let sorted_refs = sort_strings_lex(ref_keys.view_of())
+            for k in sorted_refs {
+                match secrets.get_view(k) {
+                    .Some(val) => {
+                        let val_hash = daemon.storage.sha256_hex(val)
+                        material.push("S\0$k\0P\0$val_hash\n")
+                    }
+                    .None => {
+                        material.push("S\0$k\0M\n")
+                    }
+                }
+            }
+        }
+    }
+    daemon.storage.sha256_hex(material)
+}

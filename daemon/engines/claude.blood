@@ -1,0 +1,576 @@
+/// Claude Code `stream-json` driver: command builder, line parser, permission/question sheets, and control replies.
+namespace daemon.engines
+
+pub const CLAUDE_PROGRAM: str = "claude"
+pub const QUESTION_TOOL: str = "AskUserQuestion"
+
+const TELLING_KEYS: str = "command file_path notebook_path path url old_string new_string content"
+const NARRATION_KEY: str = "description"
+const DETAIL_BYTES: u64 = 160
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SheetField {
+    pub key: str = ""
+    pub value: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct QuestionChoice {
+    pub label: str = ""
+    pub description: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct QuestionItem {
+    pub question: str = ""
+    pub header: str = ""
+    @std.Json(rename: "multiSelect") pub multiple: bool = false
+    pub options: Vec<QuestionChoice> = []
+}
+
+@derive(std.Json)
+struct QuestionsPayload {
+    questions: Vec<QuestionItem> = []
+}
+
+@derive(std.Json)
+struct ClaudeLine {
+    @std.Json(rename: "type") kind: str = ""
+    subtype: str = ""
+    session_id: str = ""
+    parent_tool_use_id: Option<str> = .None
+    event: Option<ClaudeStreamEvent> = .None
+    message: Option<ClaudeMessage> = .None
+    rate_limit_info: Option<ClaudeRateLimit> = .None
+    error: Option<str> = .None
+    is_error: bool = false
+    result: Option<str> = .None
+    @std.Json(raw) errors: str = ""
+    terminal_reason: Option<str> = .None
+    request_id: str = ""
+    request: Option<ClaudeControlRequest> = .None
+    response: Option<ClaudeControlResponse> = .None
+    uuid: str = ""
+    @std.Json(rename: "isReplay") is_replay: bool = false
+}
+
+@derive(std.Json)
+struct ClaudeControlRequest {
+    subtype: str = ""
+    tool_name: str = ""
+    tool_use_id: str = ""
+    @std.Json(raw) input: str = ""
+}
+
+@derive(std.Json)
+struct ClaudeControlResponse {
+    subtype: str = ""
+    request_id: str = ""
+    response: Option<ClaudeBehavior> = .None
+}
+
+@derive(std.Json)
+struct ClaudeBehavior {
+    behavior: str = ""
+    still_queued: Option<Vec<str>> = .None
+}
+
+@derive(std.Json)
+struct ClaudeStreamEvent {
+    @std.Json(rename: "type") kind: str = ""
+    content_block: Option<ClaudeBlock> = .None
+    delta: Option<ClaudeDelta> = .None
+}
+
+@derive(std.Json)
+struct ClaudeDelta {
+    @std.Json(rename: "type") kind: str = ""
+    text: str = ""
+    thinking: str = ""
+}
+
+@derive(std.Json)
+struct ClaudeMessage {
+    @std.Json(raw) content: str = ""
+}
+
+@derive(std.Json)
+struct ClaudeBlock {
+    @std.Json(rename: "type") kind: str = ""
+    text: str = ""
+    thinking: str = ""
+    id: str = ""
+    name: str = ""
+    @std.Json(raw) input: str = ""
+    tool_use_id: str = ""
+    is_error: Option<bool> = .None
+}
+
+@derive(std.Json)
+struct ClaudeRateLimit {
+    status: str = ""
+    @std.Json(rename: "resetsAt") resets_at: u64 = 0
+}
+
+@derive(std.Json)
+struct ClaudeToolInput {
+    command: str = ""
+    file_path: str = ""
+    path: str = ""
+    pattern: str = ""
+    url: str = ""
+    query: str = ""
+    description: str = ""
+}
+
+@derive(std.Json)
+struct ClaudeUserText {
+    @std.Json(rename: "type") kind: str
+    text: str
+}
+
+@derive(std.Json)
+struct ClaudeUserMessage {
+    role: str
+    content: Vec<ClaudeUserText>
+}
+
+@derive(std.Json)
+struct ClaudeUserLine {
+    @std.Json(rename: "type") kind: str
+    message: ClaudeUserMessage
+    uuid: str
+}
+
+/// Builds the `claude` CLI command using sanitized host env (preserves `CLAUDE_CODE_OAUTH_TOKEN`).
+pub fn build_claude_command(config: EngineConfig) -> std.sys.Command needs { std.sys.Env } {
+    let program = if config.program.trim().is_empty() { CLAUDE_PROGRAM } else { config.program.trim() }
+    let cmd = std.sys.command(program)
+    let args = [
+        "-p",
+        "--input-format", "stream-json",
+        "--output-format", "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--replay-user-messages",
+        "--permission-prompt-tool", "stdio",
+    ]
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let model = config.model.trim()
+    let model_low = model.lower()
+    if !model.is_empty() && model_low != "default" {
+        let normalized_model = if model_low == "opus" || model_low == "sonnet" || model_low == "haiku" {
+            model_low
+        } else {
+            model
+        }
+        std.sys.arg(mut cmd, "--model")
+        std.sys.arg(mut cmd, normalized_model)
+    }
+    let effort = config.effort.trim().lower()
+    if !effort.is_empty() && effort != "default" {
+        std.sys.arg(mut cmd, "--effort")
+        std.sys.arg(mut cmd, effort)
+    }
+    if config.resume_session_id is .Some(sid) && !sid.trim().is_empty() {
+        std.sys.arg(mut cmd, "--resume")
+        std.sys.arg(mut cmd, sid.trim())
+    }
+    if config.mcp_config_path is .Some(mcp_path) && !mcp_path.trim().is_empty() {
+        std.sys.arg(mut cmd, "--mcp-config")
+        std.sys.arg(mut cmd, mcp_path.trim())
+    }
+    let full_prompt = combine_system_prompt(config.system_prompt, config.skills_prompt)
+    if !full_prompt.is_empty() {
+        std.sys.arg(mut cmd, "--append-system-prompt")
+        std.sys.arg(mut cmd, full_prompt)
+    }
+    cmd.cwd = config.cwd.clone()
+    let extra: Vec<(str, str)> = [("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")]
+    for (k, v) in config.extra_env {
+        extra.push((k.clone(), v.clone()))
+    }
+    cmd.env = .Some(engine_env_from_host(extra.view_of()))
+    cmd
+}
+
+/// Encodes one user turn line for Claude Code's `stream-json` stdin.
+pub fn claude_user_line(message_id: str, text: str) -> str {
+    let content: Vec<ClaudeUserText> = [ClaudeUserText { kind: "text", text: text.clone() }]
+    std.json.encode(ClaudeUserLine {
+        kind: "user",
+        message: ClaudeUserMessage { role: "user", content },
+        uuid: message_id.clone(),
+    })
+}
+
+/// Parses one line of Claude Code `stream-json` output into normalized `EngineEvent`s.
+pub fn parse_claude_line(line: str) -> Vec<EngineEvent> {
+    let l = std.json.decode<ClaudeLine>(line) catch {
+        std.json.Bad { .. } => return unread_control(line)
+    }
+    if l.kind == "control_request" {
+        return parse_asked(l)
+    }
+    if l.kind == "control_cancel_request" {
+        return [EngineEvent.Withdrawn { request_id: l.request_id.clone() }]
+    }
+    if l.kind == "control_response" {
+        return parse_confirmed(l)
+    }
+    // Ignore subagent output lines; control requests above are always surfaced.
+    if l.parent_tool_use_id is .Some(_) {
+        return []
+    }
+    match l.kind.clone() {
+        "system" => if l.subtype == "init" { [EngineEvent.TurnStarted { session_id: l.session_id.clone() }] } else { [] }
+        "stream_event" => parse_streamed(l)
+        "assistant" => parse_assistant(l)
+        "user" => if l.is_replay && !l.uuid.is_empty() { [EngineEvent.Heard { uuid: l.uuid.clone() }] } else { parse_tool_results(l) }
+        "rate_limit_event" => parse_rate_limit(l)
+        "result" => parse_result(l)
+        _ => []
+    }
+}
+
+fn skip_ws(text: str, start: u64) -> u64 {
+    let i = start
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+fn find_json_str_value(text: str, key_quoted: str) -> Option<str> {
+    let pos: u64 = 0
+    while pos < text.len() {
+        let rest = text[pos..text.len()]
+        let rel = rest.find(key_quoted) catch { std.NotFound => return .None }
+        let after_key = skip_ws(text, pos + rel + key_quoted.len())
+        if after_key < text.len() && text.byte(after_key) == ':' {
+            let val_start = skip_ws(text, after_key + 1)
+            if val_start < text.len() && text.byte(val_start) == '"' {
+                let s = val_start + 1
+                let tail = text[s..text.len()]
+                let end_rel = tail.find("\"") catch { std.NotFound => return .None }
+                let val = tail[0..end_rel].clone()
+                if !val.contains("\\") {
+                    return .Some(val)
+                }
+                return .None
+            }
+        }
+        pos = pos + rel + key_quoted.len()
+    }
+    .None
+}
+
+fn is_json_object(raw: str) -> bool {
+    let parsed = std.json.decode<std.json.Value>(raw) catch {
+        std.json.Bad { .. } => return false
+    }
+    parsed is .Object { .. }
+}
+
+fn unread_control(line: str) -> Vec<EngineEvent> {
+    if find_json_str_value(line, "\"type\"") != .Some("control_request") {
+        return []
+    }
+    let body = line.find("\"request\"") ?? line.len()
+    let head = line[0..body].clone()
+    let id = find_json_str_value(head, "\"request_id\"") ?? ""
+    if id.is_empty() {
+        return [EngineEvent.EngineError { message: "unreadable control_request from claude" }]
+    }
+    [EngineEvent.Unsupported { request_id: id }]
+}
+
+fn parse_asked(l: ClaudeLine) -> Vec<EngineEvent> {
+    if l.request_id.is_empty() {
+        return [EngineEvent.EngineError { message: "control_request missing request_id" }]
+    }
+    let .Some(r) = l.request else {
+        return [EngineEvent.Unsupported { request_id: l.request_id.clone() }]
+    }
+    if r.subtype != "can_use_tool" || r.tool_name.is_empty() || !is_json_object(r.input) {
+        return [EngineEvent.Unsupported { request_id: l.request_id.clone() }]
+    }
+    let req = PendingRequest {
+        request_id: l.request_id.clone(),
+        tool_use_id: r.tool_use_id.clone(),
+        tool: r.tool_name.clone(),
+        input_json: r.input.clone(),
+        is_question: false,
+    }
+    if questions_of(req) is .Some(qs) {
+        let qreq = PendingRequest {
+            request_id: req.request_id,
+            tool_use_id: req.tool_use_id,
+            tool: req.tool,
+            input_json: req.input_json,
+            is_question: true,
+        }
+        return [EngineEvent.QuestionRequest { request: qreq, questions_json: std.json.encode(qs) }]
+    }
+    [EngineEvent.PermissionRequest { request: req }]
+}
+
+fn parse_confirmed(l: ClaudeLine) -> Vec<EngineEvent> {
+    let .Some(r) = l.response else { return [] }
+    let .Some(inner) = r.response else { return [] }
+    if r.subtype != "success" {
+        return []
+    }
+    if inner.still_queued is .Some(kept) {
+        return [EngineEvent.Interrupted { still_queued: kept.clone() }]
+    }
+    if inner.behavior.is_empty() {
+        return []
+    }
+    [EngineEvent.Confirmed { request_id: r.request_id.clone() }]
+}
+
+fn parse_streamed(l: ClaudeLine) -> Vec<EngineEvent> {
+    let .Some(e) = l.event else { return [] }
+    if e.kind != "content_block_delta" {
+        return []
+    }
+    let .Some(delta) = e.delta else { return [] }
+    if delta.kind == "text_delta" {
+        return [EngineEvent.Delta { text: delta.text.clone() }]
+    }
+    if delta.kind == "thinking_delta" {
+        return if delta.thinking.is_empty() { [] } else { [EngineEvent.ThinkingDelta { text: delta.thinking.clone() }] }
+    }
+    []
+}
+
+fn blocks_of(l: ClaudeLine) -> Vec<ClaudeBlock> {
+    let .Some(message) = l.message else { return [] }
+    std.json.decode<Vec<ClaudeBlock>>(message.content) catch {
+        std.json.Bad { .. } => []
+    }
+}
+
+fn parse_assistant(l: ClaudeLine) -> Vec<EngineEvent> {
+    let err = l.error.clone() ?? ""
+    if err == "authentication_failed" {
+        return [EngineEvent.SignedOut { message: assistant_words(l) }]
+    }
+    if err == "rate_limit" {
+        return [EngineEvent.EngineError { message: assistant_words(l) }]
+    }
+    let out: Vec<EngineEvent> = []
+    for b in blocks_of(l) {
+        if b.kind == "text" {
+            out.push(EngineEvent.AssistantBlock { text: b.text.clone() })
+        } else if b.kind == "thinking" {
+            out.push(EngineEvent.ThinkingBlock { text: b.thinking.clone() })
+        } else if b.kind == "tool_use" {
+            out.push(EngineEvent.ToolCallBlock {
+                id: b.id.clone(),
+                name: b.name.clone(),
+                detail: tool_detail(b.input),
+                failed: false,
+                finished: false,
+            })
+        }
+    }
+    out
+}
+
+fn assistant_words(l: ClaudeLine) -> str {
+    let out = ""
+    for b in blocks_of(l) {
+        if b.kind == "text" {
+            out.push(b.text)
+        }
+    }
+    out
+}
+
+fn tool_detail(input: str) -> str {
+    let i = std.json.decode<ClaudeToolInput>(input) catch {
+        std.json.Bad { .. } => return ""
+    }
+    let choices: Vec<str> = [i.command, i.file_path, i.path, i.pattern, i.url, i.query, i.description]
+    for choice in choices {
+        if choice.is_empty() {
+            continue
+        }
+        return truncate_engine_detail(choice, DETAIL_BYTES)
+    }
+    ""
+}
+
+fn parse_tool_results(l: ClaudeLine) -> Vec<EngineEvent> {
+    let out: Vec<EngineEvent> = []
+    for b in blocks_of(l) {
+        if b.kind == "tool_result" {
+            out.push(EngineEvent.ToolCallBlock {
+                id: b.tool_use_id.clone(),
+                name: "",
+                detail: "",
+                failed: b.is_error ?? false,
+                finished: true,
+            })
+        }
+    }
+    out
+}
+
+fn parse_rate_limit(l: ClaudeLine) -> Vec<EngineEvent> {
+    let .Some(info) = l.rate_limit_info else { return [] }
+    if info.status != "rejected" {
+        return []
+    }
+    // Emit raw epoch seconds so formatting never relies on macOS-only `date -r`.
+    [EngineEvent.RateLimit { resets_at_epoch_s: info.resets_at }]
+}
+
+fn parse_result(l: ClaudeLine) -> Vec<EngineEvent> {
+    let reason = l.terminal_reason.clone() ?? ""
+    let interrupted = reason.starts_with("aborted")
+    let failed = l.is_error || l.subtype != "success"
+    [EngineEvent.TurnDone {
+        failed,
+        interrupted,
+        message: if failed { failure_reason(l) } else { "" },
+    }]
+}
+
+fn failure_reason(l: ClaudeLine) -> str {
+    let result = l.result.clone() ?? ""
+    if !result.is_empty() {
+        return result
+    }
+    let errors: Vec<str> = std.json.decode<Vec<str>>(l.errors) catch {
+        std.json.Bad { .. } => []
+    }
+    std.text.join(errors, "\n")
+}
+
+/// Extracts all input fields ordered most-telling first (omitting Bash `description` narration).
+pub fn sheet_of(request: PendingRequest) -> Vec<SheetField> {
+    let input = std.json.decode<std.json.Value>(request.input_json) catch {
+        std.json.Bad { .. } => return [SheetField { key: "input", value: request.input_json.clone() }]
+    }
+    let .Object { keys, values } = input else {
+        return [SheetField { key: "input", value: request.input_json.clone() }]
+    }
+    let all: Vec<SheetField> = []
+    for i in 0..keys.len() {
+        let key = keys.get(i).clone()
+        if request.tool == "Bash" && key == NARRATION_KEY {
+            continue
+        }
+        let value = values.get(i).clone()
+        let text = if value is .Str { value: written } { written.clone() } else { std.json.encode(value) }
+        all.push(SheetField { key, value: text })
+    }
+    let telling = TELLING_KEYS.split(" ")
+    let out: Vec<SheetField> = []
+    for wanted in telling {
+        for field in all {
+            if field.key == wanted {
+                out.push(SheetField { key: field.key.clone(), value: field.value.clone() })
+            }
+        }
+    }
+    for field in all {
+        if !telling.contains(field.key) {
+            out.push(SheetField { key: field.key.clone(), value: field.value.clone() })
+        }
+    }
+    out
+}
+
+/// Returns structured questions when `request` is a valid `AskUserQuestion` with unique non-empty prompts.
+pub fn questions_of(request: PendingRequest) -> Option<Vec<QuestionItem>> {
+    if request.tool != QUESTION_TOOL {
+        return .None
+    }
+    let asked = std.json.decode<QuestionsPayload>(request.input_json) catch {
+        std.json.Bad { .. } => return .None
+    }
+    if asked.questions.is_empty() {
+        return .None
+    }
+    let seen: Vec<str> = []
+    for q in asked.questions {
+        if q.question.is_empty() || seen.contains(q.question) {
+            return .None
+        }
+        seen.push(q.question.clone())
+    }
+    .Some(asked.questions.clone())
+}
+
+fn quoted(text: str) -> str {
+    std.json.encode(text)
+}
+
+fn control_response(request: PendingRequest, inner: str) -> str {
+    "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":${quoted(request.request_id)},\"response\":{$inner,\"toolUseID\":${quoted(request.tool_use_id)}}}}"
+}
+
+/// Formats an allow/deny `control_response`, preserving validated `input_json` byte-for-byte.
+/// Fails closed with a refusal line if `request.input_json` is not a valid JSON object.
+pub fn decision_line(request: PendingRequest, decision: Decision) -> str {
+    match decision {
+        .Allow => {
+            if !is_json_object(request.input_json) {
+                return refusal_line(request.request_id)
+            }
+            control_response(request, "\"behavior\":\"allow\",\"updatedInput\":${request.input_json}")
+        }
+        .Deny => control_response(request, "\"behavior\":\"deny\",\"message\":\"User denied this action.\""),
+    }
+}
+
+/// Formats an `AskUserQuestion` response keyed by each question's exact text.
+/// Fails closed with a refusal line if `request.input_json` is not a valid JSON object.
+pub fn answer_line(request: PendingRequest, answers: Vec<str>) -> str {
+    if !is_json_object(request.input_json) {
+        return refusal_line(request.request_id)
+    }
+    let trimmed = request.input_json.trim_end()
+    if !trimmed.ends_with("}") {
+        return refusal_line(request.request_id)
+    }
+    let questions = questions_of(request) ?? []
+    let by_question = ""
+    for i in 0..std.num.min(questions.len(), answers.len()) {
+        if !by_question.is_empty() {
+            by_question.push(",")
+        }
+        by_question.push("${quoted(questions[i].question)}:${quoted(answers[i])}")
+    }
+    let open = trimmed[0..trimmed.len() - 1].trim_end()
+    let comma = if open.ends_with("{") { "" } else { "," }
+    control_response(request, "\"behavior\":\"allow\",\"updatedInput\":$open$comma\"answers\":{$by_question}}")
+}
+
+pub fn interrupt_line(id: u64) -> str {
+    "{\"type\":\"control_request\",\"request_id\":\"interrupt-$id\",\"request\":{\"subtype\":\"interrupt\"}}"
+}
+
+pub fn refusal_line(request_id: str) -> str {
+    "{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":${quoted(request_id)},\"error\":\"Unsupported request\"}}"
+}
+
+/// Translates a normalized `ApprovalDecision` into the JSON line written to Claude Code stdin.
+pub fn encode_decision(request: PendingRequest, decision: ApprovalDecision) -> str {
+    match decision {
+        .Allow => decision_line(request, .Allow)
+        .Deny => decision_line(request, .Deny)
+        .Answer { answers } => answer_line(request, answers)
+    }
+}

@@ -1,0 +1,2285 @@
+/// Chat turn routing, live engine polling/eviction/reap, and normalized `EngineEvent` handling.
+namespace daemon.server
+
+fn is_rate_limit_text(message: str) -> bool {
+    let low = message.lower()
+    low.contains("rate limit") || low.contains("rate_limit") || low.contains("weekly limit") || low.contains("usage limit")
+}
+
+fn broadcast_turn_done(
+    mut state: ServerState,
+    chat_id: str,
+    now: str,
+) needs { std.sys.Random } {
+    let payload = std.json.encode(daemon.chats.Block {
+        chat_id: chat_id.clone(),
+        seq: 0,
+        block_id: daemon.bots.new_id("done"),
+        kind: "turn_done",
+        payload_json: "{}",
+        created_at: now.clone(),
+    })
+    broadcast_event(mut state, protocol.EventEnvelope {
+        seq: 0,
+        event_type: protocol.EVENT_CHAT_BLOCK_APPENDED,
+        entity_id: chat_id.clone(),
+        occurred_on: now.clone(),
+        payload_json: payload,
+    })
+}
+
+fn withdraw_pending_approvals_for_key(
+    mut state: ServerState,
+    mut db: bsqlite.Database,
+    engine_key: str,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let now = daemon.storage.now_rfc3339()
+    let drop_ids: Vec<str> = []
+    for aid in state.pending_chat.keys_view() {
+        if state.pending_chat.get_view(aid) == .Some(engine_key) {
+            drop_ids.push(aid.clone())
+        }
+    }
+    if drop_ids.is_empty() {
+        return
+    }
+    for aid in drop_ids {
+        let _ = state.pending_requests.remove(aid)
+        let _ = state.pending_chat.remove(aid)
+        try {
+            if daemon.approvals.withdraw_approval(mut db, aid, now)? is .Some(mutated) {
+                broadcast_event(mut state, mutated.event)
+            }
+        } catch {
+            e => log_storage_failure(mut db, state.paths, "withdraw approval $aid", e)
+        }
+    }
+    try {
+        maybe_clear_worker_needs_you(mut state, mut db, engine_key, now)?
+    } catch {
+        e => log_storage_failure(mut db, state.paths, "clear needs_you key=$engine_key", e)
+    }
+}
+
+fn handle_bot_permission_updated(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    bot_id: str,
+    new_permission: str,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let upgrading = new_permission == "full"
+    let chat_entries: Vec<(str, str)> = []
+    let worker_entries: Vec<(str, str)> = []
+    for k in state.engines.keys_view() {
+        if state.engines.get_view(k) is .Some(eng) && eng.bot_id == bot_id {
+            let is_acp = daemon.engines.engine_kind_of(eng.engine) == .Some(.Acp)
+            let needs_restart = if upgrading {
+                (eng.engine == "agy" || eng.engine == "opencode" || eng.engine == "copilot") && eng.permission != "full"
+            } else {
+                (eng.engine == "codex" || is_acp) && eng.permission == "full"
+            }
+            if needs_restart {
+                if eng.worker_id is .Some(wid) {
+                    worker_entries.push((wid.clone(), eng.engine.clone()))
+                } else {
+                    chat_entries.push((k.clone(), eng.engine.clone()))
+                }
+            }
+        }
+    }
+    let dir_label = if upgrading { "Ask -> Full" } else { "Full -> Ask" }
+    let reason = if upgrading { "permission_upgrade_ask_to_full" } else { "permission_downgrade_full_to_ask" }
+    for (chat_id, eng_name) in chat_entries {
+        // An ACP session keeps the `allow_always` grants it was given under Full: drop its id so
+        // eviction cannot save it and the next turn opens a new session.
+        if !upgrading && daemon.engines.engine_kind_of(eng_name) == .Some(.Acp) {
+            if state.engines.remove(chat_id) is .Some(eng) {
+                eng.session_id = .None
+                state.engines.insert(chat_id.clone(), eng)
+            }
+        }
+        evict_engine_quiet(mut state, mut children, mut db, mut poll, chat_id, reason)
+        let label = engine_display_name(eng_name)
+        record_notice(mut state, mut db, chat_id, "$label engine restarted to apply permission change ($dir_label).")
+    }
+    for (wid, eng_name) in worker_entries {
+        finalize_worker(mut state, mut children, mut db, mut poll, wid, "stopped", "Stopped to apply permission change ($dir_label).")
+        daemon.storage.append_log(state.paths, "stopped $eng_name worker=$wid due to permission change ($dir_label)")
+    }
+}
+
+fn queue_has_delivery_id(queued: [OutboundMessage], delivery_id: str) -> bool {
+    if delivery_id.is_empty() {
+        return false
+    }
+    for q in queued {
+        if q.delivery_id == delivery_id {
+            return true
+        }
+    }
+    false
+}
+
+fn remove_queued_delivery_id(queued: [OutboundMessage], delivery_id: str) -> Vec<OutboundMessage> {
+    let kept: Vec<OutboundMessage> = []
+    for q in queued {
+        if delivery_id.is_empty() || q.delivery_id != delivery_id {
+            kept.push(q.clone())
+        }
+    }
+    kept
+}
+
+/// Leaves chat messages queued; batch summaries and restart notices go back to the delivery sweep.
+/// Not for a rate limit, which holds every queued delivery until the reset instead.
+fn drop_system_deliveries(queued: [OutboundMessage]) -> Vec<OutboundMessage> {
+    let out: Vec<OutboundMessage> = []
+    for item in queued {
+        if item.delivery_id.is_empty() || item.delivery_id.starts_with(CHAT_DELIVERY_PREFIX) {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+const CHAT_DELIVERY_PREFIX: str = "dlv-msg-"
+
+fn chat_delivery_id(chat_id: str, message_id: str) -> str {
+    "$CHAT_DELIVERY_PREFIX$chat_id-$message_id"
+}
+
+/// Stores `msg` under its `delivery_id`; `next_attempt_at == ""` is due at once.
+fn enqueue_chat_delivery(
+    mut db: bsqlite.Database,
+    msg: OutboundMessage,
+    next_attempt_at: str,
+    now: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    daemon.storage.enqueue_pending_delivery_in_tx(mut db, daemon.storage.PendingDelivery {
+        delivery_id: msg.delivery_id.clone(),
+        bot_id: msg.bot_id.clone(),
+        chat_id: msg.chat_id.clone(),
+        kind: "chat_message",
+        payload_json: "{\"message_id\":${std.json.encode(msg.message_id)},\"text\":${std.json.encode(msg.text)}}",
+        next_attempt_at: next_attempt_at.clone(),
+        created_at: now.clone(),
+    })?
+}
+
+/// A message about to wait in memory also gets a durable delivery, so a failed turn, a dead engine or a
+/// restart cannot lose it: the sweep sends it if this engine never does.
+fn durable_queued_message(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    msg: OutboundMessage,
+) -> OutboundMessage needs { std.sys.Fs, std.sys.Clock } {
+    if !msg.delivery_id.is_empty() {
+        return msg.clone()
+    }
+    let durable = OutboundMessage {
+        chat_id: msg.chat_id.clone(),
+        bot_id: msg.bot_id.clone(),
+        message_id: msg.message_id.clone(),
+        text: msg.text.clone(),
+        delivery_id: chat_delivery_id(msg.chat_id, msg.message_id),
+    }
+    let now_ts = std.sys.Clock.wall()
+    let retry_at = std.time.format_rfc3339(std.time.Timestamp { ns: now_ts.ns + 30_000_000_000i64 })
+    try {
+        enqueue_chat_delivery(mut db, durable, retry_at, std.time.format_rfc3339(now_ts))?
+        durable
+    } catch {
+        e => {
+            log_storage_failure(mut db, paths, "persist queued message chat=${msg.chat_id}", e)
+            msg.clone()
+        }
+    }
+}
+
+/// Takes the next queued prompt of an engine.
+fn pop_queued(mut state: ServerState, engine_key: str) -> Option<OutboundMessage> {
+    let .Some(eng) = state.engines.remove(engine_key) else { return .None }
+    let next: Option<OutboundMessage> = .None
+    if !eng.queued_prompts.is_empty() {
+        next = .Some(eng.queued_prompts[0].clone())
+        eng.queued_prompts = [eng.queued_prompts[i].clone() for i in 1..eng.queued_prompts.len()]
+    }
+    state.engines.insert(engine_key.clone(), eng)
+    next
+}
+
+/// Empties an engine's queue so another engine, or the sweep, can take the messages over.
+fn take_queued(mut state: ServerState, engine_key: str) -> Vec<OutboundMessage> {
+    let .Some(eng) = state.engines.remove(engine_key) else { return [] }
+    let queued = std.mem.take(mut eng.queued_prompts)
+    state.engines.insert(engine_key.clone(), eng)
+    queued
+}
+
+/// Wait for a rate limit whose reset time the engine did not report.
+const UNKNOWN_RATE_LIMIT_HOLD_S: u64 = 600
+/// Ceiling for a reported reset time, so a garbage value cannot park a message forever.
+const MAX_RATE_LIMIT_HOLD_S: u64 = 691200
+
+fn rate_limit_hold_until_ns(resets_at_epoch_s: u64) -> i64 needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.wall().ns
+    let now_s = (now_ns / 1_000_000_000i64).to_u64()
+    let wait_s = if resets_at_epoch_s > now_s {
+        std.num.min(resets_at_epoch_s - now_s, MAX_RATE_LIMIT_HOLD_S)
+    } else {
+        UNKNOWN_RATE_LIMIT_HOLD_S
+    }
+    now_ns + (wait_s * 1_000_000_000u64).to_i64()
+}
+
+/// A rate-limited engine accepts a prompt and then fails it, so waiting messages are not retried before the
+/// limit resets.
+fn hold_until_rate_limit_resets(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    queued: [OutboundMessage],
+    until_ns: i64,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let until = std.time.format_rfc3339(std.time.Timestamp { ns: until_ns })
+    for item in queued {
+        if item.delivery_id.is_empty() {
+            continue
+        }
+        try {
+            if daemon.storage.get_pending_delivery(mut db, item.delivery_id)? is .Some(d) && d.status == "pending" {
+                daemon.storage.reschedule_delivery_backoff(mut db, item.delivery_id, d.attempts, until, "rate limited")?
+            }
+        } catch {
+            e => log_storage_failure(mut db, paths, "hold rate limited delivery=${item.delivery_id}", e)
+        }
+    }
+}
+
+/// `true` when the chat's engine is rate limited, so the delivery was pushed past the reset.
+fn defer_for_rate_limit(
+    mut state: ServerState,
+    mut db: bsqlite.Database,
+    delivery: daemon.storage.PendingDelivery,
+    bot_engine: str,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    // Already written to an engine: only recording it is left.
+    if state.handed_off.get_view(delivery.delivery_id).is_some() {
+        return false
+    }
+    let .Some(hold) = state.rate_limit_holds.get_cloned(delivery.chat_id) else { return false }
+    if std.sys.Clock.wall().ns >= hold.until_ns {
+        let _ = state.rate_limit_holds.remove(delivery.chat_id)
+        return false
+    }
+    // Another CLI has its own limit.
+    let same_engine = try {
+        daemon.engines.resolve_chat_engine(bot_engine)? == hold.engine
+    } catch {
+        daemon.engines.EngineFailure { .. } => false
+    }
+    if !same_engine {
+        return false
+    }
+    let until = std.time.format_rfc3339(std.time.Timestamp { ns: hold.until_ns })
+    daemon.storage.reschedule_delivery_backoff(mut db, delivery.delivery_id, delivery.attempts, until, "rate limited")?
+    true
+}
+
+fn is_in_flight(state: ServerState, delivery_id: str) -> bool {
+    for key in state.engines.keys_view() {
+        if state.engines.get_view(key) is .Some(eng) && eng.in_flight_delivery_id == delivery_id {
+            return true
+        }
+    }
+    false
+}
+
+/// Output only the engine can produce once it has taken the prompt.
+fn is_turn_output(ev: daemon.engines.EngineEvent) -> bool {
+    match ev {
+        .Delta { .. } | .ThinkingDelta { .. } | .AssistantBlock { .. } | .ThinkingBlock { .. }
+        | .ToolCallBlock { .. } | .PermissionRequest { .. } | .QuestionRequest { .. } => true
+        _ => false
+    }
+}
+
+fn take_in_flight(mut state: ServerState, engine_key: str) -> str {
+    let .Some(eng) = state.engines.remove(engine_key) else { return "" }
+    let delivery_id = std.mem.take(mut eng.in_flight_delivery_id)
+    state.engines.insert(engine_key.clone(), eng)
+    delivery_id
+}
+
+fn confirm_delivery(
+    mut state: ServerState,
+    mut db: bsqlite.Database,
+    delivery_id: str,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if delivery_id.is_empty() {
+        return
+    }
+    try {
+        daemon.storage.mark_delivery_delivered(mut db, delivery_id, daemon.storage.now_rfc3339())?
+        let _ = state.handed_off.remove(delivery_id)
+    } catch {
+        e => log_storage_failure(mut db, state.paths, "mark delivery=$delivery_id delivered", e)
+    }
+}
+
+fn requeue_after_rate_limit(
+    mut state: ServerState,
+    mut db: bsqlite.Database,
+    delivery_id: str,
+    until_ns: i64,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if delivery_id.is_empty() {
+        return
+    }
+    let _ = state.handed_off.remove(delivery_id)
+    try {
+        daemon.storage.requeue_delivery(mut db, delivery_id, std.time.format_rfc3339(std.time.Timestamp { ns: until_ns }), "rate limited")?
+    } catch {
+        e => log_storage_failure(mut db, state.paths, "requeue rate limited delivery=$delivery_id", e)
+    }
+}
+
+/// An engine going away with a prompt it never answered: retried after a rate limit, otherwise flagged.
+fn settle_abandoned_delivery(
+    mut state: ServerState,
+    mut db: bsqlite.Database,
+    eng: ActiveEngine,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let delivery_id = eng.in_flight_delivery_id.clone()
+    if delivery_id.is_empty() {
+        return
+    }
+    if eng.rate_limit_notified {
+        let until_ns = rate_limit_hold_until_ns(eng.rate_limit_resets_at_epoch_s)
+        requeue_after_rate_limit(mut state, mut db, delivery_id, until_ns)
+        return
+    }
+    try {
+        daemon.storage.mark_delivery_uncertain(mut db, delivery_id, "engine stopped before answering")?
+    } catch {
+        e => log_storage_failure(mut db, state.paths, "mark delivery=$delivery_id uncertain", e)
+    }
+}
+
+/// Queued messages an engine will never send: the sweep retries them after a backoff.
+fn release_queued_messages(
+    mut state: ServerState,
+    mut db: bsqlite.Database,
+    queued: [OutboundMessage],
+) needs { std.sys.Fs, std.sys.Clock } {
+    for item in queued {
+        if item.delivery_id.is_empty() {
+            continue
+        }
+        try {
+            if daemon.storage.get_pending_delivery(mut db, item.delivery_id)? is .Some(d) && d.status == "pending" {
+                apply_delivery_outcome(mut state, mut db, item.delivery_id, d.attempts, std.sys.Clock.wall(), .RetryableError { reason: "engine stopped before the message was sent" })?
+            }
+        } catch {
+            e => log_storage_failure(mut db, state.paths, "release delivery=${item.delivery_id}", e)
+        }
+    }
+}
+
+fn remember_handed_off(mut state: ServerState, delivery_id: str) {
+    if !delivery_id.is_empty() {
+        state.handed_off.insert(delivery_id.clone(), true)
+    }
+}
+
+/// Unconsumed notes are only repeated on the next turn, so a failed write never stops this one.
+fn consume_turn_notes_or_log(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    note_ids: [str],
+    now: str,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if note_ids.is_empty() {
+        return
+    }
+    try {
+        daemon.storage.mark_bot_turn_notes_consumed(mut db, note_ids, now)?
+    } catch {
+        e => log_storage_failure(mut db, paths, "consume turn notes", e)
+    }
+}
+
+fn start_or_send_engine(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    msg: OutboundMessage,
+) -> EngineSendOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+    // Already written to an engine: only recording it is left.
+    if state.handed_off.get_view(msg.delivery_id).is_some() {
+        return .Accepted
+    }
+    let bot_check: Option<daemon.bots.Bot> = try {
+        Option.Some(daemon.bots.get_bot(mut db, msg.bot_id)?)
+    } catch {
+        daemon.bots.BotNotFoundError { .. } => .None
+        err => fail err
+    }
+    let .Some(bot) = bot_check else {
+        return .PermanentError { reason: "bot not found: ${msg.bot_id}" }
+    }
+    if bot.paused {
+        daemon.storage.append_log(state.paths, "skipped engine message for paused bot=${msg.bot_id} chat=${msg.chat_id}")
+        return .DeferredPaused
+    }
+    let selected_engine = try {
+        daemon.engines.resolve_chat_engine(bot.engine)?
+    } catch {
+        daemon.engines.EngineFailure { message } => {
+            emit_system_notice(mut state, mut db, msg.chat_id, "Cannot start bot engine: $message")?
+            return .PermanentError { reason: message }
+        }
+    }
+    // Two-phase bot_turn_notes: peek now, mark consumed ONLY when the engine accepts the turn.
+    let pending_notes = daemon.storage.peek_bot_turn_notes(mut db, msg.chat_id) catch {
+        bsqlite.Error.Io | bsqlite.Error.Busy => []
+        e => fail e
+    }
+    let note_ids: Vec<str> = []
+    let note_bodies: Vec<str> = []
+    for n in pending_notes {
+        note_ids.push(n.note_id.clone())
+        note_bodies.push(n.body.clone())
+    }
+    let effective_text = if note_bodies.is_empty() {
+        msg.text.clone()
+    } else {
+        "${std.text.join(note_bodies, "\n")}\n\n${msg.text}"
+    }
+    let effective_msg = OutboundMessage {
+        chat_id: msg.chat_id.clone(),
+        bot_id: msg.bot_id.clone(),
+        message_id: msg.message_id.clone(),
+        text: effective_text,
+        delivery_id: msg.delivery_id.clone(),
+    }
+    let cwd = resolve_bot_working_dir(bot)
+    let prompt = try {
+        daemon.bots.base_prompt_for_bot(mut db, msg.bot_id)?
+    } catch {
+        daemon.bots.BotNotFoundError { .. } => daemon.bots.build_base_prompt(bot, "", "")
+        daemon.bots.InvalidMemoryPathError { .. } => daemon.bots.build_base_prompt(bot, "", "")
+        std.sys.IoError { .. } => daemon.bots.build_base_prompt(bot, "", "")
+        std.Malformed { .. } => daemon.bots.build_base_prompt(bot, "", "")
+        err => fail err
+    }
+    let skills_load = daemon.skills.load_approved_skills_prompt_checked(mut db, msg.bot_id)
+    let conn_fp = daemon.skills.connectors_config_fingerprint(mut db, state.paths, msg.bot_id)
+    let eff_model = daemon.engines.effective_model_for(selected_engine, bot.model)
+    let desired_rev = compute_config_revision(RevisionInput {
+        engine: selected_engine.clone(),
+        model: eff_model.clone(),
+        effort: bot.effort.clone(),
+        permission: bot.permission.clone(),
+        cwd: cwd.clone(),
+        instructions: daemon.engines.combine_system_prompt(prompt, skills_load.prompt),
+        connectors_fingerprint: conn_fp,
+    })
+    // Evict warm engine child when bot.engine changed so the new CLI starts cleanly with a fresh session.
+    let carried: Vec<OutboundMessage> = []
+    if state.engines.get_view(msg.chat_id) is .Some(existing_eng) && existing_eng.engine != selected_engine {
+        carried = take_queued(mut state, msg.chat_id)
+        evict_engine_quiet(mut state, mut children, mut db, mut poll, msg.chat_id, "engine_changed")
+        daemon.chats.set_engine_session_id(mut db, msg.chat_id, "", daemon.storage.now_rfc3339())?
+    } else if state.engines.get_view(msg.chat_id) is .Some(existing_cfg) && needs_reload(existing_cfg.config_revision, desired_rev, existing_cfg.turn_active) {
+        // Evict warm engine when model/effort/permission/cwd/instructions/connectors changed, preserving session_id for resume!
+        carried = take_queued(mut state, msg.chat_id)
+        evict_engine_quiet(mut state, mut children, mut db, mut poll, msg.chat_id, "config_changed")
+    }
+    let now_mono = std.sys.Clock.now()
+    if move pop_child(mut children, msg.chat_id) is .Some(proc) {
+        let should_queue = match state.engines.get_view(msg.chat_id) {
+            .Some(eng) => eng.handshake_stage != HANDSHAKE_READY || eng.turn_active
+            .None => false
+        }
+        if should_queue {
+            children.push_linear(move proc)
+            let queued = durable_queued_message(mut db, state.paths, msg)
+            if state.engines.remove(msg.chat_id) is .Some(eng) {
+                if !queue_has_delivery_id(eng.queued_prompts.view_of(), queued.delivery_id) {
+                    eng.queued_prompts.push(queued.clone())
+                }
+                eng.last_activity_ns = now_mono
+                state.engines.insert(msg.chat_id.clone(), eng)
+            }
+            return .QueuedInMemory
+        }
+        let eng_name = match state.engines.get_view(msg.chat_id) {
+            .Some(eng) => eng.engine.clone()
+            .None => daemon.engines.CLAUDE_PROGRAM
+        }
+        let line = match daemon.engines.engine_kind_of(eng_name) {
+            .Some(.Codex) => {
+                match state.engines.get_view(msg.chat_id) {
+                    .Some(eng) => match eng.session_id {
+                        .Some(tid) => daemon.engines.codex_turn_start_line_with_effort(eng.next_rpc_id, tid, effective_msg.text, bot.effort)
+                        .None => ""
+                    }
+                    .None => ""
+                }
+            }
+            .Some(.Acp) => {
+                match state.engines.get_view(msg.chat_id) {
+                    .Some(eng) => match eng.session_id {
+                        .Some(sid) => daemon.engines.acp_session_prompt_line(eng.next_rpc_id, sid, effective_msg.text)
+                        .None => ""
+                    }
+                    .None => ""
+                }
+            }
+            _ => daemon.engines.claude_user_line(effective_msg.message_id, effective_msg.text)
+        }
+        let sent_notes = false
+        if !line.is_empty() {
+            let alive = daemon.engines.say(mut proc, line)
+            if !alive {
+                let tok = proc.poll_token
+                let stderr_tail = daemon.engines.child_stderr_tail(proc)
+                daemon.engines.close_child(move proc, mut poll)
+                withdraw_pending_approvals_for_key(mut state, mut db, msg.chat_id)
+                if state.engines.remove(msg.chat_id) is .Some(old_eng) {
+                    cleanup_engine_temp_paths(old_eng.mcp_config_path, old_eng.opencode_config_dir)
+                }
+                let _ = state.engine_by_token.remove(tok)
+                daemon.storage.append_log(state.paths, "engine chat=${msg.chat_id} pipe closed stderr=$stderr_tail")
+                let notice = if !stderr_tail.is_empty() {
+                    "Engine exited before receiving message: $stderr_tail"
+                } else {
+                    "Engine exited before receiving message."
+                }
+                emit_system_notice(mut state, mut db, msg.chat_id, notice)?
+                return .Uncertain { reason: notice }
+            }
+            sent_notes = true
+            remember_handed_off(mut state, msg.delivery_id)
+        }
+        children.push_linear(move proc)
+        let unsent: Option<OutboundMessage> = if line.is_empty() { .Some(durable_queued_message(mut db, state.paths, msg)) } else { .None }
+        if state.engines.remove(msg.chat_id) is .Some(eng) {
+            eng.turn_active = true
+            eng.rate_limit_notified = false
+            eng.last_activity_ns = now_mono
+            eng.interrupt_deadline_ns = .None
+            eng.next_rpc_id += 1
+            if sent_notes {
+                eng.in_flight_delivery_id = msg.delivery_id.clone()
+            }
+            if unsent is .Some(queued) {
+                if !queue_has_delivery_id(eng.queued_prompts.view_of(), queued.delivery_id) {
+                    eng.queued_prompts.push(queued.clone())
+                }
+            } else if !msg.delivery_id.is_empty() {
+                eng.queued_prompts = remove_queued_delivery_id(eng.queued_prompts.view_of(), msg.delivery_id)
+            }
+            eng.stream_block_id = daemon.bots.new_id("blk")
+            eng.thinking_block_id = ""
+            eng.thinking_buf = ""
+            eng.assistant_buf = ""
+            eng.last_assistant_text = ""
+            eng.last_flushed_thinking = ""
+            state.engines.insert(msg.chat_id.clone(), eng)
+        }
+        if sent_notes {
+            consume_turn_notes_or_log(mut db, state.paths, note_ids.view_of(), daemon.storage.now_rfc3339())
+        }
+        return if line.is_empty() { .QueuedInMemory } else { .Accepted }
+    }
+    let valid_chat_id = try {
+        daemon.bots.validate_identifier(msg.chat_id, "chat_id")?
+    } catch {
+        daemon.bots.InvalidBotInputError { reason } => {
+            emit_system_notice(mut state, mut db, msg.chat_id, "Cannot start engine: $reason")?
+            return .PermanentError { reason }
+        }
+    }
+    let resume_session_id: Option<str> = try {
+        let chat = daemon.chats.get_chat(mut db, msg.chat_id)?
+        if !chat.engine_session_id.trim().is_empty() {
+            .Some(chat.engine_session_id.trim())
+        } else {
+            .None
+        }
+    } catch {
+        daemon.chats.ChatNotFoundError { .. } => .None
+        err => fail err
+    }
+    let .Some(exe_path) = resolve_cli_executable_in_path(state.effective_path, selected_engine) else {
+        daemon.storage.append_log(state.paths, "chat=${msg.chat_id} engine CLI '$selected_engine' not found on effective PATH")
+        let reason = "Engine CLI '$selected_engine' was not found on PATH. Install it or choose an installed CLI in Bot Settings."
+        emit_system_notice(mut state, mut db, msg.chat_id, reason)?
+        return .RetryableError { reason }
+    }
+    let daemon_exe = resolve_daemon_exe()
+    let sock = state.paths.socket()
+    let harness = prepare_engine_harness(mut db, state.paths, HarnessPrepSpec {
+        engine: selected_engine.clone(),
+        key_tag: "chat-$valid_chat_id",
+        bot_id: msg.bot_id.clone(),
+        chat_id: msg.chat_id.clone(),
+        role: "bot",
+        daemon_exe: daemon_exe.clone(),
+        sock: sock.clone(),
+        effective_path: state.effective_path.clone(),
+        system_prompt: prompt.clone(),
+        skills_prompt: skills_load.prompt.clone(),
+        skill_warnings: skills_load.warnings,
+    })
+    emit_harness_warnings_if_changed(mut state, mut db, msg.chat_id, harness.warnings)?
+    let is_claude_chat = daemon.engines.engine_kind_of(selected_engine) == .Some(.Claude)
+    let cfg = daemon.engines.EngineConfig {
+        engine: selected_engine.clone(),
+        program: exe_path,
+        model: eff_model,
+        effort: bot.effort.clone(),
+        permission: bot.permission.clone(),
+        cwd: cwd.clone(),
+        system_prompt: prompt,
+        skills_prompt: skills_load.prompt,
+        resume_session_id: resume_session_id.clone(),
+        mcp_config_path: if is_claude_chat { .Some(harness.mcp_config_path.clone()) } else { .None },
+        mcp_servers_json: harness.mcp_servers_json,
+        codex_mcp_flags: harness.codex_mcp_flags,
+        forjar_mcp_exe: .Some(daemon_exe),
+        forjar_mcp_sock: .Some(sock),
+        forjar_role: "bot",
+        forjar_bot_id: msg.bot_id.clone(),
+        forjar_chat_id: msg.chat_id.clone(),
+        opencode_config_dir: harness.opencode_config_dir.clone(),
+        extra_env: harness.extra_env,
+    }
+    let cmd_opt: Option<std.sys.Command> = try {
+        .Some(daemon.engines.build_engine_command(cfg)?)
+    } catch {
+        daemon.engines.EngineFailure { .. } => .None
+    }
+    let .Some(cmd) = cmd_opt else {
+        cleanup_engine_temp_paths(harness.mcp_config_path, harness.opencode_config_dir)
+        let reason = "Unsupported engine CLI '$selected_engine'."
+        emit_system_notice(mut state, mut db, msg.chat_id, reason)?
+        return .PermanentError { reason }
+    }
+    let token = state.next_engine_token
+    state.next_engine_token += 1
+    let fifo = "${state.paths.run_dir()}/engine-$valid_chat_id.fifo"
+    let spawn_err = ""
+    let spawned: Option<daemon.engines.ChildProcess> = try {
+        .Some(daemon.engines.spawn_child(mut poll, msg.chat_id, token, cmd, fifo)?)
+    } catch {
+        std.sys.IoError { kind, path } => {
+            spawn_err = if path.trim().is_empty() { "$kind" } else { "$kind ($path)" }
+            .None
+        }
+        std.sys.Nonzero { output } => {
+            spawn_err = "exit ${output.status}"
+            .None
+        }
+    }
+    let .Some(proc) = move spawned else {
+        cleanup_engine_temp_paths(harness.mcp_config_path, harness.opencode_config_dir)
+        daemon.storage.append_log(state.paths, "failed to spawn chat engine=${cfg.program} chat=${msg.chat_id} cwd=$cwd err=$spawn_err")
+        let reason = "Could not start engine CLI '${cfg.program}'."
+        emit_system_notice(mut state, mut db, msg.chat_id, reason)?
+        return .RetryableError { reason: "$reason ($spawn_err)" }
+    }
+    let init_msg = match daemon.engines.engine_kind_of(selected_engine) {
+        .Some(.Codex) | .Some(.Acp) => msg.clone()
+        _ => effective_msg.clone()
+    }
+    let (stage, resuming, queued_prompts, send_ok) = begin_handshake_or_send(mut proc, selected_engine, cfg, init_msg)
+    if !send_ok {
+        let stderr_tail = daemon.engines.child_stderr_tail(proc)
+        daemon.engines.close_child(move proc, mut poll)
+        cleanup_engine_temp_paths(harness.mcp_config_path, harness.opencode_config_dir)
+        let reason = if !stderr_tail.is_empty() {
+            "Engine pipe closed during startup send: $stderr_tail"
+        } else {
+            "Engine pipe closed during startup send."
+        }
+        daemon.storage.append_log(state.paths, "chat=${msg.chat_id} $reason")
+        emit_system_notice(mut state, mut db, msg.chat_id, reason)?
+        return if stage == HANDSHAKE_READY {
+            .Uncertain { reason }
+        } else {
+            .RetryableError { reason }
+        }
+    }
+    let spawned_pid = proc.pid
+    // Registered before any storage write, so a failed write can never orphan the child.
+    children.push_linear(move proc)
+    daemon.storage.append_log(state.paths, "spawned chat engine=$selected_engine chat=${msg.chat_id} bot=${msg.bot_id} pid=$spawned_pid resuming=$resuming")
+    state.engine_by_token.insert(token, msg.chat_id.clone())
+    let waiting: Vec<OutboundMessage> = []
+    for prompt in queued_prompts {
+        waiting.push(durable_queued_message(mut db, state.paths, prompt))
+    }
+    for prompt in carried {
+        if !queue_has_delivery_id(waiting.view_of(), prompt.delivery_id) && (msg.delivery_id.is_empty() || prompt.delivery_id != msg.delivery_id) {
+            waiting.push(prompt.clone())
+        }
+    }
+    let handshake_deadline_ns: Option<u64> = if stage != HANDSHAKE_READY {
+        .Some(now_mono + daemon.engines.HANDSHAKE_TIMEOUT_NS)
+    } else {
+        .None
+    }
+    state.engines.insert(msg.chat_id.clone(), ActiveEngine {
+        chat_id: msg.chat_id.clone(),
+        bot_id: msg.bot_id.clone(),
+        engine: selected_engine,
+        permission: bot.permission.clone(),
+        poll_token: token,
+        session_id: resume_session_id,
+        stream_block_id: daemon.bots.new_id("blk"),
+        turn_active: true,
+        queued_prompts: waiting,
+        in_flight_delivery_id: if stage == HANDSHAKE_READY { msg.delivery_id.clone() } else { "" },
+        config_revision: desired_rev,
+        mcp_config_path: harness.mcp_config_path,
+        opencode_config_dir: harness.opencode_config_dir,
+        handshake_stage: stage,
+        handshake_deadline_ns,
+        resuming_session: resuming,
+        spawn_config: .Some(cfg),
+        last_activity_ns: now_mono,
+    })
+    if stage != HANDSHAKE_READY {
+        return .QueuedInMemory
+    }
+    remember_handed_off(mut state, msg.delivery_id)
+    consume_turn_notes_or_log(mut db, state.paths, note_ids.view_of(), daemon.storage.now_rfc3339())
+    .Accepted
+}
+
+fn deliver_decision_to_engine(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    approval_id: str,
+    decision_json: str,
+) -> DeliveryOutcome needs { std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(req) = state.pending_requests.remove(approval_id) else {
+        return DeliveryOutcome {
+            delivered: false,
+            warning: "Decision saved, but approval $approval_id has no active pending engine request.",
+        }
+    }
+    let .Some(chat_id) = state.pending_chat.remove(approval_id) else {
+        return DeliveryOutcome {
+            delivered: false,
+            warning: "Decision saved, but approval $approval_id has no active engine chat.",
+        }
+    }
+    let now = daemon.storage.now_rfc3339()
+    let .Some(proc) = move pop_child(mut children, chat_id) else {
+        maybe_clear_worker_needs_you(mut state, mut db, chat_id, now)?
+        return DeliveryOutcome {
+            delivered: false,
+            warning: "Decision saved, but engine for chat $chat_id is no longer running.",
+        }
+    }
+    let decision = parse_decision_json(decision_json, req.is_question)
+    let eng_name = match state.engines.get_view(chat_id) {
+        .Some(eng) => eng.engine.clone()
+        .None => daemon.engines.CLAUDE_PROGRAM
+    }
+    let line = if daemon.engines.engine_kind_of(eng_name) == .Some(.Acp) && req.is_question {
+        daemon.engines.acp_question_reply_line(req.request_id, req, decision_json)
+    } else {
+        daemon.engines.encode_engine_decision(eng_name, req, decision)
+    }
+    let alive = daemon.engines.say(mut proc, line)
+    if !alive {
+        let tok = proc.poll_token
+        daemon.engines.close_child(move proc, mut poll)
+        withdraw_pending_approvals_for_key(mut state, mut db, chat_id)
+        if state.engines.remove(chat_id) is .Some(old_eng) {
+            cleanup_engine_temp_paths(old_eng.mcp_config_path, old_eng.opencode_config_dir)
+        }
+        let _ = state.engine_by_token.remove(tok)
+        return DeliveryOutcome {
+            delivered: false,
+            warning: "Decision saved, but engine pipe closed before receiving reply.",
+        }
+    }
+    children.push_linear(move proc)
+    maybe_clear_worker_needs_you(mut state, mut db, chat_id, now)?
+    if decision == .Allow && !req.is_question && line == daemon.engines.acp_refusal_line(req.request_id) {
+        return DeliveryOutcome {
+            delivered: false,
+            warning: "The engine offered no one-time approval, so this call was cancelled.",
+        }
+    }
+    DeliveryOutcome { delivered: true }
+}
+
+@derive(std.Json)
+struct DecisionWire {
+    decision: str = ""
+    answers: Vec<str> = []
+}
+
+fn parse_decision_json(raw: str, is_question: bool) -> daemon.engines.ApprovalDecision {
+    let parsed = std.json.decode<DecisionWire>(raw) catch {
+        std.json.Bad { .. } => return .Deny
+    }
+    if is_question && parsed.answers.len() > 0 {
+        return .Answer { answers: parsed.answers }
+    }
+    if parsed.decision == "allow" {
+        return .Allow
+    }
+    .Deny
+}
+
+fn interrupt_engine(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    chat_id: str,
+) needs { std.sys.Process, std.sys.Clock } {
+    let .Some(proc) = move pop_child(mut children, chat_id) else { return }
+    let id = state.next_interrupt_id
+    state.next_interrupt_id += 1
+    let eng_name = match state.engines.get_view(chat_id) {
+        .Some(eng) => eng.engine.clone()
+        .None => daemon.engines.CLAUDE_PROGRAM
+    }
+    match daemon.engines.engine_kind_of(eng_name) {
+        .Some(.Acp) => {
+            if state.engines.get_view(chat_id) is .Some(eng) && eng.session_id is .Some(sid) {
+                let _ = daemon.engines.say(mut proc, daemon.engines.acp_session_cancel_line(sid))
+            }
+        }
+        .Some(.Codex) => {
+            if state.engines.get_view(chat_id) is .Some(eng) && eng.session_id is .Some(tid) {
+                let turn_id = eng.active_turn_id ?? ""
+                let _ = daemon.engines.say(mut proc, daemon.engines.codex_turn_interrupt_line(id, tid, turn_id))
+            }
+        }
+        _ => {
+            let _ = daemon.engines.say(mut proc, daemon.engines.interrupt_line(id))
+        }
+    }
+    // Graceful interrupt: send protocol cancel FIRST; SIGINT only after INTERRUPT_GRACE_NS fallback timeout.
+    if state.engines.remove(chat_id) is .Some(eng) {
+        eng.interrupt_deadline_ns = .Some(std.sys.Clock.now() + daemon.engines.INTERRUPT_GRACE_NS)
+        state.engines.insert(chat_id.clone(), eng)
+    }
+    children.push_linear(move proc)
+}
+
+fn serve_engine(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    token: u64,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+    let .Some(engine_key) = state.engine_by_token.get_cloned(token) else { return }
+    let .Some(proc) = move pop_child(mut children, engine_key) else { return }
+    let drained = daemon.engines.drain_ready(mut proc)
+    let exited = if drained.ended { daemon.engines.has_exited(mut proc) } else { false }
+    children.push_linear(move proc)
+    let now_mono = std.sys.Clock.now()
+    if !drained.lines.is_empty() {
+        if state.engines.remove(engine_key) is .Some(eng) {
+            eng.last_activity_ns = now_mono
+            state.engines.insert(engine_key.clone(), eng)
+        }
+    }
+    for line in drained.lines {
+        // Advance Codex/ACP initialize -> notifications/initialized -> thread/start|resume or session/new|load handshake.
+        let handled_init = advance_engine_handshake(mut state, mut children, engine_key, line)
+        if handled_init {
+            continue
+        }
+        if settle_mode_ack(mut state, mut children, mut db, mut poll, engine_key, line)? {
+            continue
+        }
+        let eng_name = match state.engines.get_view(engine_key) {
+            .Some(eng) => eng.engine.clone()
+            .None => daemon.engines.CLAUDE_PROGRAM
+        }
+        let is_acp = daemon.engines.engine_kind_of(eng_name) == .Some(.Acp)
+        // Suppress replayed ACP `session/update` history notifications while `session/load` is in flight.
+        if is_acp {
+            let waiting_load = match state.engines.get_view(engine_key) {
+                .Some(eng_l) => eng_l.handshake_stage == HANDSHAKE_WAITING_SESSION && eng_l.resuming_session
+                .None => false
+            }
+            if waiting_load && !daemon.engines.is_jsonrpc_response_for(line, 2) {
+                if extract_json_str(line, "method") == .Some("session/update") {
+                    continue
+                }
+            }
+            if daemon.engines.is_jsonrpc_response_for(line, 2) {
+                let has_tl = daemon.engines.acp_session_new_has_thought_level(line)
+                if state.engines.remove(engine_key) is .Some(mut_eng) {
+                    mut_eng.supports_thought_level = has_tl
+                    state.engines.insert(engine_key.clone(), mut_eng)
+                }
+            }
+        }
+        let events = daemon.engines.parse_engine_line(eng_name, line)
+        // ACP session/load returns `{"id":2,"result":{}}` without repeating sessionId: synthesize TurnStarted!
+        if events.is_empty() {
+            if state.engines.get_view(engine_key) is .Some(eng2)
+                && eng2.handshake_stage == HANDSHAKE_WAITING_SESSION
+                && eng2.resuming_session
+                && is_acp
+                && daemon.engines.is_jsonrpc_response_for(line, 2)
+            {
+                if eng2.session_id is .Some(saved_sid) && !saved_sid.trim().is_empty() {
+                    events = [daemon.engines.EngineEvent.TurnStarted { session_id: saved_sid.trim() }]
+                }
+            }
+        }
+        for ev in events {
+            if state.engine_by_token.get_cloned(token) != .Some(engine_key.clone()) {
+                return
+            }
+            if ev is .Unsupported { request_id } {
+                reply_unsupported_request(mut state, mut children, engine_key, request_id, line)
+            } else {
+                apply_engine_event_isolated(mut state, mut children, mut db, mut poll, engine_key, ev)
+            }
+        }
+    }
+    if drained.ended && exited && state.engine_by_token.get_cloned(token) == .Some(engine_key.clone()) {
+        reap_engine(mut state, mut children, mut db, mut poll, engine_key)?
+    }
+}
+
+fn apply_engine_event_isolated(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    engine_key: str,
+    ev: daemon.engines.EngineEvent,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    try {
+        apply_engine_event(mut state, mut children, mut db, mut poll, engine_key, ev)?
+    } catch {
+        e => isolate_background_failure(mut state, mut db, "engine event key=$engine_key", e)
+    }
+}
+
+fn evict_engine_quiet(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    engine_key: str,
+    reason: str,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let now = daemon.storage.now_rfc3339()
+    withdraw_pending_approvals_for_key(mut state, mut db, engine_key)
+    let .Some(eng) = state.engines.remove(engine_key) else { return }
+    let _ = state.engine_by_token.remove(eng.poll_token)
+    release_queued_messages(mut state, mut db, eng.queued_prompts.view_of())
+    settle_abandoned_delivery(mut state, mut db, eng)
+    if eng.worker_id.is_none() {
+        if eng.session_id is .Some(sid) && !sid.trim().is_empty() {
+            let _ = try {
+                daemon.chats.set_engine_session_id(mut db, eng.chat_id, sid, now)?
+                true
+            } catch {
+                bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader
+                | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage
+                | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full
+                | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch
+                | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => false
+            }
+        }
+        if eng.turn_active {
+            broadcast_turn_done(mut state, eng.chat_id, now)
+        }
+    }
+    let closing_batch_id: Option<str> = eng.active_batch_id.clone()
+    let closing_turn_id: Option<str> = eng.active_turn_id.clone()
+    cleanup_engine_temp_paths(eng.mcp_config_path, eng.opencode_config_dir)
+    if move pop_child(mut children, engine_key) is .Some(proc) {
+        daemon.engines.close_child(move proc, mut poll)
+    }
+    if eng.worker_id.is_none() {
+        close_turn_batches_or_defer(mut state, mut children, mut db, mut poll, eng.chat_id, closing_batch_id, closing_turn_id, now)
+    }
+    daemon.storage.append_log(state.paths, "evicted engine key=$engine_key reason=$reason")
+}
+
+fn heartbeat_engines(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let now_mono = std.sys.Clock.now()
+    let ids: Vec<str> = [k.clone() for k in state.engines.keys_view()]
+    for engine_key in ids {
+        try {
+            heartbeat_engine(mut state, mut children, mut db, mut poll, engine_key, now_mono)?
+        } catch {
+            e => isolate_background_failure(mut state, mut db, "engine heartbeat $engine_key", e)
+        }
+    }
+}
+
+fn heartbeat_engine(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    engine_key: str,
+    now_mono: u64,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+    let should_evict = false
+        let should_sigint = false
+        let handshake_timed_out = false
+        let timed_out_chat = ""
+        let timed_out_worker: Option<str> = .None
+        let timed_out_resuming = false
+        let active_token: Option<u64> = .None
+        if state.engines.get_view(engine_key) is .Some(eng) {
+            if eng.handshake_stage != HANDSHAKE_READY {
+                if eng.handshake_deadline_ns is .Some(hdl) && now_mono >= hdl {
+                    handshake_timed_out = true
+                    timed_out_chat = eng.chat_id.clone()
+                    timed_out_worker = eng.worker_id.clone()
+                    timed_out_resuming = eng.resuming_session
+                }
+            }
+            if eng.turn_active || eng.handshake_stage != HANDSHAKE_READY {
+                active_token = .Some(eng.poll_token)
+            }
+            if !eng.turn_active && eng.worker_id.is_none() && eng.handshake_stage == HANDSHAKE_READY && eng.last_activity_ns > 0 {
+                if now_mono >= eng.last_activity_ns + daemon.engines.IDLE_ENGINE_EVICT_NS {
+                    should_evict = true
+                }
+            }
+            if eng.turn_active {
+                if eng.interrupt_deadline_ns is .Some(dl) && now_mono >= dl {
+                    should_sigint = true
+                }
+            }
+        }
+        if handshake_timed_out {
+            evict_engine_quiet(mut state, mut children, mut db, mut poll, engine_key, "handshake_timeout")
+            if timed_out_worker.is_none() && timed_out_resuming {
+                daemon.chats.set_engine_session_id(mut db, timed_out_chat, "", daemon.storage.now_rfc3339())?
+                daemon.storage.append_log(state.paths, "cleared stale engine_session_id for chat=$timed_out_chat after handshake timeout")
+            }
+            if timed_out_worker is .Some(wid) {
+                finalize_worker(mut state, mut children, mut db, mut poll, wid, "failed", "Engine handshake timed out after 15 s.")
+            } else {
+                emit_system_notice(mut state, mut db, timed_out_chat, "Engine handshake timed out after 15 s.")?
+            }
+            return
+        }
+        if should_evict {
+            evict_engine_quiet(mut state, mut children, mut db, mut poll, engine_key, "idle_10m")
+            return
+        }
+        if active_token is .Some(tok) {
+            serve_engine(mut state, mut children, mut db, mut poll, tok)?
+            if state.engines.get_view(engine_key).is_none() {
+                return
+            }
+        }
+        let .Some(proc) = move pop_child(mut children, engine_key) else { return }
+        let _ = daemon.engines.pour(mut proc)
+        if should_sigint {
+            daemon.engines.signal_interrupt(proc)
+            if state.engines.remove(engine_key) is .Some(eng) {
+                eng.interrupt_deadline_ns = .None
+                state.engines.insert(engine_key.clone(), eng)
+            }
+            daemon.storage.append_log(state.paths, "interrupt fallback SIGINT sent key=$engine_key")
+        }
+        let exited = daemon.engines.has_exited(mut proc)
+        children.push_linear(move proc)
+        if exited {
+            reap_engine(mut state, mut children, mut db, mut poll, engine_key)?
+        }
+}
+
+fn reap_engine(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    engine_key: str,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+    let now = daemon.storage.now_rfc3339()
+    let is_worker = false
+    let worker_id = ""
+    let chat_id = engine_key.clone()
+    let last_text = ""
+    let fallback_buf = ""
+    let mcp_path = ""
+    let opencode_dir = ""
+    let session_to_save: Option<str> = .None
+    let closing_batch_id: Option<str> = .None
+    let closing_turn_id: Option<str> = .None
+    let was_active = false
+    let was_resuming = false
+    let saw_turn_started = false
+    if state.engines.get_view(engine_key) is .Some(peek) {
+        is_worker = peek.worker_id.is_some()
+        chat_id = peek.chat_id.clone()
+    }
+    if !is_worker {
+        flush_thinking_buf(mut state, mut db, engine_key, now)
+        flush_assistant_buf(mut state, mut db, engine_key, now)
+    }
+    withdraw_pending_approvals_for_key(mut state, mut db, engine_key)
+    if state.engines.remove(engine_key) is .Some(eng) {
+        was_active = eng.turn_active
+        was_resuming = eng.resuming_session
+        saw_turn_started = eng.turn_started_seen
+        chat_id = eng.chat_id.clone()
+        last_text = eng.last_assistant_text.clone()
+        fallback_buf = eng.assistant_buf.clone()
+        mcp_path = eng.mcp_config_path.clone()
+        opencode_dir = eng.opencode_config_dir.clone()
+        release_queued_messages(mut state, mut db, eng.queued_prompts.view_of())
+        settle_abandoned_delivery(mut state, mut db, eng)
+        if eng.worker_id is .Some(wid) {
+            is_worker = true
+            worker_id = wid.clone()
+        } else {
+            session_to_save = eng.session_id.clone()
+            closing_batch_id = eng.active_batch_id.clone()
+            closing_turn_id = eng.active_turn_id.clone()
+        }
+        let _ = state.engine_by_token.remove(eng.poll_token)
+    }
+    cleanup_engine_temp_paths(mcp_path, opencode_dir)
+    let exit_code: Option<i32> = .None
+    let stderr_tail = ""
+    if move pop_child(mut children, engine_key) is .Some(proc) {
+        exit_code = proc.exit_code
+        if was_active || (exit_code is .Some(c) && c != 0) {
+            stderr_tail = daemon.engines.child_stderr_tail(proc)
+        }
+        daemon.engines.close_child(move proc, mut poll)
+    }
+    // Clear stale Claude/Codex/ACP session id if resumed process exited non-zero before TurnStarted.
+    if !is_worker && was_resuming && !saw_turn_started && exit_code != .Some(0) {
+        let _ = try {
+            daemon.chats.set_engine_session_id(mut db, chat_id, "", now)?
+            true
+        } catch {
+            bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader
+            | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage
+            | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full
+            | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch
+            | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => false
+        }
+        daemon.storage.append_log(state.paths, "cleared stale engine_session_id for chat=$chat_id after non-zero exit before TurnStarted")
+    } else if !is_worker && session_to_save is .Some(sid) && !sid.trim().is_empty() {
+        let _ = try {
+            daemon.chats.set_engine_session_id(mut db, chat_id, sid, now)?
+            true
+        } catch {
+            bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader
+            | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage
+            | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full
+            | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch
+            | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => false
+        }
+    }
+    daemon.storage.append_log(state.paths, "reaped engine key=$engine_key exit_code=${exit_code ?? 0} stderr=$stderr_tail")
+    if is_worker {
+        // Never regress workers already in 'sleeping', 'stopped', 'done', 'failed', or 'archived'.
+        let cur_status = try {
+            daemon.workers.get_worker(mut db, worker_id)?.status
+        } catch {
+            daemon.workers.WorkerNotFoundError { .. } => "archived"
+            // Unknown status: finalize anyway, completion never regresses a finished worker.
+            e => {
+                log_storage_failure(mut db, state.paths, "reap worker=$worker_id", e)
+                "working"
+            }
+        }
+        if !daemon.workers.is_active_status(cur_status) {
+            return
+        }
+        let status = match exit_code {
+            .Some(0) => "done"
+            _ => if was_active { "failed" } else { "done" }
+        }
+        let summary = if !last_text.is_empty() {
+            last_text
+        } else if !fallback_buf.is_empty() {
+            fallback_buf
+        } else if !stderr_tail.is_empty() {
+            stderr_tail
+        } else {
+            ""
+        }
+        finalize_worker(mut state, mut children, mut db, mut poll, worker_id, status, summary)
+        return
+    }
+    close_turn_batches_or_defer(mut state, mut children, mut db, mut poll, chat_id, closing_batch_id, closing_turn_id, now)
+    if was_active {
+        broadcast_turn_done(mut state, chat_id, now)
+        let notice = if exit_code is .Some(c) && c != 0 && !stderr_tail.is_empty() {
+            "Engine exited (code $c) before finishing the turn: $stderr_tail"
+        } else if !stderr_tail.is_empty() {
+            "Engine exited before finishing the turn: $stderr_tail"
+        } else if exit_code is .Some(c) && c != 0 {
+            "Engine exited (code $c) before finishing the turn."
+        } else {
+            "Engine exited before finishing the turn."
+        }
+        emit_system_notice(mut state, mut db, chat_id, notice)?
+    } else if exit_code is .Some(c) && c != 0 && !stderr_tail.is_empty() {
+        emit_system_notice(mut state, mut db, chat_id, "Engine exited (code $c): $stderr_tail")?
+    }
+}
+
+fn flush_thinking_buf(
+    mut state: ServerState,
+    mut db: bsqlite.Database,
+    chat_id: str,
+    now: str,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Some(eng) = state.engines.remove(chat_id) else { return }
+    let text = eng.thinking_buf.clone()
+    let block_id = if !eng.thinking_block_id.is_empty() { eng.thinking_block_id.clone() } else { daemon.bots.new_id("blk") }
+    eng.thinking_buf = ""
+    eng.thinking_block_id = ""
+    if !text.is_empty() {
+        eng.last_flushed_thinking = text.clone()
+    }
+    state.engines.insert(chat_id.clone(), eng)
+    if !text.is_empty() {
+        let payload = "{\"text\":${std.json.encode(text)}}"
+        record_block(mut state, mut db, daemon.chats.NewBlock {
+            chat_id: chat_id.clone(),
+            block_id,
+            kind: "Thinking",
+            payload_json: payload,
+            created_at: now.clone(),
+        })
+    }
+}
+
+fn flush_assistant_buf(
+    mut state: ServerState,
+    mut db: bsqlite.Database,
+    chat_id: str,
+    now: str,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Some(eng) = state.engines.remove(chat_id) else { return }
+    let text = eng.assistant_buf.clone()
+    let block_id = if !eng.stream_block_id.is_empty() { eng.stream_block_id.clone() } else { daemon.bots.new_id("blk") }
+    eng.assistant_buf = ""
+    if !text.is_empty() {
+        eng.stream_block_id = daemon.bots.new_id("blk")
+    }
+    state.engines.insert(chat_id.clone(), eng)
+    if !text.is_empty() {
+        let payload = "{\"text\":${std.json.encode(text)}}"
+        record_block(mut state, mut db, daemon.chats.NewBlock {
+            chat_id: chat_id.clone(),
+            block_id,
+            kind: "AssistantText",
+            payload_json: payload,
+            created_at: now.clone(),
+        })
+    }
+}
+
+fn peek_child_stderr_tail(
+    mut children: Vec<daemon.engines.ChildProcess>,
+    chat_id: str,
+) -> str needs { std.sys.Fs, std.sys.Process } {
+    let .Some(proc) = move pop_child(mut children, chat_id) else { return "" }
+    let tail = daemon.engines.child_stderr_tail(proc)
+    children.push_linear(move proc)
+    tail
+}
+
+fn stop_all_engines_with_db(
+    mut state: ServerState,
+    move children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+) needs { std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let now = daemon.storage.now_rfc3339()
+    let keys: Vec<str> = [k.clone() for k in state.pending_chat.values_view()]
+    for k in keys {
+        withdraw_pending_approvals_for_key(mut state, mut db, k)
+    }
+    flush_deferred_transcript_on_shutdown(mut state, mut db)
+    let open_turns: Vec<(str, str, str)> = []
+    for k in state.engines.keys_view() {
+        if state.engines.get_view(k) is .Some(eng) && eng.worker_id.is_none() {
+            let bid = match eng.active_batch_id {
+                .Some(b) => b.trim()
+                .None => ""
+            }
+            let tid = match eng.active_turn_id {
+                .Some(t) => t.trim()
+                .None => ""
+            }
+            if !bid.is_empty() || !tid.is_empty() {
+                open_turns.push((eng.chat_id.clone(), bid, tid))
+            }
+        }
+    }
+    let refused: Vec<(str, u64)> = []
+    for k in state.engines.keys_view() {
+        if state.engines.get_view(k) is .Some(eng) && eng.rate_limit_notified && !eng.in_flight_delivery_id.is_empty() {
+            refused.push((eng.in_flight_delivery_id.clone(), eng.rate_limit_resets_at_epoch_s))
+        }
+    }
+    for (delivery_id, resets_at) in refused {
+        let until_ns = rate_limit_hold_until_ns(resets_at)
+        requeue_after_rate_limit(mut state, mut db, delivery_id, until_ns)
+    }
+    stop_all_engines(mut state, move children, mut poll)
+    for (cid, bid, tid) in open_turns {
+        let _ = try {
+            let batch_ids = collect_turn_batch_ids(mut db, cid, bid, tid)?
+            for target_bid in batch_ids {
+                let _ = daemon.workers.close_batch(mut db, target_bid, now)?
+            }
+            true
+        } catch {
+            bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader
+            | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage
+            | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full
+            | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch
+            | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => false
+        }
+    }
+}
+
+fn stop_all_engines(
+    mut state: ServerState,
+    move children: Vec<daemon.engines.ChildProcess>,
+    mut poll: std.sys.Poller,
+) needs { std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Fs } {
+    for k in state.engines.keys_view() {
+        if state.engines.get_view(k) is .Some(eng) {
+            cleanup_engine_temp_paths(eng.mcp_config_path, eng.opencode_config_dir)
+        }
+    }
+    children.drain_with { move proc =>
+        daemon.engines.close_child(move proc, mut poll)
+    }
+    state.engines.clear()
+    state.catalog_probes.clear()
+    state.catalog_by_token.clear()
+    state.pending_catalog_reqs = []
+    state.pr_watch_probes.clear()
+    state.pr_watch_by_token.clear()
+    state.engine_by_token.clear()
+    state.pending_requests.clear()
+    state.pending_chat.clear()
+}
+
+fn resolve_live_permission(mut db: bsqlite.Database, bot_id: str, worker_id: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let bot_perm = try {
+        daemon.bots.get_bot(mut db, bot_id)?.permission
+    } catch {
+        daemon.bots.BotNotFoundError { .. } => return "ask"
+        err => fail err
+    }
+    let wid = worker_id.trim()
+    if wid.is_empty() {
+        return bot_perm
+    }
+    try {
+        let w = daemon.workers.get_worker(mut db, wid)?
+        compute_effective_worker_permission(bot_perm, w.effective_permission)
+    } catch {
+        daemon.workers.WorkerNotFoundError { .. } => "ask"
+        err => fail err
+    }
+}
+
+fn record_bot_turn_shas(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    bot_id: str,
+    chat_id: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
+    let watches = daemon.wakes.list_wakes(mut db, daemon.wakes.ListWakesParams {
+        bot_id: .Some(bot_id.clone()),
+        kind: .Some("pr_watch"),
+    })?
+    let matching: Vec<str> = []
+    for w in watches {
+        if w.chat_id is .None || w.chat_id == .Some(chat_id.clone()) {
+            matching.push(w.wake_id.clone())
+        }
+    }
+    if matching.is_empty() {
+        return
+    }
+    let bot = try {
+        daemon.bots.get_bot(mut db, bot_id)?
+    } catch {
+        daemon.bots.BotNotFoundError { .. } => return
+        err => fail err
+    }
+    let repo_dir = resolve_bot_working_dir(bot)
+    if !is_existing_dir(repo_dir) {
+        return
+    }
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, repo_dir)
+    std.sys.arg(mut cmd, "rev-parse")
+    std.sys.arg(mut cmd, "HEAD")
+    cmd.timeout_ns = daemon.tickets.GIT_TIMEOUT_NS
+    let sha = try {
+        let out = std.sys.Process.run_status(cmd)?
+        if out.status == (std.sys.Exit.Code { code: 0 }) {
+            out.stdout.trim()
+        } else {
+            ""
+        }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            daemon.storage.append_log(paths, "git rev-parse HEAD failed for bot=$bot_id path=$path kind=$kind")
+            return
+        }
+    }
+    if sha.is_empty() {
+        return
+    }
+    for wake_id in matching {
+        let _ = try {
+            let _ = daemon.wakes.record_bot_turn_sha(mut db, wake_id, sha)?
+            true
+        } catch {
+            daemon.wakes.WakeNotFoundError { .. } => false
+            err => fail err
+        }
+    }
+}
+
+/// Sends a prompt that waited for the turn to end; `false` when its delivery is no longer pending.
+fn send_queued_prompt(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    msg: OutboundMessage,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+    let delivery_id = msg.delivery_id.clone()
+    let attempts: u64 = 0
+    if !delivery_id.is_empty() {
+        match daemon.storage.get_pending_delivery(mut db, delivery_id)? {
+            .Some(pd) if pd.status == "pending" => {
+                attempts = pd.attempts
+            }
+            _ => return false
+        }
+    }
+    let outcome = start_or_send_engine(mut state, mut children, mut db, mut poll, msg)?
+    if !delivery_id.is_empty() {
+        apply_delivery_outcome(mut state, mut db, delivery_id, attempts, std.sys.Clock.wall(), outcome)?
+    }
+    true
+}
+
+fn apply_engine_event(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    engine_key: str,
+    ev: daemon.engines.EngineEvent,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+    let now = daemon.storage.now_rfc3339()
+    let now_mono = std.sys.Clock.now()
+    let is_worker = false
+    let worker_id = ""
+    let chat_id = engine_key.clone()
+    if state.engines.get_view(engine_key) is .Some(peek) {
+        chat_id = peek.chat_id.clone()
+        if peek.worker_id is .Some(wid) {
+            is_worker = true
+            worker_id = wid.clone()
+        }
+    }
+    if is_turn_output(ev) {
+        let delivery_id = take_in_flight(mut state, engine_key)
+        confirm_delivery(mut state, mut db, delivery_id)
+    }
+    match ev {
+        .TurnStarted { session_id } => {
+            if hold_for_mode_ack(mut state, mut children, engine_key, session_id) {
+                return
+            }
+            // Read before removing the engine: a failed read must not drop it from the map.
+            let ts_note_ids: Vec<str> = []
+            let ts_bodies: Vec<str> = []
+            let sends_first_turn = match state.engines.get_view(engine_key) {
+                .Some(eng) => eng.handshake_stage != HANDSHAKE_READY && !eng.queued_prompts.is_empty()
+                .None => false
+            }
+            if sends_first_turn && !is_worker {
+                let ts_notes = daemon.storage.peek_bot_turn_notes(mut db, chat_id) catch {
+                    e => {
+                        log_storage_failure(mut db, state.paths, "read turn notes chat=$chat_id", e)
+                        []
+                    }
+                }
+                for n in ts_notes {
+                    ts_note_ids.push(n.note_id.clone())
+                    ts_bodies.push(n.body.clone())
+                }
+            }
+            if state.engines.remove(engine_key) is .Some(eng) {
+                let was_handshaking = eng.handshake_stage != HANDSHAKE_READY
+                eng.session_id = .Some(session_id.clone())
+                eng.handshake_stage = HANDSHAKE_READY
+                eng.handshake_deadline_ns = .None
+                eng.turn_started_seen = true
+                eng.resuming_session = false
+                eng.last_activity_ns = now_mono
+                let eng_name = eng.engine.clone()
+                let is_acp = daemon.engines.engine_kind_of(eng_name) == .Some(.Acp)
+                let cfg_opt = eng.spawn_config.clone()
+                let next_msg_opt: Option<OutboundMessage> = if was_handshaking && !eng.queued_prompts.is_empty() {
+                    let first = eng.queued_prompts[0].clone()
+                    let rest: Vec<OutboundMessage> = []
+                    for qi in 1..eng.queued_prompts.len() {
+                        rest.push(eng.queued_prompts[qi].clone())
+                    }
+                    eng.queued_prompts = rest
+                    .Some(first)
+                } else {
+                    .None
+                }
+                let ts_delivery_id = ""
+                let ts_sent = false
+                let ts_failed = false
+                if move pop_child(mut children, engine_key) is .Some(proc) {
+                    if is_acp {
+                        if cfg_opt is .Some(cfg) {
+                            let mode_id = daemon.engines.acp_mode_for(eng_name, cfg.permission)
+                            if !mode_id.is_empty() && !eng.mode_confirmed {
+                                let _ = daemon.engines.say(mut proc, daemon.engines.acp_session_set_mode_line(eng.next_rpc_id, session_id, mode_id))
+                                eng.next_rpc_id += 1
+                            }
+                            let eff_model = daemon.engines.effective_model_for(eng_name, cfg.model)
+                            if !eff_model.is_empty() {
+                                let _ = daemon.engines.say(mut proc, daemon.engines.acp_session_set_model_line(eng.next_rpc_id, session_id, eff_model))
+                                eng.next_rpc_id += 1
+                            }
+                            let eff_trim = cfg.effort.trim().lower()
+                            if !eff_trim.is_empty() && eff_trim != "default" && eng.supports_thought_level {
+                                let _ = daemon.engines.say(mut proc, daemon.engines.acp_session_set_config_option_line(eng.next_rpc_id, session_id, "thought_level", eff_trim))
+                                eng.next_rpc_id += 1
+                            }
+                        }
+                    }
+                    if next_msg_opt is .Some(next_msg) {
+                        let prompt_text = next_msg.text.clone()
+                        if !ts_bodies.is_empty() {
+                            prompt_text = "${std.text.join(ts_bodies, "\n")}\n\n$prompt_text"
+                        }
+                        if is_acp && !eng.acp_instructions_prepended {
+                            if cfg_opt is .Some(cfg) {
+                                let instr = daemon.engines.combine_system_prompt(cfg.system_prompt, cfg.skills_prompt)
+                                if !instr.is_empty() {
+                                    prompt_text = "[Bot instructions]\n$instr\n\n[User message]\n$prompt_text"
+                                    eng.acp_instructions_prepended = true
+                                }
+                            }
+                        }
+                        let eff = match cfg_opt {
+                            .Some(cfg) => cfg.effort.clone()
+                            .None => ""
+                        }
+                        let send_line = match daemon.engines.engine_kind_of(eng_name) {
+                            .Some(.Codex) => daemon.engines.codex_turn_start_line_with_effort(eng.next_rpc_id, session_id, prompt_text, eff)
+                            .Some(.Acp) => daemon.engines.acp_session_prompt_line(eng.next_rpc_id, session_id, prompt_text)
+                            _ => daemon.engines.claude_user_line(next_msg.message_id, prompt_text)
+                        }
+                        if !send_line.is_empty() {
+                            eng.next_rpc_id += 1
+                            eng.turn_active = true
+                            eng.rate_limit_notified = false
+                            ts_delivery_id = next_msg.delivery_id.clone()
+                            let alive = daemon.engines.say(mut proc, send_line)
+                            if alive {
+                                eng.in_flight_delivery_id = ts_delivery_id.clone()
+                                ts_sent = true
+                            } else {
+                                ts_failed = true
+                            }
+                        }
+                    }
+                    children.push_linear(move proc)
+                }
+                state.engines.insert(engine_key.clone(), eng)
+                if ts_sent {
+                    remember_handed_off(mut state, ts_delivery_id)
+                    consume_turn_notes_or_log(mut db, state.paths, ts_note_ids.view_of(), now)
+                    if !ts_delivery_id.is_empty() {
+                        try {
+                            daemon.storage.mark_delivery_in_flight(mut db, ts_delivery_id)?
+                            let _ = state.handed_off.remove(ts_delivery_id)
+                        } catch {
+                            e => log_storage_failure(mut db, state.paths, "mark delivery=$ts_delivery_id in flight", e)
+                        }
+                    }
+                } else if ts_failed && !ts_delivery_id.is_empty() {
+                    try {
+                        daemon.storage.mark_delivery_uncertain(mut db, ts_delivery_id, "engine pipe closed on TurnStarted send")?
+                    } catch {
+                        e => log_storage_failure(mut db, state.paths, "mark delivery=$ts_delivery_id uncertain", e)
+                    }
+                }
+            }
+            if !session_id.trim().is_empty() {
+                if is_worker {
+                    let _ = try {
+                        daemon.workers.set_worker_session_id(mut db, worker_id, session_id, now)?
+                        true
+                    } catch {
+                        bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader
+                        | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage
+                        | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full
+                        | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch
+                        | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => false
+                    }
+                } else {
+                    let _ = try {
+                        daemon.chats.set_engine_session_id(mut db, chat_id, session_id, now)?
+                        true
+                    } catch {
+                        bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader
+                        | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage
+                        | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full
+                        | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch
+                        | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => false
+                    }
+                }
+            }
+        }
+        .TurnActive { turn_id } => {
+            if state.engines.remove(engine_key) is .Some(eng) {
+                eng.active_turn_id = .Some(turn_id.clone())
+                eng.last_activity_ns = now_mono
+                state.engines.insert(engine_key.clone(), eng)
+            }
+        }
+        .Delta { text } => {
+            if is_worker {
+                let should_emit = false
+                if state.engines.remove(engine_key) is .Some(eng) {
+                    eng.last_activity_ns = now_mono
+                    if !text.is_empty() {
+                        eng.assistant_buf.push(text)
+                        if text.contains("\n") || now_mono >= eng.last_progress_emit_ns + 250_000_000u64 {
+                            eng.last_progress_emit_ns = now_mono
+                            should_emit = true
+                        }
+                    }
+                    state.engines.insert(engine_key.clone(), eng)
+                }
+                if should_emit && !text.trim().is_empty() {
+                    let payload = std.json.encode(protocol.WorkerProgressPayload {
+                        worker_id: worker_id.clone(),
+                        kind: "text",
+                        text: text.clone(),
+                    })
+                    broadcast_event(mut state, protocol.EventEnvelope {
+                        seq: 0,
+                        event_type: protocol.EVENT_WORKER_PROGRESSED,
+                        entity_id: worker_id.clone(),
+                        occurred_on: now.clone(),
+                        payload_json: payload,
+                    })
+                }
+                return
+            }
+            flush_thinking_buf(mut state, mut db, engine_key, now)
+            let block_id = ""
+            if state.engines.remove(engine_key) is .Some(eng) {
+                block_id = eng.stream_block_id.clone()
+                eng.last_activity_ns = now_mono
+                if !text.is_empty() {
+                    eng.assistant_buf.push(text)
+                }
+                state.engines.insert(engine_key.clone(), eng)
+            }
+            // Ephemeral delta: NEVER persisted in `event_log`.
+            let delta = daemon.chats.make_delta_event(daemon.chats.DeltaSpec {
+                chat_id: chat_id.clone(),
+                block_id,
+                text: text.clone(),
+                occurred_on: now,
+            })
+            broadcast_event(mut state, delta)
+        }
+        .ThinkingDelta { text } => {
+            if is_worker {
+                return
+            }
+            if !text.is_empty() {
+                let block_id = ""
+                if state.engines.remove(engine_key) is .Some(eng) {
+                    if eng.thinking_block_id.is_empty() {
+                        eng.thinking_block_id = daemon.bots.new_id("blk")
+                    }
+                    block_id = eng.thinking_block_id.clone()
+                    eng.thinking_buf.push(text)
+                    eng.last_activity_ns = now_mono
+                    state.engines.insert(engine_key.clone(), eng)
+                }
+                // Ephemeral reasoning delta: buffered in memory and NEVER fsynced per token.
+                let delta = daemon.chats.make_thinking_delta_event(daemon.chats.DeltaSpec {
+                    chat_id: chat_id.clone(),
+                    block_id,
+                    text: text.clone(),
+                    occurred_on: now,
+                })
+                broadcast_event(mut state, delta)
+            }
+        }
+        .AssistantBlock { text } => {
+            if is_worker {
+                if state.engines.remove(engine_key) is .Some(eng) {
+                    eng.last_activity_ns = now_mono
+                    if !text.is_empty() {
+                        eng.last_assistant_text = text.clone()
+                    }
+                    eng.assistant_buf = ""
+                    state.engines.insert(engine_key.clone(), eng)
+                }
+                return
+            }
+            flush_thinking_buf(mut state, mut db, engine_key, now)
+            let block_id = if state.engines.remove(engine_key) is .Some(eng) {
+                let bid = if !eng.stream_block_id.is_empty() { eng.stream_block_id.clone() } else { daemon.bots.new_id("blk") }
+                eng.assistant_buf = ""
+                eng.last_assistant_text = text.clone()
+                eng.last_activity_ns = now_mono
+                eng.stream_block_id = daemon.bots.new_id("blk")
+                state.engines.insert(engine_key.clone(), eng)
+                bid
+            } else {
+                daemon.bots.new_id("blk")
+            }
+            let payload = "{\"text\":${std.json.encode(text)}}"
+            record_block(mut state, mut db, daemon.chats.NewBlock { chat_id: chat_id.clone(), block_id, kind: "AssistantText", payload_json: payload, created_at: now })
+        }
+        .ThinkingBlock { text } => {
+            if is_worker {
+                return
+            }
+            let skip = false
+            let block_id = if state.engines.remove(engine_key) is .Some(eng) {
+                skip = eng.thinking_buf.is_empty() && !eng.last_flushed_thinking.is_empty() && eng.last_flushed_thinking == text
+                let bid = if !eng.thinking_block_id.is_empty() { eng.thinking_block_id.clone() } else { daemon.bots.new_id("blk") }
+                eng.thinking_buf = ""
+                eng.thinking_block_id = ""
+                eng.last_flushed_thinking = ""
+                eng.last_activity_ns = now_mono
+                state.engines.insert(engine_key.clone(), eng)
+                bid
+            } else {
+                daemon.bots.new_id("blk")
+            }
+            if !text.is_empty() && !skip {
+                let payload = "{\"text\":${std.json.encode(text)}}"
+                record_block(mut state, mut db, daemon.chats.NewBlock { chat_id: chat_id.clone(), block_id, kind: "Thinking", payload_json: payload, created_at: now })
+            }
+        }
+        .ToolCallBlock { id, name, detail, failed, finished } => {
+            let eff_name = name.trim()
+            let eff_detail = detail.trim()
+            let existing_block_id = ""
+            if state.engines.remove(engine_key) is .Some(eng) {
+                eng.last_activity_ns = now_mono
+                if !id.is_empty() && eng.in_flight_tools.get_view(id) is .Some(prev) {
+                    existing_block_id = prev.block_id.clone()
+                    if eff_name.is_empty() {
+                        eff_name = prev.name.clone()
+                    }
+                    if eff_detail.is_empty() {
+                        eff_detail = prev.detail.clone()
+                    }
+                    if finished {
+                        let _ = eng.in_flight_tools.remove(id)
+                    } else {
+                        eng.in_flight_tools.insert(id.clone(), TrackedToolCall {
+                            block_id: existing_block_id.clone(),
+                            name: eff_name.clone(),
+                            detail: if eff_detail == eff_name { "" } else { eff_detail.clone() },
+                        })
+                    }
+                } else if !is_worker && !id.is_empty() && !finished {
+                    let new_bid = daemon.bots.new_id("blk")
+                    existing_block_id = ""
+                    let clean_detail = if eff_detail == eff_name { "" } else { eff_detail.clone() }
+                    eng.in_flight_tools.insert(id.clone(), TrackedToolCall {
+                        block_id: new_bid,
+                        name: eff_name.clone(),
+                        detail: clean_detail,
+                    })
+                } else if is_worker && !id.is_empty() && !finished {
+                    let clean_detail = if eff_detail == eff_name { "" } else { eff_detail.clone() }
+                    eng.in_flight_tools.insert(id.clone(), TrackedToolCall {
+                        block_id: "",
+                        name: eff_name.clone(),
+                        detail: clean_detail,
+                    })
+                }
+                state.engines.insert(engine_key.clone(), eng)
+            }
+            if eff_detail == eff_name {
+                eff_detail = ""
+            }
+            if is_worker {
+                let payload = std.json.encode(protocol.WorkerProgressPayload {
+                    worker_id: worker_id.clone(),
+                    kind: "tool_call",
+                    name: eff_name,
+                    detail: eff_detail,
+                    finished,
+                    failed,
+                })
+                broadcast_event(mut state, protocol.EventEnvelope {
+                    seq: 0,
+                    event_type: protocol.EVENT_WORKER_PROGRESSED,
+                    entity_id: worker_id.clone(),
+                    occurred_on: now.clone(),
+                    payload_json: payload,
+                })
+                return
+            }
+            flush_thinking_buf(mut state, mut db, engine_key, now)
+            flush_assistant_buf(mut state, mut db, engine_key, now)
+            let payload = "{\"tool_use_id\":${std.json.encode(id)},\"name\":${std.json.encode(eff_name)},\"detail\":${std.json.encode(eff_detail)},\"failed\":$failed,\"finished\":$finished}"
+            if !existing_block_id.is_empty() {
+                record_block_update(mut state, mut db, daemon.chats.BlockPayloadUpdate {
+                    chat_id: chat_id.clone(),
+                    block_id: existing_block_id,
+                    payload_json: payload,
+                    occurred_on: now,
+                })
+            } else {
+                let blk_id = if !id.is_empty() && !finished {
+                    match state.engines.get_view(engine_key) {
+                        .Some(eng2) => match eng2.in_flight_tools.get_view(id) {
+                            .Some(tracked) if !tracked.block_id.is_empty() => tracked.block_id.clone()
+                            _ => daemon.bots.new_id("blk")
+                        }
+                        .None => daemon.bots.new_id("blk")
+                    }
+                } else {
+                    daemon.bots.new_id("blk")
+                }
+                record_block(mut state, mut db, daemon.chats.NewBlock { chat_id: chat_id.clone(), block_id: blk_id, kind: "ToolCall", payload_json: payload, created_at: now })
+            }
+        }
+        .PermissionRequest { request } => {
+            if !is_worker {
+                flush_thinking_buf(mut state, mut db, engine_key, now)
+                flush_assistant_buf(mut state, mut db, engine_key, now)
+            }
+            let .Some(current) = state.engines.get_view(engine_key) else { return }
+            // Always check live DB permission so Full -> Ask downgrades (and worker profile Ask clamps) take effect immediately.
+            // Read before removing the engine: a failed read must not drop it from the map.
+            let perm = resolve_live_permission(mut db, current.bot_id.clone(), if is_worker { worker_id.clone() } else { "" })?
+            let .Some(eng) = state.engines.remove(engine_key) else { return }
+            let bot_id = eng.bot_id.clone()
+            let is_acp = daemon.engines.engine_kind_of(eng.engine) == .Some(.Acp)
+            let ticket_id_opt: Option<str> = if eng.ticket_id.trim().is_empty() { .None } else { .Some(eng.ticket_id.clone()) }
+            eng.permission = perm.clone()
+            eng.last_activity_ns = now_mono
+            state.engines.insert(engine_key.clone(), eng)
+            if daemon.engines.should_auto_approve(perm, false) {
+                if move pop_child(mut children, engine_key) is .Some(proc) {
+                    let eng_name = match state.engines.get_view(engine_key) {
+                        .Some(eng2) => eng2.engine.clone()
+                        .None => daemon.engines.CLAUDE_PROGRAM
+                    }
+                    let _ = daemon.engines.say(mut proc, daemon.engines.encode_engine_auto_allow(eng_name, request))
+                    children.push_linear(move proc)
+                }
+                return
+            }
+            // The engine is answered with the original request; only what is stored and shown is reduced. An ACP
+            // title is free text, so there the input decides too.
+            let writes_memory = daemon.engines.is_memory_write_tool(request.tool) || (is_acp && daemon.engines.is_memory_write_input(request.input_json))
+            let shown = daemon.engines.PendingRequest {
+                request_id: request.request_id.clone(),
+                tool_use_id: request.tool_use_id.clone(),
+                tool: request.tool.clone(),
+                input_json: if writes_memory { daemon.engines.memory_write_record(request.input_json) } else { request.input_json.clone() },
+                is_question: request.is_question,
+            }
+            let sheet = daemon.engines.sheet_of(shown)
+            let payload = "{\"tool\":${std.json.encode(request.tool)},\"tool_use_id\":${std.json.encode(request.tool_use_id)},\"input_json\":${std.json.encode(shown.input_json)},\"fields\":${std.json.encode(sheet)}}"
+            let created = try {
+                daemon.approvals.request_approval(mut db, daemon.approvals.CreateApprovalParams {
+                    bot_id,
+                    chat_id: chat_id.clone(),
+                    ticket_id: ticket_id_opt,
+                    worker_id: if is_worker { .Some(worker_id.clone()) } else { .None },
+                    kind: "permission",
+                    payload_json: payload,
+                }, now)?
+            } catch {
+                daemon.approvals.ApprovalAlreadyExistsError { .. } => return
+                err => fail err
+            }
+            let aid = created.approval.approval_id.clone()
+            state.pending_requests.insert(aid.clone(), request.clone())
+            state.pending_chat.insert(aid.clone(), engine_key.clone())
+            broadcast_event(mut state, created.event)
+            if is_worker {
+                let wm_opt: Option<daemon.workers.WorkerMutated> = try {
+                    daemon.workers.set_worker_needs_you(mut db, worker_id, true, now)?
+                } catch {
+                    daemon.workers.WorkerNotFoundError { .. } => .None
+                    err => fail err
+                }
+                if wm_opt is .Some(wm) {
+                    for w_ev in wm.events {
+                        broadcast_event(mut state, w_ev)
+                    }
+                }
+            } else {
+                record_block(mut state, mut db, daemon.chats.NewBlock { chat_id: chat_id.clone(), block_id: daemon.bots.new_id("blk"), kind: "Approval", payload_json: std.json.encode(created.approval), created_at: now })
+            }
+        }
+        .QuestionRequest { request, questions_json } => {
+            if !is_worker {
+                flush_thinking_buf(mut state, mut db, engine_key, now)
+                flush_assistant_buf(mut state, mut db, engine_key, now)
+            }
+            let .Some(eng) = state.engines.remove(engine_key) else { return }
+            let bot_id = eng.bot_id.clone()
+            let ticket_id_opt: Option<str> = if eng.ticket_id.trim().is_empty() { .None } else { .Some(eng.ticket_id.clone()) }
+            eng.last_activity_ns = now_mono
+            state.engines.insert(engine_key.clone(), eng)
+            let payload = "{\"tool\":${std.json.encode(request.tool)},\"tool_use_id\":${std.json.encode(request.tool_use_id)},\"questions\":$questions_json}"
+            let created = try {
+                daemon.approvals.request_approval(mut db, daemon.approvals.CreateApprovalParams {
+                    bot_id,
+                    chat_id: chat_id.clone(),
+                    ticket_id: ticket_id_opt,
+                    worker_id: if is_worker { .Some(worker_id.clone()) } else { .None },
+                    kind: "question",
+                    payload_json: payload,
+                }, now)?
+            } catch {
+                daemon.approvals.ApprovalAlreadyExistsError { .. } => return
+                err => fail err
+            }
+            let aid = created.approval.approval_id.clone()
+            state.pending_requests.insert(aid.clone(), request.clone())
+            state.pending_chat.insert(aid.clone(), engine_key.clone())
+            broadcast_event(mut state, created.event)
+            if is_worker {
+                let wm_opt: Option<daemon.workers.WorkerMutated> = try {
+                    daemon.workers.set_worker_needs_you(mut db, worker_id, true, now)?
+                } catch {
+                    daemon.workers.WorkerNotFoundError { .. } => .None
+                    err => fail err
+                }
+                if wm_opt is .Some(wm) {
+                    for w_ev in wm.events {
+                        broadcast_event(mut state, w_ev)
+                    }
+                }
+            } else {
+                record_block(mut state, mut db, daemon.chats.NewBlock { chat_id: chat_id.clone(), block_id: daemon.bots.new_id("blk"), kind: "Question", payload_json: std.json.encode(created.approval), created_at: now })
+            }
+        }
+        .RateLimit { resets_at_epoch_s } => {
+            let already = false
+            if state.engines.remove(engine_key) is .Some(eng) {
+                already = eng.rate_limit_notified
+                eng.rate_limit_notified = true
+                eng.rate_limit_resets_at_epoch_s = resets_at_epoch_s
+                state.engines.insert(engine_key.clone(), eng)
+            }
+            if !is_worker && !already {
+                let payload = "{\"text\":\"Rate limit reached\",\"resets_at_epoch_s\":$resets_at_epoch_s}"
+                record_block(mut state, mut db, daemon.chats.NewBlock { chat_id: chat_id.clone(), block_id: daemon.bots.new_id("blk"), kind: "SystemNotice", payload_json: payload, created_at: now })
+            }
+        }
+        .SignedOut { message } => {
+            daemon.storage.append_log(state.paths, "engine signed out key=$engine_key msg=$message")
+            if !is_worker {
+                let payload = "{\"text\":${std.json.encode("Engine is signed out: $message")}}"
+                record_block(mut state, mut db, daemon.chats.NewBlock { chat_id: chat_id.clone(), block_id: daemon.bots.new_id("blk"), kind: "SystemNotice", payload_json: payload, created_at: now })
+            }
+        }
+        .EngineError { message } => {
+            // If initialize failed during HANDSHAKE_WAITING_INIT, exit handshake immediately so polling stops.
+            if state.engines.get_view(engine_key) is .Some(eng_init) && eng_init.handshake_stage == HANDSHAKE_WAITING_INIT {
+                // Left marked ready, a resumed session would take the next prompt without ever setting its mode.
+                if restricted_mode_of(eng_init) is .Some(_) {
+                    abort_unrestricted_engine(mut state, mut children, mut db, mut poll, engine_key, "initialize failed: $message")?
+                    return
+                }
+                if state.engines.remove(engine_key) is .Some(mut_init) {
+                    mut_init.handshake_stage = HANDSHAKE_READY
+                    mut_init.handshake_deadline_ns = .None
+                    mut_init.turn_active = false
+                    state.engines.insert(engine_key.clone(), mut_init)
+                }
+            }
+            // If resuming a stale Codex/ACP session failed during handshake, clear engine_session_id and start fresh.
+            let fell_back = false
+            let acp_fallback_injected = false
+            if state.engines.get_view(engine_key) is .Some(eng) && eng.handshake_stage == HANDSHAKE_WAITING_SESSION && eng.resuming_session {
+                if !is_worker {
+                    let _ = try {
+                        daemon.chats.set_engine_session_id(mut db, chat_id, "", now)?
+                        true
+                    } catch {
+                        bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader
+                        | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage
+                        | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full
+                        | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch
+                        | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => false
+                    }
+                }
+                if eng.spawn_config is .Some(cfg) {
+                    let fresh_cfg = cfg.clone()
+                    fresh_cfg.resume_session_id = .None
+                    if move pop_child(mut children, engine_key) is .Some(proc) {
+                        let line = match daemon.engines.engine_kind_of(eng.engine) {
+                            .Some(.Codex) => daemon.engines.codex_thread_start_line(eng.next_rpc_id, fresh_cfg)
+                            .Some(.Acp) => {
+                                let (req_line, injected) = daemon.engines.acp_session_new_line_full(eng.next_rpc_id, eng.engine, eng.init_response_json, fresh_cfg)
+                                acp_fallback_injected = injected
+                                req_line
+                            }
+                            _ => ""
+                        }
+                        if !line.is_empty() {
+                            let _ = daemon.engines.say(mut proc, line)
+                            fell_back = true
+                        }
+                        children.push_linear(move proc)
+                    }
+                    if fell_back && state.engines.remove(engine_key) is .Some(mut_eng) {
+                        mut_eng.resuming_session = false
+                        mut_eng.session_id = .None
+                        mut_eng.acp_instructions_prepended = acp_fallback_injected
+                        mut_eng.next_rpc_id += 1
+                        state.engines.insert(engine_key.clone(), mut_eng)
+                    }
+                }
+            }
+            if !fell_back {
+                let already_rl = match state.engines.get_view(engine_key) {
+                    .Some(eng_rl) => eng_rl.rate_limit_notified
+                    .None => false
+                }
+                if already_rl && is_rate_limit_text(message) {
+                    daemon.storage.append_log(state.paths, "suppressed duplicate rate-limit notice key=$engine_key msg=$message")
+                } else {
+                    daemon.storage.append_log(state.paths, "engine error key=$engine_key msg=$message")
+                    if !is_worker {
+                        emit_system_notice(mut state, mut db, chat_id, message)?
+                    }
+                }
+                // ACP and Codex answer the prompt itself with the error and no `TurnDone` follows, so the
+                // turn ends here: otherwise what waits for this engine would wait forever.
+                if !is_worker && is_rate_limit_text(message) && state.engines.get_view(engine_key) is .Some(eng) && eng.turn_active && daemon.engines.engine_kind_of(eng.engine) != .Some(.Claude) {
+                    if state.engines.remove(engine_key) is .Some(mut_eng) {
+                        mut_eng.rate_limit_notified = true
+                        state.engines.insert(engine_key.clone(), mut_eng)
+                    }
+                    apply_engine_event(mut state, mut children, mut db, mut poll, engine_key, daemon.engines.EngineEvent.TurnDone { failed: true, interrupted: false, message: message.clone() })?
+                }
+            }
+        }
+        .Unsupported { request_id } => {
+            if move pop_child(mut children, engine_key) is .Some(proc) {
+                let eng_name = match state.engines.get_view(engine_key) {
+                    .Some(eng) => eng.engine.clone()
+                    .None => daemon.engines.CLAUDE_PROGRAM
+                }
+                let _ = daemon.engines.say(mut proc, daemon.engines.encode_engine_refusal(eng_name, request_id))
+                children.push_linear(move proc)
+            }
+        }
+        .Withdrawn { request_id } => {
+            let drop_ids: Vec<str> = []
+            for aid in state.pending_requests.keys_view() {
+                if state.pending_requests.get_view(aid) is .Some(r) && r.request_id == request_id {
+                    drop_ids.push(aid.clone())
+                }
+            }
+            for aid in drop_ids {
+                let _ = state.pending_requests.remove(aid)
+                let _ = state.pending_chat.remove(aid)
+                if daemon.approvals.withdraw_approval(mut db, aid, now)? is .Some(mutated) {
+                    broadcast_event(mut state, mutated.event)
+                }
+            }
+            maybe_clear_worker_needs_you(mut state, mut db, engine_key, now)?
+        }
+        .TurnDone { failed, interrupted, message } => {
+            if !is_worker {
+                flush_thinking_buf(mut state, mut db, engine_key, now)
+                flush_assistant_buf(mut state, mut db, engine_key, now)
+            }
+            let bot_id = ""
+            let summary_text = ""
+            let was_rate_limited = false
+            let in_flight = ""
+            let resets_at: u64 = 0
+            let engine_name = ""
+            let next_queued: Option<OutboundMessage> = .None
+            let closing_batch_id: Option<str> = .None
+            let closing_turn_id: Option<str> = .None
+            if state.engines.remove(engine_key) is .Some(eng) {
+                bot_id = eng.bot_id.clone()
+                was_rate_limited = eng.rate_limit_notified
+                resets_at = eng.rate_limit_resets_at_epoch_s
+                engine_name = eng.engine.clone()
+                in_flight = std.mem.take(mut eng.in_flight_delivery_id)
+                closing_batch_id = eng.active_batch_id.clone()
+                closing_turn_id = eng.active_turn_id.clone()
+                eng.active_batch_id = .None
+                summary_text = if !eng.last_assistant_text.is_empty() {
+                    eng.last_assistant_text.clone()
+                } else {
+                    eng.assistant_buf.clone()
+                }
+                eng.assistant_buf = ""
+                eng.turn_active = false
+                eng.active_turn_id = .None
+                eng.interrupt_deadline_ns = .None
+                eng.last_flushed_thinking = ""
+                eng.rate_limit_notified = false
+                eng.last_activity_ns = now_mono
+                let refused_by_limit = !is_worker && failed && (was_rate_limited || is_rate_limit_text(message))
+                if (failed || interrupted) && !refused_by_limit {
+                    eng.queued_prompts = drop_system_deliveries(eng.queued_prompts.view_of())
+                }
+                state.engines.insert(engine_key.clone(), eng)
+            }
+            if !is_worker && failed && (was_rate_limited || is_rate_limit_text(message)) {
+                let until_ns = rate_limit_hold_until_ns(resets_at)
+                let held = take_queued(mut state, engine_key)
+                hold_until_rate_limit_resets(mut db, state.paths, held.view_of(), until_ns)
+                // A prompt the owner stopped is not sent again.
+                if interrupted {
+                    confirm_delivery(mut state, mut db, in_flight)
+                } else {
+                    requeue_after_rate_limit(mut state, mut db, in_flight, until_ns)
+                }
+                state.rate_limit_holds.insert(chat_id.clone(), RateLimitHold { engine: engine_name, until_ns })
+            } else {
+                confirm_delivery(mut state, mut db, in_flight)
+                if !failed {
+                    let _ = state.rate_limit_holds.remove(chat_id)
+                }
+                next_queued = pop_queued(mut state, engine_key)
+            }
+            if is_worker {
+                if !failed && !interrupted && next_queued is .Some(qmsg) {
+                    try {
+                        let worker_opt: Option<daemon.workers.Worker> = try {
+                            .Some(daemon.workers.get_worker(mut db, worker_id)?)
+                        } catch {
+                            daemon.workers.WorkerNotFoundError { .. } => .None
+                            err => fail err
+                        }
+                        if worker_opt is .Some(w) {
+                            start_or_send_worker_engine(mut state, mut children, mut db, mut poll, w, qmsg.text)?
+                            return
+                        }
+                    } catch {
+                        e => {
+                            isolate_background_failure(mut state, mut db, "worker follow-up worker=$worker_id", e)
+                            finalize_worker(mut state, mut children, mut db, mut poll, worker_id, "failed", "A queued instruction could not be delivered after a storage error.")
+                            return
+                        }
+                    }
+                }
+                let final_status = if interrupted {
+                    "stopped"
+                } else if failed {
+                    "failed"
+                } else {
+                    "done"
+                }
+                let final_sum = if !message.is_empty() && failed {
+                    message
+                } else {
+                    summary_text
+                }
+                finalize_worker(mut state, mut children, mut db, mut poll, worker_id, final_status, final_sum)
+                return
+            }
+            broadcast_turn_done(mut state, chat_id, now)
+            if !bot_id.is_empty() && !failed && !interrupted {
+                try {
+                    record_bot_turn_shas(mut db, state.paths, bot_id, chat_id)?
+                } catch {
+                    e => isolate_background_failure(mut state, mut db, "turn sha chat=$chat_id", e)
+                }
+            }
+            close_turn_batches_or_defer(mut state, mut children, mut db, mut poll, chat_id, closing_batch_id, closing_turn_id, now)
+            if failed && !interrupted {
+                let is_dup_rl = was_rate_limited && is_rate_limit_text(message)
+                if !is_dup_rl {
+                    let stderr_tail = peek_child_stderr_tail(mut children, engine_key)
+                    daemon.storage.append_log(state.paths, "turn failed chat=$chat_id msg=$message stderr=$stderr_tail")
+                    let notice = if !message.is_empty() && !stderr_tail.is_empty() && !message.contains(stderr_tail) {
+                        "$message\n$stderr_tail"
+                    } else if !message.is_empty() {
+                        message
+                    } else if !stderr_tail.is_empty() {
+                        "Turn failed: $stderr_tail"
+                    } else {
+                        "Turn failed."
+                    }
+                    record_notice(mut state, mut db, chat_id, notice)
+                }
+            }
+            let pending = next_queued
+            while pending is .Some(qmsg) {
+                let handled = try {
+                    send_queued_prompt(mut state, mut children, mut db, mut poll, qmsg)?
+                } catch {
+                    e => {
+                        isolate_background_failure(mut state, mut db, "queued message chat=$chat_id", e)
+                        // A durable delivery is retried by the sweep; one that could not be stored has no other copy.
+                        if qmsg.delivery_id.is_empty() {
+                            record_notice(mut state, mut db, chat_id, "A queued message could not be sent after a storage error. Send it again.")
+                        }
+                        true
+                    }
+                }
+                pending = if handled { .None } else { pop_queued(mut state, engine_key) }
+            }
+        }
+        .Confirmed { .. } | .Heard { .. } | .Interrupted { .. } => {}
+    }
+}

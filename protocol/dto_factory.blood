@@ -1,0 +1,233 @@
+namespace protocol
+
+// Worker factory profiles & verifiable blind review targets
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkerProfileDto {
+    pub profile_id: str
+    pub bot_id: str
+    pub name: str
+    pub role_prompt: str = ""
+    pub engine: str
+    pub model: str = ""
+    pub effort: str = ""
+    pub permission: str = "ask"
+    pub skill_refs_json: str = "[]"
+    pub revision: u64 = 1
+    pub created_at: str = ""
+    pub updated_at: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ListWorkerProfilesParams {
+    pub bot_id: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CreateWorkerProfileParams {
+    pub profile_id: Option<str> = .None
+    pub bot_id: str
+    pub name: str
+    pub role_prompt: str = ""
+    pub engine: str
+    pub model: str = ""
+    pub effort: str = ""
+    pub permission: str = "ask"
+    pub skill_refs_json: str = "[]"
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct UpdateWorkerProfileParams {
+    pub profile_id: str
+    pub expected_revision: u64
+    pub name: Option<str> = .None
+    pub role_prompt: Option<str> = .None
+    pub engine: Option<str> = .None
+    pub model: Option<str> = .None
+    pub effort: Option<str> = .None
+    pub permission: Option<str> = .None
+    pub skill_refs_json: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct DeleteWorkerProfileParams {
+    pub profile_id: str
+    pub expected_revision: u64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ReviewTargetDto {
+    pub source_worker_id: str = ""
+    pub base_sha: str
+    pub subject_sha: str
+}
+
+// Team Templates: embedded catalog applied atomically-ish and idempotently per `request_id`.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TeamTemplateProfileDto {
+    pub key: str
+    pub name: str
+    pub role_prompt: str = ""
+    pub permission: str = "ask"
+    pub effort: str = ""
+    pub skill_names: Vec<str> = []
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TeamTemplateAutomationDto {
+    pub key: str
+    pub name: str
+    pub description: str = ""
+    pub kind: str
+    pub config_json: str = "{}"
+    pub prompt: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TeamTemplateDto {
+    pub template_id: str
+    pub name: str
+    pub tagline: str = ""
+    pub description: str = ""
+    pub default_role_prompt: str = ""
+    pub profiles: Vec<TeamTemplateProfileDto> = []
+    pub skill_names: Vec<str> = []
+    pub optional_automations: Vec<TeamTemplateAutomationDto> = []
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TeamTemplateListResult {
+    pub templates: Vec<TeamTemplateDto> = []
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TeamTemplatePreviewParams {
+    pub template_id: str
+    pub bot_id: str = ""
+    pub bot_name: str = ""
+    pub machine_id: str = ""
+    pub engine: str = ""
+    pub model: str = ""
+    pub effort: str = ""
+    /// `"ask"` or `"full"`; empty is treated as `"ask"` (never silently upgraded).
+    pub permission: str = ""
+    /// Optional automations are created only when `true` (default `false`).
+    pub enable_automations: bool = false
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TeamTemplateBotPreviewDto {
+    pub bot_id: str = ""
+    pub bot_name: str = ""
+    pub role: str = ""
+    pub home_dir: str = ""
+    pub machine_id: str = ""
+    pub engine: str = ""
+    pub model: str = ""
+    pub effort: str = ""
+    pub permission: str = "ask"
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TeamTemplatePreviewResult {
+    pub template_id: str
+    pub bot: TeamTemplateBotPreviewDto
+    pub profiles: Vec<TeamTemplateProfileDto> = []
+    pub skills: Vec<str> = []
+    /// Automations that WOULD be created (empty unless `enable_automations`).
+    pub automations: Vec<TeamTemplateAutomationDto> = []
+    pub optional_automations: Vec<TeamTemplateAutomationDto> = []
+    pub engine_note: str = ""
+    pub permission_note: str = ""
+    pub conflicts: Vec<str> = []
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TeamTemplateApplyParams {
+    pub request_id: str
+    pub template_id: str
+    pub bot_id: str
+    pub bot_name: str
+    /// Optional assertion only: must equal the daemon-derived home directory, never a custom path.
+    pub home_dir: str = ""
+    pub machine_id: str = ""
+    pub engine: str = ""
+    pub model: str = ""
+    pub effort: str = ""
+    pub permission: str = ""
+    pub enable_automations: bool = false
+    /// Optional client-generated profile ids, aligned with the template's profile order.
+    pub profile_ids: Vec<str> = []
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TeamTemplateApplyResult {
+    pub request_id: str
+    pub bot_id: str
+    pub already_applied: bool = false
+    pub created_profile_ids: Vec<str> = []
+    pub created_skill_names: Vec<str> = []
+    pub created_wake_ids: Vec<str> = []
+}
+
+// Knowledge changes: reviewable, reversible edits to `MEMORY.md` and approved `SKILL.md`.
+
+/// Last line of a bounded diff that leaves part of the change out.
+pub const KNOWLEDGE_DIFF_TRUNCATED_MARKER: str = "... (diff truncated)"
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct KnowledgeChangeDto {
+    pub change_id: str
+    pub bot_id: str
+    pub approval_id: str = ""
+    pub target: str
+    pub base_hash: str = ""
+    pub proposed_hash: str = ""
+    /// `proposed | authorized | applying | applied | reverted | rejected | conflict | failed`.
+    pub status: str = "proposed"
+    pub evidence_ticket_ids: Vec<str> = []
+    pub reason: str = ""
+    /// `reflect | meditate | ruminate`, or `direct` for a bot's own `bot.memory.write`.
+    pub review_kind: str
+    /// Unified diff for display, bounded unless `include_full` was asked for; empty when the private
+    /// snapshots are unavailable.
+    pub diff: str = ""
+    /// `diff` is missing part of the change; `total_bytes` and `total_lines` measure the whole diff.
+    pub truncated: bool = false
+    pub total_bytes: u64 = 0
+    pub total_lines: u64 = 0
+    pub created_at: str = ""
+    pub applied_at: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct KnowledgeReviewRunParams {
+    pub bot_id: str
+    pub kind: str
+    pub ticket_id: str = ""
+    pub target: str = ""
+    pub dedup_key: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct KnowledgeChangeIdParams {
+    pub change_id: str
+    pub bot_id: str
+    /// `knowledge.change.get` only: return the whole diff instead of the bounded preview.
+    pub include_full: bool = false
+    /// Identifies a `knowledge_diff` approval without a change, whose `change_id` is empty (memory writes
+    /// requested before they were knowledge changes).
+    pub approval_id: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct KnowledgeChangeListParams {
+    pub bot_id: str
+    pub status: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct KnowledgeChangeListResult {
+    pub changes: Vec<KnowledgeChangeDto> = []
+}

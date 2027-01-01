@@ -1,0 +1,236 @@
+/// Integration helpers:
+/// - Strict `{{secret:KEY}}` reference validation for Connectors/MCP (never stores raw secrets in UI prefs or JSON).
+/// - macOS Keychain secret wrapper over `ui.desktop.CredentialHost`.
+/// - Desktop notifications wrapper over `ui.desktop.Host`.
+namespace desktop.hosts
+
+pub const CONNECTOR_KEYCHAIN_SERVICE: str = "com.forjar.bots.connector"
+pub const METHOD_SECRETS_SET: str = "secrets.set"
+pub const METHOD_SECRETS_DELETE: str = "secrets.delete"
+
+@derive(std.Json, std.Eq)
+struct SecretSetWire {
+    pub key: str
+    pub value: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct SecretDeleteWire {
+    pub key: str
+}
+
+/// Encodes RPC params for `secrets.set`. Never log the returned string.
+pub fn encode_secret_set_params(key: str, value: str) -> str {
+    std.json.encode(SecretSetWire { key: key.clone(), value: value.clone() })
+}
+
+/// Encodes RPC params for `secrets.delete`.
+pub fn encode_secret_delete_params(key: str) -> str {
+    std.json.encode(SecretDeleteWire { key: key.clone() })
+}
+
+@derive(std.Eq, std.Show)
+pub struct NotificationDeepLink {
+    pub bot_id: str = ""
+    pub chat_id: str = ""
+    pub ticket_id: str = ""
+}
+
+/// Formats a notification identifier carrying deep-link metadata:
+/// `"bot:<bot_id>|chat:<chat_id>|ticket:<ticket_id>"`.
+pub fn format_notification_payload(bot_id: str, chat_id: str, ticket_id: str) -> str {
+    "bot:$bot_id|chat:$chat_id|ticket:$ticket_id"
+}
+
+/// Parses `"bot:<bot_id>|chat:<chat_id>|ticket:<ticket_id>"` returned by `poll_notification_click()`.
+/// Returns `.None` for empty, unrelated (e.g. `"settings-test"`), or malformed payloads.
+pub fn parse_notification_payload(raw: str) -> Option<NotificationDeepLink> {
+    let clean = raw.trim()
+    if clean.is_empty() || !clean.contains("|") {
+        return .None
+    }
+    let bot_id = ""
+    let chat_id = ""
+    let ticket_id = ""
+    let matched_any = false
+    for part in std.text.split(clean, "|") {
+        if part.starts_with("bot:") {
+            bot_id = "${part[4u64..part.len()]}".trim()
+            matched_any = true
+        } else if part.starts_with("chat:") {
+            chat_id = "${part[5u64..part.len()]}".trim()
+            matched_any = true
+        } else if part.starts_with("ticket:") {
+            ticket_id = "${part[7u64..part.len()]}".trim()
+            matched_any = true
+        } else {
+            return .None
+        }
+    }
+    if !matched_any || (bot_id.is_empty() && chat_id.is_empty() && ticket_id.is_empty()) {
+        return .None
+    }
+    .Some(NotificationDeepLink { bot_id, chat_id, ticket_id })
+}
+
+/// User-facing status label for a connector Mac Keychain entry check.
+pub fn connector_secret_status_label(exists: bool) -> str {
+    if exists {
+        "Mac Keychain: Saved"
+    } else {
+        "Mac Keychain: Missing"
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct ConnectorSpec {
+    pub name: str
+    pub transport: str = "url"
+    pub target: str
+    pub secret_ref: str = ""
+}
+
+priv fn is_secret_key_start_char(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_secret_key_char(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// Returns `true` when `raw` matches a security-sensitive env var rejected by the daemon.
+pub fn is_forbidden_secret_key(raw: str) -> bool {
+    let upper = std.text.ascii_upper_str(raw.trim())
+    let exact: [str; 14] = [
+        "PATH", "HOME", "SHELL", "USER", "LOGNAME", "TERM", "TMPDIR",
+        "IFS", "ENV", "BASH_ENV", "NODE_OPTIONS", "PYTHONPATH", "RUBYOPT", "PERL5OPT",
+    ]
+    for name in exact {
+        if upper == name {
+            return true
+        }
+    }
+    let prefixes: [str; 6] = ["LD_", "DYLD_", "CLAUDE", "GIT_SSH", "SSH_", "FORJAR_"]
+    for prefix in prefixes {
+        if upper.starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates that `raw` is strictly a `{{secret:KEY}}` reference where `KEY` is 1..64 bytes
+/// matching `[A-Z_][A-Z0-9_]*` and is not a forbidden security-sensitive environment variable.
+/// Rejects raw tokens, leading digits, whitespace, lowercase keys, reserved env names, and extra text.
+pub fn validate_secret_ref(raw: str) -> bool {
+    if !raw.starts_with(protocol.SECRET_REF_PREFIX) || !raw.ends_with(protocol.SECRET_REF_SUFFIX) {
+        return false
+    }
+    let plen = protocol.SECRET_REF_PREFIX.len()
+    let slen = protocol.SECRET_REF_SUFFIX.len()
+    if raw.len() <= plen + slen {
+        return false
+    }
+    let key = raw[plen..raw.len() - slen]
+    if key.len() == 0u64 || key.len() > 64u64 {
+        return false
+    }
+    let bytes = std.bytes.of_str(key)
+    if !is_secret_key_start_char(bytes[0]) {
+        return false
+    }
+    for i in 1u64..bytes.len() {
+        if !is_secret_key_char(bytes[i]) {
+            return false
+        }
+    }
+    if is_forbidden_secret_key(key) {
+        return false
+    }
+    true
+}
+
+/// Extracts `KEY` from a valid `{{secret:KEY}}` reference, returning `.None` otherwise.
+pub fn extract_secret_key(raw: str) -> Option<str> {
+    if !validate_secret_ref(raw) {
+        return .None
+    }
+    let plen = protocol.SECRET_REF_PREFIX.len()
+    let slen = protocol.SECRET_REF_SUFFIX.len()
+    .Some("${raw[plen..raw.len() - slen]}")
+}
+
+/// Normalizes connector transport strictly to `"url"` or `"command"`.
+pub fn normalize_connector_transport(raw: str) -> str {
+    if raw.trim().lower() == "command" {
+        "command"
+    } else {
+        "url"
+    }
+}
+
+/// Validates a Connector/MCP spec before accepting it into state or sending it to the daemon.
+/// Returns `.None` when valid, or `.Some(user_facing_error)` when rejected.
+pub fn validate_connector_spec(spec: ConnectorSpec) -> Option<str> {
+    if spec.name.trim().is_empty() {
+        return .Some("Connector name is required.")
+    }
+    let t = normalize_connector_transport(spec.transport)
+    let tgt = spec.target.trim()
+    if tgt.is_empty() {
+        return .Some(if t == "url" { "Server URL is required." } else { "Command is required." })
+    }
+    if t == "url" {
+        if !(tgt.starts_with("https://") || tgt.starts_with("http://")) {
+            return .Some("URL connectors must start with https:// or http://.")
+        }
+    }
+    // Reject inline plaintext secrets embedded directly in target URL or command args.
+    if protocol.contains_raw_secret_pattern(tgt) {
+        return .Some("Do not put plaintext secrets in target. Reference macOS Keychain via {{secret:KEY}}.")
+    }
+    let sref = spec.secret_ref.trim()
+    if !sref.is_empty() && extract_secret_key(sref) is .None {
+        return .Some("Secret must be a Keychain reference like {{secret:LINEAR_API_KEY}} ([A-Z_][A-Z0-9_]*, non-reserved env name). Plaintext secrets are rejected.")
+    }
+    .None
+}
+
+/// Checks whether the Keychain entry referenced by `{{secret:KEY}}` exists.
+pub fn check_connector_secret_ref(secret_ref: str) -> bool needs { ui.desktop.CredentialHost } {
+    let .Some(key) = extract_secret_key(secret_ref.trim()) else {
+        return false
+    }
+    let res = try ui.desktop.CredentialHost.get(CONNECTOR_KEYCHAIN_SERVICE, key)
+    match res {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+pub fn store_connector_secret(key: str, secret: [u8]) needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
+    ui.desktop.CredentialHost.set(CONNECTOR_KEYCHAIN_SERVICE, key, secret)?
+}
+
+pub fn read_connector_secret(key: str) -> Vec<u8> needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
+    ui.desktop.CredentialHost.get(CONNECTOR_KEYCHAIN_SERVICE, key)?
+}
+
+pub fn delete_connector_secret(key: str) needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
+    ui.desktop.CredentialHost.delete(CONNECTOR_KEYCHAIN_SERVICE, key)?
+}
+
+/// Dispatches a native desktop notification via `ui.desktop.Host`.
+pub fn send_desktop_notification(
+    title: str,
+    body: str,
+    subtitle: Option<str>,
+    identifier: Option<str>,
+) needs { ui.desktop.Host } fails { ui.desktop.Error } {
+    ui.desktop.notify(ui.desktop.Notification {
+        title: title.clone(),
+        body: body.clone(),
+        subtitle: subtitle.clone(),
+        identifier: identifier.clone(),
+    })?
+}

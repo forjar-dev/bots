@@ -1,0 +1,850 @@
+/// Thin role-filtered stdio MCP JSON-RPC 2.0 bridge (`forjar-botsd mcp`).
+/// Role is read from `FORJAR_ROLE` (`bot` | `worker`, defaulting to least-privilege `worker`).
+namespace daemon.cli
+
+pub const MCP_PROTOCOL_VERSION: str = "2024-11-05"
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct McpTool {
+    pub name: str
+    pub description: str
+    pub input_schema: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct McpContext {
+    pub sock: str
+    pub bot_id: str = ""
+    pub chat_id: str = ""
+    pub worker_id: str = ""
+    pub role: str = "worker"
+}
+
+const BOT_TOOLS: [str; 21] = [
+    "ticket.create",
+    "ticket.list",
+    "ticket.get",
+    "ticket.update",
+    "ticket.stage.update",
+    "ticket.comment",
+    "ticket.link_pr",
+    "ticket.start",
+    "worker.launch",
+    "worker.list",
+    "worker.get",
+    "worker.send",
+    "worker.stop",
+    "worker.changes",
+    "worker_profile.list",
+    "bot.message",
+    "bot.memory.read",
+    "bot.memory.write",
+    "wake.list",
+    "wake.create",
+    "wake.toggle",
+]
+
+const WORKER_TOOLS: [str; 3] = [
+    "ticket.comment",
+    "ticket.link_pr",
+    "ticket.get",
+]
+
+pub fn normalize_mcp_role(raw: str) -> str {
+    let r = raw.trim()
+    if std.text.eq_ignore_ascii_case(r, "bot") {
+        "bot"
+    } else {
+        "worker"
+    }
+}
+
+/// Converts a canonical dotted RPC name (`ticket.create`) to an MCP wire-safe underscore name (`ticket_create`).
+pub fn mcp_tool_wire_name(rpc_name: str) -> str {
+    rpc_name.replace(".", "_")
+}
+
+/// Resolves either an MCP underscore name (`ticket_create`) or dotted RPC name (`ticket.create`)
+/// to its canonical dotted RPC name when it is a known tool.
+pub fn mcp_tool_rpc_name(name: str) -> Option<str> {
+    let trimmed = name.trim()
+    for t in BOT_TOOLS {
+        if t == trimmed || mcp_tool_wire_name(t) == trimmed {
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
+
+pub fn is_tool_allowed_for_role(role: str, tool_name: str) -> bool {
+    let .Some(canon) = mcp_tool_rpc_name(tool_name) else {
+        return false
+    }
+    let norm = normalize_mcp_role(role)
+    if norm == "bot" {
+        for t in BOT_TOOLS {
+            if t == canon {
+                return true
+            }
+        }
+        return false
+    }
+    for t in WORKER_TOOLS {
+        if t == canon {
+            return true
+        }
+    }
+    false
+}
+
+fn tool_description(name: str) -> str {
+    match name {
+        "ticket.create" => "Create a new ticket on the board."
+        "ticket.list" => "List tickets with optional status/priority/bot filters."
+        "ticket.get" => "Fetch a ticket with linked PRs, comments, workers, and history."
+        "ticket.update" => "Update a ticket's title, brief, report, status, priority, or project."
+        "ticket.stage.update" => "Update a ticket stage's status, summary, or outcome_reason (optimistic revision check; cannot skip stages)."
+        "ticket.comment" => "Add a comment to a ticket."
+        "ticket.link_pr" => "Link a pull request to a ticket."
+        "ticket.start" => "Assign and start work on a ticket in the bot's chat."
+        "worker.launch" => "Launch an isolated sub-agent worker. Code tasks must supply repo_path (or link a ticket whose project is a Git repository); repo-less launches run in an isolated scratch directory."
+        "worker.list" => "List workers with optional filters."
+        "worker.get" => "Fetch a worker's state and metadata."
+        "worker.send" => "Send a message to a worker (transparently resumes sleeping/archived workers)."
+        "worker.stop" => "Safely stop a worker after verifying its PID identity."
+        "worker.changes" => "Inspect compact diff stats and preview for a worker worktree."
+        "worker_profile.list" => "List reusable worker profiles for this bot."
+        "bot.message" => "Send a message to another bot and ask for help."
+        "bot.memory.read" => "Read SOUL.md, MEMORY.md, memory/*.md, or skills/* for this bot."
+        "bot.memory.write" => "Write SOUL.md, MEMORY.md, or memory/*.md for this bot."
+        "wake.list" => "List scheduled wakes and PR watches."
+        "wake.create" => "Create a scheduled wake or PR watch."
+        "wake.toggle" => "Enable or pause a wake or PR watch."
+        _ => "Forjar Bots tool."
+    }
+}
+
+fn tool_input_schema(name: str) -> str {
+    match name {
+        "ticket.create" => "{\"type\":\"object\",\"properties\":{\"ticket_id\":{\"type\":\"string\"},\"key_prefix\":{\"type\":\"string\"},\"bot_id\":{\"type\":\"string\"},\"chat_id\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"brief\":{\"type\":\"string\"},\"priority\":{\"type\":\"string\",\"enum\":[\"none\",\"high\",\"medium\",\"low\"]},\"project\":{\"type\":\"string\"}},\"required\":[\"title\"]}"
+        "ticket.list" => "{\"type\":\"object\",\"properties\":{\"bot_id\":{\"type\":\"string\"},\"status\":{\"type\":\"string\",\"enum\":[\"todo\",\"working\",\"waiting\",\"needs_you\",\"closed\"]},\"priority\":{\"type\":\"string\",\"enum\":[\"none\",\"high\",\"medium\",\"low\"]},\"project\":{\"type\":\"string\"}}}"
+        "ticket.get" => "{\"type\":\"object\",\"properties\":{\"ticket_id\":{\"type\":\"string\"},\"filter\":{\"type\":\"string\",\"enum\":[\"all\",\"comments\",\"bots_and_workers\"]}},\"required\":[\"ticket_id\"]}"
+        "ticket.update" => "{\"type\":\"object\",\"properties\":{\"ticket_id\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"brief\":{\"type\":\"string\"},\"report\":{\"type\":\"string\"},\"status\":{\"type\":\"string\",\"enum\":[\"todo\",\"working\",\"waiting\",\"needs_you\"]},\"priority\":{\"type\":\"string\",\"enum\":[\"none\",\"high\",\"medium\",\"low\"]},\"project\":{\"type\":\"string\"}},\"required\":[\"ticket_id\"]}"
+        "ticket.stage.update" => "{\"type\":\"object\",\"properties\":{\"ticket_id\":{\"type\":\"string\"},\"stage_id\":{\"type\":\"string\"},\"expected_revision\":{\"type\":\"integer\"},\"status\":{\"type\":\"string\",\"enum\":[\"pending\",\"active\",\"needs_you\",\"passed\",\"failed\"]},\"summary\":{\"type\":\"string\"},\"outcome_reason\":{\"type\":\"string\",\"enum\":[\"ok\",\"changes_requested\",\"execution_failed\",\"insufficient_evidence\"]},\"worker_id\":{\"type\":\"string\"}},\"required\":[\"ticket_id\",\"stage_id\",\"expected_revision\",\"status\"]}"
+        "ticket.comment" => "{\"type\":\"object\",\"properties\":{\"ticket_id\":{\"type\":\"string\"},\"body\":{\"type\":\"string\"}},\"required\":[\"ticket_id\",\"body\"]}"
+        "ticket.link_pr" => "{\"type\":\"object\",\"properties\":{\"ticket_id\":{\"type\":\"string\"},\"repo\":{\"type\":\"string\"},\"number\":{\"type\":\"integer\"},\"title\":{\"type\":\"string\"},\"worker_id\":{\"type\":\"string\"},\"merged\":{\"type\":\"boolean\"}},\"required\":[\"ticket_id\",\"repo\",\"number\"]}"
+        "ticket.start" => "{\"type\":\"object\",\"properties\":{\"ticket_id\":{\"type\":\"string\"},\"request_id\":{\"type\":\"string\"}},\"required\":[\"ticket_id\"]}"
+        "bot.message" => "{\"type\":\"object\",\"properties\":{\"to_bot_id\":{\"type\":\"string\"},\"message_type\":{\"type\":\"string\",\"enum\":[\"question\",\"handoff\",\"status\"],\"default\":\"question\"},\"text\":{\"type\":\"string\"},\"ticket_id\":{\"type\":\"string\"}},\"required\":[\"to_bot_id\",\"text\"]}"
+        "wake.list" => "{\"type\":\"object\",\"properties\":{\"bot_id\":{\"type\":\"string\"}}}"
+        "wake.create" => "{\"type\":\"object\",\"properties\":{\"bot_id\":{\"type\":\"string\"},\"chat_id\":{\"type\":\"string\"},\"ticket_id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\",\"enum\":[\"once_at\",\"cron\",\"pr_watch\"]},\"config_json\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"}},\"required\":[\"name\",\"kind\"]}"
+        "wake.toggle" => "{\"type\":\"object\",\"properties\":{\"wake_id\":{\"type\":\"string\"},\"enabled\":{\"type\":\"boolean\"}},\"required\":[\"wake_id\",\"enabled\"]}"
+        "worker.launch" => "{\"type\":\"object\",\"properties\":{\"worker_id\":{\"type\":\"string\"},\"bot_id\":{\"type\":\"string\"},\"chat_id\":{\"type\":\"string\"},\"ticket_id\":{\"type\":\"string\"},\"batch_id\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"repo_path\":{\"type\":\"string\"},\"engine\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\"},\"brief\":{\"type\":\"string\"},\"profile_id\":{\"type\":\"string\"},\"stage_id\":{\"type\":\"string\"},\"review_target\":{\"type\":\"object\",\"properties\":{\"source_worker_id\":{\"type\":\"string\"},\"base_sha\":{\"type\":\"string\"},\"subject_sha\":{\"type\":\"string\"}},\"required\":[\"source_worker_id\",\"base_sha\",\"subject_sha\"]}},\"required\":[\"title\"]}"
+        "worker_profile.list" => "{\"type\":\"object\",\"properties\":{\"bot_id\":{\"type\":\"string\"}}}"
+        "worker.list" => "{\"type\":\"object\",\"properties\":{\"bot_id\":{\"type\":\"string\"},\"chat_id\":{\"type\":\"string\"},\"ticket_id\":{\"type\":\"string\"},\"batch_id\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"},\"include_archived\":{\"type\":\"boolean\"}}}"
+        "worker.get" => "{\"type\":\"object\",\"properties\":{\"worker_id\":{\"type\":\"string\"}},\"required\":[\"worker_id\"]}"
+        "worker.send" => "{\"type\":\"object\",\"properties\":{\"worker_id\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"message_id\":{\"type\":\"string\"}},\"required\":[\"worker_id\",\"message\"]}"
+        "worker.stop" => "{\"type\":\"object\",\"properties\":{\"worker_id\":{\"type\":\"string\"}},\"required\":[\"worker_id\"]}"
+        "worker.changes" => "{\"type\":\"object\",\"properties\":{\"worker_id\":{\"type\":\"string\"}},\"required\":[\"worker_id\"]}"
+        "bot.memory.read" => "{\"type\":\"object\",\"properties\":{\"bot_id\":{\"type\":\"string\"},\"file\":{\"type\":\"string\"}},\"required\":[\"file\"]}"
+        "bot.memory.write" => "{\"type\":\"object\",\"properties\":{\"bot_id\":{\"type\":\"string\"},\"file\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"file\",\"content\"]}"
+        _ => "{\"type\":\"object\",\"properties\":{}}"
+    }
+}
+
+pub fn mcp_tools_for_role(role: str) -> Vec<McpTool> {
+    let out: Vec<McpTool> = []
+    let norm = normalize_mcp_role(role)
+    if norm == "bot" {
+        for name in BOT_TOOLS {
+            out.push(McpTool { name: mcp_tool_wire_name(name), description: tool_description(name), input_schema: tool_input_schema(name) })
+        }
+        return out
+    }
+    for name in WORKER_TOOLS {
+        out.push(McpTool { name: mcp_tool_wire_name(name), description: tool_description(name), input_schema: tool_input_schema(name) })
+    }
+    out
+}
+
+fn tools_list_json(role: str) -> str {
+    let items: Vec<str> = []
+    for t in mcp_tools_for_role(role) {
+        items.push("{\"name\":${std.json.encode(t.name)},\"description\":${std.json.encode(t.description)},\"inputSchema\":${t.input_schema}}")
+    }
+    "{\"tools\":[${std.text.join(items, ",")}]}"
+}
+
+fn json_rpc_result(id_json: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":$result_json}"
+}
+
+fn json_rpc_error(id_json: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":{\"code\":$code,\"message\":${std.json.encode(message)}}}"
+}
+
+fn find_obj_value(val: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Object { keys, values } = val else { return .None }
+    for i in 0..keys.len() {
+        if keys.get(i) == key {
+            return .Some(values.get(i).clone())
+        }
+    }
+    .None
+}
+
+fn encode_json_id(val: Option<std.json.Value>) -> Option<str> {
+    let .Some(v) = val else { return .None }
+    match v {
+        .Str { value } => .Some(std.json.encode(value))
+        .Number { value } => .Some(std.json.encode(std.json.Value.Number { value: value.clone() }))
+        .Null => .Some("null")
+        _ => .None
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub enum ScopeOutcome {
+    Allowed { params_json: str }
+    Denied { message: str }
+}
+
+fn tool_injects_chat_id(rpc_name: str) -> bool {
+    rpc_name == "ticket.create"
+        || rpc_name == "worker.launch"
+        || rpc_name == "wake.create"
+        || rpc_name == "bot.message"
+}
+
+/// The first repeated object key at any depth. Scope checks read the first occurrence of a key while the
+/// daemon's decoder keeps the last one, so a repeated key would smuggle a foreign id past them.
+fn repeated_argument_key(val: std.json.Value) -> Option<str> {
+    if val is .Object { keys, values } {
+        let seen: Vec<str> = []
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            if seen.contains(key) {
+                return .Some(key.clone())
+            }
+            seen.push(key.clone())
+            if repeated_argument_key(values.get(i).clone()) is .Some(nested) {
+                return .Some(nested)
+            }
+        }
+    }
+    if val is .List { items } {
+        for i in 0..items.len() {
+            if repeated_argument_key(items.get(i).clone()) is .Some(nested) {
+                return .Some(nested)
+            }
+        }
+    }
+    .None
+}
+
+fn caller_kind(ctx: McpContext) -> str {
+    if ctx.worker_id.trim().is_empty() { "bot" } else { "worker" }
+}
+
+/// Tool-aware scoping: rejects repeated argument keys, always binds/enforces `bot_id`, denies explicit `chat_id` overrides,
+/// only auto-injects `chat_id` on creation/messaging tools (not `ticket.list`/`worker.list`),
+/// binds `from_bot_id` & default `message_type: "question"` on `bot.message`, sets `created_by: "bot"` on `wake.create`,
+/// forces the bot identity (`actor`) on `wake.toggle`, and replaces caller-supplied authorship on `ticket.comment` and
+/// `ticket.create` with the caller's kind (`bind_caller_name` adds the matching name).
+pub fn enforce_scoped_bot_chat_for(args_val: Option<std.json.Value>, ctx: McpContext, rpc_name: str) -> ScopeOutcome {
+    let keys_out: Vec<str> = []
+    let vals_out: Vec<str> = []
+    let has_bot = false
+    let has_chat = false
+    let has_from_bot = false
+    let has_message_type = false
+    if args_val is .Some(args) && repeated_argument_key(args) is .Some(dup) {
+        return .Denied { message: "duplicate argument key '$dup' is forbidden" }
+    }
+    if args_val is .Some(std.json.Value.Object { keys, values }) {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            let v = values.get(i)
+            if k == "bot_id" {
+                has_bot = true
+                if !ctx.bot_id.is_empty() {
+                    match v {
+                        .Str { value } if value == ctx.bot_id => {}
+                        _ => return .Denied { message: "bot_id override is forbidden for scoped MCP session" }
+                    }
+                }
+            }
+            if k == "chat_id" {
+                has_chat = true
+                if !ctx.chat_id.is_empty() {
+                    match v {
+                        .Str { value } if value == ctx.chat_id => {}
+                        _ => return .Denied { message: "chat_id override is forbidden for scoped MCP session" }
+                    }
+                }
+            }
+            if rpc_name == "bot.message" && k == "from_bot_id" {
+                has_from_bot = true
+                if !ctx.bot_id.is_empty() {
+                    match v {
+                        .Str { value } if value == ctx.bot_id => {}
+                        _ => return .Denied { message: "from_bot_id override is forbidden for scoped MCP session" }
+                    }
+                }
+            }
+            if rpc_name == "bot.message" && k == "message_type" {
+                has_message_type = true
+            }
+            if rpc_name == "wake.create" && k == "created_by" {
+                continue
+            }
+            if rpc_name == "bot.memory.write" && k == "actor" {
+                continue
+            }
+            if rpc_name == "ticket.stage.update" && k == "actor" {
+                continue
+            }
+            if rpc_name == "ticket.get" && k == "blind_review_worker_id" {
+                continue
+            }
+            if rpc_name == "ticket.comment" && (k == "author_kind" || k == "author_name") {
+                continue
+            }
+            if rpc_name == "ticket.create" && (k == "created_by_kind" || k == "created_by_name") {
+                continue
+            }
+            if rpc_name == "wake.toggle" && k == "actor" {
+                continue
+            }
+            keys_out.push(k.clone())
+            vals_out.push(std.json.encode(v))
+        }
+    }
+    if rpc_name == "bot.message" {
+        if !has_from_bot && !ctx.bot_id.is_empty() {
+            keys_out.push("from_bot_id")
+            vals_out.push(std.json.encode(ctx.bot_id))
+        }
+        if !has_message_type {
+            keys_out.push("message_type")
+            vals_out.push("\"question\"")
+        }
+    } else if !has_bot && !ctx.bot_id.is_empty() {
+        keys_out.push("bot_id")
+        vals_out.push(std.json.encode(ctx.bot_id))
+    }
+    if rpc_name == "wake.create" {
+        keys_out.push("created_by")
+        vals_out.push("\"bot\"")
+    }
+    if rpc_name == "bot.memory.write" {
+        keys_out.push("actor")
+        vals_out.push("\"bot\"")
+    }
+    if rpc_name == "ticket.stage.update" || rpc_name == "wake.toggle" {
+        keys_out.push("actor")
+        vals_out.push("\"bot\"")
+    }
+    if rpc_name == "ticket.comment" {
+        keys_out.push("author_kind")
+        vals_out.push(std.json.encode(caller_kind(ctx)))
+    }
+    if rpc_name == "ticket.create" {
+        keys_out.push("created_by_kind")
+        vals_out.push(std.json.encode(caller_kind(ctx)))
+    }
+    if !has_chat && !ctx.chat_id.is_empty() && tool_injects_chat_id(rpc_name) {
+        keys_out.push("chat_id")
+        vals_out.push(std.json.encode(ctx.chat_id))
+    }
+    let pairs: Vec<str> = []
+    for i in 0..keys_out.len() {
+        pairs.push("${std.json.encode(keys_out[i])}:${vals_out[i]}")
+    }
+    .Allowed { params_json: "{${std.text.join(pairs, ",")}}" }
+}
+
+/// Handles a single MCP JSON-RPC 2.0 line for unit tests and live stdio loop.
+/// Returns `.None` for notifications (requests with no `id`).
+pub fn handle_mcp_line_pure(line: str, role: str) -> Option<str> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let doc = std.json.decode<std.json.Value>(trimmed) catch {
+        std.json.Bad { .. } => return .Some(json_rpc_error("null", -32700, "parse error"))
+    }
+    let id_json = encode_json_id(find_obj_value(doc, "id"))
+    let method = match find_obj_value(doc, "method") {
+        .Some(std.json.Value.Str { value }) => value
+        _ => {
+            if id_json is .Some(id) {
+                return .Some(json_rpc_error(id, -32600, "invalid request: missing method"))
+            }
+            return .None
+        }
+    }
+    let .Some(id) = id_json else {
+        // Notification (e.g. notifications/initialized): no response frame.
+        return .None
+    }
+    match method {
+        "initialize" => {
+            let res = "{\"protocolVersion\":\"$MCP_PROTOCOL_VERSION\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"forjar-botsd\",\"version\":\"${daemon.storage.DAEMON_VERSION}\"}}"
+            .Some(json_rpc_result(id, res))
+        }
+        "ping" => .Some(json_rpc_result(id, "{}"))
+        "tools/list" => .Some(json_rpc_result(id, tools_list_json(role)))
+        "tools/call" => {
+            let tool_name = match find_obj_value(doc, "params") {
+                .Some(p) => match find_obj_value(p, "name") {
+                    .Some(std.json.Value.Str { value }) => value
+                    _ => ""
+                }
+                .None => ""
+            }
+            if !is_tool_allowed_for_role(role, tool_name) {
+                return .Some(json_rpc_error(id, -32601, "tool '$tool_name' is not permitted for role '${normalize_mcp_role(role)}'"))
+            }
+            .Some(json_rpc_error(id, -32603, "no daemon transport attached"))
+        }
+        _ => .Some(json_rpc_error(id, -32601, "method not found: $method"))
+    }
+}
+
+enum McpCallPlan {
+    NoReply
+    Error { json: str }
+    Call { id: str, tool_name: str, params_json: str }
+}
+
+priv fn plan_mcp_line(line: str, ctx: McpContext) -> McpCallPlan {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return .NoReply
+    }
+    let doc = std.json.decode<std.json.Value>(trimmed) catch {
+        std.json.Bad { .. } => return .Error { json: json_rpc_error("null", -32700, "parse error") }
+    }
+    let id_json = encode_json_id(find_obj_value(doc, "id"))
+    let method = match find_obj_value(doc, "method") {
+        .Some(std.json.Value.Str { value }) => value
+        _ => {
+            if id_json is .Some(id) {
+                return .Error { json: json_rpc_error(id, -32600, "invalid request: missing method") }
+            }
+            return .NoReply
+        }
+    }
+    let .Some(id) = id_json else {
+        return .NoReply
+    }
+    if method != "tools/call" {
+        match handle_mcp_line_pure(trimmed, ctx.role) {
+            .Some(reply) => return .Error { json: reply }
+            .None => return .NoReply
+        }
+    }
+    let params_opt = find_obj_value(doc, "params")
+    let tool_name = match params_opt {
+        .Some(p) => match find_obj_value(p, "name") {
+            .Some(std.json.Value.Str { value }) => value
+            _ => ""
+        }
+        .None => ""
+    }
+    if tool_name.is_empty() {
+        return .Error { json: json_rpc_error(id, -32602, "missing tool name") }
+    }
+    let .Some(rpc_name) = mcp_tool_rpc_name(tool_name) else {
+        return .Error { json: json_rpc_error(id, -32601, "tool '$tool_name' is not permitted for role '${normalize_mcp_role(ctx.role)}'") }
+    }
+    if !is_tool_allowed_for_role(ctx.role, rpc_name) {
+        return .Error { json: json_rpc_error(id, -32601, "tool '$tool_name' is not permitted for role '${normalize_mcp_role(ctx.role)}'") }
+    }
+    let args_val: Option<std.json.Value> = match params_opt {
+        .Some(p) => find_obj_value(p, "arguments")
+        .None => .None
+    }
+    let params_json = match enforce_scoped_bot_chat_for(args_val, ctx, rpc_name) {
+        .Allowed { params_json } => params_json
+        .Denied { message } => return .Error { json: json_rpc_error(id, -32602, message) }
+    }
+    .Call { id, tool_name: rpc_name, params_json }
+}
+
+fn prepare_worker_ticket_call(
+    ctx: McpContext,
+    tool_name: str,
+    params_json: str,
+) -> ScopeOutcome needs { std.sys.Unix, std.sys.Net } {
+    if normalize_mcp_role(ctx.role) != "worker" || ctx.worker_id.trim().is_empty() {
+        return .Allowed { params_json: params_json.clone() }
+    }
+    if tool_name != "ticket.get" && tool_name != "ticket.comment" && tool_name != "ticket.link_pr" {
+        return .Allowed { params_json: params_json.clone() }
+    }
+    let doc = std.json.decode<std.json.Value>(params_json) catch {
+        std.json.Bad { .. } => return .Denied { message: "invalid tool arguments" }
+    }
+    let req_ticket = match find_obj_value(doc, "ticket_id") {
+        .Some(std.json.Value.Str { value }) => value.trim()
+        _ => ""
+    }
+    if req_ticket.is_empty() {
+        return .Denied { message: "worker MCP call missing ticket_id" }
+    }
+    let wresp = try {
+        daemon.server.call_rpc(ctx.sock, protocol.RpcRequest {
+            id: "mcp-scope-check",
+            method: protocol.METHOD_WORKER_GET,
+            params_json: "{\"worker_id\":${std.json.encode(ctx.worker_id.trim())}}",
+        })?
+    } catch {
+        std.sys.IoError { .. } | protocol.InvalidFrameError { .. } => {
+            return .Denied { message: "cannot verify worker ticket scope" }
+        }
+    }
+    if !wresp.ok {
+        return .Denied { message: "worker scope check failed" }
+    }
+    let wdoc = std.json.decode<std.json.Value>(wresp.result_json) catch {
+        std.json.Bad { .. } => return .Denied { message: "invalid worker scope response" }
+    }
+    let owned_ticket = match find_obj_value(wdoc, "ticket_id") {
+        .Some(std.json.Value.Str { value }) => value.trim()
+        _ => ""
+    }
+    if owned_ticket.is_empty() || owned_ticket != req_ticket {
+        return .Denied { message: "worker '${ctx.worker_id}' is not authorized for ticket '$req_ticket'" }
+    }
+    if tool_name == "ticket.get" {
+        let context_mode = match find_obj_value(wdoc, "context_mode") {
+            .Some(std.json.Value.Str { value }) => value.trim()
+            _ => "standard"
+        }
+        if context_mode == "blind_review" {
+            let pairs: Vec<str> = []
+            if doc is .Object { keys, values } {
+                for i in 0..keys.len() {
+                    let k = keys.get(i)
+                    if k == "blind_review_worker_id" {
+                        continue
+                    }
+                    pairs.push("${std.json.encode(k)}:${std.json.encode(values.get(i))}")
+                }
+            }
+            pairs.push("\"blind_review_worker_id\":${std.json.encode(ctx.worker_id.trim())}")
+            return .Allowed { params_json: "{${std.text.join(pairs, ",")}}" }
+        }
+    }
+    .Allowed { params_json: params_json.clone() }
+}
+
+fn bot_entity_scope_denied(
+    ctx: McpContext,
+    tool_name: str,
+    params_json: str,
+) -> Option<str> needs { std.sys.Unix, std.sys.Net } {
+    if normalize_mcp_role(ctx.role) != "bot" || ctx.bot_id.trim().is_empty() {
+        return .None
+    }
+    let doc = std.json.decode<std.json.Value>(params_json) catch {
+        std.json.Bad { .. } => return .Some("invalid tool arguments")
+    }
+    let bot_id = ctx.bot_id.trim()
+    // 1. Ticket ownership check for ticket-scoped tools (and optional ticket_id on worker.launch / wake.create).
+    let needs_ticket_check = tool_name == "ticket.get"
+        || tool_name == "ticket.update"
+        || tool_name == "ticket.stage.update"
+        || tool_name == "ticket.comment"
+        || tool_name == "ticket.link_pr"
+        || tool_name == "ticket.start"
+    let opt_ticket_check = tool_name == "worker.launch" || tool_name == "wake.create"
+    if needs_ticket_check || opt_ticket_check {
+        let req_ticket = match find_obj_value(doc, "ticket_id") {
+            .Some(std.json.Value.Str { value }) => value.trim()
+            _ => ""
+        }
+        if !req_ticket.is_empty() {
+            let tresp = try {
+                daemon.server.call_rpc(ctx.sock, protocol.RpcRequest {
+                    id: "mcp-ticket-scope-check",
+                    method: protocol.METHOD_TICKET_GET,
+                    params_json: "{\"ticket_id\":${std.json.encode(req_ticket)}}",
+                })?
+            } catch {
+                std.sys.IoError { .. } | protocol.InvalidFrameError { .. } => {
+                    return .Some("cannot verify ticket ownership")
+                }
+            }
+            if !tresp.ok {
+                return .Some("ticket '$req_ticket' not found or not accessible")
+            }
+            let tdoc = std.json.decode<std.json.Value>(tresp.result_json) catch {
+                std.json.Bad { .. } => return .Some("invalid ticket scope response")
+            }
+            let owner = match find_obj_value(tdoc, "ticket") {
+                .Some(t_obj) => match find_obj_value(t_obj, "bot_id") {
+                    .Some(std.json.Value.Str { value }) => value.trim()
+                    _ => ""
+                }
+                .None => ""
+            }
+            if owner.is_empty() || owner != bot_id {
+                return .Some("bot '$bot_id' is not authorized for ticket '$req_ticket'")
+            }
+        }
+    }
+    // 2. Worker ownership check.
+    if tool_name == "worker.get" || tool_name == "worker.send" || tool_name == "worker.stop" || tool_name == "worker.changes" {
+        let req_worker = match find_obj_value(doc, "worker_id") {
+            .Some(std.json.Value.Str { value }) => value.trim()
+            _ => ""
+        }
+        if req_worker.is_empty() {
+            return .Some("missing worker_id")
+        }
+        let wresp = try {
+            daemon.server.call_rpc(ctx.sock, protocol.RpcRequest {
+                id: "mcp-worker-scope-check",
+                method: protocol.METHOD_WORKER_GET,
+                params_json: "{\"worker_id\":${std.json.encode(req_worker)}}",
+            })?
+        } catch {
+            std.sys.IoError { .. } | protocol.InvalidFrameError { .. } => {
+                return .Some("cannot verify worker ownership")
+            }
+        }
+        if !wresp.ok {
+            return .Some("worker '$req_worker' not found or not accessible")
+        }
+        let wdoc = std.json.decode<std.json.Value>(wresp.result_json) catch {
+            std.json.Bad { .. } => return .Some("invalid worker scope response")
+        }
+        let owner = match find_obj_value(wdoc, "bot_id") {
+            .Some(std.json.Value.Str { value }) => value.trim()
+            _ => ""
+        }
+        if owner.is_empty() || owner != bot_id {
+            return .Some("bot '$bot_id' is not authorized for worker '$req_worker'")
+        }
+    }
+    // 3. Wake ownership check.
+    if tool_name == "wake.toggle" {
+        let req_wake = match find_obj_value(doc, "wake_id") {
+            .Some(std.json.Value.Str { value }) => value.trim()
+            _ => ""
+        }
+        if req_wake.is_empty() {
+            return .Some("missing wake_id")
+        }
+        let wkresp = try {
+            daemon.server.call_rpc(ctx.sock, protocol.RpcRequest {
+                id: "mcp-wake-scope-check",
+                method: protocol.METHOD_WAKE_LIST,
+                params_json: "{\"bot_id\":${std.json.encode(bot_id)}}",
+            })?
+        } catch {
+            std.sys.IoError { .. } | protocol.InvalidFrameError { .. } => {
+                return .Some("cannot verify wake ownership")
+            }
+        }
+        if !wkresp.ok {
+            return .Some("wake scope check failed")
+        }
+        let wkdoc = std.json.decode<std.json.Value>(wkresp.result_json) catch {
+            std.json.Bad { .. } => return .Some("invalid wake scope response")
+        }
+        let found = false
+        if wkdoc is .List { items } {
+            for i in 0..items.len() {
+                let item = items.get(i)
+                if find_obj_value(item, "wake_id") is .Some(std.json.Value.Str { value }) && value.trim() == req_wake {
+                    if find_obj_value(item, "bot_id") is .Some(std.json.Value.Str { value: obot }) && obot.trim() == bot_id {
+                        found = true
+                        break
+                    }
+                }
+            }
+        }
+        if !found {
+            return .Some("bot '$bot_id' is not authorized for wake '$req_wake'")
+        }
+    }
+    .None
+}
+
+/// Signs `ticket.comment` / `ticket.create` with the name the daemon holds for the caller (worker title or
+/// bot name), falling back to its id. The caller's own name fields were already stripped.
+fn bind_caller_name(
+    ctx: McpContext,
+    tool_name: str,
+    params_json: str,
+) -> str needs { std.sys.Unix, std.sys.Net } {
+    let field = match tool_name {
+        "ticket.comment" => "author_name"
+        "ticket.create" => "created_by_name"
+        _ => return params_json.clone()
+    }
+    let is_worker = !ctx.worker_id.trim().is_empty()
+    let id = if is_worker { ctx.worker_id.trim() } else { ctx.bot_id.trim() }
+    if id.is_empty() {
+        return params_json.clone()
+    }
+    let (method, id_key, name_key) = if is_worker {
+        (protocol.METHOD_WORKER_GET, "worker_id", "title")
+    } else {
+        (protocol.METHOD_BOT_GET, "bot_id", "name")
+    }
+    let name = id.clone()
+    try {
+        let resp = daemon.server.call_rpc(ctx.sock, protocol.RpcRequest {
+            id: "mcp-caller-name",
+            method,
+            params_json: "{\"$id_key\":${std.json.encode(id)}}",
+        })?
+        if resp.ok {
+            let doc = std.json.decode<std.json.Value>(resp.result_json)?
+            if find_obj_value(doc, name_key) is .Some(std.json.Value.Str { value }) && !value.trim().is_empty() {
+                name = value.trim()
+            }
+        }
+    } catch {
+        // The id already signs the call, and the call itself reports an unreachable daemon.
+        std.sys.IoError { .. } | protocol.InvalidFrameError { .. } | std.json.Bad { .. } => name = id.clone()
+    }
+    let signature = "\"$field\":${std.json.encode(name)}"
+    if params_json == "{}" {
+        "{$signature}"
+    } else {
+        "${params_json[0..params_json.len() - 1]},$signature}"
+    }
+}
+
+pub fn format_mcp_tool_result(tool_name: str, result_json: str) -> str {
+    if tool_name == "worker.launch" {
+        let doc = std.json.decode<std.json.Value>(result_json) catch {
+            std.json.Bad { .. } => return result_json.clone()
+        }
+        if find_obj_value(doc, "status") is .Some(std.json.Value.Str { value }) && value == "needs_approval" {
+            let aid = match find_obj_value(doc, "approval_id") {
+                .Some(std.json.Value.Str { value: a }) => a.clone()
+                _ => "unknown"
+            }
+            return "Worker launch requires owner approval (approval_id=$aid); do not assume it started."
+        }
+    }
+    if tool_name == "bot.message" {
+        let doc = std.json.decode<std.json.Value>(result_json) catch {
+            std.json.Bad { .. } => return result_json.clone()
+        }
+        if find_obj_value(doc, "status") is .Some(std.json.Value.Str { value }) && value == "needs_approval" {
+            let aid = match find_obj_value(doc, "approval_id") {
+                .Some(std.json.Value.Str { value: a }) => a.clone()
+                _ => "unknown"
+            }
+            return "Messaging a Full bot requires owner approval (approval_id=$aid); it was not delivered yet."
+        }
+    }
+    if tool_name == "bot.memory.write" {
+        let doc = std.json.decode<std.json.Value>(result_json) catch {
+            std.json.Bad { .. } => return result_json.clone()
+        }
+        if find_obj_value(doc, "status") is .Some(std.json.Value.Str { value }) && value == "needs_approval" {
+            let aid = match find_obj_value(doc, "approval_id") {
+                .Some(std.json.Value.Str { value: a }) => a.clone()
+                _ => "unknown"
+            }
+            return "Knowledge update requires owner approval (approval_id=$aid); file was not modified."
+        }
+    }
+    result_json.clone()
+}
+
+fn handle_mcp_line_live(
+    line: str,
+    ctx: McpContext,
+) -> Option<str> needs { std.sys.Unix, std.sys.Net } {
+    let (id, tool_name, params_json) = match plan_mcp_line(line, ctx) {
+        .NoReply => return .None
+        .Error { json } => return .Some(json)
+        .Call { id, tool_name, params_json } => (id, tool_name, params_json)
+    }
+    let params_json = match prepare_worker_ticket_call(ctx, tool_name, params_json) {
+        .Allowed { params_json: next } => next
+        .Denied { message } => return .Some(json_rpc_error(id, -32602, message))
+    }
+    if bot_entity_scope_denied(ctx, tool_name, params_json) is .Some(reason) {
+        return .Some(json_rpc_error(id, -32602, reason))
+    }
+    let params_json = bind_caller_name(ctx, tool_name, params_json)
+    let resp = try {
+        daemon.server.call_rpc(ctx.sock, protocol.RpcRequest {
+            id: "mcp-$tool_name",
+            method: tool_name.clone(),
+            params_json,
+        })?
+    } catch {
+        std.sys.IoError { path, .. } => {
+            return .Some(json_rpc_error(id, -32000, "cannot reach daemon at $path"))
+        }
+        protocol.InvalidFrameError { reason } => {
+            return .Some(json_rpc_error(id, -32000, "invalid daemon response: $reason"))
+        }
+    }
+    let text = if resp.ok {
+        format_mcp_tool_result(tool_name, resp.result_json)
+    } else {
+        "${resp.error_code ?? "Error"}: ${resp.error_message ?? "request failed"}"
+    }
+    let is_err = if resp.ok { "false" } else { "true" }
+    let res = "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}],\"isError\":$is_err}"
+    .Some(json_rpc_result(id, res))
+}
+
+pub fn cmd_mcp(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+    let flags = parse_flags(args) catch {
+        FlagError { message } => {
+            std.sys.Stdio.eprintln("forjar-botsd mcp: $message")
+            return 2
+        }
+    }
+    let sock = daemon.storage.resolve_socket_only(flags.sock) catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("forjar-botsd mcp: failed to resolve socket ($path)")
+            return 1
+        }
+    }
+    let ctx = McpContext {
+        sock,
+        bot_id: std.sys.Env.var("FORJAR_BOT_ID") ?? "",
+        chat_id: std.sys.Env.var("FORJAR_CHAT_ID") ?? "",
+        worker_id: std.sys.Env.var("FORJAR_WORKER_ID") ?? "",
+        role: normalize_mcp_role(std.sys.Env.var("FORJAR_ROLE") ?? "worker"),
+    }
+    let buf = std.bytes.Bytes.new()
+    while true {
+        let n = try {
+            std.sys.Stdio.read_in(mut buf)?
+        } catch {
+            std.sys.IoError { .. } => break
+        }
+        let lines = daemon.engines.take_lines(mut buf)
+        for line in lines {
+            if handle_mcp_line_live(line, ctx) is .Some(reply) {
+                println_out(reply)
+            }
+        }
+        if n == 0 {
+            if buf.len() > 0 {
+                let tail = std.text.from_utf8_lossy(buf.view_of())
+                buf.clear()
+                if handle_mcp_line_live(tail, ctx) is .Some(reply) {
+                    println_out(reply)
+                }
+            }
+            break
+        }
+    }
+    0
+}

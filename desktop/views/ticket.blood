@@ -1,0 +1,516 @@
+/// Ticket Detail view (main column + 300 px right metadata column).
+/// Per `docs/ui-spec.md` §1 delta #1: STRICTLY NO `Close on merge` selector exists here.
+namespace desktop.views
+
+fn draw_ticket_history_section(
+    s: desktop.state.AppState,
+    t: desktop.state.TicketItem,
+    workers: Vec<desktop.state.WorkerItem>,
+    p: desktop.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.card)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets.all(14.0),
+    })
+    let sec_title_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(13.0, ui.FACE_SEMIBOLD, 1.3),
+    })
+    let item_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        radius: 7.0,
+        pad: ui.Insets.xy(10.0, 7.0),
+    })
+    let author_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.3),
+    })
+    let body_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_body)),
+        font: ui_font(12.5, ui.FACE_REGULAR, 1.4),
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(11.5, ui.FACE_REGULAR, 1.3),
+    })
+    let box_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        pressed_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 7.0,
+        pad: ui.Insets.xy(10.0, 8.0),
+        color: .Some(desktop.theme.color_of(if s.board.comment_draft.is_empty() { p.text_3 } else { p.text })),
+        font: ui_font(12.5, ui.FACE_REGULAR, 1.35),
+    })
+    let primary_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.text)),
+        radius: 6.0,
+        pad: ui.Insets.xy(12.0, 6.0),
+        color: .Some(desktop.theme.color_of(p.text_on)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.3),
+    })
+
+    let show_comments = s.board.history_filter == .All || s.board.history_filter == .Comments
+    let show_workers = s.board.history_filter == .All || s.board.history_filter == .BotsAndWorkers
+
+    v.col("td_history_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+        v.row("td_hist_hdr", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.text("td_hist_title", "History", sec_title_st)
+            v.spacer("td_hist_sp", .Fill, .Fixed { pt: 1.0 })
+            choice_chip_btn(mut v, "hf_all", "All", s.board.history_filter == .All, p, .SetTicketHistoryFilter { filter: .All })
+            choice_chip_btn(mut v, "hf_cmt", "Comments", s.board.history_filter == .Comments, p, .SetTicketHistoryFilter { filter: .Comments })
+            choice_chip_btn(mut v, "hf_bw", "Bots & workers", s.board.history_filter == .BotsAndWorkers, p, .SetTicketHistoryFilter { filter: .BotsAndWorkers })
+        }
+
+        if show_comments {
+            for i in 0..t.comments.len() {
+                let c = t.comments[i]
+                let who = if c.author_name.is_empty() { c.author_kind.clone() } else { c.author_name.clone() }
+                v.col("td_cmt_${c.comment_id}", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: item_st }) { mut v =>
+                    v.row("td_cmt_hdr_$i", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                        v.text("td_cmt_who_$i", who, author_st)
+                        v.spacer("td_cmt_sp_$i", .Fill, .Fixed { pt: 1.0 })
+                        v.text("td_cmt_at_$i", c.created_at, muted_st)
+                    }
+                    v.text("td_cmt_body_$i", c.body, body_st)
+                }
+            }
+        }
+
+        if show_workers {
+            for i in 0..workers.len() {
+                let w = workers[i]
+                v.row("td_hw_${w.worker_id}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: item_st }) { mut v =>
+                    v.on_click(.OpenWorker { worker_id: w.worker_id.clone() })
+                    draw_worker_glyph_motion(mut v, "td_hw_g_${w.worker_id}", w.status, p, s.motion_pref)
+                    v.text("td_hw_t_${w.worker_id}", "${w.title} — ${worker_status_label(w.status)}", body_st)
+                    v.spacer("td_hw_sp_${w.worker_id}", .Fill, .Fixed { pt: 1.0 })
+                    v.text("td_hw_age_${w.worker_id}", w.age_label, muted_st)
+                }
+            }
+        }
+
+        if t.comments.is_empty() && workers.is_empty() {
+            v.text("td_hist_empty", "No comments or worker activity yet.", muted_st)
+        }
+
+        // Comment box
+        v.row("td_comment_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.field("td_comment_input", "Leave a comment", s.board.comment_draft, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: box_st }, |move value| Msg.SetTicketCommentDraft { value })
+            v.on_key(.Enter, ui.Mods {}, .SubmitTicketComment { ticket_id: t.ticket_id.clone() })
+            v.button_styled("td_comment_send", "Comment", primary_st, .SubmitTicketComment { ticket_id: t.ticket_id.clone() })
+        }
+    }
+}
+
+pub fn draw_ticket_detail_view(
+    s: desktop.state.AppState,
+    guards: desktop.state.CardGuards,
+    now_ns: u64,
+    p: desktop.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let .Some(tid) = s.board.selected_ticket_id else {
+        draw_board_view(s, p, mut v)
+        return
+    }
+    let .Some(tix) = s.ticket_index(tid) else {
+        draw_board_view(s, p, mut v)
+        return
+    }
+    let t = s.board.tickets[tix]
+    let workers = s.workers_for_ticket(t.ticket_id)
+    let pending_apr = s.pending_approval_for_ticket(t.ticket_id)
+    let is_closed = t.status == "closed"
+
+    let surface_st = v.style(ui.Style { bg: .Some(desktop.theme.color_of(p.surface)) })
+    let page_st = v.style(ui.Style { bg: .Some(desktop.theme.color_of(p.page)), pad: ui.Insets.all(18.0) })
+    let bar_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.surface)),
+        pad: ui.Insets {
+            left: if s.sidebar.collapsed { COLLAPSED_BAR_LEFT_PAD } else { 18.0 },
+            top: 6.0,
+            right: 18.0,
+            bottom: 6.0,
+            specified: true,
+        },
+    })
+    let sep_st = sep_st(mut v, p)
+    let card_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.card)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets.all(14.0),
+    })
+    let title_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text)), font: ui_font(20.0, ui.FACE_SEMIBOLD, 1.25) })
+    let sec_title_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text)), font: ui_font(13.0, ui.FACE_SEMIBOLD, 1.3) })
+    let body_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text_body)), font: ui_font(13.0, ui.FACE_REGULAR, 1.45) })
+    let label_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text_3)), font: ui_font(11.0, ui.FACE_MEDIUM, 1.3) })
+    let value_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text)), font: ui_font(12.5, ui.FACE_MEDIUM, 1.35) })
+    let btn_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 6.0,
+        pad: ui.Insets.xy(10.0, 5.0),
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.3),
+    })
+    let primary_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.text)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(14.0, 6.0),
+        color: .Some(desktop.theme.color_of(p.text_on)),
+        font: ui_font(12.0, ui.FACE_SEMIBOLD, 1.25),
+    })
+    let status_pill_box_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(9.0, 3.0),
+    })
+    let status_pill_lbl_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(ticket_status_text_color(t.status, p))),
+        font: ui_font(11.5, ui.FACE_MEDIUM, 1.25),
+    })
+
+    v.col("ticket_detail_root", ui.Box { w: .Fill, h: .Fill, style: surface_st }) { mut v =>
+        // Top bar: Board > [status] KEY · Prev/Next · Close/Reopen · Options · Close (×)
+        v.row("td_topbar", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, gap: 8.0, align: .Center, style: bar_st }) { mut v =>
+            v.button_styled("td_back_board", "Board", btn_st, .SelectBoard)
+            v.text("td_bc_sep", "›", label_st)
+            v.row("td_bc_status_wrap", ui.Box { w: .Hug, h: .Hug, align: .Center, style: status_pill_box_st }) { mut v =>
+                v.text("td_bc_status", ticket_status_label(t.status), status_pill_lbl_st)
+            }
+            v.text("td_bc_key", t.key(), value_st)
+            v.spacer("td_hdr_sp", .Fill, .Fixed { pt: 1.0 })
+            if t.offers_default_stages() {
+                v.button_styled("td_add_stages", "Add stages", btn_st, .AddTicketStages { ticket_id: t.ticket_id.clone() })
+            }
+            v.button_styled("td_prev", "‹ Prev", btn_st, .NavigateTicket { delta: -1 })
+            v.button_styled("td_next", "Next ›", btn_st, .NavigateTicket { delta: 1 })
+            if is_closed {
+                v.button_styled("td_reopen_btn", "Reopen ticket", primary_st, .OpenReopenTicket { ticket_id: t.ticket_id.clone() })
+            } else {
+                v.button_styled("td_close_btn", "✓ Close ticket", primary_st, .OpenCloseTicket { ticket_id: t.ticket_id.clone() })
+            }
+            v.button_styled("td_more_btn", "⋯", btn_st, .ToggleTicketOptions)
+            v.button_styled("td_x_btn", "×", btn_st, .SelectBoard)
+        }
+        v.rect("td_hdr_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+
+        // Body: Main column + 300 px right metadata column
+        v.row("td_body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.scroll("td_main_scroll", ui.Box { w: .Fill, h: .Fill, gap: 14.0, pad: ui.Insets.all(22.0) }) { mut v =>
+                // Title + status
+                v.row("td_title_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                    v.text("td_title", t.title, title_st)
+                    v.row("td_status_badge_wrap", ui.Box { w: .Hug, h: .Hug, align: .Center, style: status_pill_box_st }) { mut v =>
+                        v.text("td_status_badge", ticket_status_label(t.status), status_pill_lbl_st)
+                    }
+                }
+
+                // Borderless brief directly under title
+                if !t.brief.is_empty() {
+                    v.text("td_brief_body", t.brief, body_st)
+                }
+
+                // Optional StageRail (completely hidden when ticket has zero stages)
+                draw_ticket_stage_rail(s, t, p, mut v)
+
+                // Bot Report / Needs-you card (inline Approve/Deny gated by CardGuards, or Assign and start when To do)
+                if pending_apr is .Some(apr) {
+                    let card_key = if apr.kind == "question" { "td_q_${apr.approval_id}" } else { "td_p_${apr.approval_id}" }
+                    draw_approval_card_for_item(s, guards, now_ns, card_key, apr, p, mut v)
+                } else if t.status == "todo" {
+                    v.row("td_start_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: card_st }) { mut v =>
+                        v.text("td_start_txt", "Ready to start work with ${ticket_bot_name(s, t.bot_id)}.", body_st)
+                        v.spacer("td_start_sp", .Fill, .Fixed { pt: 1.0 })
+                        v.button_styled("td_start_btn", "Assign and start", primary_st, .StartTicket { ticket_id: t.ticket_id.clone() })
+                    }
+                } else if !t.report.is_empty() || !t.close_note.is_empty() {
+                    v.col("td_report_card", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+                        v.text("td_report_lbl", if is_closed { "Close note" } else { "Bot report" }, sec_title_st)
+                        let rtxt = if is_closed && !t.close_note.is_empty() { t.close_note } else { t.report }
+                        v.text("td_report_body", rtxt, body_st)
+                    }
+                }
+
+                // Work card (active workers + collapsible Archived fold + inline Retry/Archive on failed + helper bot replies)
+                v.col("td_work_card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+                    let active_workers: Vec<desktop.state.WorkerItem> = []
+                    let archived_workers: Vec<desktop.state.WorkerItem> = []
+                    for wk in workers {
+                        if wk.archived {
+                            archived_workers.push(wk.clone())
+                        } else {
+                            active_workers.push(wk.clone())
+                        }
+                    }
+                    let work_total = workers.len() + t.helper_replies.len()
+                    v.text("td_work_lbl", "Work ($work_total)", sec_title_st)
+                    if workers.is_empty() && t.helper_replies.is_empty() {
+                        v.text("td_work_empty", "No workers linked to this ticket yet.", label_st)
+                    } else {
+                        for i in 0..active_workers.len() {
+                            let w = active_workers[i]
+                            let wkey = "td_wk_${w.worker_id}"
+                            let wrow_st = v.style(ui.Style {
+                                bg: .Some(desktop.theme.color_of(p.fill_1)),
+                                hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+                                radius: 7.0,
+                                pad: ui.Insets.xy(10.0, 7.0),
+                            })
+                            let is_failed = w.status == "failed" || w.status == "error"
+                            v.row(wkey, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: wrow_st }) { mut v =>
+                                v.on_click(.OpenWorker { worker_id: w.worker_id.clone() })
+                                draw_worker_glyph_motion(mut v, "${wkey}_g", w.status, p, s.motion_pref)
+                                v.text("${wkey}_title", w.title, value_st)
+                                v.spacer("${wkey}_sp", .Fill, .Fixed { pt: 1.0 })
+                                if is_failed {
+                                    v.button_styled("${wkey}_retry", "Retry", btn_st, .RetryWorker { worker_id: w.worker_id.clone() })
+                                    v.button_styled("${wkey}_arch", "Archive", btn_st, .ArchiveWorker { worker_id: w.worker_id.clone() })
+                                }
+                                v.text("${wkey}_st", worker_status_label(w.status), label_st)
+                                v.text("${wkey}_age", w.age_label, label_st)
+                            }
+                        }
+                        if !archived_workers.is_empty() {
+                            let arch_toggle_st = v.style(ui.Style {
+                                bg: .Some(desktop.theme.color_of(p.transparent)),
+                                hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+                                radius: 6.0,
+                                pad: ui.Insets.xy(8.0, 4.0),
+                                color: .Some(desktop.theme.color_of(p.text_3)),
+                                font: ui_font(12.0, ui.FACE_MEDIUM, 1.25),
+                            })
+                            let chev = if s.board.show_archived_workers { "▾" } else { "▸" }
+                            v.button_styled("td_arch_toggle", "$chev Archived · ${archived_workers.len()}", arch_toggle_st, .ToggleTicketArchivedWorkers)
+                            if s.board.show_archived_workers {
+                                for ai in 0..archived_workers.len() {
+                                    let w = archived_workers[ai]
+                                    let wkey = "td_wk_${w.worker_id}"
+                                    let wrow_st = v.style(ui.Style {
+                                        bg: .Some(desktop.theme.color_of(p.fill_1)),
+                                        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+                                        radius: 7.0,
+                                        pad: ui.Insets.xy(10.0, 7.0),
+                                        opacity: 0.78,
+                                    })
+                                    v.row(wkey, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: wrow_st }) { mut v =>
+                                        v.on_click(.OpenWorker { worker_id: w.worker_id.clone() })
+                                        draw_worker_glyph_motion(mut v, "${wkey}_g", w.status, p, s.motion_pref)
+                                        v.text("${wkey}_title", w.title, value_st)
+                                        v.spacer("${wkey}_sp", .Fill, .Fixed { pt: 1.0 })
+                                        v.text("${wkey}_st", worker_status_label(w.status), label_st)
+                                        v.text("${wkey}_age", w.age_label, label_st)
+                                    }
+                                }
+                            }
+                        }
+                        for hi in 0..t.helper_replies.len() {
+                            let hr = t.helper_replies[hi]
+                            let hkey = "td_hr_$hi"
+                            let hrow_st = v.style(ui.Style {
+                                bg: .Some(desktop.theme.color_of(p.fill_1)),
+                                hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+                                radius: 7.0,
+                                pad: ui.Insets.xy(10.0, 7.0),
+                            })
+                            let h_fb = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text_3)), font: ui_font(12.0, ui.FACE_REGULAR, 1.0) })
+                            let h_name = if !hr.helper_name.is_empty() { hr.helper_name } else { ticket_bot_name(s, hr.helper_bot_id) }
+                            let h_chat = if !hr.target_chat_id.is_empty() {
+                                hr.target_chat_id.clone()
+                            } else {
+                                match s.home_chat_for_bot(hr.helper_bot_id) {
+                                    .Some(c) => c.chat_id.clone()
+                                    .None => ""
+                                }
+                            }
+                            v.row(hkey, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: hrow_st }) { mut v =>
+                                if !h_chat.is_empty() {
+                                    v.on_click(.SelectChatId { chat_id: h_chat })
+                                }
+                                desktop.theme.draw_anvil_img(mut v, "${hkey}_av", 18.0, .Idle, hr.helper_color, p.mode, s.atlas)
+                                v.text("${hkey}_name", h_name, value_st)
+                                v.text("${hkey}_sum", hr.summary, body_st)
+                                v.spacer("${hkey}_sp", .Fill, .Fixed { pt: 1.0 })
+                                desktop.theme.draw_icon(mut v, "${hkey}_chev", 12.0, s.atlas.chevron_right, "›", h_fb)
+                            }
+                        }
+                    }
+                }
+
+                // Pull requests card — clicking a row opens PR Proof / Merge sheet; includes active Watch PR row; STRICTLY NO Close-on-merge selector (ui-spec §1 delta #1)
+                v.col("td_prs_card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+                    v.text("td_prs_lbl", "Pull requests (${t.prs.len()})", sec_title_st)
+                    if t.prs.is_empty() {
+                        v.text("td_prs_empty", "No pull requests linked yet.", label_st)
+                    } else {
+                        for i in 0..t.prs.len() {
+                            let pr = t.prs[i]
+                            let pr_st = v.style(ui.Style {
+                                bg: .Some(desktop.theme.color_of(p.fill_1)),
+                                hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+                                radius: 7.0,
+                                pad: ui.Insets.xy(10.0, 7.0),
+                            })
+                            let pr_badge = v.style(ui.Style {
+                                color: .Some(desktop.theme.color_of(if pr.merged { p.merged_text } else { p.success_text })),
+                                font: ui_font(11.0, ui.FACE_MEDIUM, 1.25),
+                            })
+                            let pr_fb = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text_3)), font: ui_font(12.0, ui.FACE_REGULAR, 1.0) })
+                            v.row("td_pr_$i", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: pr_st }) { mut v =>
+                                v.on_click(.OpenPrProof { ticket_id: t.ticket_id.clone(), repo: pr.repo.clone(), number: pr.number })
+                                v.text("td_pr_num_$i", "#${pr.number}", value_st)
+                                v.text("td_pr_title_$i", if pr.title.is_empty() { pr.repo } else { pr.title }, body_st)
+                                v.spacer("td_pr_sp_$i", .Fill, .Fixed { pt: 1.0 })
+                                v.text("td_pr_state_$i", if pr.merged { "Merged" } else { "Open" }, pr_badge)
+                                desktop.theme.draw_icon(mut v, "td_pr_chev_$i", 12.0, s.atlas.chevron_right, "›", pr_fb)
+                            }
+                        }
+                    }
+                    // Watch PR row (without any Close-on-merge selector per ui-spec §1 delta #1)
+                    let ticket_wake: Option<desktop.state.WakeItem> = for w in s.automations.wakes {
+                        if w.ticket_id == .Some(t.ticket_id.clone()) && w.kind == "pr_watch" {
+                            break .Some(w.clone())
+                        }
+                    } else {
+                        .None
+                    }
+                    let watch_row_st = v.style(ui.Style {
+                        bg: .Some(desktop.theme.color_of(p.transparent)),
+                        hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+                        radius: 7.0,
+                        pad: ui.Insets.xy(10.0, 7.0),
+                    })
+                    let w_fb = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text_3)), font: ui_font(12.0, ui.FACE_REGULAR, 1.0) })
+                    if ticket_wake is .Some(tw) {
+                        v.rect("td_pr_watch_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                        v.row("td_pr_watch_row", ui.Box { w: .Fill, h: .Hug, gap: 9.0, align: .Center, style: watch_row_st }) { mut v =>
+                            v.on_click(.OpenWakeDetail { wake_id: tw.wake_id.clone() })
+                            desktop.theme.draw_icon(mut v, "td_pw_ic", 14.0, s.atlas.clock, "◷", w_fb)
+                            v.col("td_pw_meta", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                                v.text("td_pw_title", tw.name, value_st)
+                                let trig = if !tw.trigger_label.is_empty() { tw.trigger_label } else { "CI, review or merge" }
+                                v.text("td_pw_sub", trig, label_st)
+                            }
+                            desktop.theme.draw_icon(mut v, "td_pw_chev", 12.0, s.atlas.chevron_right, "›", w_fb)
+                        }
+                    } else if !t.prs.is_empty() {
+                        let target_pr = t.prs[0].clone()
+                        for cand in t.prs {
+                            if !cand.merged {
+                                target_pr = cand.clone()
+                                break
+                            }
+                        }
+                        v.rect("td_pr_watch_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                        v.row("td_pr_watch_add", ui.Box { w: .Fill, h: .Hug, gap: 9.0, align: .Center, style: watch_row_st }) { mut v =>
+                            v.on_click(.OpenNewPrWatch {
+                                ticket_id: t.ticket_id.clone(),
+                                bot_id: t.bot_id.clone(),
+                                repo: target_pr.repo.clone(),
+                                number: target_pr.number,
+                            })
+                            desktop.theme.draw_icon(mut v, "td_pwa_ic", 14.0, s.atlas.clock, "◷", w_fb)
+                            v.text("td_pwa_title", "Watch PR", body_st)
+                            v.spacer("td_pwa_sp", .Fill, .Fixed { pt: 1.0 })
+                            desktop.theme.draw_icon(mut v, "td_pwa_chev", 12.0, s.atlas.chevron_right, "›", w_fb)
+                        }
+                    }
+                }
+
+                // History (All | Comments | Bots & workers) + comment box
+                draw_ticket_history_section(s, t, workers, p, mut v)
+            }
+
+            // Right metadata column (300 px) — calm sentence-case horizontal key-value rows
+            let kv_lbl_st = v.style(ui.Style {
+                color: .Some(desktop.theme.color_of(p.text_3)),
+                font: ui_font(12.5, ui.FACE_REGULAR, 1.3),
+            })
+            let owner_btn_st = v.style(ui.Style {
+                bg: .Some(desktop.theme.color_of(p.transparent)),
+                hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+                radius: 6.0,
+                pad: ui.Insets.xy(6.0, 3.0),
+            })
+            let origin_btn_st = v.style(ui.Style {
+                bg: .Some(desktop.theme.color_of(p.transparent)),
+                hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+                radius: 6.0,
+                pad: ui.Insets.xy(6.0, 3.0),
+                color: .Some(desktop.theme.color_of(p.text)),
+                font: ui_font(12.5, ui.FACE_MEDIUM, 1.3),
+            })
+            v.rect("td_meta_div", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: sep_st })
+            v.col("td_meta_col", ui.Box { w: .Fixed { pt: 300.0 }, h: .Fill, gap: 14.0, style: page_st }) { mut v =>
+                v.row("td_m_status", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    v.text("td_m_status_l", "Status", kv_lbl_st)
+                    v.spacer("td_m_st_sp", .Fill, .Fixed { pt: 1.0 })
+                    v.text("td_m_status_v", ticket_status_label(t.status), value_st)
+                }
+                v.row("td_m_owner", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    v.text("td_m_owner_l", "Owner", kv_lbl_st)
+                    v.spacer("td_m_owner_sp", .Fill, .Fixed { pt: 1.0 })
+                    let owner_candidates = s.other_bots_on_machine(t.bot_id)
+                    v.row("td_m_owner_btn", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: owner_btn_st }) { mut v =>
+                        if !owner_candidates.is_empty() {
+                            v.on_click(.ToggleTicketTransferMenu)
+                        }
+                        if s.bot_index(t.bot_id) is .Some(bix) {
+                            let b = s.sidebar.bots[bix]
+                            desktop.theme.draw_anvil_img(mut v, "td_m_owner_av", 18.0, desktop.theme.auto_pose(b.live_status), b.avatar_color, p.mode, s.atlas)
+                        }
+                        v.text("td_m_owner_v", ticket_bot_name(s, t.bot_id), value_st)
+                        if !owner_candidates.is_empty() {
+                            v.text("td_m_owner_chev", "▾", kv_lbl_st)
+                        }
+                    }
+                }
+                v.row("td_m_by", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    v.text("td_m_by_l", "Created by", kv_lbl_st)
+                    v.spacer("td_m_by_sp", .Fill, .Fixed { pt: 1.0 })
+                    let by_txt = if t.created_by_name.is_empty() { t.created_by_kind } else { t.created_by_name }
+                    v.text("td_m_by_v", by_txt, value_st)
+                }
+                v.row("td_m_origin", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    v.text("td_m_origin_l", "Origin", kv_lbl_st)
+                    v.spacer("td_m_or_sp", .Fill, .Fixed { pt: 1.0 })
+                    v.button_styled("td_open_chat", "↗ Open chat", origin_btn_st, .SelectChatId { chat_id: t.chat_id.clone() })
+                }
+                v.row("td_m_proj", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    v.text("td_m_proj_l", "Project", kv_lbl_st)
+                    v.spacer("td_m_pr_sp", .Fill, .Fixed { pt: 1.0 })
+                    v.text("td_m_proj_v", if t.project.is_empty() { "No project" } else { t.project }, value_st)
+                }
+                v.row("td_m_prio", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                    v.text("td_m_prio_l", "Priority", kv_lbl_st)
+                    v.spacer("td_m_pio_sp", .Fill, .Fixed { pt: 1.0 })
+                    choice_chip_btn(mut v, "tp_none", "No", t.priority == "none", p, .SetTicketPriority { ticket_id: t.ticket_id.clone(), priority: "none" })
+                    choice_chip_btn(mut v, "tp_high", "High", t.priority == "high", p, .SetTicketPriority { ticket_id: t.ticket_id.clone(), priority: "high" })
+                    choice_chip_btn(mut v, "tp_med", "Med", t.priority == "medium", p, .SetTicketPriority { ticket_id: t.ticket_id.clone(), priority: "medium" })
+                    choice_chip_btn(mut v, "tp_low", "Low", t.priority == "low", p, .SetTicketPriority { ticket_id: t.ticket_id.clone(), priority: "low" })
+                }
+                v.row("td_m_upd", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    v.text("td_m_upd_l", "Updated", kv_lbl_st)
+                    v.spacer("td_m_upd_sp", .Fill, .Fixed { pt: 1.0 })
+                    v.text("td_m_upd_v", if t.updated_at.is_empty() { "—" } else { t.updated_at }, body_st)
+                }
+                v.row("td_m_crt", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    v.text("td_m_crt_l", "Created", kv_lbl_st)
+                    v.spacer("td_m_crt_sp", .Fill, .Fixed { pt: 1.0 })
+                    v.text("td_m_crt_v", if t.created_at.is_empty() { "—" } else { t.created_at }, body_st)
+                }
+            }
+        }
+    }
+}

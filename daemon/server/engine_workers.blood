@@ -1,0 +1,604 @@
+/// Worker engine spawn, unified `finalize_worker`, batch completion, and durable delivery dispatch.
+namespace daemon.server
+
+fn maybe_clear_worker_needs_you(
+    mut state: ServerState,
+    mut db: bsqlite.Database,
+    engine_key: str,
+    now: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !engine_key.starts_with(WORKER_ENGINE_PREFIX) {
+        return
+    }
+    for aid in state.pending_chat.keys_view() {
+        if state.pending_chat.get_view(aid) == .Some(engine_key) {
+            return
+        }
+    }
+    let worker_id = engine_key[WORKER_ENGINE_PREFIX.len()..engine_key.len()].clone()
+    let mutated_opt: Option<daemon.workers.WorkerMutated> = try {
+        daemon.workers.set_worker_needs_you(mut db, worker_id, false, now)?
+    } catch {
+        daemon.workers.WorkerNotFoundError { .. } => .None
+        err => fail err
+    }
+    if mutated_opt is .Some(wm) {
+        for ev in wm.events {
+            broadcast_event(mut state, ev)
+        }
+    }
+}
+
+fn stop_live_worker_engine(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    worker_id: str,
+) needs { std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let key = worker_engine_key(worker_id)
+    withdraw_pending_approvals_for_key(mut state, mut db, key)
+    if state.engines.remove(key) is .Some(eng) {
+        let _ = state.engine_by_token.remove(eng.poll_token)
+        cleanup_engine_temp_paths(eng.mcp_config_path, eng.opencode_config_dir)
+    }
+    if move pop_child(mut children, key) is .Some(proc) {
+        daemon.engines.close_child(move proc, mut poll)
+    }
+}
+
+/// Closes the live engine of every worker and waits for its whole process group to exit, so none of them
+/// can write into a worktree that is about to be removed. Returns the first worker whose processes survived.
+fn stop_worker_engines_confirmed(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    workers: [daemon.workers.Worker],
+) -> Option<str> needs { std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let survivor: Option<str> = .None
+    for w in workers {
+        let key = worker_engine_key(w.worker_id)
+        let pid: u64 = 0
+        for i in 0..children.len() {
+            if children[i].chat_id == key {
+                pid = children[i].pid.to_u64()
+            }
+        }
+        stop_live_worker_engine(mut state, mut children, mut db, mut poll, w.worker_id)
+        if !daemon.workers.confirm_process_group_exited(pid) && survivor is .None {
+            survivor = .Some(w.worker_id.clone())
+        }
+    }
+    survivor
+}
+
+fn start_or_send_worker_engine(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    worker: daemon.workers.Worker,
+    follow_up: str,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+    let key = worker_engine_key(worker.worker_id)
+    let prompt_text = if !follow_up.trim().is_empty() {
+        follow_up.trim()
+    } else if !worker.brief.trim().is_empty() {
+        worker.brief.trim()
+    } else {
+        worker.title.clone()
+    }
+    let now_mono = std.sys.Clock.now()
+
+    if move pop_child(mut children, key) is .Some(proc) {
+        let should_queue = match state.engines.get_view(key) {
+            .Some(eng) => eng.handshake_stage != HANDSHAKE_READY || eng.turn_active
+            .None => false
+        }
+        if should_queue {
+            children.push_linear(move proc)
+            if state.engines.remove(key) is .Some(eng) {
+                eng.queued_prompts.push(OutboundMessage {
+                    chat_id: worker.chat_id.clone(),
+                    bot_id: worker.bot_id.clone(),
+                    message_id: daemon.bots.new_id("msg"),
+                    text: prompt_text,
+                })
+                eng.last_activity_ns = now_mono
+                state.engines.insert(key, eng)
+            }
+            return
+        }
+        let eng_name = match state.engines.get_view(key) {
+            .Some(eng) => eng.engine.clone()
+            .None => daemon.engines.CLAUDE_PROGRAM
+        }
+        let line = match daemon.engines.engine_kind_of(eng_name) {
+            .Some(.Codex) => {
+                match state.engines.get_view(key) {
+                    .Some(eng) => match eng.session_id {
+                        .Some(tid) => daemon.engines.codex_turn_start_line_with_effort(eng.next_rpc_id, tid, prompt_text, worker.effort)
+                        .None => ""
+                    }
+                    .None => ""
+                }
+            }
+            .Some(.Acp) => {
+                match state.engines.get_view(key) {
+                    .Some(eng) => match eng.session_id {
+                        .Some(sid) => daemon.engines.acp_session_prompt_line(eng.next_rpc_id, sid, prompt_text)
+                        .None => ""
+                    }
+                    .None => ""
+                }
+            }
+            _ => daemon.engines.claude_user_line(daemon.bots.new_id("msg"), prompt_text)
+        }
+        if !line.is_empty() {
+            let alive = daemon.engines.say(mut proc, line)
+            if !alive {
+                let tail = daemon.engines.child_stderr_tail(proc)
+                daemon.engines.close_child(move proc, mut poll)
+                withdraw_pending_approvals_for_key(mut state, mut db, key)
+                if state.engines.remove(key) is .Some(old_eng) {
+                    let _ = state.engine_by_token.remove(old_eng.poll_token)
+                    cleanup_engine_temp_paths(old_eng.mcp_config_path, old_eng.opencode_config_dir)
+                }
+                daemon.storage.append_log(state.paths, "worker=${worker.worker_id} pipe closed before message stderr=$tail")
+                finalize_worker(mut state, mut children, mut db, mut poll, worker.worker_id, "failed", "Worker pipe closed: $tail")
+                return
+            }
+        }
+        children.push_linear(move proc)
+        if state.engines.remove(key) is .Some(eng) {
+            eng.turn_active = true
+            eng.rate_limit_notified = false
+            eng.last_activity_ns = now_mono
+            eng.next_rpc_id += 1
+            if line.is_empty() {
+                eng.queued_prompts.push(OutboundMessage {
+                    chat_id: worker.chat_id.clone(),
+                    bot_id: worker.bot_id.clone(),
+                    message_id: daemon.bots.new_id("msg"),
+                    text: prompt_text,
+                })
+            }
+            state.engines.insert(key, eng)
+        }
+        return
+    }
+
+    let bot_opt: Option<daemon.bots.Bot> = try {
+        Option.Some(daemon.bots.get_bot(mut db, worker.bot_id)?)
+    } catch {
+        daemon.bots.BotNotFoundError { .. } => .None
+        err => fail err
+    }
+    let .Some(bot) = bot_opt else { return }
+    if bot.paused {
+        daemon.storage.append_log(state.paths, "worker=${worker.worker_id} skipped live spawn: bot=${worker.bot_id} is paused")
+        return
+    }
+    let selected_engine = try {
+        daemon.engines.resolve_worker_engine(bot.engine, bot.worker_clis_json, worker.engine)?
+    } catch {
+        daemon.engines.EngineFailure { message } => {
+            daemon.storage.append_log(state.paths, "worker=${worker.worker_id} engine rejected: $message")
+            finalize_worker(mut state, mut children, mut db, mut poll, worker.worker_id, "failed", message)
+            return
+        }
+    }
+    let .Some(exe_path) = resolve_cli_executable_in_path(state.effective_path, selected_engine) else {
+        daemon.storage.append_log(state.paths, "worker=${worker.worker_id} failed live spawn: engine CLI '$selected_engine' not found on PATH")
+        finalize_worker(mut state, mut children, mut db, mut poll, worker.worker_id, "failed", "Engine CLI '$selected_engine' not found on PATH")
+        return
+    }
+    // Strict worktree isolation: code workers with a repo_path MUST have a valid worktree_path (never run in main repo!).
+    let cwd = if !worker.repo_path.trim().is_empty() {
+        let wt = worker.worktree_path.trim()
+        if !is_safe_worker_worktree(state.paths, wt) {
+            daemon.storage.append_log(state.paths, "worker=${worker.worker_id} refused: isolated worktree missing or escapes worktrees dir for repo=${worker.repo_path}")
+            finalize_worker(mut state, mut children, mut db, mut poll, worker.worker_id, "failed", "Isolated worktree unavailable; refusing to execute code worker in main repository.")
+            return
+        }
+        wt
+    } else if is_safe_worker_worktree(state.paths, worker.worktree_path.trim()) {
+        worker.worktree_path.trim()
+    } else {
+        try {
+            daemon.workers.ensure_isolated_worker_scratch_dir(state.paths, worker.worker_id)?
+        } catch {
+            daemon.workers.InvalidWorkerInputError { reason } => {
+                daemon.storage.append_log(state.paths, "worker=${worker.worker_id} scratch dir rejected: $reason")
+                finalize_worker(mut state, mut children, mut db, mut poll, worker.worker_id, "failed", "Isolated scratch directory unavailable: $reason")
+                return
+            }
+        }
+    }
+    let daemon_exe = resolve_daemon_exe()
+    let sock = state.paths.socket()
+    let prompt_prep = prepare_worker_prompt_and_skills(mut db, bot, worker)?
+    if prompt_prep.fail_reason is .Some(reason) {
+        daemon.storage.append_log(state.paths, "worker=${worker.worker_id} refused: $reason")
+        finalize_worker(mut state, mut children, mut db, mut poll, worker.worker_id, "failed", reason)
+        return
+    }
+    let sys_prompt = prompt_prep.system_prompt
+    let eff_perm = compute_effective_worker_permission(bot.permission, worker.effective_permission)
+    let harness = prepare_engine_harness(mut db, state.paths, HarnessPrepSpec {
+        engine: selected_engine.clone(),
+        key_tag: "worker-${worker.worker_id}",
+        bot_id: worker.bot_id.clone(),
+        worker_id: worker.worker_id.clone(),
+        role: "worker",
+        daemon_exe: daemon_exe.clone(),
+        sock: sock.clone(),
+        effective_path: state.effective_path.clone(),
+        system_prompt: sys_prompt.clone(),
+        skills_prompt: prompt_prep.skills_prompt.clone(),
+        skill_warnings: prompt_prep.skill_warnings,
+    })
+    let conn_fp = daemon.skills.connectors_config_fingerprint(mut db, state.paths, worker.bot_id)
+    let worker_resume: Option<str> = if !worker.engine_session_id.trim().is_empty() {
+        .Some(worker.engine_session_id.trim())
+    } else {
+        .None
+    }
+    let raw_model = if !worker.model.is_empty() { worker.model.clone() } else { bot.model.clone() }
+    let eff_model = daemon.engines.effective_model_for(selected_engine, raw_model)
+    let eff_effort = if !worker.effort.is_empty() { worker.effort.clone() } else { bot.effort.clone() }
+    let is_claude_worker = daemon.engines.engine_kind_of(selected_engine) == .Some(.Claude)
+    let cfg = daemon.engines.EngineConfig {
+        engine: selected_engine.clone(),
+        program: exe_path,
+        model: eff_model.clone(),
+        effort: eff_effort.clone(),
+        permission: eff_perm.clone(),
+        cwd: cwd.clone(),
+        system_prompt: sys_prompt.clone(),
+        skills_prompt: prompt_prep.skills_prompt.clone(),
+        resume_session_id: worker_resume,
+        mcp_config_path: if is_claude_worker { .Some(harness.mcp_config_path.clone()) } else { .None },
+        mcp_servers_json: harness.mcp_servers_json,
+        codex_mcp_flags: harness.codex_mcp_flags,
+        forjar_mcp_exe: .Some(daemon_exe),
+        forjar_mcp_sock: .Some(sock),
+        forjar_role: "worker",
+        forjar_bot_id: worker.bot_id.clone(),
+        forjar_worker_id: worker.worker_id.clone(),
+        opencode_config_dir: harness.opencode_config_dir.clone(),
+        extra_env: harness.extra_env,
+    }
+    let cmd_err = ""
+    let cmd_opt: Option<std.sys.Command> = try {
+        .Some(daemon.engines.build_engine_command(cfg)?)
+    } catch {
+        daemon.engines.EngineFailure { message } => {
+            cmd_err = message
+            .None
+        }
+    }
+    let .Some(cmd) = cmd_opt else {
+        cleanup_engine_temp_paths(harness.mcp_config_path, harness.opencode_config_dir)
+        let reason = if cmd_err.is_empty() {
+            "Unsupported engine CLI '$selected_engine'"
+        } else {
+            cmd_err
+        }
+        daemon.storage.append_log(state.paths, "worker=${worker.worker_id} build_engine_command failed: $reason")
+        finalize_worker(mut state, mut children, mut db, mut poll, worker.worker_id, "failed", reason)
+        return
+    }
+    let token = state.next_engine_token
+    state.next_engine_token += 1
+    let fifo = "${state.paths.run_dir()}/engine-worker-${worker.worker_id}.fifo"
+    let spawn_err = ""
+    let spawned: Option<daemon.engines.ChildProcess> = try {
+        .Some(daemon.engines.spawn_child(mut poll, key, token, cmd, fifo)?)
+    } catch {
+        std.sys.IoError { kind, path } => {
+            spawn_err = if path.trim().is_empty() { "$kind" } else { "$kind ($path)" }
+            .None
+        }
+        std.sys.Nonzero { output } => {
+            spawn_err = "exit ${output.status}"
+            .None
+        }
+    }
+    let .Some(proc) = move spawned else {
+        cleanup_engine_temp_paths(harness.mcp_config_path, harness.opencode_config_dir)
+        daemon.storage.append_log(state.paths, "worker=${worker.worker_id} failed to spawn CLI '${cfg.program}' cwd=$cwd err=$spawn_err")
+        finalize_worker(mut state, mut children, mut db, mut poll, worker.worker_id, "failed", "Could not spawn engine CLI '${cfg.program}'")
+        return
+    }
+    let pid = proc.pid.to_u64()
+    let first_msg = OutboundMessage {
+        chat_id: worker.chat_id.clone(),
+        bot_id: worker.bot_id.clone(),
+        message_id: daemon.bots.new_id("msg"),
+        text: prompt_text,
+    }
+    let (stage, resuming, queued_prompts, _send_ok) = begin_handshake_or_send(mut proc, selected_engine, cfg, first_msg)
+    daemon.storage.append_log(state.paths, "worker=${worker.worker_id} spawned engine=$selected_engine pid=$pid cwd=$cwd resuming=$resuming")
+    children.push_linear(move proc)
+    // Registered before any storage write, so a failed write can never orphan the child.
+    state.engine_by_token.insert(token, key.clone())
+    let handshake_deadline_ns: Option<u64> = if stage != HANDSHAKE_READY {
+        .Some(now_mono + daemon.engines.HANDSHAKE_TIMEOUT_NS)
+    } else {
+        .None
+    }
+    state.engines.insert(key, ActiveEngine {
+        chat_id: worker.chat_id.clone(),
+        bot_id: worker.bot_id.clone(),
+        ticket_id: worker.ticket_id.clone() ?? "",
+        worker_id: .Some(worker.worker_id.clone()),
+        engine: selected_engine,
+        permission: eff_perm.clone(),
+        poll_token: token,
+        turn_active: true,
+        queued_prompts,
+        config_revision: compute_config_revision(RevisionInput {
+            engine: selected_engine.clone(),
+            model: eff_model.clone(),
+            effort: eff_effort.clone(),
+            permission: eff_perm,
+            cwd: cwd.clone(),
+            instructions: daemon.engines.combine_system_prompt(sys_prompt, prompt_prep.skills_prompt),
+            connectors_fingerprint: conn_fp,
+        }),
+        mcp_config_path: harness.mcp_config_path,
+        opencode_config_dir: harness.opencode_config_dir,
+        handshake_stage: stage,
+        handshake_deadline_ns,
+        resuming_session: resuming,
+        spawn_config: .Some(cfg),
+        last_activity_ns: now_mono,
+    })
+    if !harness.warnings.is_empty() {
+        daemon.storage.append_log(state.paths, "worker=${worker.worker_id} harness degraded: ${std.text.join(harness.warnings, " ")}")
+        if !worker.chat_id.is_empty() {
+            try {
+                emit_harness_warnings_if_changed(mut state, mut db, worker.chat_id, harness.warnings)?
+            } catch {
+                e => log_storage_failure(mut db, state.paths, "harness warnings worker=${worker.worker_id}", e)
+            }
+        }
+    }
+    if daemon.workers.read_proc_identity(pid) is .Some(identity) {
+        try {
+            let _ = daemon.workers.attach_worker_process(mut db, worker.worker_id, identity, daemon.storage.now_rfc3339())?
+        } catch {
+            daemon.workers.WorkerNotFoundError { .. } => daemon.storage.append_log(state.paths, "attach process: worker=${worker.worker_id} is gone")
+            daemon.workers.InvalidWorkerInputError { reason } => daemon.storage.append_log(state.paths, "attach process worker=${worker.worker_id} refused: $reason")
+            e => log_storage_failure(mut db, state.paths, "attach process worker=${worker.worker_id}", e)
+        }
+    }
+}
+
+/// An engine that no longer resolves counts as ACP: losing context beats keeping a grant.
+fn worker_session_may_hold_grant(bot: daemon.bots.Bot, worker: daemon.workers.Worker) -> bool {
+    let engine = if !worker.engine.trim().is_empty() {
+        worker.engine.clone()
+    } else {
+        try {
+            daemon.engines.resolve_worker_engine(bot.engine, bot.worker_clis_json, "")?
+        } catch {
+            daemon.engines.EngineFailure { .. } => return true
+        }
+    }
+    let kind = daemon.engines.engine_kind_of(engine)
+    kind != .Some(.Claude) && kind != .Some(.Codex)
+}
+
+/// `allow_always` grants live in the ACP session, so after `Full -> Ask` no chat or worker of the
+/// bot may resume one.
+fn forget_acp_sessions(
+    mut db: bsqlite.Database,
+    bot: daemon.bots.Bot,
+    now: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if daemon.engines.engine_kind_of(bot.engine) == .Some(.Acp) {
+        daemon.chats.clear_engine_sessions_for_bot_in_tx(mut db, bot.bot_id, now)?
+    }
+    let workers = daemon.workers.list_workers(mut db, daemon.workers.ListWorkersParams {
+        bot_id: .Some(bot.bot_id.clone()),
+        include_archived: true,
+    })?
+    for w in workers {
+        if !w.engine_session_id.is_empty() && worker_session_may_hold_grant(bot, w) {
+            // Keeps `last_active_at`, which decides when an idle worker sleeps.
+            daemon.workers.set_worker_session_id(mut db, w.worker_id, "", w.last_active_at)?
+        }
+    }
+}
+
+fn collect_turn_batch_ids(
+    mut db: bsqlite.Database,
+    chat_id: str,
+    bid_val: str,
+    tid_val: str,
+) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let batch_ids: Vec<str> = []
+    if !bid_val.is_empty() {
+        batch_ids.push(bid_val.clone())
+    }
+    let open_turn = daemon.storage.list_open_worker_batches_for_turn(mut db, chat_id, bid_val, tid_val)?
+    for ob in open_turn {
+        let already = for existing in batch_ids {
+            if existing == ob.batch_id {
+                break true
+            }
+        } else {
+            false
+        }
+        if !already {
+            batch_ids.push(ob.batch_id.clone())
+        }
+    }
+    batch_ids
+}
+
+fn close_turn_batches(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    chat_id: str,
+    closing_batch_id: Option<str>,
+    closing_turn_id: Option<str>,
+    now: str,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+    let bid_val = match closing_batch_id {
+        .Some(b) => b.trim()
+        .None => ""
+    }
+    let tid_val = match closing_turn_id {
+        .Some(t) => t.trim()
+        .None => ""
+    }
+    if bid_val.is_empty() && tid_val.is_empty() {
+        return
+    }
+    let batch_ids = collect_turn_batch_ids(mut db, chat_id, bid_val, tid_val)?
+    for bid in batch_ids {
+        if daemon.workers.close_batch(mut db, bid, now)? is .Some(bc) {
+            dispatch_batch_completion(mut state, mut children, mut db, mut poll, bc)?
+        }
+    }
+}
+
+fn apply_delivery_outcome(
+    mut state: ServerState,
+    mut db: bsqlite.Database,
+    delivery_id: str,
+    attempts: u64,
+    now_ts: std.time.Timestamp,
+    outcome: EngineSendOutcome,
+) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if delivery_id.is_empty() {
+        return
+    }
+    let now_str = std.time.format_rfc3339(now_ts)
+    match outcome {
+        .Accepted => {
+            if is_in_flight(state, delivery_id) {
+                daemon.storage.mark_delivery_in_flight(mut db, delivery_id)?
+            } else {
+                daemon.storage.mark_delivery_delivered(mut db, delivery_id, now_str)?
+            }
+            let _ = state.handed_off.remove(delivery_id)
+        }
+        .QueuedInMemory => {
+            let next_at = std.time.format_rfc3339(std.time.Timestamp { ns: now_ts.ns + 30_000_000_000i64 })
+            daemon.storage.reschedule_delivery_backoff(mut db, delivery_id, attempts, next_at, "queued in active engine")?
+        }
+        .DeferredPaused => {
+            let next_att = attempts + 1u64
+            let delay_s = daemon.storage.delivery_backoff_secs(next_att)
+            let next_at = std.time.format_rfc3339(std.time.Timestamp { ns: now_ts.ns + (delay_s * 1_000_000_000u64).to_i64() })
+            daemon.storage.reschedule_delivery_backoff(mut db, delivery_id, next_att, next_at, "parent bot paused")?
+        }
+        .RetryableError { reason } => {
+            let next_att = attempts + 1u64
+            let delay_s = daemon.storage.delivery_backoff_secs(next_att)
+            let next_at = std.time.format_rfc3339(std.time.Timestamp { ns: now_ts.ns + (delay_s * 1_000_000_000u64).to_i64() })
+            daemon.storage.reschedule_delivery_backoff(mut db, delivery_id, next_att, next_at, reason)?
+            daemon.storage.append_log(state.paths, "delivery=$delivery_id retryable error attempt=$next_att reason=$reason")
+        }
+        .PermanentError { reason } => {
+            daemon.storage.mark_delivery_failed_permanent(mut db, delivery_id, now_str, reason)?
+            daemon.storage.append_log(state.paths, "delivery=$delivery_id failed permanently reason=$reason")
+        }
+        .Uncertain { reason } => {
+            daemon.storage.mark_delivery_uncertain(mut db, delivery_id, reason)?
+            daemon.storage.append_log(state.paths, "delivery=$delivery_id marked uncertain reason=$reason")
+        }
+    }
+}
+
+/// Attempts immediate turn-confirmed delivery for a batch whose durable `pending_deliveries`
+/// row was already inserted atomically inside `try_finalize_batch_in_tx`.
+fn deliver_batch_completion_now(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    bc: daemon.workers.BatchCompletionResult,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+    let now_ts = std.sys.Clock.wall()
+    let bot = try {
+        daemon.bots.get_bot(mut db, bc.bot_id)?
+    } catch {
+        daemon.bots.BotNotFoundError { .. } => {
+            let now_str = std.time.format_rfc3339(now_ts)
+            daemon.storage.mark_delivery_failed_permanent(mut db, bc.delivery_id, now_str, "parent bot not found")?
+            daemon.storage.append_log(state.paths, "batch=${bc.batch_id} delivery=${bc.delivery_id} failed permanently: parent bot=${bc.bot_id} not found")
+            return
+        }
+        err => fail err
+    }
+    if bot.paused {
+        daemon.storage.append_log(state.paths, "batch=${bc.batch_id} completed; parent bot=${bc.bot_id} is paused, deferring delivery=${bc.delivery_id}")
+        return
+    }
+    if daemon.storage.get_pending_delivery(mut db, bc.delivery_id)? is .Some(delivery) {
+        if defer_for_rate_limit(mut state, mut db, delivery, bot.engine)? {
+            return
+        }
+    }
+    let outcome = start_or_send_engine(mut state, mut children, mut db, mut poll, OutboundMessage {
+        chat_id: bc.chat_id.clone(),
+        bot_id: bc.bot_id.clone(),
+        message_id: bc.delivery_id.clone(),
+        text: bc.summary_text.clone(),
+        delivery_id: bc.delivery_id.clone(),
+    })?
+    apply_delivery_outcome(mut state, mut db, bc.delivery_id, 0u64, now_ts, outcome)?
+}
+
+fn dispatch_batch_completion(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    bc: daemon.workers.BatchCompletionResult,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+    for ev in bc.events {
+        broadcast_event(mut state, ev)
+    }
+    deliver_batch_completion_now(mut state, mut children, mut db, mut poll, bc)?
+}
+
+/// Canonical worker finalization helper: always stops the live child (cleaning temp paths
+/// and withdrawing pending approvals), completes the worker row atomically, broadcasts events,
+/// and triggers turn-confirmed batch delivery when `batch_completion` is `.Some(...)`.
+/// A completion storage rejects stays queued, so the worker is never left `working` for good.
+fn finalize_worker(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    worker_id: str,
+    status: str,
+    summary: str,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    stop_live_worker_engine(mut state, mut children, mut db, mut poll, worker_id)
+    let trimmed_sum = if summary.len() > 2000 {
+        "${summary[0..summary.floor_char_boundary(2000)]}…"
+    } else {
+        summary.clone()
+    }
+    let params = daemon.workers.CompleteWorkerParams {
+        worker_id: worker_id.clone(),
+        status: status.clone(),
+        summary: trimmed_sum,
+        now: daemon.storage.now_rfc3339(),
+    }
+    try {
+        announce_worker_completion(mut state, mut children, mut db, mut poll, params)?
+    } catch {
+        e => defer_write(mut state, mut db, "complete worker=$worker_id", e, DeferredWrite.WorkerCompletion { params: params.clone() })
+    }
+}

@@ -1,0 +1,228 @@
+namespace desktop.theme
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ThemeMode {
+    Light
+    Dark
+}
+
+pub fn ThemeMode.toggle(mode: ThemeMode) -> ThemeMode {
+    match mode {
+        .Light => .Dark
+        .Dark => .Light
+    }
+}
+
+pub fn ThemeMode.to_ui_theme(mode: ThemeMode) -> ui.tokens.Theme {
+    match mode {
+        .Light => .Light
+        .Dark => .Dark
+    }
+}
+
+/// Exact RGBA hex helper (`0xRRGGBBAA`) matching `docs/ui-spec.md` §2 tokens verbatim.
+pub fn rgba(hex: u32) -> ui.Color {
+    let r = ((hex >> 24u32) & 0xffu32).to_u8()
+    let g = ((hex >> 16u32) & 0xffu32).to_u8()
+    let b = ((hex >> 8u32) & 0xffu32).to_u8()
+    let a = (hex & 0xffu32).to_f32() / 255.0
+    ui.Color.srgb(r, g, b, a)
+}
+
+pub struct Palette {
+    pub mode: ThemeMode
+    pub window_solid: u32
+    pub surface: u32
+    pub surface_solid: u32
+    pub composer_surface: u32
+    pub popover: u32
+    pub page: u32
+    pub canvas_bg: u32
+    pub side: u32
+    pub card: u32
+    pub card_raised: u32
+    pub text: u32
+    pub text_body: u32
+    pub text_2: u32
+    pub text_3: u32
+    pub text_4: u32
+    pub text_on: u32
+    pub fill_1: u32
+    pub fill_2: u32
+    pub fill_3: u32
+    pub fill_4: u32
+    pub hairline: u32
+    pub separator: u32
+    pub separator_strong: u32
+    pub selection: u32
+    pub waiting: u32
+    pub waiting_text: u32
+    pub failed: u32
+    pub failed_text: u32
+    pub success: u32
+    pub success_text: u32
+    pub working: u32
+    pub merged: u32
+    pub merged_text: u32
+    pub action: u32
+    pub ember: u32
+    pub ember_hover: u32
+    pub ember_border: u32
+    pub ember_bg: u32
+    pub ember_text_on: u32
+    pub unread_blue: u32
+    pub toggle_knob_off: u32
+    pub transparent: u32
+    pub danger_bg: u32
+    pub danger_bg_hover: u32
+    pub danger_tint: u32
+    pub scrim: u32
+    pub terminal_bg: u32
+    pub terminal_text: u32
+    pub terminal_text_muted: u32
+    pub diff_added_text: u32
+    pub diff_removed_text: u32
+    pub markdown_link: u32
+    pub markdown_code_bg: u32
+    pub syntax_keyword: u32
+    pub syntax_function: u32
+    pub syntax_string: u32
+    pub syntax_comment: u32
+}
+
+pub fn light_palette() -> Palette {
+    Palette {
+        mode: .Light,
+        window_solid: 0xf6f5f1ffu32,
+        surface: 0xfffefaffu32,
+        surface_solid: 0xfffefaffu32,
+        composer_surface: 0xffffffffu32,
+        popover: 0xffffffffu32,
+        page: 0xfaf9f5ffu32,
+        canvas_bg: 0xfffefaffu32,
+        side: 0xf6f5f1ffu32,
+        card: 0xfaf9f5ffu32,
+        card_raised: 0xfaf9f5ffu32,
+        text: 0x1b130effu32,
+        text_body: 0x403932ffu32,
+        text_2: 0x605951ffu32,
+        text_3: 0x706960ffu32,
+        text_4: 0x9b948bffu32,
+        text_on: 0xfffefaffu32,
+        fill_1: 0xf1efe9ffu32,
+        fill_2: 0xefede7ffu32,
+        fill_3: 0xe6e2daffu32,
+        fill_4: 0xdcd7cdffu32,
+        hairline: 0xe6e2daffu32,
+        separator: 0xe6e2daffu32,
+        separator_strong: 0xd8d3c8ffu32,
+        selection: 0x1b130e24u32,
+        waiting: 0xac380bffu32,
+        waiting_text: 0xac380bffu32,
+        failed: 0xcd2b31ffu32,
+        failed_text: 0xcd2b31ffu32,
+        success: 0x2b9a66ffu32,
+        success_text: 0x136b44ffu32,
+        working: 0xcc4e00ffu32,
+        merged: 0x8250dfffu32,
+        merged_text: 0x8250dfffu32,
+        action: 0x5e6ad2ffu32,
+        ember: 0xff5a1fffu32,
+        ember_hover: 0xe64d14ffu32,
+        ember_border: 0xff5a1f88u32,
+        ember_bg: 0xff5a1f1fu32,
+        ember_text_on: 0xffffffffu32,
+        unread_blue: 0x3b82f6ffu32,
+        toggle_knob_off: 0xffffffffu32,
+        transparent: 0x00000000u32,
+        danger_bg: 0xcd2b3118u32,
+        danger_bg_hover: 0xcd2b3124u32,
+        danger_tint: 0xcd2b3114u32,
+        scrim: 0x1b130e44u32,
+        terminal_bg: 0x0f1116ffu32,
+        terminal_text: 0xebebebffu32,
+        terminal_text_muted: 0x9b9b9bffu32,
+        diff_added_text: 0x136b44ffu32,
+        diff_removed_text: 0xb8232affu32,
+        markdown_link: 0x0068daffu32,
+        markdown_code_bg: 0xf9f9f9ffu32,
+        syntax_keyword: 0x8e4ec6ffu32,
+        syntax_function: 0x3e63ddffu32,
+        syntax_string: 0x18794effu32,
+        syntax_comment: 0xa1a1aaffu32,
+    }
+}
+
+pub fn dark_palette() -> Palette {
+    Palette {
+        mode: .Dark,
+        window_solid: 0x191511ffu32,
+        surface: 0x211d19ffu32,
+        surface_solid: 0x211d19ffu32,
+        composer_surface: 0x2e2924ffu32,
+        popover: 0x322c26ffu32,
+        page: 0x27231fffu32,
+        canvas_bg: 0x211d19ffu32,
+        side: 0x191511ffu32,
+        card: 0x27231fffu32,
+        card_raised: 0x27231fffu32,
+        text: 0xf6f5f1ffu32,
+        text_body: 0xe0dcd5ffu32,
+        text_2: 0xc6beb4ffu32,
+        text_3: 0xafa69dffu32,
+        text_4: 0x7d756dffu32,
+        text_on: 0x191511ffu32,
+        fill_1: 0x2a2520ffu32,
+        fill_2: 0x302a24ffu32,
+        fill_3: 0x39332dffu32,
+        fill_4: 0x453e37ffu32,
+        hairline: 0x3a342effu32,
+        separator: 0x3a342effu32,
+        separator_strong: 0x4a433cffu32,
+        selection: 0xf6f5f133u32,
+        waiting: 0xff8656ffu32,
+        waiting_text: 0xff8656ffu32,
+        failed: 0xe5484dffu32,
+        failed_text: 0xff9592ffu32,
+        success: 0x30a46cffu32,
+        success_text: 0x3dd68cffu32,
+        working: 0xf76b15ffu32,
+        merged: 0xa371f7ffu32,
+        merged_text: 0xc4a7ffffu32,
+        action: 0x7c85e3ffu32,
+        ember: 0xff5a1fffu32,
+        ember_hover: 0xe64d14ffu32,
+        ember_border: 0xff5a1f88u32,
+        ember_bg: 0xff5a1f1fu32,
+        ember_text_on: 0xffffffffu32,
+        unread_blue: 0x3b82f6ffu32,
+        toggle_knob_off: 0xffffffffu32,
+        transparent: 0x00000000u32,
+        danger_bg: 0xcd2b3118u32,
+        danger_bg_hover: 0xcd2b3124u32,
+        danger_tint: 0xcd2b3114u32,
+        scrim: 0x00000066u32,
+        terminal_bg: 0x0f1116ffu32,
+        terminal_text: 0xebebebffu32,
+        terminal_text_muted: 0x9b9b9bffu32,
+        diff_added_text: 0x3dd68cffu32,
+        diff_removed_text: 0xff9592ffu32,
+        markdown_link: 0x419cffffu32,
+        markdown_code_bg: 0x262626ffu32,
+        syntax_keyword: 0xd19dffffu32,
+        syntax_function: 0x9eb1ffffu32,
+        syntax_string: 0x3dd68cffu32,
+        syntax_comment: 0x818181ffu32,
+    }
+}
+
+pub fn palette(mode: ThemeMode) -> Palette {
+    match mode {
+        .Light => light_palette()
+        .Dark => dark_palette()
+    }
+}
+
+pub fn color_of(hex: u32) -> ui.Color {
+    rgba(hex)
+}

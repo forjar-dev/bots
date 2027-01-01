@@ -1,0 +1,1566 @@
+/// Tickets CRUD, 5 statuses, comments, PR links, chronological history filters,
+/// lazy dirty/unpushed `ticket.pending` with SHA-256 `seen` hash, safe `ticket.close`, and `ticket.reopen`.
+namespace daemon.tickets
+
+pub const GIT_TIMEOUT_NS: u64 = 10_000_000_000
+
+
+const TICKET_COLUMNS: str = "ticket_id, number, key_prefix, bot_id, chat_id, title, brief, report, close_note, status, priority, project, created_by_kind, created_by_name, created_at, updated_at"
+const PR_COLUMNS: str = "ticket_id, repo, number, title, worker_id, merged, created_at"
+const COMMENT_COLUMNS: str = "comment_id, ticket_id, author_kind, author_name, body, created_at"
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Ticket {
+    pub ticket_id: str
+    pub number: u64
+    pub key_prefix: str = "FB"
+    pub display_key: str = ""
+    pub bot_id: str
+    pub chat_id: str
+    pub title: str
+    pub brief: str = ""
+    pub report: str = ""
+    pub close_note: str = ""
+    pub status: str = "todo"
+    pub priority: str = "none"
+    pub project: str = ""
+    pub created_by_kind: str = "owner"
+    pub created_by_name: str = ""
+    pub created_at: str = ""
+    pub updated_at: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TicketPr {
+    pub ticket_id: str
+    pub repo: str
+    pub number: u64
+    pub title: str = ""
+    pub worker_id: Option<str> = .None
+    pub merged: bool = false
+    pub created_at: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TicketComment {
+    pub comment_id: str
+    pub ticket_id: str
+    pub author_kind: str
+    pub author_name: str = ""
+    pub body: str
+    pub created_at: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TicketHistoryItem {
+    pub kind: str
+    pub id: str
+    pub author_kind: str
+    pub author_name: str
+    pub title: str
+    pub body: str
+    pub occurred_on: str
+    pub payload_json: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TicketDetail {
+    pub ticket: Ticket
+    pub prs: Vec<TicketPr>
+    pub comments: Vec<TicketComment>
+    pub workers: Vec<daemon.workers.Worker>
+    pub history: Vec<TicketHistoryItem>
+    pub stages: Vec<TicketStage> = []
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CreateTicketParams {
+    pub ticket_id: Option<str> = .None
+    pub key_prefix: str = "FB"
+    pub bot_id: str
+    pub chat_id: Option<str> = .None
+    pub title: str
+    pub brief: str = ""
+    pub status: str = "todo"
+    pub priority: str = "none"
+    pub project: str = ""
+    pub created_by_kind: str = "owner"
+    pub created_by_name: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ListTicketsParams {
+    pub bot_id: Option<str> = .None
+    pub chat_id: Option<str> = .None
+    pub status: Option<str> = .None
+    pub priority: Option<str> = .None
+    pub project: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct GetTicketParams {
+    pub ticket_id: str
+    pub filter: str = "all"
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct UpdateTicketParams {
+    pub ticket_id: str
+    pub title: Option<str> = .None
+    pub brief: Option<str> = .None
+    pub report: Option<str> = .None
+    pub status: Option<str> = .None
+    pub priority: Option<str> = .None
+    pub project: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CommentTicketParams {
+    pub ticket_id: str
+    pub comment_id: Option<str> = .None
+    pub author_kind: str = "owner"
+    pub author_name: str = ""
+    pub body: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LinkPrParams {
+    pub ticket_id: str
+    pub repo: str
+    pub number: u64
+    pub title: str = ""
+    pub worker_id: Option<str> = .None
+    pub merged: bool = false
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TicketIdParams {
+    pub ticket_id: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorktreePending {
+    pub worker_id: str
+    pub worktree_path: str
+    pub branch: str
+    pub dirty: bool
+    pub untracked: bool
+    pub unpushed_commits: u64
+    pub unreadable: bool
+    pub unreadable_reason: str = ""
+    pub seen: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TicketPendingResult {
+    pub ticket_id: str
+    pub has_active_workers: bool
+    pub active_worker_ids: Vec<str>
+    pub has_unreadable: bool
+    pub has_dirty: bool
+    pub worktrees: Vec<WorktreePending>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CloseTicketParams {
+    pub ticket_id: str
+    pub close_note: str = ""
+    pub stop_workers: bool = false
+    pub delete_worktrees: bool = false
+    pub seen_map: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ReopenTicketParams {
+    pub ticket_id: str
+    pub note: str = ""
+    pub status: str = "todo"
+    pub author_kind: str = "owner"
+    pub author_name: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PrProofParams {
+    pub ticket_id: str
+    pub repo: str
+    pub number: u64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PrProofResult {
+    pub ticket_id: str
+    pub repo: str
+    pub number: u64
+    pub state: str
+    pub merged: bool
+    pub checks_passed: u64
+    pub checks_total: u64
+    pub head_sha: str
+    pub author: str = ""
+    pub head_branch: str = ""
+    pub url: str
+    pub summary: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PrMergeParams {
+    pub ticket_id: str
+    pub repo: str
+    pub number: u64
+    pub method: str = "squash"
+    pub expected_head_sha: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PrMergeResult {
+    pub ticket_id: str
+    pub repo: str
+    pub number: u64
+    pub method: str
+    pub merged: bool
+    pub approval_required: bool
+    pub approval_id: Option<str> = .None
+    pub wake_bot: bool
+    pub wake_text: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TransferTicketParams {
+    pub ticket_id: str
+    pub to_bot_id: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct TicketTransferred {
+    pub ticket: Ticket
+    pub from_bot_id: str
+    pub from_chat_id: str
+    pub to_bot_id: str
+    pub to_chat_id: str
+    pub moved_workers: u64
+    pub moved_wakes: u64
+    pub event: protocol.EventEnvelope
+}
+
+@derive(std.Eq, std.Show)
+pub struct PrMergeOutcome {
+    pub result: PrMergeResult
+    pub events: Vec<protocol.EventEnvelope>
+    pub notice_block: Option<daemon.chats.Block>
+}
+
+@derive(std.Eq, std.Show)
+pub struct TicketNotFoundError {
+    pub ticket_id: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct TicketAlreadyExistsError {
+    pub ticket_id: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct TicketHasActiveWorkersError {
+    pub ticket_id: str
+    pub active_count: u64
+}
+
+@derive(std.Eq, std.Show)
+pub struct TicketDirtyWorktreeMismatchError {
+    pub ticket_id: str
+    pub worker_id: str
+    pub reason: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct InvalidTicketInputError {
+    pub reason: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct TicketMutated {
+    pub ticket: Ticket
+    pub events: Vec<protocol.EventEnvelope>
+}
+
+@derive(std.Eq, std.Show)
+pub struct CommentMutated {
+    pub comment: TicketComment
+    pub event: protocol.EventEnvelope
+}
+
+@derive(std.Eq, std.Show)
+pub struct PrMutated {
+    pub pr: TicketPr
+    pub event: protocol.EventEnvelope
+}
+
+pub fn validate_status(status: str) fails { InvalidTicketInputError } {
+    match status {
+        "todo" | "working" | "waiting" | "needs_you" | "closed" => {}
+        _ => fail InvalidTicketInputError { reason: "invalid ticket status '$status' (expected todo|working|waiting|needs_you|closed)" }
+    }
+}
+
+pub fn validate_priority(priority: str) fails { InvalidTicketInputError } {
+    match priority {
+        "none" | "high" | "medium" | "low" => {}
+        _ => fail InvalidTicketInputError { reason: "invalid ticket priority '$priority' (expected none|high|medium|low)" }
+    }
+}
+
+pub fn validate_ticket_id(raw: str) -> str fails { InvalidTicketInputError } {
+    try {
+        daemon.bots.validate_identifier(raw, "ticket_id")?
+    } catch {
+        daemon.bots.InvalidBotInputError { reason } => fail InvalidTicketInputError { reason }
+    }
+}
+
+pub fn format_display_key(key_prefix: str, number: u64) -> str {
+    let p = key_prefix.trim()
+    if p.is_empty() {
+        "#$number"
+    } else {
+        "$p-$number"
+    }
+}
+
+fn ticket_from_row(rows: bsqlite.RowSet, i: u64) -> Ticket {
+    let number = daemon.storage.cell_u64(rows, i, 1)
+    let key_prefix = daemon.storage.cell_text(rows, i, 2)
+    Ticket {
+        ticket_id: daemon.storage.cell_text(rows, i, 0),
+        number,
+        key_prefix: key_prefix.clone(),
+        display_key: format_display_key(key_prefix, number),
+        bot_id: daemon.storage.cell_text(rows, i, 3),
+        chat_id: daemon.storage.cell_text(rows, i, 4),
+        title: daemon.storage.cell_text(rows, i, 5),
+        brief: daemon.storage.cell_text(rows, i, 6),
+        report: daemon.storage.cell_text(rows, i, 7),
+        close_note: daemon.storage.cell_text(rows, i, 8),
+        status: daemon.storage.cell_text(rows, i, 9),
+        priority: daemon.storage.cell_text(rows, i, 10),
+        project: daemon.storage.cell_text(rows, i, 11),
+        created_by_kind: daemon.storage.cell_text(rows, i, 12),
+        created_by_name: daemon.storage.cell_text(rows, i, 13),
+        created_at: daemon.storage.cell_text(rows, i, 14),
+        updated_at: daemon.storage.cell_text(rows, i, 15),
+    }
+}
+
+fn pr_from_row(rows: bsqlite.RowSet, i: u64) -> TicketPr {
+    TicketPr {
+        ticket_id: daemon.storage.cell_text(rows, i, 0),
+        repo: daemon.storage.cell_text(rows, i, 1),
+        number: daemon.storage.cell_u64(rows, i, 2),
+        title: daemon.storage.cell_text(rows, i, 3),
+        worker_id: daemon.storage.opt_text(rows, i, 4),
+        merged: daemon.storage.cell_u64(rows, i, 5) != 0,
+        created_at: daemon.storage.cell_text(rows, i, 6),
+    }
+}
+
+fn comment_from_row(rows: bsqlite.RowSet, i: u64) -> TicketComment {
+    TicketComment {
+        comment_id: daemon.storage.cell_text(rows, i, 0),
+        ticket_id: daemon.storage.cell_text(rows, i, 1),
+        author_kind: daemon.storage.cell_text(rows, i, 2),
+        author_name: daemon.storage.cell_text(rows, i, 3),
+        body: daemon.storage.cell_text(rows, i, 4),
+        created_at: daemon.storage.cell_text(rows, i, 5),
+    }
+}
+
+pub fn open_count_for_bot_in_tx(
+    mut db: bsqlite.Database,
+    bot_id: str,
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT COUNT(*) FROM tickets WHERE bot_id = ?1 AND status != 'closed'",
+        [daemon.storage.text(bot_id)],
+    )?
+    daemon.storage.cell_u64(rows, 0, 0)
+}
+
+pub fn list_ids_for_bot_in_tx(
+    mut db: bsqlite.Database,
+    bot_id: str,
+    chat_ids: [str],
+) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<str> = []
+    let rows = db.query_params(
+        "SELECT ticket_id FROM tickets WHERE bot_id = ?1",
+        [daemon.storage.text(bot_id)],
+    )?
+    for i in 0..rows.len() {
+        let id = daemon.storage.cell_text(rows, i, 0)
+        if !out.contains(id) {
+            out.push(id)
+        }
+    }
+    for cid in chat_ids {
+        let c_rows = db.query_params(
+            "SELECT ticket_id FROM tickets WHERE chat_id = ?1",
+            [daemon.storage.text(cid)],
+        )?
+        for i in 0..c_rows.len() {
+            let id = daemon.storage.cell_text(c_rows, i, 0)
+            if !out.contains(id) {
+                out.push(id)
+            }
+        }
+    }
+    out
+}
+
+pub fn reassign_for_chat_in_tx(
+    mut db: bsqlite.Database,
+    from_chat_id: str,
+    to_chat_id: str,
+    now: str,
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let moved = db.exec_params(
+        "UPDATE tickets SET chat_id = ?1, updated_at = ?2 WHERE chat_id = ?3",
+        [daemon.storage.text(to_chat_id), daemon.storage.text(now), daemon.storage.text(from_chat_id)],
+    )?
+    std.num.max(moved, 0).to_u64()
+}
+
+pub struct ReassignBotTickets {
+    pub from_bot_id: str
+    pub to_bot_id: str
+    pub to_chat_id: str
+    pub now: str
+}
+
+pub fn reassign_for_bot_in_tx(
+    mut db: bsqlite.Database,
+    spec: ReassignBotTickets,
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    // Stage profiles belong to the old bot; clear them BEFORE the tickets change owner.
+    clear_stage_profiles_for_bot_in_tx(mut db, spec.from_bot_id)?
+    let moved = db.exec_params(
+        "UPDATE tickets SET bot_id = ?1, chat_id = ?2, updated_at = ?3 WHERE bot_id = ?4",
+        [
+            daemon.storage.text(spec.to_bot_id),
+            daemon.storage.text(spec.to_chat_id),
+            daemon.storage.text(spec.now),
+            daemon.storage.text(spec.from_bot_id),
+        ],
+    )?
+    std.num.max(moved, 0).to_u64()
+}
+
+pub fn delete_for_bot_in_tx(
+    mut db: bsqlite.Database,
+    bot_id: str,
+    ticket_ids: [str],
+    chat_ids: [str],
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for tid in ticket_ids {
+        let _ = db.exec_params(
+            "DELETE FROM ticket_comments WHERE ticket_id = ?1",
+            [daemon.storage.text(tid)],
+        )?
+        let _ = db.exec_params(
+            "DELETE FROM ticket_prs WHERE ticket_id = ?1",
+            [daemon.storage.text(tid)],
+        )?
+    }
+    let _ = db.exec_params(
+        "DELETE FROM tickets WHERE bot_id = ?1",
+        [daemon.storage.text(bot_id)],
+    )?
+    for cid in chat_ids {
+        let _ = db.exec_params(
+            "DELETE FROM tickets WHERE chat_id = ?1",
+            [daemon.storage.text(cid)],
+        )?
+    }
+}
+
+pub fn get_ticket(mut db: bsqlite.Database, ticket_id: str) -> Ticket needs { std.sys.Fs } fails { TicketNotFoundError, bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT $TICKET_COLUMNS FROM tickets WHERE ticket_id = ?1 LIMIT 1",
+        [daemon.storage.text(ticket_id)],
+    )?
+    if rows.len() == 0 {
+        fail TicketNotFoundError { ticket_id: ticket_id.clone() }
+    }
+    ticket_from_row(rows, 0)
+}
+
+pub fn create_ticket(
+    mut db: bsqlite.Database,
+    params: CreateTicketParams,
+    now: str,
+) -> TicketMutated needs { std.sys.Fs, std.sys.Random } fails { TicketAlreadyExistsError, InvalidTicketInputError, daemon.bots.BotNotFoundError, daemon.chats.ChatNotFoundError, bsqlite.Error } {
+    let title = params.title.trim()
+    if title.is_empty() {
+        fail InvalidTicketInputError { reason: "ticket title must not be empty" }
+    }
+    validate_status(params.status)?
+    validate_priority(params.priority)?
+    let ticket_id = match params.ticket_id {
+        .Some(id) if !id.trim().is_empty() => validate_ticket_id(id.trim())?
+        _ => daemon.bots.new_id("tkt")
+    }
+    let _ = daemon.bots.get_bot(mut db, params.bot_id)?
+    let chat_id = match params.chat_id {
+        .Some(cid) if !cid.trim().is_empty() => {
+            let c = daemon.chats.get_chat(mut db, cid.trim())?
+            c.chat_id
+        }
+        _ => daemon.bots.home_chat_id(mut db, params.bot_id)?
+    }
+    let prefix = params.key_prefix.trim()
+
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let dup = try {
+        db.query_params(
+            "SELECT ticket_id FROM tickets WHERE ticket_id = ?1 LIMIT 1",
+            [daemon.storage.text(ticket_id)],
+        )?
+    } catch {
+        e => { daemon.storage.rollback_quiet(mut db); fail e }
+    }
+    if dup.len() > 0 {
+        daemon.storage.rollback_quiet(mut db)
+        fail TicketAlreadyExistsError { ticket_id: ticket_id.clone() }
+    }
+    let tx_err: Option<bsqlite.Error> = try {
+        let num_rows = db.query_params(
+            "SELECT COALESCE(MAX(number), 0) + 1 FROM tickets WHERE key_prefix = ?1",
+            [daemon.storage.text(prefix)],
+        )?
+        let number = daemon.storage.cell_u64(num_rows, 0, 0)
+        let ticket = Ticket {
+            ticket_id: ticket_id.clone(),
+            number,
+            key_prefix: prefix.clone(),
+            display_key: format_display_key(prefix, number),
+            bot_id: params.bot_id.clone(),
+            chat_id: chat_id.clone(),
+            title: title.clone(),
+            brief: params.brief.clone(),
+            report: "",
+            close_note: "",
+            status: params.status.clone(),
+            priority: params.priority.clone(),
+            project: params.project.clone(),
+            created_by_kind: if params.created_by_kind.trim().is_empty() { "owner" } else { params.created_by_kind.trim() },
+            created_by_name: params.created_by_name.clone(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        }
+        let _ = db.exec_params(
+            "INSERT INTO tickets ($TICKET_COLUMNS) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '', '', ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            [
+                daemon.storage.text(ticket.ticket_id),
+                daemon.storage.uint(ticket.number),
+                daemon.storage.text(ticket.key_prefix),
+                daemon.storage.text(ticket.bot_id),
+                daemon.storage.text(ticket.chat_id),
+                daemon.storage.text(ticket.title),
+                daemon.storage.text(ticket.brief),
+                daemon.storage.text(ticket.status),
+                daemon.storage.text(ticket.priority),
+                daemon.storage.text(ticket.project),
+                daemon.storage.text(ticket.created_by_kind),
+                daemon.storage.text(ticket.created_by_name),
+                daemon.storage.text(ticket.created_at),
+                daemon.storage.text(ticket.updated_at),
+            ],
+        )?
+        let payload = std.json.encode(ticket)
+        let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_TICKET_CREATED,
+            entity_id: ticket.ticket_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload.clone(),
+        })?
+        let _ = db.exec("COMMIT;")?
+        let event = protocol.EventEnvelope {
+            seq,
+            event_type: protocol.EVENT_TICKET_CREATED,
+            entity_id: ticket.ticket_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload,
+        }
+        return TicketMutated { ticket, events: [event] }
+    } catch {
+        e => .Some(e)
+    }
+    daemon.storage.rollback_quiet(mut db)
+    let .Some(err) = tx_err else { fail bsqlite.Error.Transaction }
+    fail err
+}
+
+pub fn list_tickets(mut db: bsqlite.Database, params: ListTicketsParams) -> Vec<Ticket> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let clauses: Vec<str> = []
+    let bound: Vec<bsqlite.OwnedVal> = []
+    if params.bot_id is .Some(v) && !v.is_empty() {
+        let idx = bound.len() + 1
+        clauses.push("bot_id = ?$idx")
+        bound.push(daemon.storage.text(v))
+    }
+    if params.chat_id is .Some(v) && !v.is_empty() {
+        let idx = bound.len() + 1
+        clauses.push("chat_id = ?$idx")
+        bound.push(daemon.storage.text(v))
+    }
+    if params.status is .Some(v) && !v.is_empty() {
+        let idx = bound.len() + 1
+        clauses.push("status = ?$idx")
+        bound.push(daemon.storage.text(v))
+    }
+    if params.priority is .Some(v) && !v.is_empty() {
+        let idx = bound.len() + 1
+        clauses.push("priority = ?$idx")
+        bound.push(daemon.storage.text(v))
+    }
+    if params.project is .Some(v) && !v.is_empty() {
+        let idx = bound.len() + 1
+        clauses.push("project = ?$idx")
+        bound.push(daemon.storage.text(v))
+    }
+    let sql = if clauses.is_empty() {
+        "SELECT $TICKET_COLUMNS FROM tickets ORDER BY updated_at DESC, number DESC"
+    } else {
+        "SELECT $TICKET_COLUMNS FROM tickets WHERE ${std.text.join(clauses, " AND ")} ORDER BY updated_at DESC, number DESC"
+    }
+    let rows = if bound.is_empty() {
+        db.query(sql)?
+    } else {
+        db.query_params(sql, bound.view_of())?
+    }
+    let out: Vec<Ticket> = []
+    for i in 0..rows.len() {
+        out.push(ticket_from_row(rows, i))
+    }
+    out
+}
+
+pub fn list_ticket_prs(mut db: bsqlite.Database, ticket_id: str) -> Vec<TicketPr> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT $PR_COLUMNS FROM ticket_prs WHERE ticket_id = ?1 ORDER BY created_at ASC, repo ASC, number ASC",
+        [daemon.storage.text(ticket_id)],
+    )?
+    let out: Vec<TicketPr> = []
+    for i in 0..rows.len() {
+        out.push(pr_from_row(rows, i))
+    }
+    out
+}
+
+pub fn list_ticket_comments(mut db: bsqlite.Database, ticket_id: str) -> Vec<TicketComment> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT $COMMENT_COLUMNS FROM ticket_comments WHERE ticket_id = ?1 ORDER BY created_at ASC, comment_id ASC",
+        [daemon.storage.text(ticket_id)],
+    )?
+    let out: Vec<TicketComment> = []
+    for i in 0..rows.len() {
+        out.push(comment_from_row(rows, i))
+    }
+    out
+}
+
+fn sort_history(mut items: Vec<TicketHistoryItem>) {
+    if items.len() < 2 {
+        return
+    }
+    for i in 1..items.len() {
+        let cur = items[i].clone()
+        let j = i
+        while j > 0 {
+            let prev = items[j - 1].clone()
+            let after = prev.occurred_on > cur.occurred_on
+                || (prev.occurred_on == cur.occurred_on && prev.id > cur.id)
+            if !after {
+                break
+            }
+            items[j] = prev
+            j -= 1
+        }
+        items[j] = cur
+    }
+}
+
+fn redact_event_payload_for_public(event_type: str, payload_json: str) -> str {
+    if !event_type.starts_with("forjar.workers.") && !payload_json.contains("\"cmdline\"") {
+        return payload_json.clone()
+    }
+    let doc = std.json.decode<std.json.Value>(payload_json) catch {
+        std.json.Bad { .. } => return payload_json.clone()
+    }
+    let .Object { keys, values } = doc else { return payload_json.clone() }
+    let pairs: Vec<str> = []
+    let changed = false
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        if k == "cmdline" {
+            pairs.push("\"cmdline\":\"\"")
+            changed = true
+        } else {
+            pairs.push("${std.json.encode(k)}:${std.json.encode(values.get(i))}")
+        }
+    }
+    if !changed {
+        payload_json.clone()
+    } else {
+        "{${std.text.join(pairs, ",")}}"
+    }
+}
+
+/// Loads ticket detail including PRs, comments, linked workers, and history filtered by
+/// `"all" | "comments" | "bots_and_workers"`.
+pub fn get_ticket_detail(
+    mut db: bsqlite.Database,
+    ticket_id: str,
+    filter: str,
+) -> TicketDetail needs { std.sys.Fs } fails { TicketNotFoundError, InvalidTicketInputError, bsqlite.Error } {
+    let mode = if filter.trim().is_empty() { "all" } else { filter.trim() }
+    if mode != "all" && mode != "comments" && mode != "bots_and_workers" {
+        fail InvalidTicketInputError { reason: "invalid history filter '$mode' (expected all|comments|bots_and_workers)" }
+    }
+    let ticket = get_ticket(mut db, ticket_id)?
+    let prs = list_ticket_prs(mut db, ticket_id)?
+    let comments = list_ticket_comments(mut db, ticket_id)?
+    let raw_workers = daemon.workers.list_workers_for_ticket(mut db, ticket_id)?
+    let workers: Vec<daemon.workers.Worker> = []
+    for rw in raw_workers {
+        workers.push(daemon.workers.redact_worker_for_public(rw))
+    }
+
+    let history: Vec<TicketHistoryItem> = []
+    for c in comments {
+        let include = match mode {
+            "comments" => true
+            "bots_and_workers" => c.author_kind != "owner"
+            _ => true
+        }
+        if include {
+            history.push(TicketHistoryItem {
+                kind: "comment",
+                id: c.comment_id.clone(),
+                author_kind: c.author_kind.clone(),
+                author_name: c.author_name.clone(),
+                title: "",
+                body: c.body.clone(),
+                occurred_on: c.created_at.clone(),
+                payload_json: std.json.encode(c),
+            })
+        }
+    }
+    if mode != "comments" {
+        for pr in prs {
+            history.push(TicketHistoryItem {
+                kind: "pr",
+                id: "${pr.repo}#${pr.number}",
+                author_kind: "worker",
+                author_name: match pr.worker_id { .Some(wid) => wid.clone(), .None => "" },
+                title: pr.title.clone(),
+                body: "${pr.repo}#${pr.number}",
+                occurred_on: pr.created_at.clone(),
+                payload_json: std.json.encode(pr),
+            })
+        }
+        for w in workers {
+            if !w.summary.is_empty() || daemon.workers.is_terminal_status(w.status) {
+                history.push(TicketHistoryItem {
+                    kind: "worker_summary",
+                    id: w.worker_id.clone(),
+                    author_kind: "worker",
+                    author_name: w.title.clone(),
+                    title: "${w.title} (${w.status})",
+                    body: w.summary.clone(),
+                    occurred_on: w.last_active_at.clone(),
+                    payload_json: std.json.encode(w),
+                })
+            }
+        }
+        let evs = daemon.storage.list_events_for_entity(mut db, ticket_id)?
+        for ev in evs {
+            history.push(TicketHistoryItem {
+                kind: "event",
+                id: "ev-${ev.seq}",
+                author_kind: "system",
+                author_name: "daemon",
+                title: ev.event_type.clone(),
+                body: "",
+                occurred_on: ev.occurred_on.clone(),
+                payload_json: redact_event_payload_for_public(ev.event_type, ev.payload_json),
+            })
+        }
+    }
+    sort_history(mut history)
+    let stages = list_ticket_stages(mut db, ticket_id)?
+    TicketDetail { ticket, prs, comments, workers, history, stages }
+}
+
+/// Returns a blind-review ticket projection with zero implementer conclusions:
+/// includes only core ticket fields (`ticket_id`, `number`, `key_prefix`, `display_key`,
+/// `title`, `brief`, `priority`, `project`, `status`) and `prs` reduced to `repo` / `number` / `merged`
+/// (no PR title, author worker or timestamps), with `report: ""`, `comments: []`, `workers: []`,
+/// `history: []` and `stages: []` (stage summaries are implementer conclusions).
+pub fn get_ticket_blind_review_detail(
+    mut db: bsqlite.Database,
+    ticket_id: str,
+    base_sha: str,
+    subject_sha: str,
+) -> TicketDetail needs { std.sys.Fs } fails { TicketNotFoundError, InvalidTicketInputError, bsqlite.Error } {
+    if base_sha.trim().is_empty() || subject_sha.trim().is_empty() {
+        fail InvalidTicketInputError { reason: "blind review requires non-empty base_sha and subject_sha" }
+    }
+    let raw = get_ticket(mut db, ticket_id)?
+    let prs: Vec<TicketPr> = []
+    for pr in list_ticket_prs(mut db, ticket_id)? {
+        prs.push(TicketPr {
+            ticket_id: pr.ticket_id.clone(),
+            repo: pr.repo.clone(),
+            number: pr.number,
+            title: "",
+            worker_id: .None,
+            merged: pr.merged,
+            created_at: "",
+        })
+    }
+    let projected = Ticket {
+        ticket_id: raw.ticket_id,
+        number: raw.number,
+        key_prefix: raw.key_prefix,
+        display_key: raw.display_key,
+        bot_id: "",
+        chat_id: "",
+        title: raw.title,
+        brief: raw.brief,
+        report: "",
+        close_note: "",
+        status: raw.status,
+        priority: raw.priority,
+        project: raw.project,
+        created_by_kind: "",
+        created_by_name: "",
+        created_at: "",
+        updated_at: "",
+    }
+    TicketDetail {
+        ticket: projected,
+        prs,
+        comments: [],
+        workers: [],
+        history: [],
+        stages: [],
+    }
+}
+
+pub fn update_ticket(
+    mut db: bsqlite.Database,
+    params: UpdateTicketParams,
+    now: str,
+) -> TicketMutated needs { std.sys.Fs } fails { TicketNotFoundError, InvalidTicketInputError, bsqlite.Error } {
+    let current = get_ticket(mut db, params.ticket_id)?
+    let next_title = match params.title {
+        .Some(t) => {
+            let trimmed = t.trim()
+            if trimmed.is_empty() {
+                fail InvalidTicketInputError { reason: "ticket title must not be empty" }
+            }
+            trimmed
+        }
+        .None => current.title.clone()
+    }
+    let next_status = match params.status {
+        .Some(s) => {
+            validate_status(s)?
+            if s == "closed" && current.status != "closed" {
+                fail InvalidTicketInputError { reason: "use ticket.close to close tickets safely" }
+            }
+            s.clone()
+        }
+        .None => current.status.clone()
+    }
+    let next_priority = match params.priority {
+        .Some(p) => {
+            validate_priority(p)?
+            p.clone()
+        }
+        .None => current.priority.clone()
+    }
+    let updated = Ticket {
+        ticket_id: current.ticket_id.clone(),
+        number: current.number,
+        key_prefix: current.key_prefix.clone(),
+        display_key: current.display_key.clone(),
+        bot_id: current.bot_id.clone(),
+        chat_id: current.chat_id.clone(),
+        title: next_title,
+        brief: match params.brief { .Some(v) => v.clone(), .None => current.brief.clone() },
+        report: match params.report { .Some(v) => v.clone(), .None => current.report.clone() },
+        close_note: current.close_note.clone(),
+        status: next_status,
+        priority: next_priority,
+        project: match params.project { .Some(v) => v.clone(), .None => current.project.clone() },
+        created_by_kind: current.created_by_kind.clone(),
+        created_by_name: current.created_by_name.clone(),
+        created_at: current.created_at.clone(),
+        updated_at: now.clone(),
+    }
+    let payload = std.json.encode(updated)
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let tx_err: Option<bsqlite.Error> = try {
+        let _ = db.exec_params(
+            "UPDATE tickets SET title = ?1, brief = ?2, report = ?3, status = ?4, priority = ?5, project = ?6, updated_at = ?7 WHERE ticket_id = ?8",
+            [
+                daemon.storage.text(updated.title),
+                daemon.storage.text(updated.brief),
+                daemon.storage.text(updated.report),
+                daemon.storage.text(updated.status),
+                daemon.storage.text(updated.priority),
+                daemon.storage.text(updated.project),
+                daemon.storage.text(updated.updated_at),
+                daemon.storage.text(updated.ticket_id),
+            ],
+        )?
+        let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_TICKET_UPDATED,
+            entity_id: updated.ticket_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload.clone(),
+        })?
+        let _ = db.exec("COMMIT;")?
+        let event = protocol.EventEnvelope {
+            seq,
+            event_type: protocol.EVENT_TICKET_UPDATED,
+            entity_id: updated.ticket_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload,
+        }
+        return TicketMutated { ticket: updated, events: [event] }
+    } catch {
+        e => .Some(e)
+    }
+    daemon.storage.rollback_quiet(mut db)
+    let .Some(err) = tx_err else { fail bsqlite.Error.Transaction }
+    fail err
+}
+
+pub fn comment_ticket(
+    mut db: bsqlite.Database,
+    params: CommentTicketParams,
+    now: str,
+) -> CommentMutated needs { std.sys.Fs, std.sys.Random } fails { TicketNotFoundError, InvalidTicketInputError, bsqlite.Error } {
+    let body = params.body.trim()
+    if body.is_empty() {
+        fail InvalidTicketInputError { reason: "comment body must not be empty" }
+    }
+    let _ = get_ticket(mut db, params.ticket_id)?
+    let comment_id = match params.comment_id {
+        .Some(id) if !id.trim().is_empty() => validate_ticket_id(id.trim())?
+        _ => daemon.bots.new_id("cmt")
+    }
+    let author_kind = if params.author_kind.trim().is_empty() { "owner" } else { params.author_kind.trim() }
+    let comment = TicketComment {
+        comment_id: comment_id.clone(),
+        ticket_id: params.ticket_id.clone(),
+        author_kind,
+        author_name: params.author_name.clone(),
+        body,
+        created_at: now.clone(),
+    }
+    let payload = std.json.encode(comment)
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let tx_err: Option<bsqlite.Error> = try {
+        let _ = db.exec_params(
+            "INSERT INTO ticket_comments ($COMMENT_COLUMNS) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            [
+                daemon.storage.text(comment.comment_id),
+                daemon.storage.text(comment.ticket_id),
+                daemon.storage.text(comment.author_kind),
+                daemon.storage.text(comment.author_name),
+                daemon.storage.text(comment.body),
+                daemon.storage.text(comment.created_at),
+            ],
+        )?
+        let _ = db.exec_params(
+            "UPDATE tickets SET updated_at = ?1 WHERE ticket_id = ?2",
+            [daemon.storage.text(now), daemon.storage.text(comment.ticket_id)],
+        )?
+        let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_TICKET_COMMENTED,
+            entity_id: comment.ticket_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload.clone(),
+        })?
+        let _ = db.exec("COMMIT;")?
+        let event = protocol.EventEnvelope {
+            seq,
+            event_type: protocol.EVENT_TICKET_COMMENTED,
+            entity_id: comment.ticket_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload,
+        }
+        return CommentMutated { comment, event }
+    } catch {
+        e => .Some(e)
+    }
+    daemon.storage.rollback_quiet(mut db)
+    let .Some(err) = tx_err else { fail bsqlite.Error.Transaction }
+    fail err
+}
+
+/// Links a PR to a ticket (upsert on `(ticket_id, repo, number)`).
+/// Never auto-closes the ticket even when `merged = true`.
+pub fn link_pr(
+    mut db: bsqlite.Database,
+    params: LinkPrParams,
+    now: str,
+) -> PrMutated needs { std.sys.Fs } fails { TicketNotFoundError, InvalidTicketInputError, bsqlite.Error } {
+    let repo = params.repo.trim()
+    if repo.is_empty() {
+        fail InvalidTicketInputError { reason: "PR repo must not be empty" }
+    }
+    if params.number == 0 {
+        fail InvalidTicketInputError { reason: "PR number must be > 0" }
+    }
+    let _ = get_ticket(mut db, params.ticket_id)?
+    let pr = TicketPr {
+        ticket_id: params.ticket_id.clone(),
+        repo,
+        number: params.number,
+        title: params.title.clone(),
+        worker_id: params.worker_id.clone(),
+        merged: params.merged,
+        created_at: now.clone(),
+    }
+    let payload = std.json.encode(pr)
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let tx_err: Option<bsqlite.Error> = try {
+        let _ = db.exec_params(
+            "INSERT INTO ticket_prs ($PR_COLUMNS) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(ticket_id, repo, number) DO UPDATE SET title = excluded.title, worker_id = excluded.worker_id, merged = excluded.merged",
+            [
+                daemon.storage.text(pr.ticket_id),
+                daemon.storage.text(pr.repo),
+                daemon.storage.uint(pr.number),
+                daemon.storage.text(pr.title),
+                daemon.storage.opt_str_param(pr.worker_id),
+                daemon.storage.int(if pr.merged { 1 } else { 0 }),
+                daemon.storage.text(pr.created_at),
+            ],
+        )?
+        let _ = db.exec_params(
+            "UPDATE tickets SET updated_at = ?1 WHERE ticket_id = ?2",
+            [daemon.storage.text(now), daemon.storage.text(pr.ticket_id)],
+        )?
+        let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_TICKET_PR_LINKED,
+            entity_id: pr.ticket_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload.clone(),
+        })?
+        let _ = db.exec("COMMIT;")?
+        let event = protocol.EventEnvelope {
+            seq,
+            event_type: protocol.EVENT_TICKET_PR_LINKED,
+            entity_id: pr.ticket_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload,
+        }
+        return PrMutated { pr, event }
+    } catch {
+        e => .Some(e)
+    }
+    daemon.storage.rollback_quiet(mut db)
+    let .Some(err) = tx_err else { fail bsqlite.Error.Transaction }
+    fail err
+}
+
+/// Returns the number of open (`status != 'closed'`) tickets owned by `bot_id`.
+pub fn count_open_tickets_for_bot(
+    mut db: bsqlite.Database,
+    bot_id: str,
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    open_count_for_bot_in_tx(mut db, bot_id)?
+}
+
+pub struct TicketWorkersStopped {
+    pub ticket: Ticket
+    pub workers: Vec<daemon.workers.Worker>
+    pub events: Vec<protocol.EventEnvelope>
+    pub stopped_ids: Vec<str>
+    pub pending_kills: Vec<daemon.workers.ProcIdentity>
+}
+
+pub struct TicketCloseFinalized {
+    pub mutated: Option<TicketMutated>
+    pub events: Vec<protocol.EventEnvelope>
+    pub worktree_error: Option<str>
+    pub failed_worker_id: str
+}
+
+/// First half of ticket close: validates guards, persists closing intent, cancels queued/starting
+/// workers BEFORE stopping active ones, and returns stopped ids + pending kills + events so live
+/// engines can be terminated before deleting worktrees.
+pub fn stop_ticket_workers_only(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    params: CloseTicketParams,
+    now: str,
+) -> TicketWorkersStopped needs { std.sys.Fs, std.sys.Process } fails { TicketNotFoundError, TicketHasActiveWorkersError, TicketDirtyWorktreeMismatchError, InvalidTicketInputError, bsqlite.Error } {
+    let _ = validate_ticket_id(params.ticket_id)?
+    let current = get_ticket(mut db, params.ticket_id)?
+    let workers = daemon.workers.list_workers_for_ticket(mut db, params.ticket_id)?
+    let pending = compute_pending(params.ticket_id, paths, workers.view_of())
+
+    if pending.has_active_workers && !params.stop_workers {
+        fail TicketHasActiveWorkersError {
+            ticket_id: params.ticket_id.clone(),
+            active_count: pending.active_worker_ids.len(),
+        }
+    }
+
+    if params.delete_worktrees {
+        for wt in pending.worktrees {
+            let refusal: Option<str> = match check_removal(wt, params.seen_map) {
+                .Allowed { .. } => .None
+                .Unreadable { reason } => .Some("worktree is unreadable and cannot be discarded: $reason")
+                .ChangedSinceConfirm => .Some("dirty/unpushed worktree seen hash does not match live state")
+            }
+            if refusal is .Some(reason) {
+                fail TicketDirtyWorktreeMismatchError {
+                    ticket_id: params.ticket_id.clone(),
+                    worker_id: wt.worker_id.clone(),
+                    reason,
+                }
+            }
+        }
+    }
+
+    let events: Vec<protocol.EventEnvelope> = []
+    if params.stop_workers || params.delete_worktrees {
+        // Persist durable 'closing' intent BEFORE stopping workers or deleting worktrees.
+        let intent_payload = "{\"intent\":\"closing\",\"ticket_id\":${std.json.encode(current.ticket_id)},\"stop_workers\":${params.stop_workers},\"delete_worktrees\":${params.delete_worktrees}}"
+        let intent_seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_TICKET_UPDATED,
+            entity_id: current.ticket_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: intent_payload.clone(),
+        })?
+        events.push(protocol.EventEnvelope {
+            seq: intent_seq,
+            event_type: protocol.EVENT_TICKET_UPDATED,
+            entity_id: current.ticket_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: intent_payload,
+        })
+    }
+    let stopped_ids: Vec<str> = []
+    let pending_kills: Vec<daemon.workers.ProcIdentity> = []
+    if params.stop_workers {
+        // Cancel queued/starting workers BEFORE stopping active working/needs_you workers.
+        for w in workers {
+            if w.status == "queued" || w.status == "starting" {
+                let (stopped, pending_kill) = daemon.workers.stop_worker_nonblocking(mut db, w.worker_id, now) catch {
+                    daemon.workers.WorkerNotFoundError { .. } => continue
+                    daemon.workers.InvalidWorkerInputError { .. } => continue
+                    e => fail e
+                }
+                stopped_ids.push(w.worker_id.clone())
+                if pending_kill is .Some(pk) {
+                    pending_kills.push(pk.clone())
+                }
+                for ev in stopped.events {
+                    events.push(ev.clone())
+                }
+            }
+        }
+        for w in workers {
+            if daemon.workers.is_active_status(w.status) && w.status != "starting" {
+                let (stopped, pending_kill) = daemon.workers.stop_worker_nonblocking(mut db, w.worker_id, now) catch {
+                    daemon.workers.WorkerNotFoundError { .. } => continue
+                    daemon.workers.InvalidWorkerInputError { .. } => continue
+                    e => fail e
+                }
+                stopped_ids.push(w.worker_id.clone())
+                if pending_kill is .Some(pk) {
+                    pending_kills.push(pk.clone())
+                }
+                for ev in stopped.events {
+                    events.push(ev.clone())
+                }
+            }
+        }
+    }
+    TicketWorkersStopped {
+        ticket: current,
+        workers,
+        events,
+        stopped_ids,
+        pending_kills,
+    }
+}
+
+/// Why a worktree must not be removed now, from a fresh inspection; `.None` when it may.
+fn removal_blocker(
+    paths: daemon.storage.Paths,
+    w: daemon.workers.Worker,
+    seen_map: Option<str>,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    match check_removal(inspect_worktree_pending(paths, w), seen_map) {
+        .Allowed { .. } => .None
+        .Unreadable { reason } => .Some("worktree became unreadable: $reason")
+        .ChangedSinceConfirm => .Some("worktree changed after you confirmed the deletion")
+    }
+}
+
+/// Re-inspects one worktree immediately before removing it; returns why it was not removed.
+fn remove_confirmed_worktree(
+    paths: daemon.storage.Paths,
+    w: daemon.workers.Worker,
+    seen_map: Option<str>,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let discard: WorktreeDiscard = match check_removal(inspect_worktree_pending(paths, w), seen_map) {
+        .Allowed { discard } => discard
+        .Unreadable { reason } => return .Some("worktree became unreadable: $reason")
+        .ChangedSinceConfirm => return .Some("worktree changed after you confirmed the deletion")
+    }
+    if is_already_removed(paths, w) {
+        return .None
+    }
+    let removed = safe_remove_worktree(paths, WorktreeRemovalSpec {
+        repo_path: w.repo_path.clone(),
+        worker_id: w.worker_id.clone(),
+        wt_path: w.worktree_path.clone(),
+        expected_mark: w.worktree_mark.clone(),
+        discard,
+    })
+    if removed {
+        .None
+    } else if submodules_of(w.worktree_path) is .Unsafe {
+        .Some("a submodule has commits, branches or stashes that exist nowhere else (or could not be checked); push them first")
+    } else {
+        .Some("failed to safely remove worktree")
+    }
+}
+
+/// Appends the durable outcome of one worktree removal to the ticket's history.
+fn append_worktree_outcome(
+    mut db: bsqlite.Database,
+    ticket_id: str,
+    payload_json: str,
+    now: str,
+) -> protocol.EventEnvelope needs { std.sys.Fs } fails { bsqlite.Error } {
+    let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+        event_type: protocol.EVENT_TICKET_UPDATED,
+        entity_id: ticket_id.clone(),
+        occurred_on: now.clone(),
+        payload_json: payload_json.clone(),
+    })?
+    protocol.EventEnvelope {
+        seq,
+        event_type: protocol.EVENT_TICKET_UPDATED,
+        entity_id: ticket_id.clone(),
+        occurred_on: now.clone(),
+        payload_json: payload_json.clone(),
+    }
+}
+
+struct WorktreeDeletionFailure {
+    worker_id: str
+    message: str
+}
+
+/// Removes the ticket's worktrees after their writers exited. Everything is re-checked before the first
+/// deletion, so a changed tree deletes nothing; a removal that fails part-way records what was removed,
+/// what failed and what was left, and the ticket stays open.
+fn delete_ticket_worktrees(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    params: CloseTicketParams,
+    workers: [daemon.workers.Worker],
+    mut events: Vec<protocol.EventEnvelope>,
+    now: str,
+) -> Option<WorktreeDeletionFailure> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
+    for w in workers {
+        if !daemon.workers.confirm_worker_process_exited(w) {
+            return .Some(WorktreeDeletionFailure { worker_id: w.worker_id.clone(), message: "a process started by the worker is still running (process group ${w.pid ?? 0}); nothing was deleted. Stop it, or close without deleting worktrees" })
+        }
+    }
+    let targets: Vec<daemon.workers.Worker> = []
+    for w in workers {
+        if !w.worktree_path.is_empty() {
+            if removal_blocker(paths, w, params.seen_map) is .Some(reason) {
+                return .Some(WorktreeDeletionFailure { worker_id: w.worker_id.clone(), message: "$reason; nothing was deleted" })
+            }
+            targets.push(w.clone())
+        }
+    }
+    let removed: Vec<str> = []
+    for i in 0..targets.len() {
+        let w = targets[i].clone()
+        if remove_confirmed_worktree(paths, w, params.seen_map) is .Some(reason) {
+            let remaining: Vec<str> = []
+            for k in i + 1..targets.len() {
+                remaining.push(targets[k].worker_id.clone())
+            }
+            let payload = "{\"intent\":\"worktree_remove_failed\",\"ticket_id\":${std.json.encode(params.ticket_id)},\"worker_id\":${std.json.encode(w.worker_id)},\"reason\":${std.json.encode(reason)},\"removed\":${std.json.encode(removed)},\"remaining\":${std.json.encode(remaining)}}"
+            events.push(append_worktree_outcome(mut db, params.ticket_id, payload, now)?)
+            let done = if removed.is_empty() { "none" } else { std.text.join(removed, ", ") }
+            let left = if remaining.is_empty() { "none" } else { std.text.join(remaining, ", ") }
+            return .Some(WorktreeDeletionFailure {
+                worker_id: w.worker_id.clone(),
+                message: "$reason. Removed: $done; not attempted: $left. The ticket stays open; retry the close",
+            })
+        }
+        daemon.workers.clear_worktree_path(mut db, w.worker_id, now)?
+        removed.push(w.worker_id.clone())
+        let payload = "{\"intent\":\"worktree_removed\",\"ticket_id\":${std.json.encode(params.ticket_id)},\"worker_id\":${std.json.encode(w.worker_id)}}"
+        events.push(append_worktree_outcome(mut db, params.ticket_id, payload, now)?)
+    }
+    .None
+}
+
+/// Second half of ticket close: confirms writers exited, removes worktrees and marks the ticket `'closed'`.
+/// Always returns already-emitted `events` even if worktree removal fails.
+pub fn finalize_ticket_close_after_stop(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    params: CloseTicketParams,
+    workers: [daemon.workers.Worker],
+    prior_events: [protocol.EventEnvelope],
+    now: str,
+) -> TicketCloseFinalized needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
+    let events: Vec<protocol.EventEnvelope> = []
+    for ev in prior_events {
+        events.push(ev.clone())
+    }
+    if params.delete_worktrees {
+        if delete_ticket_worktrees(mut db, paths, params, workers, mut events, now)? is .Some(failure) {
+            return TicketCloseFinalized {
+                mutated: .None,
+                events,
+                worktree_error: .Some(failure.message.clone()),
+                failed_worker_id: failure.worker_id.clone(),
+            }
+        }
+    }
+
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let tx_err: Option<bsqlite.Error> = try {
+        let _ = db.exec_params(
+            "UPDATE tickets SET status = 'closed', close_note = ?1, updated_at = ?2 WHERE ticket_id = ?3",
+            [
+                daemon.storage.text(params.close_note),
+                daemon.storage.text(now),
+                daemon.storage.text(params.ticket_id),
+            ],
+        )?
+        let updated = get_ticket(mut db, params.ticket_id) catch {
+            TicketNotFoundError { .. } => fail bsqlite.Error.NotFound
+            e => fail e
+        }
+        let payload = std.json.encode(updated)
+        let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_TICKET_CLOSED,
+            entity_id: updated.ticket_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload.clone(),
+        })?
+        let _ = db.exec("COMMIT;")?
+        events.push(protocol.EventEnvelope {
+            seq,
+            event_type: protocol.EVENT_TICKET_CLOSED,
+            entity_id: updated.ticket_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload,
+        })
+        return TicketCloseFinalized {
+            mutated: .Some(TicketMutated { ticket: updated, events }),
+            events: [],
+            worktree_error: .None,
+            failed_worker_id: "",
+        }
+    } catch {
+        e => .Some(e)
+    }
+    daemon.storage.rollback_quiet(mut db)
+    let .Some(err) = tx_err else { fail bsqlite.Error.Transaction }
+    fail err
+}
+
+/// Safely closes a ticket (non-blocking), returning `(mutated, stopped_worker_ids, pending_kills)`
+/// so the live daemon event loop can stop live worker engines and escalate lingering PIDs to `SIGKILL`.
+/// - Blocks with `TicketHasActiveWorkersError` if active workers exist and `!stop_workers`.
+/// - If `delete_worktrees`: blocks with `TicketDirtyWorktreeMismatchError` if ANY worktree is
+///   `unreadable: true`, any dirty/untracked/unpushed worktree's live `seen` hash does not match `seen_map`,
+///   OR safe worktree removal fails.
+/// - Never closes PRs on GitHub.
+pub fn close_ticket_nonblocking(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    params: CloseTicketParams,
+    now: str,
+) -> (TicketMutated, Vec<str>, Vec<daemon.workers.ProcIdentity>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { TicketNotFoundError, TicketHasActiveWorkersError, TicketDirtyWorktreeMismatchError, InvalidTicketInputError, bsqlite.Error } {
+    let stop = stop_ticket_workers_only(mut db, paths, params, now)?
+    let finalize = finalize_ticket_close_after_stop(mut db, paths, params, stop.workers.view_of(), stop.events.view_of(), now)?
+    if finalize.mutated is .Some(mutated) {
+        return (mutated, stop.stopped_ids, stop.pending_kills)
+    }
+    fail TicketDirtyWorktreeMismatchError {
+        ticket_id: params.ticket_id.clone(),
+        worker_id: finalize.failed_worker_id,
+        reason: finalize.worktree_error ?? "failed to safely remove worktree",
+    }
+}
+
+/// Reopens a closed ticket back to `'todo'` (or specified open status), recording the optional note in `ticket_comments`.
+pub fn reopen_ticket(
+    mut db: bsqlite.Database,
+    params: ReopenTicketParams,
+    now: str,
+) -> TicketMutated needs { std.sys.Fs, std.sys.Random } fails { TicketNotFoundError, InvalidTicketInputError, bsqlite.Error } {
+    let target_status = if params.status.trim().is_empty() { "todo" } else { params.status.trim() }
+    validate_status(target_status)?
+    if target_status == "closed" {
+        fail InvalidTicketInputError { reason: "cannot reopen a ticket into 'closed' status" }
+    }
+    let current = get_ticket(mut db, params.ticket_id)?
+    let events: Vec<protocol.EventEnvelope> = []
+    let note = params.note.trim()
+    let comment_id = daemon.bots.new_id("cmt")
+
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let tx_err: Option<bsqlite.Error> = try {
+        let _ = db.exec_params(
+            "UPDATE tickets SET status = ?1, updated_at = ?2 WHERE ticket_id = ?3",
+            [
+                daemon.storage.text(target_status),
+                daemon.storage.text(now),
+                daemon.storage.text(current.ticket_id),
+            ],
+        )?
+        if !note.is_empty() {
+            let author_kind = if params.author_kind.trim().is_empty() { "owner" } else { params.author_kind.trim() }
+            let comment = TicketComment {
+                comment_id: comment_id.clone(),
+                ticket_id: current.ticket_id.clone(),
+                author_kind,
+                author_name: params.author_name.clone(),
+                body: note.clone(),
+                created_at: now.clone(),
+            }
+            let _ = db.exec_params(
+                "INSERT INTO ticket_comments ($COMMENT_COLUMNS) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                [
+                    daemon.storage.text(comment.comment_id),
+                    daemon.storage.text(comment.ticket_id),
+                    daemon.storage.text(comment.author_kind),
+                    daemon.storage.text(comment.author_name),
+                    daemon.storage.text(comment.body),
+                    daemon.storage.text(comment.created_at),
+                ],
+            )?
+            let c_payload = std.json.encode(comment)
+            let c_seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+                event_type: protocol.EVENT_TICKET_COMMENTED,
+                entity_id: current.ticket_id.clone(),
+                occurred_on: now.clone(),
+                payload_json: c_payload.clone(),
+            })?
+            events.push(protocol.EventEnvelope {
+                seq: c_seq,
+                event_type: protocol.EVENT_TICKET_COMMENTED,
+                entity_id: current.ticket_id.clone(),
+                occurred_on: now.clone(),
+                payload_json: c_payload,
+            })
+        }
+        let updated = get_ticket(mut db, current.ticket_id) catch {
+            TicketNotFoundError { .. } => fail bsqlite.Error.NotFound
+            e => fail e
+        }
+        let payload = std.json.encode(updated)
+        let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_TICKET_REOPENED,
+            entity_id: updated.ticket_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload.clone(),
+        })?
+        let _ = db.exec("COMMIT;")?
+        events.push(protocol.EventEnvelope {
+            seq,
+            event_type: protocol.EVENT_TICKET_REOPENED,
+            entity_id: updated.ticket_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload,
+        })
+        return TicketMutated { ticket: updated, events }
+    } catch {
+        e => .Some(e)
+    }
+    daemon.storage.rollback_quiet(mut db)
+    let .Some(err) = tx_err else { fail bsqlite.Error.Transaction }
+    fail err
+}
+
+pub struct ReassignTicketSpec {
+    pub ticket_id: str
+    pub to_bot_id: str
+    pub to_chat_id: str
+    pub now: str
+}
+
+/// Updates the ticket row's owner bot and chat inside an open `BEGIN IMMEDIATE` transaction.
+pub fn reassign_ticket_in_tx(
+    mut db: bsqlite.Database,
+    spec: ReassignTicketSpec,
+) -> Ticket needs { std.sys.Fs } fails { TicketNotFoundError, bsqlite.Error } {
+    let before = get_ticket(mut db, spec.ticket_id)?
+    if before.bot_id != spec.to_bot_id {
+        clear_stage_profiles_for_ticket_in_tx(mut db, spec.ticket_id)?
+    }
+    let _ = db.exec_params(
+        "UPDATE tickets SET bot_id = ?1, chat_id = ?2, updated_at = ?3 WHERE ticket_id = ?4",
+        [
+            daemon.storage.text(spec.to_bot_id),
+            daemon.storage.text(spec.to_chat_id),
+            daemon.storage.text(spec.now),
+            daemon.storage.text(spec.ticket_id),
+        ],
+    )?
+    get_ticket(mut db, spec.ticket_id)?
+}
+
+pub struct TransferredEventSpec {
+    pub updated: Ticket
+    pub from_bot_id: str
+    pub from_chat_id: str
+    pub to_bot_id: str
+    pub to_chat_id: str
+    pub moved_workers: u64
+    pub moved_wakes: u64
+    pub now: str
+}
+
+/// Appends the `forjar.tickets.ticket.transferred` event inside an open transaction.
+pub fn append_transferred_event_in_tx(
+    mut db: bsqlite.Database,
+    spec: TransferredEventSpec,
+) -> protocol.EventEnvelope needs { std.sys.Fs } fails { bsqlite.Error } {
+    let payload = "{\"ticket_id\":${std.json.encode(spec.updated.ticket_id)},\"from_bot_id\":${std.json.encode(spec.from_bot_id)},\"from_chat_id\":${std.json.encode(spec.from_chat_id)},\"to_bot_id\":${std.json.encode(spec.to_bot_id)},\"to_chat_id\":${std.json.encode(spec.to_chat_id)},\"moved_workers\":${spec.moved_workers},\"moved_wakes\":${spec.moved_wakes}}"
+    let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+        event_type: protocol.EVENT_TICKET_TRANSFERRED,
+        entity_id: spec.updated.ticket_id.clone(),
+        occurred_on: spec.now.clone(),
+        payload_json: payload.clone(),
+    })?
+    protocol.EventEnvelope {
+        seq,
+        event_type: protocol.EVENT_TICKET_TRANSFERRED,
+        entity_id: spec.updated.ticket_id.clone(),
+        occurred_on: spec.now.clone(),
+        payload_json: payload,
+    }
+}

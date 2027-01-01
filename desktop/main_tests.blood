@@ -1,0 +1,1064 @@
+namespace desktop
+
+test "find_daemon_binary_from skips relative and dot entries and resolves absolute candidates" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-bots-bin-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let sibling_dir = "$root/sibling"
+        let home_dir = "$root/home"
+        let home_bin_dir = "$home_dir/bin"
+        let path_dir = "$root/pathbin"
+        std.sys.Fs.create_dir(sibling_dir)?
+        std.sys.Fs.create_dir(home_dir)?
+        std.sys.Fs.create_dir(home_bin_dir)?
+        std.sys.Fs.create_dir(path_dir)?
+
+        // Relative argv0, relative home, empty/dot/relative PATH must return None
+        assert find_daemon_binary_from("./out/forjar-bots", ".forjar-bots", ":.:./out:out") == .None
+
+        // Absolute PATH resolves when sibling and home do not exist
+        let path_bin = "$path_dir/forjar-botsd"
+        std.sys.Fs.write_atomic(path_bin, std.bytes.of_str("#!/bin/sh\nexit 0\n"))?
+        let chmod_path = std.sys.command("chmod")
+        std.sys.arg(mut chmod_path, "755")
+        std.sys.arg(mut chmod_path, path_bin)
+        let _ = std.sys.Process.run(chmod_path)?
+        assert find_daemon_binary_from("./out/forjar-bots", ".forjar-bots", ":.:./out:$path_dir") == .Some(path_bin)
+
+        // Absolute FORJAR_HOME/bin takes precedence over PATH
+        let home_bin = "$home_bin_dir/forjar-botsd"
+        std.sys.Fs.write_atomic(home_bin, std.bytes.of_str("#!/bin/sh\nexit 0\n"))?
+        let chmod_home = std.sys.command("chmod")
+        std.sys.arg(mut chmod_home, "755")
+        std.sys.arg(mut chmod_home, home_bin)
+        let _ = std.sys.Process.run(chmod_home)?
+        assert find_daemon_binary_from("./out/forjar-bots", home_dir, "$path_dir") == .Some(home_bin)
+
+        // Absolute argv0 sibling takes precedence over FORJAR_HOME/bin and PATH
+        let sibling_bin = "$sibling_dir/forjar-botsd"
+        std.sys.Fs.write_atomic(sibling_bin, std.bytes.of_str("#!/bin/sh\nexit 0\n"))?
+        let chmod_sib = std.sys.command("chmod")
+        std.sys.arg(mut chmod_sib, "755")
+        std.sys.arg(mut chmod_sib, sibling_bin)
+        let _ = std.sys.Process.run(chmod_sib)?
+        assert find_daemon_binary_from("$sibling_dir/forjar-bots", home_dir, "$path_dir") == .Some(sibling_bin)
+    }
+}
+
+test "apply_rpc_response rolls back ghost bot on failed bot.create and populates worker diff lines" {
+    let s = desktop.state.AppState.new()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    s.upsert_bot(desktop.state.BotItem { bot_id: "bot-ghost", machine_id: "local", name: "Forge" })
+    assert s.sidebar.bots.len() == 1u64
+
+    let create_params = std.json.encode(protocol.CreateBotParams { bot_id: .Some("bot-ghost"), name: "Forge" })
+    let fail_resp = protocol.RpcResponse.failure("req-1", protocol.ERR_BOT_ALREADY_EXISTS, "Bot 'Forge' already exists")
+    apply_rpc_response(mut s, "local", protocol.METHOD_BOT_CREATE, create_params, fail_resp)
+    assert s.sidebar.bots.is_empty()
+    assert s.chat.error_banner == .Some("Bot 'Forge' already exists")
+
+    let ch = protocol.WorkerChangesDto {
+        worker_id: "w-1",
+        branch: "fix/test",
+        worktree_path: "/tmp/wt",
+        files_changed: 1u64,
+        additions: 1u64,
+        deletions: 1u64,
+        files: [protocol.WorkerFileChangeDto { path: "src/a.blood", added: 1u64, deleted: 1u64 }],
+        diff_preview: "@@ -1 +1 @@\n-old\n+new",
+    }
+    let ch_resp = protocol.RpcResponse.success("req-2", std.json.encode(ch))
+    apply_rpc_response(mut s, "local", protocol.METHOD_WORKER_CHANGES, "{\"worker_id\":\"w-1\"}", ch_resp)
+    if s.board.worker_changes is .Some(info) {
+        assert info.files.len() == 1u64
+        assert info.files[0].lines.len() == 3u64
+        assert info.files[0].lines[2] == "+new"
+    } else {
+        assert false
+    }
+}
+
+test "apply_rpc_response sends initial command once on terminal.open and reconciles terminal.list" {
+    let s = desktop.state.AppState.new()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    let tid = s.next_terminal_id_hex()
+    let _ = s.open_terminal_tab(desktop.state.TerminalTabItem {
+        tab_id: tid.clone(),
+        machine_id: "local",
+        cwd: "~",
+        command: "pnpm dev",
+        pending_initial_command: "pnpm dev",
+        connected: false,
+    })
+
+    let open_params = std.json.encode(protocol.OpenTerminalParams {
+        terminal_id: .Some(tid.clone()),
+        cwd: "",
+        rows: 28u16,
+        cols: 108u16,
+    })
+    let ok_resp = protocol.RpcResponse.success("req-t1", "{}")
+    apply_rpc_response(mut s, "local", protocol.METHOD_TERMINAL_OPEN, open_params, ok_resp)
+    assert s.terminals.tabs[0].connected
+    assert s.terminals.pending_writes.len() == 1u64
+    assert s.terminals.pending_writes[0].bytes.view_of() == std.bytes.of_str("pnpm dev\n")
+
+    // Re-handling terminal.open response does not re-send initial command.
+    apply_rpc_response(mut s, "local", protocol.METHOD_TERMINAL_OPEN, open_params, ok_resp)
+    assert s.terminals.pending_writes.len() == 1u64
+
+    // terminal.list reconciles live terminals cleanly.
+    let list_items: Vec<protocol.TerminalDto> = [protocol.TerminalDto {
+        terminal_id: tid.clone(),
+        cwd: "/tmp",
+        shell: "/bin/zsh",
+        rows: 36u16,
+        cols: 110u16,
+        pid: 1234u32,
+        alive: true,
+    }]
+    let list_json = std.json.encode(list_items)
+    apply_rpc_response(mut s, "local", protocol.METHOD_TERMINAL_LIST, "{}", protocol.RpcResponse.success("req-t2", list_json))
+    assert s.terminals.tabs.len() == 1u64
+    assert s.terminals.tabs[0].rows == 36u16
+    assert s.terminals.tabs[0].cols == 110u16
+}
+
+test "translate_ui_input_to_pane_input handles typing, chords, clipboard shortcuts, and passthrough" {
+    let metrics = ui.terminal.CellMetrics.default_mono()
+    let size = vt.GridSize.new(28u64, 108u64)
+    let r = ui.Rect { x: 0.0, y: 0.0, w: 900.0, h: 500.0 }
+
+    // Printable Text commits directly.
+    let ev_text = ui.InputEvent { kind: .Text { text: "ls" }, x: 0.0, y: 0.0, rect: r, mods: ui.Mods {}, time_ns: 1u64 }
+    assert desktop.views.translate_ui_input_to_pane_input(ev_text, metrics, size) == .Some(.Commit { text: "ls", composed: false, repeat: false })
+
+    // Unmodified KeyIn.Char is ignored so Text never double-types.
+    let ev_char = ui.InputEvent { kind: .Key { key: .Char { ch: 97u32 }, repeat: false }, x: 0.0, y: 0.0, rect: r, mods: ui.Mods {}, time_ns: 2u64 }
+    assert desktop.views.translate_ui_input_to_pane_input(ev_char, metrics, size) == .None
+
+    // Cmd+C -> Copy, Cmd+V -> Paste(""), Cmd+K -> None (passes through to command palette).
+    let cmd = ui.Mods { cmd: true }
+    let ev_copy = ui.InputEvent { kind: .Key { key: .Char { ch: 99u32 }, repeat: false }, x: 0.0, y: 0.0, rect: r, mods: cmd, time_ns: 3u64 }
+    let ev_paste = ui.InputEvent { kind: .Key { key: .Char { ch: 118u32 }, repeat: false }, x: 0.0, y: 0.0, rect: r, mods: cmd, time_ns: 4u64 }
+    let ev_cmd_k = ui.InputEvent { kind: .Key { key: .Char { ch: 107u32 }, repeat: false }, x: 0.0, y: 0.0, rect: r, mods: cmd, time_ns: 5u64 }
+    assert desktop.views.translate_ui_input_to_pane_input(ev_copy, metrics, size) == .Some(.Copy)
+    assert desktop.views.translate_ui_input_to_pane_input(ev_paste, metrics, size) == .Some(.Paste(""))
+    assert desktop.views.translate_ui_input_to_pane_input(ev_cmd_k, metrics, size) == .None
+
+    // Ctrl+C sends Key event to PTY; Enter sends Enter; Focus/Blur forward.
+    let ctrl = ui.Mods { ctrl: true }
+    let ev_ctrl_c = ui.InputEvent { kind: .Key { key: .Char { ch: 99u32 }, repeat: false }, x: 0.0, y: 0.0, rect: r, mods: ctrl, time_ns: 6u64 }
+    assert desktop.views.translate_ui_input_to_pane_input(ev_ctrl_c, metrics, size) is .Some(.Key(_))
+    let ev_enter = ui.InputEvent { kind: .Key { key: .Enter, repeat: false }, x: 0.0, y: 0.0, rect: r, mods: ui.Mods {}, time_ns: 7u64 }
+    assert desktop.views.translate_ui_input_to_pane_input(ev_enter, metrics, size) is .Some(.Key(_))
+    let ev_focus = ui.InputEvent { kind: .Focus, x: 0.0, y: 0.0, rect: r, mods: ui.Mods {}, time_ns: 8u64 }
+    let ev_blur = ui.InputEvent { kind: .Blur, x: 0.0, y: 0.0, rect: r, mods: ui.Mods {}, time_ns: 9u64 }
+    assert desktop.views.translate_ui_input_to_pane_input(ev_focus, metrics, size) == .Some(.Focus(true))
+    assert desktop.views.translate_ui_input_to_pane_input(ev_blur, metrics, size) == .Some(.Focus(false))
+
+    // Wheel emits Scroll.
+    let ev_wheel = ui.InputEvent { kind: .Wheel { dx: 0.0, dy: -48.0, precise: true }, x: 10.0, y: 10.0, rect: r, mods: ui.Mods {}, time_ns: 10u64 }
+    assert desktop.views.translate_ui_input_to_pane_input(ev_wheel, metrics, size) is .Some(.Scroll { .. })
+}
+
+test "has_active_animation returns false when idle and true for active states" {
+    let now_ns: u64 = 10_000_000_000u64
+    let s = desktop.state.AppState.new()
+    s.upsert_bot(desktop.state.BotItem {
+        bot_id: "bot-idle",
+        name: "Idle Bot",
+        live_status: .Available,
+    })
+    s.select_bot("bot-idle")
+    assert !s.has_active_animation(now_ns)
+    assert !s.should_schedule_frame(now_ns)
+
+    // Paused working bot stays idle.
+    s.sidebar.bots[0].live_status = .Working
+    s.sidebar.bots[0].paused = true
+    assert !s.has_active_animation(now_ns)
+
+    // Working (unpaused) -> true.
+    s.sidebar.bots[0].paused = false
+    assert s.has_active_animation(now_ns)
+    assert s.should_schedule_frame(now_ns)
+
+    // Asking (NeedsYou) -> true.
+    s.sidebar.bots[0].live_status = .NeedsYou
+    assert s.has_active_animation(now_ns)
+
+    // Back to Available -> false; streaming -> true.
+    s.sidebar.bots[0].live_status = .Available
+    assert !s.has_active_animation(now_ns)
+    s.chat.is_streaming = true
+    assert s.has_active_animation(now_ns)
+    s.chat.is_streaming = false
+    assert !s.has_active_animation(now_ns)
+
+    // Celebrating done hop -> true until done_until_ns expires.
+    s.mark_bot_done("bot-idle", now_ns)
+    assert s.has_active_animation(now_ns + 1_000_000_000u64)
+    assert !s.has_active_animation(now_ns + desktop.theme.ANVIL_DONE_DURATION_NS)
+
+    // Blink window -> true for 250 ms, then false.
+    s.sidebar.bots[0].done_until_ns = 0u64
+    s.handle_anvil_blink(now_ns)
+    assert s.has_active_animation(now_ns + 100_000_000u64)
+    assert !s.has_active_animation(now_ns + desktop.theme.ANVIL_BLINK_DURATION_NS)
+    s.end_anvil_blink()
+    assert !s.has_active_animation(now_ns)
+}
+
+test "MotionPref.Reduced and Instant suppress sh.frame scheduling" {
+    let now_ns: u64 = 10_000_000_000u64
+    let s = desktop.state.AppState.new()
+    s.upsert_bot(desktop.state.BotItem {
+        bot_id: "bot-work",
+        name: "Worker Bot",
+        live_status: .Working,
+    })
+    s.chat.is_streaming = true
+    s.mark_bot_done("bot-work", now_ns)
+
+    s.motion_pref = .Full
+    assert s.should_schedule_frame(now_ns)
+
+    s.motion_pref = .Reduced
+    assert !s.has_active_animation(now_ns)
+    assert !s.should_schedule_frame(now_ns)
+
+    s.motion_pref = .Instant
+    assert !s.has_active_animation(now_ns)
+    assert !s.should_schedule_frame(now_ns)
+}
+
+test "declare_shell registers zero sh.frame busy-spin when idle, reduced, or animating" {
+    let now_ns = std.perf.now_ns()
+    let s = desktop.state.AppState.new()
+    s.upsert_bot(desktop.state.BotItem {
+        bot_id: "bot-a",
+        name: "Bot A",
+        live_status: .Available,
+    })
+    s.select_bot("bot-a")
+    s.ensure_initial_blink_deadline(now_ns)
+    assert s.next_blink_ns == now_ns + desktop.theme.ANVIL_BLINK_INTERVAL_NS
+
+    let sh_idle = ui.app.Shell<ui.app.Main, desktop.views.Msg>.new()
+    declare_shell(s, mut sh_idle)
+    assert !(sh_idle.wakeup() is .Now)
+
+    s.sidebar.bots[0].live_status = .Working
+    s.motion_pref = .Reduced
+    let sh_red = ui.app.Shell<ui.app.Main, desktop.views.Msg>.new()
+    declare_shell(s, mut sh_red)
+    assert !(sh_red.wakeup() is .Now)
+
+    // Active animations use gated 33 ms sh.at("anim_tick", ...), NEVER sh.frame() (.Now busy-spin).
+    s.motion_pref = .Full
+    assert s.should_schedule_frame(now_ns)
+    let sh_full = ui.app.Shell<ui.app.Main, desktop.views.Msg>.new()
+    declare_shell(s, mut sh_full)
+    assert !(sh_full.wakeup() is .Now)
+}
+
+test "done_until_ns expiry clears and bumps revs and toggle_reduce_motion suppresses anim_tick" {
+    let now_ns: u64 = 20_000_000_000u64
+    let s = desktop.state.AppState.new()
+    s.upsert_bot(desktop.state.BotItem {
+        bot_id: "bot-d",
+        name: "Done Bot",
+        live_status: .Available,
+    })
+    s.select_bot("bot-d")
+    s.mark_bot_done("bot-d", now_ns)
+    assert s.earliest_done_until_ns(now_ns) == .Some(now_ns + desktop.theme.ANVIL_DONE_DURATION_NS)
+    let sb0 = s.sidebar.rev
+    let ch0 = s.chat.rev
+    let rp0 = s.right_panel.rev
+    s.clear_expired_done(now_ns + desktop.theme.ANVIL_DONE_DURATION_NS)
+    assert s.sidebar.bots[0].done_until_ns == 0u64
+    assert s.sidebar.rev > sb0 && s.chat.rev > ch0 && s.right_panel.rev > rp0
+    assert s.earliest_done_until_ns(now_ns + desktop.theme.ANVIL_DONE_DURATION_NS) is .None
+
+    // Pausing mid-blink clears blink_until_ns cleanly.
+    s.handle_anvil_blink(now_ns)
+    assert s.blink_until_ns > now_ns
+    s.toggle_bot_paused("bot-d")
+    assert s.blink_until_ns == 0u64
+
+    // Reduce motion toggle suppresses active animations.
+    s.toggle_bot_paused("bot-d")
+    s.sidebar.bots[0].live_status = .Working
+    assert s.should_schedule_frame(now_ns)
+    s.toggle_reduce_motion()
+    assert s.motion_pref == .Reduced
+    assert !s.should_schedule_frame(now_ns)
+
+    // Streaming transition sets is_streaming & triggers AnimTick (without breaking chat-only delta rev contract).
+    let cid = s.sidebar.chats[0].chat_id.clone()
+    let ch1 = s.chat.rev
+    let sb1 = s.sidebar.rev
+    let rp1 = s.right_panel.rev
+    s.append_chat_delta_for_block(cid, "b-1", "hi")
+    assert s.chat.is_streaming
+    assert s.chat.rev == ch1 + 1u64
+    assert s.sidebar.rev == sb1 && s.right_panel.rev == rp1
+}
+
+test "inbox odometer handles 9 -> 10 transition and landing tick" {
+    let s = desktop.state.AppState.new()
+    s.inbox.needs_you_count = 9u64
+    s.sync_inbox_odometer()
+    s.inbox.needs_you_count = 10u64
+    s.sync_inbox_odometer()
+    match s.inbox_odometer {
+        .Some(odo) => assert odo.target() == 10u64
+        .None => assert false
+    }
+    // Advancing past completion reports true on the landing tick so the final frame paints.
+    let ticked = false
+    for _ in 0..60 {
+        if s.tick_inbox_odometer(0.05) {
+            ticked = true
+        }
+    }
+    assert ticked
+    assert !s.tick_inbox_odometer(0.05)
+}
+
+test "empty view with stale board.workers does not trigger anim_tick" {
+    let now_ns: u64 = 10_000_000_000u64
+    let s = desktop.state.AppState.new()
+    s.upsert_worker(desktop.state.WorkerItem {
+        worker_id: "w-stale",
+        bot_id: "b-gone",
+        chat_id: "c-gone",
+        title: "Stale worker",
+        status: "working",
+    })
+    assert s.sidebar.bots.is_empty()
+    assert !s.has_active_animation(now_ns)
+    assert !s.should_schedule_frame(now_ns)
+}
+
+test "official anvil keyframe timing matches Forjar brand choreography" {
+    let work_f = desktop.theme.compute_anvil_frame(.Working, 150_000_000u64, 0u64)
+    assert work_f.body_dy > 0.0 && work_f.body_dy <= 0.71
+    assert work_f.spark_alpha[0] > 0.0
+
+    let ask_f = desktop.theme.compute_anvil_frame(.Asking, 400_000_000u64, 0u64)
+    assert ask_f.spark_dy[0] > 0.7
+
+    let think_f = desktop.theme.compute_anvil_frame(.Thinking, 1_600_000_000u64, 0u64)
+    assert think_f.eye_dx < -2.3
+
+    let done_f = desktop.theme.compute_anvil_frame(.Done, 448_000_000u64, 0u64)
+    assert done_f.happy_eyes && done_f.body_dy < -1.0
+
+    let blink_f = desktop.theme.compute_anvil_frame(.Blinking, 125_000_000u64, 0u64)
+    assert blink_f.eye_scale_y < 0.25
+}
+
+test "dock badge formatting and dedup helper" {
+    assert dock_badge_label(true, 0u64) is .None
+    assert dock_badge_label(false, 5u64) is .None
+    assert dock_badge_label(true, 3u64) == .Some("3")
+    assert dock_badge_label(true, 12u64) == .Some("12")
+
+    assert should_sync_dock_badge(false, true, 0u64, true, 0u64)
+    assert !should_sync_dock_badge(true, true, 3u64, true, 3u64)
+    assert should_sync_dock_badge(true, true, 3u64, true, 4u64)
+    assert should_sync_dock_badge(true, true, 3u64, false, 3u64)
+}
+
+test "UiPrefs apply and extract roundtrip preserves all app settings" {
+    let s = desktop.state.AppState.new()
+    let prefs = desktop.hosts.UiPrefs {
+        theme_mode: "dark",
+        notifications_enabled: false,
+        sounds_enabled: true,
+        default_shell: "/bin/bash",
+        show_unread_count: false,
+        reduce_motion: true,
+    }
+    apply_ui_prefs_to_state(mut s, prefs, .None)
+    assert s.settings.theme_mode == .Dark
+    assert !s.settings.notifications_enabled
+    assert s.settings.sounds_enabled
+    assert s.settings.default_shell == "/bin/bash"
+    assert !s.settings.show_unread_count
+    assert s.motion_pref == .Reduced
+    assert ui_prefs_from_state(s) == prefs
+}
+
+test "SSH next_connect_at_ns backoff scheduling returns None when idle or connected" {
+    let now_ns: u64 = 10_000_000_000u64
+    let s = desktop.state.AppState.new()
+    // Only local machine -> None (0% CPU).
+    assert s.next_ssh_reconnect_deadline_ns(now_ns) is .None
+
+    s.upsert_machine(desktop.state.MachineEntry {
+        machine_id: "vm-a",
+        name: "VM A",
+        kind: "ssh",
+        ssh_target: "u@vm-a",
+        status: .Offline,
+        next_connect_at_ns: now_ns + 5_000_000_000u64,
+    })
+    s.upsert_machine(desktop.state.MachineEntry {
+        machine_id: "vm-b",
+        name: "VM B",
+        kind: "ssh",
+        ssh_target: "u@vm-b",
+        status: .Offline,
+        next_connect_at_ns: now_ns + 2_000_000_000u64,
+    })
+    assert s.next_ssh_reconnect_deadline_ns(now_ns) == .Some(now_ns + 2_000_000_000u64)
+    assert s.due_ssh_reconnect_machines(now_ns).is_empty()
+    assert s.due_ssh_reconnect_machines(now_ns + 2_000_000_000u64) == ["vm-b"]
+
+    // Backoff escalates 1s -> 2s and resets on connect.
+    s.schedule_machine_backoff("vm-b", now_ns, .Some("unreachable"))
+    assert s.sidebar.machines[2].next_connect_at_ns == now_ns + 1_000_000_000u64
+    assert s.sidebar.machines[2].connect_attempts == 1u32
+    s.schedule_machine_backoff("vm-b", now_ns, .Some("unreachable"))
+    assert s.sidebar.machines[2].next_connect_at_ns == now_ns + 2_000_000_000u64
+    assert s.sidebar.machines[2].connect_attempts == 2u32
+
+    s.set_machine_status("vm-a", .Connected, .None)
+    s.set_machine_status("vm-b", .Connected, .None)
+    assert s.sidebar.machines[2].connect_attempts == 0u32
+    assert s.next_ssh_reconnect_deadline_ns(now_ns) is .None
+}
+
+test "notification events queue deep-link payloads and route clicks" {
+    let s = desktop.state.AppState.new()
+    s.upsert_bot(desktop.state.BotItem { bot_id: "forge", name: "Forge" })
+    s.sidebar.chats.push(desktop.state.ChatItem { chat_id: "forge-home", bot_id: "forge", title: "Home", is_home: true })
+    s.upsert_ticket(desktop.state.TicketItem { ticket_id: "t-9", bot_id: "forge", chat_id: "forge-home", title: "Fix bug" })
+
+    // Approval requested notification.
+    let apr = protocol.ApprovalDto {
+        approval_id: "apr-1",
+        bot_id: "forge",
+        chat_id: "forge-home",
+        ticket_id: .Some("t-9"),
+        kind: "permission",
+        payload_json: "{\"command\":\"git push\"}",
+    }
+    s.apply_event(protocol.EventEnvelope {
+        seq: 1u64,
+        event_type: protocol.EVENT_APPROVAL_REQUESTED,
+        entity_id: "apr-1",
+        payload_json: std.json.encode(apr),
+        occurred_on: "2026-12-30T19:00:00Z",
+    })
+    assert s.pending_notifications.len() == 1u64
+    assert s.pending_notifications[0].identifier == "bot:forge|chat:forge-home|ticket:t-9"
+
+    // Worker failed notification.
+    let wk = protocol.WorkerDto {
+        worker_id: "w-1",
+        bot_id: "forge",
+        chat_id: "forge-home",
+        title: "Run tests",
+        summary: "Assertion failed",
+        status: "failed",
+    }
+    s.apply_event(protocol.EventEnvelope {
+        seq: 2u64,
+        event_type: protocol.EVENT_WORKER_FAILED,
+        entity_id: "w-1",
+        payload_json: std.json.encode(wk),
+        occurred_on: "2026-12-30T19:01:00Z",
+    })
+    assert s.pending_notifications.len() == 2u64
+    assert s.pending_notifications[1].title.contains("Worker failed")
+
+    // Wake fired notification.
+    s.upsert_wake(desktop.state.WakeItem { wake_id: "wk-1", bot_id: "forge", chat_id: .Some("forge-home"), name: "Morning brief" })
+    s.apply_event(protocol.EventEnvelope {
+        seq: 3u64,
+        event_type: protocol.EVENT_WAKE_FIRED,
+        entity_id: "wk-1",
+        payload_json: "{\"wake_id\":\"wk-1\",\"bot_id\":\"forge\",\"last_event\":\"Brief ready\"}",
+        occurred_on: "2026-12-30T19:02:00Z",
+    })
+    assert s.pending_notifications.len() == 3u64
+    assert s.pending_notifications[2].title.contains("Morning brief")
+
+    // Notifications disabled suppresses queueing.
+    s.settings.notifications_enabled = false
+    s.queue_notification("Ignored", "body", .None, "forge", "forge-home", "")
+    assert s.pending_notifications.len() == 3u64
+
+    // Deep-link click activates window and navigates directly to ticket.
+    let parsed = desktop.hosts.parse_notification_payload("bot:forge|chat:forge-home|ticket:t-9")
+    if parsed is .Some(link) {
+        assert s.apply_notification_deep_link(link)
+        assert s.active_view == .Ticket
+        assert s.board.selected_ticket_id == .Some("t-9")
+        assert s.pending_window_activate
+    } else {
+        assert false
+    }
+}
+
+test "Keychain connector UI clears transient secret value and surfaces status" {
+    let s = desktop.state.AppState.new()
+    s.upsert_bot(desktop.state.BotItem { bot_id: "forge", name: "Forge" })
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    let cmds = ui.Cmds<desktop.views.Msg>.new()
+    desktop.views.on_msg_at(mut s, .SetConnectorName { value: "Linear" }, mut cmds, 1u64)
+    desktop.views.on_msg_at(mut s, .SetConnectorTarget { value: "https://mcp.linear.app/sse" }, mut cmds, 2u64)
+    desktop.views.on_msg_at(mut s, .SetConnectorSecretRef { value: "{{secret:LINEAR_API_KEY}}" }, mut cmds, 3u64)
+    desktop.views.on_msg_at(mut s, .SetConnectorSecretValue { value: "lin_api_test_placeholder" }, mut cmds, 4u64)
+    desktop.views.on_msg_at(mut s, .SubmitAddConnector { bot_id: "forge" }, mut cmds, 5u64)
+
+    // Transient secret value must be cleared immediately and queued only for Keychain storage.
+    // Do NOT queue pending_secret_check_ref in the same tick as pending_secret_store (avoids
+    // overwriting last_secret_status and hiding daemon sync errors).
+    assert s.settings.connector_secret_value.is_empty()
+    assert s.settings.pending_secret_store == .Some(("LINEAR_API_KEY", "lin_api_test_placeholder"))
+    assert s.settings.pending_secret_check_ref is .None
+    assert s.sidebar.bots[0].connectors.len() == 1u64
+    assert s.sidebar.bots[0].connectors[0].secret_ref == "{{secret:LINEAR_API_KEY}}"
+
+    // Deleting the sole connector referencing a Keychain key queues Keychain + daemon delete.
+    let cid = s.sidebar.bots[0].connectors[0].connector_id.clone()
+    s.settings.pending_secret_store = .None
+    desktop.views.on_msg_at(mut s, .RemoveBotConnector { bot_id: "forge", connector_id: cid }, mut cmds, 6u64)
+    assert s.settings.pending_secret_delete == .Some("LINEAR_API_KEY")
+
+    // Submitting a connector with a ref but NO secret value still checks Keychain existence.
+    desktop.views.on_msg_at(mut s, .SetConnectorName { value: "GitHub" }, mut cmds, 7u64)
+    desktop.views.on_msg_at(mut s, .SetConnectorTarget { value: "https://mcp.github.example/sse" }, mut cmds, 8u64)
+    desktop.views.on_msg_at(mut s, .SetConnectorSecretRef { value: "{{secret:GH_TOKEN}}" }, mut cmds, 9u64)
+    desktop.views.on_msg_at(mut s, .SetConnectorSecretValue { value: "" }, mut cmds, 10u64)
+    desktop.views.on_msg_at(mut s, .SubmitAddConnector { bot_id: "forge" }, mut cmds, 11u64)
+    assert s.settings.pending_secret_store is .None
+    assert s.settings.pending_secret_check_ref == .Some("{{secret:GH_TOKEN}}")
+}
+
+test "notification truncation respects UTF-8 char boundaries across byte 180" {
+    let s = desktop.state.AppState.new()
+    // Build strings whose multi-byte chars straddle byte 180 (2B 'á', 3B '€', 4B emoji).
+    let prefix_179 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert prefix_179.len() == 179u64
+
+    let with_euro = "${prefix_179}€€€€"
+    s.queue_notification("Euro", with_euro, .None, "forge", "forge-home", "t-1")
+    let euro_body = s.pending_notifications[0].body.clone()
+    assert euro_body.ends_with("…")
+    assert euro_body.len() == 179u64 + "…".len()
+
+    let with_aacute = "${prefix_179}áááá"
+    s.queue_notification("Aacute", with_aacute, .None, "forge", "forge-home", "t-2")
+    let aacute_body = s.pending_notifications[1].body.clone()
+    assert aacute_body.ends_with("…")
+    assert aacute_body.len() == 179u64 + "…".len()
+
+    let with_emoji = "${prefix_179}🔥🔥🔥🔥"
+    s.queue_notification("Emoji", with_emoji, .None, "forge", "forge-home", "t-3")
+    let emoji_body = s.pending_notifications[2].body.clone()
+    assert emoji_body.ends_with("…")
+    assert emoji_body.len() == 179u64 + "…".len()
+}
+
+test "set_machine_status clears offline_since on reconnect" {
+    let s = desktop.state.AppState.new()
+    s.upsert_machine(desktop.state.MachineEntry {
+        machine_id: "vm-off",
+        name: "VM Off",
+        kind: "ssh",
+        ssh_target: "u@vm-off",
+        status: .Offline,
+        offline_since: .Some("2026-12-30T19:00:00Z"),
+    })
+    assert s.sidebar.machines[1].offline_since == .Some("2026-12-30T19:00:00Z")
+    s.set_machine_status("vm-off", .Connected, .None)
+    assert s.sidebar.machines[1].offline_since is .None
+}
+
+test "notification deep-link clears modal and Escape/CloseModal clear secret draft" {
+    let s = desktop.state.AppState.new()
+    s.upsert_bot(desktop.state.BotItem { bot_id: "forge", name: "Forge" })
+    s.sidebar.chats.push(desktop.state.ChatItem { chat_id: "forge-home", bot_id: "forge", title: "Home", is_home: true })
+
+    // Bot branch clears active modal.
+    s.active_modal = .BotSettings { bot_id: "forge", tab: .SkillsAndConnectors }
+    assert s.apply_notification_deep_link(desktop.hosts.NotificationDeepLink { bot_id: "forge", chat_id: "forge-home", ticket_id: "" })
+    assert s.active_modal == .None
+
+    // Chat-only branch clears active modal.
+    s.active_modal = .CommandPalette
+    assert s.apply_notification_deep_link(desktop.hosts.NotificationDeepLink { bot_id: "", chat_id: "forge-home", ticket_id: "" })
+    assert s.active_modal == .None
+
+    // Escape closes the innermost add_connector_open sheet first and clears connector_secret_value.
+    s.active_modal = .BotSettings { bot_id: "forge", tab: .SkillsAndConnectors }
+    s.settings.add_connector_open = true
+    s.settings.connector_secret_value = "transient_secret_draft_1"
+    s.handle_escape_shortcut()
+    assert s.active_modal == .BotSettings { bot_id: "forge", tab: .SkillsAndConnectors }
+    assert !s.settings.add_connector_open
+    assert s.settings.connector_secret_value.is_empty()
+    // Second Escape closes BotSettings.
+    s.handle_escape_shortcut()
+    assert s.active_modal == .None
+
+    // CloseModal clears connector_secret_value.
+    let cmds = ui.Cmds<desktop.views.Msg>.new()
+    s.active_modal = .BotSettings { bot_id: "forge", tab: .SkillsAndConnectors }
+    s.settings.add_connector_open = true
+    s.settings.connector_secret_value = "transient_secret_draft_2"
+    desktop.views.on_msg_at(mut s, .CloseModal, mut cmds, 1u64)
+    assert s.active_modal == .None
+    assert !s.settings.add_connector_open
+    assert s.settings.connector_secret_value.is_empty()
+}
+
+test "CheckMachine keeps Connected host Connected, Skipped reconciles status, and idle Connecting does not spin" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess, std.sys.SystemFs } {
+        let now_ns: u64 = 50_000_000_000u64
+        let reg = desktop.hosts.HostRegistry.new()
+        defer desktop.hosts.HostRegistry.close(move reg)
+        reg.register(desktop.hosts.MachineConfig {
+            machine_id: "vm-live",
+            name: "VM Live",
+            kind: "ssh",
+            ssh_target: "u@vm-live",
+        })?
+        // Simulate a connected SSH host in registry and UI.
+        reg.hosts[0].status = .Connected
+        let s = desktop.state.AppState.new()
+        s.upsert_machine(desktop.state.MachineEntry {
+            machine_id: "vm-live",
+            name: "VM Live",
+            kind: "ssh",
+            ssh_target: "u@vm-live",
+            status: .Connecting,
+            live_fd: .Some(7i32),
+            ssh_connect_in_flight: false,
+        })
+
+        // Stuck UI .Connecting without pending tick or in-flight flag must NOT schedule 10 Hz timer.
+        assert s.next_ssh_reconnect_deadline_ns(now_ns) is .None
+
+        // Reconciling a .Skipped step for a .Connected registry host restores UI to .Connected.
+        assert reconcile_skipped_ssh_status(mut reg, mut s, "vm-live", now_ns)
+        assert s.sidebar.machines[1].status == .Connected
+        assert !s.pending_ssh_reconnect_tick
+
+        // Reconciling a .Skipped step when registry is .Offline moves UI out of .Connecting with backoff.
+        reg.hosts[0].status = .Offline
+        s.set_machine_status("vm-live", .Connecting, .None)
+        assert reconcile_skipped_ssh_status(mut reg, mut s, "vm-live", now_ns)
+        assert s.sidebar.machines[1].status == .Offline
+        assert s.sidebar.machines[1].next_connect_at_ns > now_ns
+
+        // check_ssh_machine on a .VersionMismatch host disconnects registry first before setting .Connecting.
+        reg.hosts[0].status = .VersionMismatch
+        check_ssh_machine(mut reg, mut s, "vm-live")
+        assert reg.host_status("vm-live") == .Some(.Offline)
+        assert s.sidebar.machines[1].status == .Connecting
+        assert s.sidebar.machines[1].ssh_connect_in_flight
+        assert s.pending_ssh_reconnect_tick
+        assert s.next_ssh_reconnect_deadline_ns(now_ns) == .Some(now_ns + 100_000_000u64)
+
+        // CheckMachine on a .Connected SSH host whose RPC is unavailable does NOT wedge in .Connecting.
+        reg.hosts[0].status = .Connected
+        s.set_machine_status("vm-live", .Connected, .None)
+        s.pending_ssh_reconnect_tick = false
+        check_ssh_machine(mut reg, mut s, "vm-live")
+        assert s.sidebar.machines[1].status != .Connecting
+        assert !s.pending_ssh_reconnect_tick
+    }
+}
+
+test "resolve_linux_daemon_bin_from finds sibling and Resources bundle paths before fallback" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-bots-linux-bin-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let macos_dir = "$base/Forjar Bots.app/Contents/MacOS"
+        let res_dir = "$base/Forjar Bots.app/Contents/Resources"
+        std.sys.Fs.make_dir_all(macos_dir)?
+        std.sys.Fs.make_dir_all(res_dir)?
+        let argv0 = "$macos_dir/forjar-bots"
+
+        // Absent everywhere -> falls back to out/forjar-botsd-linux.
+        assert resolve_linux_daemon_bin_from(argv0, "$base/home") == "out/forjar-botsd-linux"
+
+        // Present in Contents/Resources/ -> finds bundled path.
+        let res_bin = "$res_dir/forjar-botsd-linux"
+        std.sys.write_text(res_bin, "stub")?
+        assert resolve_linux_daemon_bin_from(argv0, "$base/home") == res_bin
+
+        // Present as sibling in Contents/MacOS/ -> prefers sibling.
+        let sib_bin = "$macos_dir/forjar-botsd-linux"
+        std.sys.write_text(sib_bin, "stub")?
+        assert resolve_linux_daemon_bin_from(argv0, "$base/home") == sib_bin
+    }
+}
+
+test "an RPC response marks a sending message as sent and reverts a failed chat send or approval" {
+    let s = desktop.state.AppState.new()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    s.upsert_bot(desktop.state.BotItem { bot_id: "b-1", name: "Forge" })
+    let cid = s.sidebar.chats[0].chat_id.clone()
+    s.select_chat(cid)
+
+    // Successful ChatSend transitions Sending -> Sent.
+    s.append_block(desktop.state.StreamBlock {
+        block_id: "msg-ok",
+        chat_id: cid.clone(),
+        kind: .UserText,
+        text: "hello",
+        delivery: .Sending,
+    })
+    apply_rpc_response_with_meta(
+        mut s,
+        "local",
+        protocol.METHOD_CHAT_SEND,
+        "{}",
+        protocol.RpcResponse.success("req-ok", "{}"),
+        .Some(desktop.state.PendingRpcMeta {
+            kind: .ChatSend,
+            target_id: cid.clone(),
+            block_id: "msg-ok",
+            original_draft: "hello",
+        }),
+    )
+    if s.chat.windows.get_view_str(cid) is .Some(w) {
+        assert w.blocks[0].delivery == .Sent
+    } else {
+        assert false
+    }
+
+    // Failed ChatSend marks Failed, restores draft, clears streaming, and pushes error toast.
+    s.append_block(desktop.state.StreamBlock {
+        block_id: "msg-bad",
+        chat_id: cid.clone(),
+        kind: .UserText,
+        text: "deploy prod",
+        delivery: .Sending,
+    })
+    s.set_chat_streaming(cid, true)
+    apply_rpc_response_with_meta(
+        mut s,
+        "local",
+        protocol.METHOD_CHAT_SEND,
+        "{}",
+        protocol.RpcResponse.failure("req-bad", "IoError", "daemon unreachable"),
+        .Some(desktop.state.PendingRpcMeta {
+            kind: .ChatSend,
+            target_id: cid.clone(),
+            block_id: "msg-bad",
+            original_draft: "deploy prod",
+        }),
+    )
+    assert !s.is_chat_streaming(cid)
+    assert s.chat.composer.text == "deploy prod"
+    assert !s.toasts.is_empty()
+    if s.chat.windows.get_view_str(cid) is .Some(w) {
+        assert w.blocks[1].delivery == .Failed
+    } else {
+        assert false
+    }
+
+    // Failed ApprovalResolve restores approval item and marks block unanswered.
+    let apr = desktop.state.InboxApprovalItem {
+        approval_id: "apr-1",
+        machine_id: "local",
+        bot_id: "b-1",
+        chat_id: cid.clone(),
+        kind: "permission",
+        title: "Command permission",
+        summary: "ls",
+        command: "ls",
+    }
+    s.push_inbox_approval_at(apr.clone(), 1_000_000_000u64)
+    s.append_block_at(desktop.state.StreamBlock {
+        block_id: "blk-apr",
+        chat_id: cid.clone(),
+        kind: .Permission,
+        text: "ls",
+        approval_id: .Some("apr-1"),
+    }, 1_000_000_000u64)
+    s.mark_approval_answered("apr-1", "Allowed")
+    apply_rpc_response_with_meta(
+        mut s,
+        "local",
+        protocol.METHOD_APPROVAL_RESOLVE,
+        "{}",
+        protocol.RpcResponse.failure("req-apr", "Offline", "connection lost"),
+        .Some(desktop.state.PendingRpcMeta {
+            kind: .ApprovalResolve,
+            target_id: "apr-1",
+            prev_approval: .Some(apr),
+            prev_approval_label: "Allowed",
+        }),
+    )
+    assert s.inbox.needs_you.len() == 1u64
+    if s.chat.windows.get_view_str(cid) is .Some(w) {
+        assert !w.blocks[2].answered
+    } else {
+        assert false
+    }
+}
+
+test "reconciling a machine's terminals drops stale PTY writes and queues list and attach without advancing last_seq" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess, std.sys.SystemFs } {
+        let reg = desktop.hosts.HostRegistry.new()
+        defer desktop.hosts.HostRegistry.close(move reg)
+        reg.register(desktop.hosts.MachineConfig {
+            machine_id: "local",
+            name: "This Mac",
+            kind: "local",
+            local_sock: "/tmp/fb-reconcile-test.sock",
+        })?
+        reg.set_announced_seq("local", 99u64)
+        assert reg.reconnect_since_seq("local") == 0u64
+        assert reg.hosts[0].announced_seq == 99u64
+        reg.record_seq("local", 7u64)
+        assert reg.reconnect_since_seq("local") == 7u64
+
+        let s = desktop.state.AppState.new()
+        s.conn_status = .Connected
+        s.sidebar.machines[0].status = .Connected
+        let tid = s.next_terminal_id_hex()
+        let _ = s.open_terminal_tab(desktop.state.TerminalTabItem { tab_id: tid.clone(), machine_id: "local", connected: false })
+        assert s.enqueue_terminal_write("local", tid, std.bytes.of_str("echo stale\n"))
+
+        reconcile_machine_terminals(mut reg, mut s, "local")
+        assert s.terminals.pending_writes.is_empty()
+        assert s.pending_rpcs.len() == 2u64
+        assert s.pending_rpcs[0].method == protocol.METHOD_TERMINAL_LIST
+        assert s.pending_rpcs[1].method == protocol.METHOD_TERMINAL_ATTACH
+        assert s.pending_rpcs[1].params_json.contains(tid)
+
+        // reset_seq moves last_seq downward on DB reset, while record_seq stays monotonic.
+        reg.record_seq("local", 42u64)
+        reg.record_seq("local", 10u64)
+        assert reg.reconnect_since_seq("local") == 42u64
+        reg.reset_seq("local", 0u64)
+        assert reg.reconnect_since_seq("local") == 0u64
+    }
+}
+
+test "sending from Home while connecting creates no phantom chat, queues no RPC and stays on Home" {
+    let s = desktop.state.AppState.new()
+    s.conn_status = .Connecting
+    s.sidebar.machines[0].status = .Connecting
+    s.upsert_bot(desktop.state.BotItem { bot_id: "b-1", name: "Forge" })
+    s.active_view = .Home
+    s.home.bot_id = .Some("b-1")
+    s.home.draft.set_text("hello from home")
+    let initial_chat_count = s.sidebar.chats.len()
+    let cmds = ui.Cmds<desktop.views.Msg>.new()
+
+    desktop.views.on_msg_at(mut s, .SubmitHomePrompt, mut cmds, 1_000_000_000u64)
+
+    assert s.active_view == .Home
+    assert s.sidebar.chats.len() == initial_chat_count
+    assert s.pending_rpcs.is_empty()
+    assert s.home.draft.text == "hello from home"
+    assert s.home.error is .Some(_)
+    assert !s.toasts.is_empty()
+}
+
+test "a failed approval resolve restores single and multi-question text drafts" {
+    let s = desktop.state.AppState.new()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    s.upsert_bot(desktop.state.BotItem { bot_id: "b-1", name: "Forge" })
+    let cid = s.sidebar.chats[0].chat_id.clone()
+    s.select_chat(cid)
+
+    let t0: u64 = 1_000_000_000u64
+    let qs: Vec<desktop.state.QuestionPromptItem> = [
+        desktop.state.QuestionPromptItem { question: "Env?", options: ["dev", "prod"] },
+        desktop.state.QuestionPromptItem { question: "Region?", options: ["eu", "us"] },
+    ]
+    let apr = desktop.state.InboxApprovalItem {
+        approval_id: "apr-mq",
+        machine_id: "local",
+        bot_id: "b-1",
+        chat_id: cid.clone(),
+        kind: "question",
+        title: "Questions from bot",
+        summary: "2 questions waiting",
+        command: "Env?",
+        questions: qs.clone(),
+    }
+    s.push_inbox_approval_at(apr, t0)
+    s.append_block_at(desktop.state.StreamBlock {
+        block_id: "blk-mq",
+        chat_id: cid.clone(),
+        kind: .Question,
+        text: "Env?",
+        approval_id: .Some("apr-mq"),
+        approval_kind: "question",
+        questions: qs,
+    }, t0)
+
+    let q0_key = desktop.state.question_answer_key("apr-mq", 0u64)
+    let q1_key = desktop.state.question_answer_key("apr-mq", 1u64)
+    s.set_question_text_draft("apr-mq", "custom single")
+    s.set_question_text_draft(q0_key, "staging")
+    s.set_question_text_draft(q1_key, "eu-west-1")
+
+    let cmds = ui.Cmds<desktop.views.Msg>.new()
+    desktop.views.on_msg_at(mut s, .ResolveApproval { approval_id: "apr-mq", allow: true }, mut cmds, t0 + 600_000_000u64)
+
+    assert s.pending_rpcs.len() == 1u64
+    assert s.question_text_draft("apr-mq").is_empty()
+    assert s.question_text_draft(q0_key).is_empty()
+    assert s.question_text_draft(q1_key).is_empty()
+
+    let rpc_id = s.pending_rpcs[0].rpc_id.clone()
+    let meta_opt = s.take_pending_rpc_meta(rpc_id)
+    assert meta_opt is .Some(_)
+    apply_rpc_response_with_meta(
+        mut s,
+        "local",
+        protocol.METHOD_APPROVAL_RESOLVE,
+        "{}",
+        protocol.RpcResponse.failure("req-mq", "Offline", "connection lost"),
+        move meta_opt,
+    )
+
+    assert s.question_text_draft("apr-mq") == "custom single"
+    assert s.question_text_draft(q0_key) == "staging"
+    assert s.question_text_draft(q1_key) == "eu-west-1"
+    assert s.inbox.needs_you.len() == 1u64
+}
+
+test "a terminal.list response queues one terminal.attach for each new or unattached live terminal" {
+    let s = desktop.state.AppState.new()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    let tid_conn = s.next_terminal_id_hex()
+    let tid_unatt = s.next_terminal_id_hex()
+    let tid_new = s.next_terminal_id_hex()
+    let _ = s.open_terminal_tab(desktop.state.TerminalTabItem { tab_id: tid_conn.clone(), machine_id: "local", connected: true })
+    let _ = s.open_terminal_tab(desktop.state.TerminalTabItem { tab_id: tid_unatt.clone(), machine_id: "local", connected: false })
+
+    let list_items: Vec<protocol.TerminalDto> = [
+        protocol.TerminalDto { terminal_id: tid_conn.clone(), cwd: "/a", shell: "/bin/zsh", rows: 24u16, cols: 80u16, pid: 1u32, alive: true },
+        protocol.TerminalDto { terminal_id: tid_unatt.clone(), cwd: "/b", shell: "/bin/zsh", rows: 24u16, cols: 80u16, pid: 2u32, alive: true },
+        protocol.TerminalDto { terminal_id: tid_new.clone(), cwd: "/c", shell: "/bin/zsh", rows: 24u16, cols: 80u16, pid: 3u32, alive: true },
+    ]
+    let list_json = std.json.encode(list_items)
+    apply_rpc_response(mut s, "local", protocol.METHOD_TERMINAL_LIST, "{}", protocol.RpcResponse.success("req-tl1", list_json))
+
+    assert s.terminals.tabs.len() == 3u64
+    let attach_unatt: u64 = 0u64
+    let attach_new: u64 = 0u64
+    let attach_conn: u64 = 0u64
+    for rpc in s.pending_rpcs {
+        if rpc.method == protocol.METHOD_TERMINAL_ATTACH {
+            if rpc.params_json.contains(tid_unatt) { attach_unatt += 1u64 }
+            if rpc.params_json.contains(tid_new) { attach_new += 1u64 }
+            if rpc.params_json.contains(tid_conn) { attach_conn += 1u64 }
+        }
+    }
+    assert attach_conn == 0u64
+    assert attach_unatt == 1u64
+    assert attach_new == 1u64
+}
+
+test "a refused template apply keeps the modal open and an already applied one closes it" {
+    let s = desktop.state.AppState.new()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    s.active_modal = .CreateBot
+    s.templates.mode = .Template
+    s.templates.applying = true
+
+    let refused = protocol.RpcResponse.failure("req-1", protocol.ERR_TEAM_TEMPLATE_CONFLICT, "bot 'bot-1' already exists")
+    apply_rpc_response(mut s, "local", protocol.METHOD_TEAM_TEMPLATE_APPLY, "{}", refused)
+    assert s.active_modal == .CreateBot
+    assert !s.templates.applying
+    assert s.templates.error == .Some("bot 'bot-1' already exists")
+
+    let done = protocol.TeamTemplateApplyResult { request_id: "req-1", bot_id: "bot-1", already_applied: true }
+    apply_rpc_response(mut s, "local", protocol.METHOD_TEAM_TEMPLATE_APPLY, "{}", protocol.RpcResponse.success("req-2", std.json.encode(done)))
+    assert s.active_modal == .None
+    assert s.templates.mode == .Blank
+    assert s.templates.error.is_none()
+
+    // The response beats the events: the new bot is selected when its home chat arrives.
+    assert s.sidebar.selected_bot != .Some("bot-1")
+    s.apply_event(protocol.EventEnvelope {
+        seq: 1u64,
+        event_type: protocol.EVENT_CHAT_CREATED,
+        entity_id: "chat-home",
+        occurred_on: "2026-12-31T10:00:00Z",
+        payload_json: std.json.encode(protocol.ChatDto { chat_id: "chat-home", bot_id: "bot-1", title: "Home Chat", is_home: true }),
+    })
+    assert s.sidebar.selected_bot == .Some("bot-1")
+    assert s.chat.active_chat_id == .Some("chat-home")
+}
+
+test "loading a chat asks for the detail of its open tickets so their cards can show stages" {
+    let s = desktop.state.AppState.new()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    s.upsert_ticket(desktop.state.TicketItem { ticket_id: "t-here", number: 1u64, title: "Here", bot_id: "b", chat_id: "chat-a" })
+    s.upsert_ticket(desktop.state.TicketItem { ticket_id: "t-else", number: 2u64, title: "Elsewhere", bot_id: "b", chat_id: "chat-b" })
+    s.upsert_ticket(desktop.state.TicketItem { ticket_id: "t-done", number: 3u64, title: "Done", bot_id: "b", chat_id: "chat-a", status: "closed" })
+    s.pending_rpcs = []
+
+    let params = std.json.encode(protocol.ChatBlocksParams { chat_id: "chat-a", since_seq: 0u64, limit: 500u64 })
+    apply_rpc_response(mut s, "local", protocol.METHOD_CHAT_BLOCKS, params, protocol.RpcResponse.success("req-1", "[]"))
+
+    assert s.pending_rpcs.len() == 1u64
+    assert s.pending_rpcs[0].method == protocol.METHOD_TICKET_GET
+    assert s.pending_rpcs[0].params_json.contains("t-here")
+}
+
+test "a memory save the daemon refuses as stale reads the file again and keeps the owner's text" {
+    let s = desktop.state.AppState.new()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    s.upsert_bot(desktop.state.BotItem { bot_id: "b1", name: "Forge", permission: "full" })
+    s.upsert_bot(desktop.state.BotItem { bot_id: "b2", name: "Ada", permission: "full" })
+    s.settings.bot_memory_draft_bot_id = "b1"
+    s.set_bot_memory_from_reload("b1", "# Memory\n")
+    s.set_bot_memory("b1", "# Memory\nowner note\n")
+    s.settings.bot_memory_dirty = true
+    let .Some(save) = s.take_memory_save("b1") else {
+        assert false
+        return
+    }
+    let params = std.json.encode(save)
+    let refused = protocol.RpcResponse.failure("", protocol.ERR_MEMORY_CONFLICT, "MEMORY.md changed on disk")
+    apply_rpc_response_with_meta(mut s, desktop.hosts.LOCAL_MACHINE_ID, protocol.METHOD_BOT_MEMORY_WRITE, params, refused, .None)
+    assert s.settings.bot_memory_dirty
+    let reads: u64 = 0u64
+    for rpc in s.pending_rpcs {
+        if rpc.method == protocol.METHOD_BOT_MEMORY_READ {
+            reads += 1u64
+        }
+    }
+    assert reads == 1u64
+
+    // The owner looks at another bot before the answer arrives: the refused text is still theirs.
+    s.load_bot_memory_draft("b2")
+    s.set_bot_memory_from_reload("b1", "# Memory\nbot learning\n")
+    let .Some(again) = s.take_memory_save("b1") else {
+        assert false
+        return
+    }
+    assert again.content == "# Memory\nowner note\n"
+    assert again.expected_base_hash == .Some(desktop.state.memory_content_hash("# Memory\nbot learning\n"))
+}

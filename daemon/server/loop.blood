@@ -1,0 +1,866 @@
+/// Single-thread daemon event loop, deadline timers, sleep detection, wake sweeping, and signals.
+namespace daemon.server
+
+/// Pure deadline calculator for `run_loop`'s `std.sys.Poll.wait`.
+/// Returns `.None` when nothing is active or scheduled (true `0.0%` CPU idle sleep).
+@derive(std.Eq, std.Show)
+pub struct LoopDeadlines {
+    pub now_mono_ns: u64
+    pub wake_timeout_ns: Option<u64> = .None
+    pub pending_delivery_timeout_ns: Option<u64> = .None
+    pub worker_sleep_timeout_ns: Option<u64> = .None
+    pub engine_evict_deadline_ns: Option<u64> = .None
+    pub interrupt_deadline_ns: Option<u64> = .None
+    pub kill_deadline_ns: Option<u64> = .None
+    pub maintenance_deadline_ns: Option<u64> = .None
+    pub needs_heartbeat: bool = false
+    pub has_term_more_pending: bool = false
+}
+
+/// How long the loop waits before retrying a background step that hit a storage error, so a
+/// persistent failure cannot spin the CPU. I/O readiness still wakes the loop immediately.
+pub const STORAGE_RETRY_NS: u64 = 5_000_000_000
+
+/// A storage error never leaves the event loop: drop the open transaction and record it.
+fn log_storage_failure(mut db: bsqlite.Database, paths: daemon.storage.Paths, stage: str, err: bsqlite.Error) needs { std.sys.Fs, std.sys.Clock } {
+    daemon.storage.rollback_quiet(mut db)
+    daemon.storage.append_log(paths, "ERROR storage failure isolated stage=[$stage] error=${err}")
+}
+
+/// `log_storage_failure` for work no client is waiting on, which the loop will retry.
+fn isolate_background_failure(mut state: ServerState, mut db: bsqlite.Database, stage: str, err: bsqlite.Error) needs { std.sys.Fs, std.sys.Clock } {
+    state.storage_retry = true
+    log_storage_failure(mut db, state.paths, stage, err)
+}
+
+fn min_timeout(cur: Option<u64>, candidate: u64) -> Option<u64> {
+    match cur {
+        .None => .Some(candidate)
+        .Some(existing) if candidate < existing => .Some(candidate)
+        _ => cur
+    }
+}
+
+fn remaining_ns(now_mono_ns: u64, deadline_ns: Option<u64>) -> Option<u64> {
+    let .Some(dl) = deadline_ns else { return .None }
+    if dl <= now_mono_ns { .Some(0) } else { .Some(dl - now_mono_ns) }
+}
+
+pub fn next_loop_timeout_ns(d: LoopDeadlines) -> Option<u64> {
+    if d.has_term_more_pending {
+        return .Some(0)
+    }
+    let best: Option<u64> = .None
+    if d.wake_timeout_ns is .Some(wt) {
+        best = min_timeout(best, wt)
+    }
+    if d.pending_delivery_timeout_ns is .Some(pt) {
+        best = min_timeout(best, pt)
+    }
+    if d.worker_sleep_timeout_ns is .Some(ws) {
+        best = min_timeout(best, ws)
+    }
+    if remaining_ns(d.now_mono_ns, d.engine_evict_deadline_ns) is .Some(er) {
+        best = min_timeout(best, er)
+    }
+    if remaining_ns(d.now_mono_ns, d.interrupt_deadline_ns) is .Some(ir) {
+        best = min_timeout(best, ir)
+    }
+    if remaining_ns(d.now_mono_ns, d.kill_deadline_ns) is .Some(kr) {
+        best = min_timeout(best, kr)
+    }
+    if remaining_ns(d.now_mono_ns, d.maintenance_deadline_ns) is .Some(mr) {
+        best = min_timeout(best, mr)
+    }
+    if d.needs_heartbeat {
+        best = min_timeout(best, daemon.engines.HEARTBEAT_NS)
+    }
+    best
+}
+
+/// After a storage error the loop retries in exactly `STORAGE_RETRY_NS`: no sooner, to avoid a spin,
+/// and no later, whatever the next timer is.
+pub fn loop_poll_timeout_ns(next_timeout_ns: Option<u64>, storage_retry: bool) -> Option<u64> {
+    if storage_retry { .Some(STORAGE_RETRY_NS) } else { next_timeout_ns }
+}
+
+/// Returns `true` when wall clock jumped ahead of monotonic clock by more than `SLEEP_JUMP_THRESHOLD_NS` (macOS sleep/wake).
+pub fn did_system_sleep(last_wall_ns: i64, now_wall_ns: i64, last_mono_ns: u64, now_mono_ns: u64) -> bool {
+    if last_wall_ns <= 0 || now_wall_ns <= last_wall_ns || now_mono_ns < last_mono_ns {
+        return false
+    }
+    let wall_delta = (now_wall_ns - last_wall_ns).to_u64()
+    let mono_delta = now_mono_ns - last_mono_ns
+    wall_delta > mono_delta + SLEEP_JUMP_THRESHOLD_NS
+}
+
+/// Checks whether a socket path belongs to a live daemon or is stale and safe to remove.
+pub fn ensure_socket_available(socket_path: str) needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { AlreadyRunningError, std.sys.IoError } {
+    if !std.sys.Fs.exists(socket_path)? {
+        return
+    }
+    let probe: Option<std.sys.IoKind> = try {
+        let fd = std.sys.Unix.connect(socket_path)?
+        std.sys.Net.close_quiet(move fd)
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some(kind)
+    }
+    match probe {
+        .None => fail AlreadyRunningError {}
+        .Some(kind) => match kind {
+            .NotFound => return
+            .Other { code } if code == std.os.ECONNREFUSED => {
+                let _ = daemon.storage.remove_quiet(socket_path)
+            }
+            _ => fail std.sys.IoError { kind, path: socket_path.clone() }
+        }
+    }
+}
+
+fn close_poller_quiet(mut poll: std.sys.Poller) -> bool needs { std.sys.Poll } {
+    try {
+        std.sys.Poll.close(mut poll)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn close_signals_quiet(move sigs: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    try {
+        std.sys.Signals.close(move sigs)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Settles what the previous run left in flight. It runs before any client connects: the events recorded
+/// here reach them through the replay on `system.hello`.
+fn recover_after_restart(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    recovered_at: str,
+) -> daemon.storage.RecoveryReport needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { bsqlite.Error } {
+    // Before `recover_on_startup`, which would stop the same workers without telling their parents.
+    let interrupted_workers = daemon.workers.stop_workers_interrupted_by_restart(mut db, recovered_at)?
+    let recovered = daemon.storage.recover_on_startup(mut db, recovered_at)?
+    let recovery = daemon.storage.RecoveryReport {
+        interrupted_blocks: recovered.interrupted_blocks,
+        stopped_workers: recovered.stopped_workers + interrupted_workers,
+        withdrawn_approvals: recovered.withdrawn_approvals,
+    }
+    let closed_batches = daemon.workers.close_all_open_terminal_batches(mut db, recovered_at)?
+    let reconciled = reconcile_on_startup(mut db, paths, recovered_at)?
+    daemon.storage.append_log(paths, "startup reconciliation closed_batches=${closed_batches.len()} knowledge_and_wake_run_events=${reconciled.len()}")
+    if recovery.interrupted_blocks > 0 || recovery.stopped_workers > 0 {
+        let _ = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_WORKER_STOPPED,
+            entity_id: "startup",
+            occurred_on: recovered_at.clone(),
+            payload_json: "{\"interrupted_blocks\":${recovery.interrupted_blocks},\"stopped_workers\":${recovery.stopped_workers},\"withdrawn_approvals\":${recovery.withdrawn_approvals}}",
+        })?
+    }
+    recovery
+}
+
+/// Starts the single-thread Unix socket daemon and blocks until `system.shutdown`, `SIGTERM`, or `SIGINT`.
+pub fn serve(paths: daemon.storage.Paths) needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Poll, std.sys.Net, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Process, pty.PtySys, std.os.Libc } fails { AlreadyRunningError, bsqlite.Error, std.sys.IoError } {
+    daemon.storage.prepare(paths)?
+    let socket = paths.socket()
+    ensure_socket_available(socket)?
+
+    if std.sys.Fs.exists(paths.migration_marker())? {
+        daemon.storage.append_log(paths, "previous migration did not finish; keeping ${paths.pre_migrate_backup()} untouched")
+    }
+    let db = daemon.storage.open(paths)?
+    defer bsqlite.Database.close(move db)
+    let recovered_at = daemon.storage.now_rfc3339()
+    let active_workers = daemon.workers.list_active_workers(mut db)?
+    let startup_pending_kills: Vec<daemon.workers.ProcIdentity> = []
+    let startup_killed_pids: u64 = 0
+    let startup_pid_mismatches: u64 = 0
+    for w in active_workers {
+        if w.pid is .Some(pid) && pid > 0 {
+            let (sent, mismatch, pk_opt) = daemon.workers.begin_terminate_worker_pid(w)
+            if sent {
+                startup_killed_pids += 1
+            }
+            if mismatch {
+                startup_pid_mismatches += 1
+            }
+            if pk_opt is .Some(identity) {
+                startup_pending_kills.push(identity)
+            }
+        }
+    }
+    let recovery = recover_after_restart(mut db, paths, recovered_at)?
+    let swept_fifos = daemon.storage.sweep_stale_engine_fifos(paths)
+    daemon.storage.append_log(paths, "daemon startup version=${daemon.storage.DAEMON_VERSION} sock=$socket interrupted=${recovery.interrupted_blocks} stopped_workers=${recovery.stopped_workers} startup_killed_pids=$startup_killed_pids startup_pid_mismatches=$startup_pid_mismatches withdrawn_approvals=${recovery.withdrawn_approvals} swept_fifos=$swept_fifos")
+    let backup_bytes = daemon.storage.backup_database(mut db, paths)?
+    daemon.storage.append_log(paths, "startup backup completed bytes=$backup_bytes")
+
+    let listener_fd = std.os.into_raw(std.sys.Unix.listen_with_mode(socket, LISTEN_BACKLOG, SOCKET_MODE)?)
+    let pid_file = paths.pid_file()
+    let pid_text = "${std.os.current_pid()}\n"
+    let _ = try {
+        daemon.storage.write_private_atomic(pid_file, pid_text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    defer {
+        std.sys.Net.close_quiet(std.os.from_raw(listener_fd))
+        let _ = daemon.storage.remove_quiet(socket)
+        let _ = daemon.storage.remove_quiet(pid_file)
+    }
+
+    let poll = std.sys.Poll.open()?
+    defer { let _ = close_poller_quiet(mut poll) }
+
+    let sigs = std.sys.Signals.open([.Term, .Int])?
+    defer { let _ = close_signals_quiet(move sigs) }
+
+    let state = new_state(paths)?
+    let startup_kill_dl = std.sys.Clock.now() + daemon.workers.KILL_GRACE_NS
+    for identity in startup_pending_kills {
+        state.pending_kills.push(PendingKill {
+            identity: identity.clone(),
+            deadline_ns: startup_kill_dl,
+        })
+    }
+    let path_count = if state.effective_path.is_empty() { 0u64 } else { std.text.split(state.effective_path, ":").len() }
+    daemon.storage.append_log(paths, "resolved effective PATH entries=$path_count")
+    let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+    let terminals: Vec<daemon.terminals.OwnerTerminal> = Vec.new_linear()
+    let io_err: Option<std.sys.IoError> = .None
+    try {
+        run_loop(mut state, mut children, mut terminals, mut db, mut poll, listener_fd, sigs)?
+    } catch {
+        std.sys.IoError { kind, path } => { io_err = .Some(std.sys.IoError { kind, path }) }
+    }
+    stop_all_terminals(mut state, move terminals, mut poll)
+    stop_all_engines_with_db(mut state, move children, mut db, mut poll)
+    flush_events(mut state, mut poll)
+    flush_all(mut state, mut poll)
+    close_all_clients(mut state, mut poll)
+    daemon.storage.append_log(paths, "daemon shutdown complete")
+    if io_err is .Some(e) { fail e }
+}
+
+fn pop_child(
+    mut children: Vec<daemon.engines.ChildProcess>,
+    chat_id: str,
+) -> Option<daemon.engines.ChildProcess> needs { std.sys.Process } {
+    let keep: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+    let found: Option<daemon.engines.ChildProcess> = .None
+    while !children.is_empty_linear() {
+        let p = children.pop_linear() catch { std.NotFound => break }
+        if p.chat_id == chat_id && found is .None {
+            match move std.mem.replace(mut found, .Some(move p)) {
+                .Some(old) => daemon.engines.abort_child(move old)
+                .None => {}
+            }
+        } else {
+            keep.push_linear(move p)
+        }
+    }
+    while !keep.is_empty_linear() {
+        let p = keep.pop_linear() catch { std.NotFound => break }
+        children.push_linear(move p)
+    }
+    keep.drain_with { move p =>
+        daemon.engines.abort_child(move p)
+    }
+    move found
+}
+
+fn collect_engine_deadlines(
+    state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+) -> (Option<u64>, Option<u64>, bool) needs { std.sys.Process } {
+    let evict_dl: Option<u64> = .None
+    let int_dl: Option<u64> = .None
+    let needs_hb = false
+    for k in state.engines.keys_view() {
+        let .Some(eng) = state.engines.get_view(k) else { continue }
+        if eng.turn_active || eng.handshake_stage != HANDSHAKE_READY {
+            needs_hb = true
+        }
+        if eng.interrupt_deadline_ns is .Some(dl) {
+            int_dl = min_timeout(int_dl, dl)
+        }
+        if eng.handshake_stage != HANDSHAKE_READY {
+            if eng.handshake_deadline_ns is .Some(hdl) {
+                int_dl = min_timeout(int_dl, hdl)
+            }
+        }
+        if !eng.turn_active && eng.worker_id.is_none() && eng.handshake_stage == HANDSHAKE_READY && eng.last_activity_ns > 0 {
+            evict_dl = min_timeout(evict_dl, eng.last_activity_ns + daemon.engines.IDLE_ENGINE_EVICT_NS)
+        }
+    }
+    if !needs_hb {
+        let keep: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        while !children.is_empty_linear() {
+            let p = children.pop_linear() catch { std.NotFound => break }
+            if p.has_unsaid() {
+                needs_hb = true
+            }
+            keep.push_linear(move p)
+        }
+        while !keep.is_empty_linear() {
+            let p = keep.pop_linear() catch { std.NotFound => break }
+            children.push_linear(move p)
+        }
+        keep.drain_with { move p =>
+            daemon.engines.abort_child(move p)
+        }
+    }
+    if !state.catalog_probes.is_empty() || !state.pr_watch_probes.is_empty() {
+        needs_hb = true
+    }
+    if earliest_catalog_deadline_ns(state) is .Some(cdl) {
+        int_dl = min_timeout(int_dl, cdl)
+    }
+    if earliest_pr_watch_deadline_ns(state) is .Some(pdl) {
+        int_dl = min_timeout(int_dl, pdl)
+    }
+    (evict_dl, int_dl, needs_hb)
+}
+
+fn earliest_kill_deadline_ns(state: ServerState) -> Option<u64> {
+    let best: Option<u64> = .None
+    for pk in state.pending_kills {
+        best = min_timeout(best, pk.deadline_ns)
+    }
+    best
+}
+
+fn process_pending_kills(mut state: ServerState, now_mono_ns: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if state.pending_kills.is_empty() {
+        return
+    }
+    let keep: Vec<PendingKill> = []
+    for pk in state.pending_kills {
+        if now_mono_ns >= pk.deadline_ns {
+            let escalated = daemon.workers.escalate_terminate_worker_pid(pk.identity)
+            if escalated {
+                daemon.storage.append_log(state.paths, "escalated SIGKILL for worker pid=${pk.identity.pid}")
+            }
+        } else {
+            keep.push(pk.clone())
+        }
+    }
+    state.pending_kills = keep
+}
+
+fn run_maintenance_if_due(
+    mut state: ServerState,
+    mut db: bsqlite.Database,
+    now_mono_ns: u64,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if state.next_maintenance_ns == 0 || now_mono_ns < state.next_maintenance_ns {
+        return
+    }
+    state.next_maintenance_ns = now_mono_ns + daemon.storage.BACKUP_INTERVAL_NS
+    let pruned: u64 = daemon.storage.prune_event_log(mut db, daemon.storage.EVENT_LOG_MAX_ROWS) catch {
+        bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader
+        | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage
+        | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full
+        | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch
+        | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => 0
+    }
+    let backed_up: u64 = daemon.storage.backup_database(mut db, state.paths) catch {
+        bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader
+        | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage
+        | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full
+        | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch
+        | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom
+        | std.sys.IoError { .. } => 0
+    }
+    daemon.storage.append_log(state.paths, "daily maintenance pruned_events=$pruned backup_bytes=$backed_up")
+}
+
+fn sweep_idle_workers_independent(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+) -> Option<u64> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Net } fails { bsqlite.Error } {
+    let now_ts = std.sys.Clock.wall()
+    let now_epoch_s = now_ts.ns / 1_000_000_000
+    let now_str = std.time.format_rfc3339(now_ts)
+    let slept = daemon.workers.sweep_idle_workers(mut db, now_epoch_s, now_str)?
+    for (w, ev) in slept {
+        stop_live_worker_engine(mut state, mut children, mut db, mut poll, w.worker_id)
+        broadcast_event(mut state, ev)
+    }
+    daemon.workers.next_worker_sleep_timeout_ns(mut db, now_epoch_s)?
+}
+
+fn run_loop(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut terminals: Vec<daemon.terminals.OwnerTerminal>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    listener_fd: i32,
+    sigs: std.sys.SignalWatcher,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Poll, std.sys.Net, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Process, pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    std.sys.Poll.register(mut poll, listener_fd, std.sys.Token { raw: LISTENER_TOKEN }, std.sys.Interest.of(.Readable))?
+    if std.sys.Signals.poll_fd(sigs) is .Some(bfd) {
+        std.sys.Poll.register(mut poll, std.os.BorrowedFd.raw_fd(bfd), std.sys.Token { raw: SIGNAL_TOKEN }, std.sys.Interest.of(.Readable))?
+    }
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let wake_dirty = true
+    let force_pr_sweep = false
+    let next_wake_deadline_ns: Option<i64> = .None
+    let start_mono = std.sys.Clock.now()
+    state.last_wall_ns = std.sys.Clock.wall().ns
+    state.last_mono_ns = start_mono
+    state.next_maintenance_ns = start_mono + daemon.storage.BACKUP_INTERVAL_NS
+
+    while !state.quitting {
+        let now_wall_ns = std.sys.Clock.wall().ns
+        let now_mono_ns = std.sys.Clock.now()
+        if did_system_sleep(state.last_wall_ns, now_wall_ns, state.last_mono_ns, now_mono_ns) {
+            daemon.storage.append_log(state.paths, "detected system sleep jump; triggering immediate pr_watch sweep")
+            wake_dirty = true
+            force_pr_sweep = true
+        }
+        state.last_wall_ns = now_wall_ns
+        state.last_mono_ns = now_mono_ns
+
+        process_pending_kills(mut state, now_mono_ns)
+        run_maintenance_if_due(mut state, mut db, now_mono_ns)
+
+        if !wake_dirty && next_wake_deadline_ns is .Some(dl) && now_wall_ns >= dl {
+            wake_dirty = true
+        }
+        if wake_dirty {
+            wake_dirty = false
+            next_wake_deadline_ns = try {
+                sweep_wakes_and_next_deadline_ns(mut state, mut children, mut db, mut poll, force_pr_sweep)?
+            } catch {
+                e => {
+                    isolate_background_failure(mut state, mut db, "wake sweep", e)
+                    .Some(now_wall_ns + STORAGE_RETRY_NS.to_i64())
+                }
+            }
+            force_pr_sweep = false
+        }
+
+        // Sweep idle completed ('done') workers independently of whether chat engines are running.
+        let worker_sleep_timeout_ns: Option<u64> = try {
+            sweep_idle_workers_independent(mut state, mut children, mut db, mut poll)?
+        } catch {
+            e => {
+                isolate_background_failure(mut state, mut db, "idle worker sweep", e)
+                .None
+            }
+        }
+
+        // Evict idle chat engines & handle interrupt fallbacks on exact deadlines (no permanent 500 ms idle polling).
+        if state.engines.len() > 0 {
+            heartbeat_engines(mut state, mut children, mut db, mut poll)
+        }
+        if !state.catalog_probes.is_empty() {
+            tick_catalog_probes(mut state, mut children, mut poll)
+        }
+        if !state.pr_watch_probes.is_empty() {
+            try {
+                if tick_pr_watch_probes(mut state, mut children, mut db, mut poll)? {
+                    wake_dirty = true
+                }
+            } catch {
+                e => isolate_background_failure(mut state, mut db, "pr_watch tick", e)
+            }
+        }
+
+        if !state.deferred.is_empty() {
+            retry_deferred_writes(mut state, mut children, mut db, mut poll)
+        }
+
+        let wake_timeout_ns: Option<u64> = match next_wake_deadline_ns {
+            .Some(dl) => {
+                let cur_ns = std.sys.Clock.wall().ns
+                if dl <= cur_ns { .Some(100_000_000) } else { .Some((dl - cur_ns).to_u64()) }
+            }
+            .None => .None
+        }
+        let pending_delivery_timeout_ns: Option<u64> = try {
+            next_delivery_timeout_ns(mut db)?
+        } catch {
+            e => {
+                isolate_background_failure(mut state, mut db, "delivery deadline", e)
+                .None
+            }
+        }
+        if pending_delivery_timeout_ns == .Some(0) {
+            wake_dirty = true
+        }
+        let (evict_dl, int_dl, needs_hb) = collect_engine_deadlines(state, mut children)
+        let next_timeout = next_loop_timeout_ns(LoopDeadlines {
+            now_mono_ns: std.sys.Clock.now(),
+            wake_timeout_ns,
+            pending_delivery_timeout_ns,
+            worker_sleep_timeout_ns,
+            engine_evict_deadline_ns: evict_dl,
+            interrupt_deadline_ns: int_dl,
+            kill_deadline_ns: earliest_kill_deadline_ns(state),
+            maintenance_deadline_ns: .Some(state.next_maintenance_ns),
+            needs_heartbeat: needs_hb,
+            has_term_more_pending: !state.term_more_pending.is_empty(),
+        })
+        let timeout = loop_poll_timeout_ns(next_timeout, state.storage_retry)
+        state.storage_retry = false
+        flush_events(mut state, mut poll)
+        let _ = std.sys.Poll.wait(mut poll, mut ready, timeout)?
+        for i in 0..ready.len() {
+            let ev = ready[i]
+            if ev.token.raw == LISTENER_TOKEN {
+                accept_client(mut state.clients, mut poll, listener_fd)
+            } else if ev.token.raw == SIGNAL_TOKEN {
+                if handle_signals(sigs) {
+                    state.quitting = true
+                }
+            } else if ev.token.raw >= PR_WATCH_TOKENS && ev.token.raw < PR_WATCH_TOKEN_LIMIT {
+                try {
+                    if serve_pr_watch_probe(mut state, mut children, mut db, mut poll, ev.token.raw)? {
+                        wake_dirty = true
+                    }
+                } catch {
+                    e => isolate_background_failure(mut state, mut db, "pr_watch probe", e)
+                }
+            } else if ev.token.raw >= CATALOG_TOKENS {
+                serve_catalog_probe(mut state, mut children, mut poll, ev.token.raw)
+            } else if ev.token.raw >= TERMINAL_TOKENS {
+                try {
+                    serve_terminal(mut state, mut terminals, mut db, mut poll, ev)?
+                } catch {
+                    e => isolate_background_failure(mut state, mut db, "terminal", e)
+                }
+            } else if ev.token.raw >= ENGINE_TOKENS {
+                try {
+                    serve_engine(mut state, mut children, mut db, mut poll, ev.token.raw)?
+                } catch {
+                    e => isolate_background_failure(mut state, mut db, "engine output", e)
+                }
+            } else {
+                serve_client(mut state, mut children, mut terminals, mut db, mut poll, ev)
+                wake_dirty = true
+            }
+            flush_events(mut state, mut poll)
+        }
+        if !state.term_more_pending.is_empty() {
+            try {
+                drain_pending_terminals(mut state, mut terminals, mut db, mut poll)?
+            } catch {
+                e => isolate_background_failure(mut state, mut db, "terminal drain", e)
+            }
+        }
+        drop_gone(mut state.clients, mut poll)
+    }
+}
+
+/// Time until the next durable delivery is due; `.Some(0)` when one is due now.
+fn next_delivery_timeout_ns(mut db: bsqlite.Database) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let now_ts = std.sys.Clock.wall()
+    let now_str = std.time.format_rfc3339(now_ts)
+    if daemon.storage.has_due_pending_deliveries(mut db, now_str)? {
+        return .Some(0)
+    }
+    let .Some(due_rfc) = daemon.storage.next_pending_delivery_due_at(mut db)? else { return .None }
+    let due_ns = (std.time.parse_rfc3339(due_rfc) catch {
+        std.Malformed { .. } => std.time.Timestamp { ns: now_ts.ns + 5_000_000_000 }
+    }).ns
+    if due_ns <= now_ts.ns { .Some(0) } else { .Some((due_ns - now_ts.ns).to_u64()) }
+}
+
+fn emit_wake_fired(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    fired: daemon.wakes.WakeFired,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+    let now = daemon.storage.now_rfc3339()
+    for ev in fired.events {
+        broadcast_event(mut state, with_wake_event_stats(mut db, ev, now)?)
+    }
+    let run_id = ""
+    if fired.run is .Some(run) {
+        run_id = run.run_id.clone()
+        broadcast_event(mut state, wake_run_started_event(mut db, run)?)
+    }
+    if !fired.wake_bot {
+        finish_broadcast_wake_run(mut state, mut db, run_id, ("succeeded", "Fired without waking the bot.", ""))?
+        return
+    }
+    let paused = try {
+        daemon.bots.get_bot(mut db, fired.wake.bot_id)?.paused
+    } catch {
+        daemon.bots.BotNotFoundError { .. } => true
+        err => fail err
+    }
+    if paused {
+        finish_broadcast_wake_run(mut state, mut db, run_id, ("skipped", "Bot is paused or gone.", ""))?
+        return
+    }
+    let target_chat_opt: Option<str> = match fired.wake.chat_id {
+        .Some(cid) if !cid.is_empty() => .Some(cid.clone())
+        _ => try {
+            .Some(daemon.bots.home_chat_id(mut db, fired.wake.bot_id)?)
+        } catch {
+            daemon.bots.BotNotFoundError { .. } => .None
+            err => fail err
+        }
+    }
+    let .Some(target_chat) = target_chat_opt else {
+        finish_broadcast_wake_run(mut state, mut db, run_id, ("failed", "", "bot has no chat to deliver the wake to"))?
+        return
+    }
+    deliver_wake_run(mut state, mut children, mut db, mut poll, run_id, OutboundMessage {
+        chat_id: target_chat,
+        bot_id: fired.wake.bot_id.clone(),
+        message_id: daemon.bots.new_id("msg"),
+        text: fired.wake_text.clone(),
+    })?
+}
+
+/// Sends a wake prompt to the bot and closes its run (`run_id == ""` when the firing has none).
+fn deliver_wake_run(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    run_id: str,
+    msg: OutboundMessage,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+    let outcome = start_or_send_engine(mut state, mut children, mut db, mut poll, msg)?
+    finish_broadcast_wake_run(mut state, mut db, run_id, wake_delivery_result(outcome))?
+}
+
+fn finish_broadcast_wake_run(
+    mut state: ServerState,
+    mut db: bsqlite.Database,
+    run_id: str,
+    result: (str, str, str),
+) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if run_id.is_empty() {
+        return
+    }
+    if close_wake_run(mut db, state.paths, run_id, result)? is .Some(ev) {
+        broadcast_event(mut state, ev)
+    }
+}
+
+fn is_empty_pr_cursor(cursor_json: str) -> bool {
+    let trimmed = cursor_json.trim()
+    if trimmed.is_empty() || trimmed == "{}" {
+        return true
+    }
+    let cur = std.json.decode<daemon.wakes.PrCursor>(trimmed) catch {
+        std.json.Bad { .. } => return true
+    }
+    cur.last_sha.is_empty() && cur.last_checks_hash.is_empty() && cur.last_review_id.is_empty() && cur.last_comment_id.is_empty() && !cur.last_merged
+}
+
+/// Reconstructs an `OutboundMessage` from a `pending_deliveries` row using authoritative DB
+/// columns (`dlv.bot_id`, `dlv.chat_id`), reading only `message_id` and `text` from `payload_json`.
+/// Returns `.None` if `payload_json` is corrupt or missing `text`.
+fn decode_delivery_outbound_message(dlv: daemon.storage.PendingDelivery) -> Option<OutboundMessage> {
+    let doc = std.json.decode<std.json.Value>(dlv.payload_json) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let .Object { keys, values } = doc else { return .None }
+    let msg_id = ""
+    let text = ""
+    let has_text = false
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        let v = values.get(i)
+        match k {
+            "message_id" => {
+                if v is .Str { value } { msg_id = value.clone() }
+            }
+            "text" => {
+                if v is .Str { value } {
+                    text = value.clone()
+                    has_text = true
+                }
+            }
+            _ => {}
+        }
+    }
+    if !has_text {
+        return .None
+    }
+    .Some(OutboundMessage {
+        chat_id: dlv.chat_id.clone(),
+        bot_id: dlv.bot_id.clone(),
+        message_id: if msg_id.trim().is_empty() { dlv.delivery_id.clone() } else { msg_id.trim() },
+        text,
+        delivery_id: dlv.delivery_id.clone(),
+    })
+}
+
+fn drain_delivery(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    dlv: daemon.storage.PendingDelivery,
+    now_ts: std.time.Timestamp,
+    now_str: str,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+    let bot = try {
+        daemon.bots.get_bot(mut db, dlv.bot_id)?
+    } catch {
+        daemon.bots.BotNotFoundError { .. } => {
+            daemon.storage.mark_delivery_failed_permanent(mut db, dlv.delivery_id, now_str, "parent bot not found")?
+            return
+        }
+        err => fail err
+    }
+    if bot.paused {
+        apply_delivery_outcome(mut state, mut db, dlv.delivery_id, dlv.attempts, now_ts, .DeferredPaused)?
+        return
+    }
+    if defer_for_rate_limit(mut state, mut db, dlv, bot.engine)? {
+        return
+    }
+    let .Some(msg) = decode_delivery_outbound_message(dlv) else {
+        daemon.storage.mark_delivery_failed_permanent(mut db, dlv.delivery_id, now_str, "corrupt pending delivery payload_json")?
+        daemon.storage.append_log(state.paths, "delivery=${dlv.delivery_id} marked failed permanently: corrupt payload_json")
+        return
+    }
+    let outcome = start_or_send_engine(mut state, mut children, mut db, mut poll, msg)?
+    apply_delivery_outcome(mut state, mut db, dlv.delivery_id, dlv.attempts, now_ts, outcome)?
+}
+
+fn start_due_pr_watch(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    w: daemon.wakes.Wake,
+    now_str: str,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
+    let bot_paused = try {
+        daemon.bots.get_bot(mut db, w.bot_id)?.paused
+    } catch {
+        daemon.bots.BotNotFoundError { .. } => true
+        err => fail err
+    }
+    if bot_paused {
+        daemon.wakes.bump_wake_next_run(mut db, w.wake_id, now_str)?
+        return
+    }
+    let parse_err = ""
+    let target_opt: Option<daemon.wakes.PrWatchTarget> = try {
+        .Some(daemon.wakes.parse_pr_watch_target(w.config_json)?)
+    } catch {
+        daemon.wakes.InvalidWakeInputError { reason } => {
+            parse_err = reason
+            .None
+        }
+    }
+    let .Some(target) = target_opt else {
+        let _ = daemon.wakes.record_pr_watch_poll_error(mut db, w.wake_id, parse_err, now_str)?
+        return
+    }
+    let _ = start_pr_watch_probe(mut state, mut children, mut db, mut poll, w.wake_id, target, is_empty_pr_cursor(w.cursor_json), now_str)?
+}
+
+fn sweep_wakes_and_next_deadline_ns(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    force_pr_sweep: bool,
+) -> Option<i64> needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+    let now_ts = std.sys.Clock.wall()
+    let now_str = std.time.format_rfc3339(now_ts)
+    let fired_sched: Vec<daemon.wakes.WakeFired> = try {
+        daemon.wakes.sweep_due_wakes(mut db, now_str)?
+    } catch {
+        e => {
+            isolate_background_failure(mut state, mut db, "due wakes", e)
+            []
+        }
+    }
+    for fired in fired_sched {
+        try {
+            emit_wake_fired(mut state, mut children, mut db, mut poll, fired)?
+        } catch {
+            e => isolate_background_failure(mut state, mut db, "wake ${fired.wake.wake_id}", e)
+        }
+    }
+    // Drain due durable worker/batch completion deliveries with 5s->10m exponential backoff.
+    for dlv in daemon.storage.list_due_pending_deliveries(mut db, now_str)? {
+        try {
+            drain_delivery(mut state, mut children, mut db, mut poll, dlv, now_ts, now_str)?
+        } catch {
+            e => isolate_background_failure(mut state, mut db, "delivery ${dlv.delivery_id}", e)
+        }
+    }
+    let due_prs = if force_pr_sweep {
+        daemon.wakes.list_wakes(mut db, daemon.wakes.ListWakesParams { kind: .Some("pr_watch") })?
+    } else {
+        daemon.wakes.list_due_pr_watches(mut db, now_str)?
+    }
+    for w in due_prs {
+        if !w.enabled || w.status == "paused" || w.status == "completed" {
+            continue
+        }
+        if state.pr_watch_probes.len() >= MAX_CONCURRENT_PR_WATCHES {
+            break
+        }
+        if state.pr_watch_probes.get_view(w.wake_id).is_some() {
+            continue
+        }
+        try {
+            start_due_pr_watch(mut state, mut children, mut db, mut poll, w, now_str)?
+        } catch {
+            e => isolate_background_failure(mut state, mut db, "pr_watch ${w.wake_id}", e)
+        }
+    }
+    let nightly = run_nightly_reviews_if_due(mut state, mut db, now_ts.ns, now_str)?
+    for ev in nightly.events {
+        broadcast_event(mut state, ev)
+    }
+    flush_events(mut state, mut poll)
+    let after_ts = std.sys.Clock.wall()
+    let after_str = std.time.format_rfc3339(after_ts)
+    let next_wake_ns: Option<i64> = match daemon.wakes.next_wake_timeout_ns(mut db, after_str)? {
+        .None => .None
+        .Some(wait_ns) => {
+            let clamped = if wait_ns < 1_000_000_000 { 1_000_000_000 } else { wait_ns }
+            .Some(after_ts.ns + clamped.to_i64())
+        }
+    }
+    match (next_wake_ns, nightly.next_due_ns) {
+        (.Some(wake_ns), .Some(review_ns)) => .Some(std.num.min(wake_ns, review_ns))
+        (.None, review_ns) => review_ns
+        (wake_ns, .None) => wake_ns
+    }
+}
+
+fn handle_signals(sigs: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    let stop = false
+    while true {
+        let got: Option<std.sys.Signal> = try {
+            std.sys.Signals.try_recv(sigs)?
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        match got {
+            .Some(.Term) | .Some(.Int) => { stop = true }
+            .Some(_) => {}
+            .None => break
+        }
+    }
+    stop
+}

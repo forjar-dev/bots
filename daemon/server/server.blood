@@ -1,0 +1,358 @@
+/// Single-thread event-driven Unix domain socket server (`kqueue`/`epoll` via `std.sys.Poll`).
+namespace daemon.server
+
+const LISTENER_TOKEN: u64 = 1
+const SIGNAL_TOKEN: u64 = 2
+const CLIENT_TOKENS: u64 = 100
+const ENGINE_TOKENS: u64 = 100_000
+const TERMINAL_TOKENS: u64 = 200_000
+const CATALOG_TOKENS: u64 = 300_000
+const PR_WATCH_TOKENS: u64 = 400_000
+const PR_WATCH_TOKEN_LIMIT: u64 = 500_000
+const PR_WATCH_KEY_PREFIX: str = "prwatch:"
+const MAX_CONCURRENT_PR_WATCHES: u64 = 3
+const PR_WATCH_TIMEOUT_NS: u64 = 15_000_000_000
+const PROBE_STAGE_VERSION: u8 = 0
+const PROBE_STAGE_MAIN: u8 = 1
+const CATALOG_KEY_PREFIX: str = "catalog:"
+const MAX_BACKLOG: u64 = 67_108_864
+const READ_CHUNK_BYTES: u64 = 65536
+const LISTEN_BACKLOG: i32 = 16
+const SOCKET_MODE: u32 = 0o600
+const HANDSHAKE_READY: u8 = 0
+const HANDSHAKE_WAITING_INIT: u8 = 1
+const HANDSHAKE_WAITING_SESSION: u8 = 2
+const HANDSHAKE_WAITING_MODE: u8 = 3
+const SLEEP_JUMP_THRESHOLD_NS: u64 = 15_000_000_000
+const WORKER_ENGINE_PREFIX: str = "worker:"
+
+/// Returns `true` for short-lived CLI or MCP clients that must NOT receive raw `TerminalBytes` streams.
+pub fn is_cli_or_mcp_client(client_id: str) -> bool {
+    let cid = client_id.trim()
+    cid.starts_with("cli-") || cid.starts_with("mcp-")
+}
+
+fn worker_engine_key(worker_id: str) -> str {
+    "$WORKER_ENGINE_PREFIX$worker_id"
+}
+
+fn resolve_daemon_exe() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.os.argv0_bytes() is .Some(raw) {
+        let argv0 = std.text.from_utf8_lossy(raw.view_of()).trim()
+        if !argv0.is_empty() {
+            if argv0.starts_with("/") || argv0.contains("/") {
+                let resolved = try {
+                    std.sys.Fs.resolve(argv0)?
+                } catch {
+                    std.sys.IoError { .. } => argv0.clone()
+                }
+                return resolved
+            }
+            if resolve_cli_executable(argv0) is .Some(found) {
+                return found
+            }
+        }
+    }
+    resolve_cli_executable("forjar-botsd") ?? "forjar-botsd"
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct AlreadyRunningError {}
+
+struct Client {
+    fd: i32
+    decoder: protocol.FrameDecoder = protocol.FrameDecoder.new()
+    outbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    waiting_for_room: bool = false
+    greeted: bool = false
+    client_id: str = ""
+    wants_terminal_bytes: bool = false
+    gone: bool = false
+}
+
+struct TrackedToolCall {
+    block_id: str
+    name: str
+    detail: str
+}
+
+struct ActiveEngine {
+    chat_id: str
+    bot_id: str
+    ticket_id: str = ""
+    worker_id: Option<str> = .None
+    engine: str = "claude"
+    permission: str
+    poll_token: u64
+    session_id: Option<str> = .None
+    active_turn_id: Option<str> = .None
+    active_batch_id: Option<str> = .None
+    stream_block_id: str = ""
+    thinking_block_id: str = ""
+    thinking_buf: str = ""
+    assistant_buf: str = ""
+    last_assistant_text: str = ""
+    last_flushed_thinking: str = ""
+    turn_active: bool = false
+    queued_prompts: Vec<OutboundMessage> = []
+    config_revision: str = ""
+    rate_limit_notified: bool = false
+    rate_limit_resets_at_epoch_s: u64 = 0
+    /// Delivery handed to this engine for the current turn, not yet confirmed by any output.
+    in_flight_delivery_id: str = ""
+    init_response_json: str = ""
+    acp_instructions_prepended: bool = false
+    supports_thought_level: bool = false
+    last_progress_emit_ns: u64 = 0
+    next_rpc_id: u64 = 3
+    mcp_config_path: str = ""
+    opencode_config_dir: str = ""
+    handshake_stage: u8 = HANDSHAKE_READY
+    handshake_deadline_ns: Option<u64> = .None
+    turn_started_seen: bool = false
+    resuming_session: bool = false
+    /// `session/set_mode` in flight: no prompt leaves until the engine acknowledges it.
+    mode_rpc_id: u64 = 0
+    mode_confirmed: bool = false
+    spawn_config: Option<daemon.engines.EngineConfig> = .None
+    last_activity_ns: u64 = 0
+    interrupt_deadline_ns: Option<u64> = .None
+    in_flight_tools: Map<str, TrackedToolCall> = Map.new()
+}
+
+struct RateLimitHold {
+    engine: str
+    until_ns: i64
+}
+
+struct PendingKill {
+    identity: daemon.workers.ProcIdentity
+    deadline_ns: u64
+}
+
+struct ActiveCatalogProbe {
+    engine_id: str
+    key: str
+    poll_token: u64
+    stage: u8
+    exe_path: str
+    version: str = ""
+    output: str = ""
+    sent_req2: bool = false
+    deadline_ns: u64
+    fifo_path: str
+    now: str
+}
+
+struct PendingCatalogRequest {
+    client_fd: i32
+    req_id: str
+    wanted: Vec<str>
+    results: Vec<(str, protocol.EngineCatalogDto)> = []
+}
+
+struct ActivePrWatchProbe {
+    wake_id: str
+    key: str
+    target: daemon.wakes.PrWatchTarget
+    poll_token: u64
+    is_initial_hydrate: bool
+    stdout_buf: str = ""
+    stderr_buf: str = ""
+    started_ns: u64
+    deadline_ns: u64
+    fifo_path: str
+}
+
+enum EngineSendOutcome {
+    Accepted
+    QueuedInMemory
+    DeferredPaused
+    RetryableError { reason: str }
+    PermanentError { reason: str }
+    Uncertain { reason: str }
+}
+
+pub struct ServerState {
+    pub paths: daemon.storage.Paths
+    pub machine_name: str
+    pub effective_path: str = ""
+    pub clients: std.SecureMap<i32, Client>
+    pub quitting: bool = false
+    priv engines: std.SecureMap<str, ActiveEngine>
+    priv engine_by_token: Map<u64, str> = Map.new()
+    priv next_engine_token: u64 = ENGINE_TOKENS
+    priv pending_requests: std.SecureMap<str, daemon.engines.PendingRequest>
+    priv pending_chat: std.SecureMap<str, str>
+    priv next_interrupt_id: u64 = 1
+    priv terminal_info: std.SecureMap<str, daemon.terminals.TerminalInfo>
+    priv terminal_by_token: Map<u64, str> = Map.new()
+    priv next_terminal_token: u64 = TERMINAL_TOKENS
+    priv term_more_pending: Vec<str> = []
+    priv pending_kills: Vec<PendingKill> = []
+    priv next_maintenance_ns: u64 = 0
+    priv last_wall_ns: i64 = 0
+    priv last_mono_ns: u64 = 0
+    pub engine_catalogs: Map<str, protocol.EngineCatalogDto> = Map.new()
+    priv catalog_probes: Map<str, ActiveCatalogProbe> = Map.new()
+    priv catalog_by_token: Map<u64, str> = Map.new()
+    priv next_catalog_token: u64 = CATALOG_TOKENS
+    priv pending_catalog_reqs: Vec<PendingCatalogRequest> = []
+    priv pr_watch_probes: Map<str, ActivePrWatchProbe> = Map.new()
+    priv pr_watch_by_token: Map<u64, str> = Map.new()
+    priv next_pr_watch_token: u64 = PR_WATCH_TOKENS
+    priv harness_warning_sig: Map<str, str> = Map.new()
+    priv last_nightly_review_date: str = ""
+    /// Set when a background step hit a storage error; the loop waits before retrying.
+    priv storage_retry: bool = false
+    /// Delivery ids already written to an engine by this run, so a failed status write never resends them.
+    priv handed_off: Map<str, bool> = Map.new()
+    /// Chats whose engine refused a turn for a rate limit.
+    priv rate_limit_holds: Map<str, RateLimitHold> = Map.new()
+    priv deferred: Vec<DeferredWrite> = []
+    /// Events of the current unit of work, sent together by `flush_events`.
+    priv outbound_events: Vec<protocol.EventEnvelope> = []
+}
+
+pub fn ServerState.new(
+    paths: daemon.storage.Paths,
+    machine_name: str,
+) -> ServerState needs { std.sys.Random } fails { std.sys.IoError } {
+    ServerState {
+        paths: paths.clone(),
+        machine_name: machine_name.clone(),
+        clients: std.SecureMap.new()?,
+        engines: std.SecureMap.new()?,
+        pending_requests: std.SecureMap.new()?,
+        pending_chat: std.SecureMap.new()?,
+        terminal_info: std.SecureMap.new()?,
+    }
+}
+
+/// Side effect requested by `dispatch_rpc_at` for the live event loop to perform after responding.
+pub enum EngineAction {
+    None
+    SendMessage { chat_id: str, bot_id: str, message_id: str, text: str }
+    DeliverDecision { approval_id: str, chat_id: str, decision_json: str }
+    Interrupt { chat_id: str }
+    LaunchWorker { worker: daemon.workers.Worker }
+    SendWorker { worker: daemon.workers.Worker, message: str }
+    StopWorker { worker: daemon.workers.Worker, pending_kill: Option<daemon.workers.ProcIdentity>, batch_completed: bool, summary_json: str, batch_completion: Option<daemon.workers.BatchCompletionResult> }
+    StopWorkers { worker_ids: Vec<str>, pending_kills: Vec<daemon.workers.ProcIdentity> }
+    EvictChatsAndWorkers { chat_ids: Vec<str>, worker_ids: Vec<str>, pending_kills: Vec<daemon.workers.ProcIdentity> }
+    EvictChatAndReassignWorkers { chat_id: str, to_chat_id: str }
+    ReassignTicketEngines { ticket_id: str, to_bot_id: str, to_chat_id: str }
+    BotPermissionUpdated { bot_id: str, permission: str }
+}
+
+struct DeliveryOutcome {
+    delivered: bool
+    warning: str = ""
+}
+
+pub struct DispatchResult {
+    pub response: protocol.RpcResponse
+    pub followups: Vec<Vec<u8>>
+    pub broadcasts: Vec<protocol.EventEnvelope>
+    pub action: EngineAction
+    pub should_stop: bool
+    /// Wake run left `running` by `wake.run_now`; delivering `action` closes it.
+    pub wake_run_id: str = ""
+}
+
+fn new_state(paths: daemon.storage.Paths) -> ServerState needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
+    let host: str = try {
+        let h = std.sys.Env.hostname()?
+        if h.trim().is_empty() { "local" } else { h.trim() }
+    } catch {
+        std.sys.IoError { .. } => "local"
+    }
+    let state = ServerState.new(paths, host)?
+    state.effective_path = resolve_effective_path()
+    state
+}
+
+/// Builds a live snapshot with persisted bots, chats, tickets, workers, and approvals from SQLite.
+pub fn build_live_snapshot(mut db: bsqlite.Database) -> protocol.Snapshot needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    build_live_snapshot_with_terminals(mut db, "[]")?
+}
+
+pub fn build_live_snapshot_with_terminals(mut db: bsqlite.Database, terminals_json: str) -> protocol.Snapshot needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let seq = daemon.storage.current_seq(mut db)?
+    let bots = daemon.bots.list_bots(mut db)?
+    let chats = daemon.chats.list_chats(mut db, .None)?
+    let tickets = daemon.tickets.list_tickets(mut db, daemon.tickets.ListTicketsParams {})?
+    let raw_workers = daemon.workers.list_workers(mut db, daemon.workers.ListWorkersParams { include_archived: true })?
+    let workers: Vec<daemon.workers.Worker> = []
+    for w in raw_workers {
+        workers.push(daemon.workers.redact_worker_for_public(w))
+    }
+    let approvals = daemon.approvals.list_approvals(mut db, daemon.approvals.ListApprovalsParams {})?
+    let listed = daemon.wakes.list_wakes(mut db, daemon.wakes.ListWakesParams {})?
+    let wakes = daemon.wakes.with_run_stats(mut db, listed, daemon.storage.now_rfc3339())?
+    protocol.Snapshot {
+        current_seq: seq,
+        bots_json: std.json.encode(bots),
+        chats_json: std.json.encode(chats),
+        tickets_json: std.json.encode(tickets),
+        workers_json: std.json.encode(workers),
+        approvals_json: std.json.encode(approvals),
+        wakes_json: std.json.encode(wakes),
+        terminals_json: terminals_json.clone(),
+    }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct InboxUpdate {
+    pub seq: u64
+    pub event_type: str
+    pub entity_id: str
+    pub occurred_on: str
+    pub payload_json: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct InboxListResult {
+    pub needs_you: Vec<daemon.approvals.Approval>
+    pub updates: Vec<InboxUpdate>
+    pub needs_you_count: u64
+}
+
+fn build_inbox_list(mut db: bsqlite.Database) -> InboxListResult needs { std.sys.Fs } fails { bsqlite.Error } {
+    let needs_you = daemon.approvals.list_approvals(mut db, daemon.approvals.ListApprovalsParams { status: .Some("pending") })?
+    let events = daemon.storage.replay_events_since(mut db, 50)?
+    let updates: Vec<InboxUpdate> = []
+    for ev in events {
+        updates.push(InboxUpdate {
+            seq: ev.seq,
+            event_type: ev.event_type.clone(),
+            entity_id: ev.entity_id.clone(),
+            occurred_on: ev.occurred_on.clone(),
+            payload_json: ev.payload_json.clone(),
+        })
+    }
+    InboxListResult {
+        needs_you_count: needs_you.len(),
+        needs_you,
+        updates,
+    }
+}
+
+fn plain_result(move resp: protocol.RpcResponse) -> DispatchResult {
+    DispatchResult {
+        response: move resp,
+        followups: [],
+        broadcasts: [],
+        action: .None,
+        should_stop: false,
+    }
+}
+
+fn try_encode_json<T: std.Json>(value: T) -> Option<Vec<u8>> {
+    try {
+        .Some(protocol.encode_json_frame<T>(value)?)
+    } catch {
+        protocol.InvalidFrameError { .. } => .None
+    }
+}

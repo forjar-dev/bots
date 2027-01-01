@@ -1,0 +1,150 @@
+/// Typography roles and font-width measurement service for rich chat layout.
+namespace desktop.text
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Letter {
+    Body
+    Strong
+    Emphasis
+    StrongEmphasis
+    Code
+    Title
+    Heading
+    Subheading
+    ToolName
+    ToolDetail
+    Draft
+}
+
+const LETTERS: u64 = 11u64
+/// Words repeat across messages and drafts, so their measured widths are kept.
+const LONGEST_WORD: u64 = 40u64
+const MOST_WORDS: u64 = 40_000u64
+/// Lines change while composing; reset once cached line count grows large.
+const LONGEST_LINE: u64 = 400u64
+const MOST_LINES: u64 = 8_000u64
+
+fn Letter.index(letter: Letter) -> u64 {
+    match letter {
+        .Body => 0u64
+        .Strong => 1u64
+        .Emphasis => 2u64
+        .StrongEmphasis => 3u64
+        .Code => 4u64
+        .Title => 5u64
+        .Heading => 6u64
+        .Subheading => 7u64
+        .ToolName => 8u64
+        .ToolDetail => 9u64
+        .Draft => 10u64
+    }
+}
+
+pub fn letter_size(letter: Letter) -> f32 {
+    match letter {
+        .Body | .Strong | .Emphasis | .StrongEmphasis => 14.0
+        .Code => 12.5
+        .Title => 19.0
+        .Heading => 16.0
+        .Subheading => 14.5
+        .ToolName => 12.5
+        .ToolDetail => 12.0
+        .Draft => 13.5
+    }
+}
+
+pub fn letter_face(letter: Letter) -> u8 {
+    match letter {
+        .Body | .Emphasis | .Draft => ui.FACE_REGULAR
+        .Strong | .StrongEmphasis | .Title | .Heading | .Subheading => ui.FACE_SEMIBOLD
+        .Code | .ToolDetail => ui.FACE_MONO
+        .ToolName => ui.FACE_MEDIUM
+    }
+}
+
+/// Abstract text-width measurement seam so layout and draft logic are testable without native fonts.
+pub service Letters {
+    fn width(text: str, letter: Letter) -> f32
+}
+
+priv fn approx_width(text: str, letter: Letter) -> f32 {
+    let factor: f32 = match letter {
+        .Code | .ToolDetail => 0.62
+        .Strong | .StrongEmphasis | .Title | .Heading | .Subheading => 0.58
+        .ToolName => 0.56
+        .Body | .Emphasis | .Draft => 0.54
+    }
+    // Count UTF-8 leading bytes (approximate glyph count) instead of raw byte length.
+    let chars: u64 = 0
+    for b in std.bytes.of_str(text) {
+        if ui.utf8_is_lead(b) {
+            chars += 1
+        }
+    }
+    chars.to_f32() * letter_size(letter) * factor
+}
+
+/// Cached CoreText text-width measurements backed by the native window host.
+pub struct Widths {
+    pub host: u64
+    priv words: Vec<Map<str, f32>>
+    priv lines: Vec<Map<str, f32>>
+}
+
+pub fn Widths.of(host: u64) -> Widths {
+    Widths {
+        host,
+        words: [Map.new<str, f32>() for _ in 0u64..LETTERS],
+        lines: [Map.new<str, f32>() for _ in 0u64..LETTERS],
+    }
+}
+
+pub fn Widths.measure(mut w: Widths, text: str, letter: Letter) -> f32 needs { ui.WindowHost } {
+    if text.is_empty() {
+        return 0.0
+    }
+    // Before the native window handle is known, fall back to deterministic approximate widths.
+    if w.host == 0u64 {
+        return approx_width(text, letter)
+    }
+    let at = letter.index()
+    let is_word = text.len() <= LONGEST_WORD
+    let is_line = !is_word && text.len() <= LONGEST_LINE
+    if is_word && w.words[at].get_view_str(text) is .Some(width) {
+        return width
+    }
+    if is_line && w.lines[at].get_view_str(text) is .Some(width) {
+        return width
+    }
+    let width = ui.WindowHost.measure_text(
+        w.host,
+        std.bytes.of_str(text),
+        letter_size(letter),
+        letter_face(letter).to_u64(),
+        std.bytes.of_str(""),
+    )
+    if is_word && w.words[at].len() < MOST_WORDS {
+        w.words[at].insert(text.clone(), width)
+    }
+    if is_line {
+        if w.lines[at].len() >= MOST_LINES {
+            w.lines[at].clear()
+        }
+        w.lines[at].insert(text.clone(), width)
+    }
+    width
+}
+
+/// Real CoreText font measurements, cached in `widths`.
+pub layer WindowLetters(widths: view std.sync.Shared<std.sync.Mutex<Widths>>): Letters needs { ui.WindowHost } {
+    fn width(text: str, letter: Letter) -> f32 {
+        std.sync.Shared.with_mutex<Widths, f32>(widths, |mut w: Widths| w.measure(text, letter))
+    }
+}
+
+/// Deterministic monospace-proportioned width layer for headless layout and unit tests.
+pub layer ApproxLetters: Letters {
+    fn width(text: str, letter: Letter) -> f32 {
+        approx_width(text, letter)
+    }
+}

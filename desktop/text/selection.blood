@@ -1,0 +1,199 @@
+/// Cross-block text selection and copy support anchored on block id + byte offset so selections
+/// survive virtualized scrolling across `ui.VList` rows.
+namespace desktop.text
+
+@derive(std.Eq, std.Show)
+pub struct TextPosition {
+    pub block_id: str = ""
+    pub offset: u64 = 0
+}
+
+/// Thin representation of a chat block needed for visible text extraction and copy.
+pub struct SelectableBlock {
+    pub id: str
+    pub kind: str
+    pub body: str
+    pub streaming: bool = false
+}
+
+/// Active cross-block text selection anchored by `(block_id, byte_offset)` plus cached indices
+/// so checking whether a visible `VList` row is highlighted is O(1).
+pub struct BlockSelection {
+    pub anchor: Option<TextPosition> = .None
+    pub head: Option<TextPosition> = .None
+    pub anchor_ix: u64 = 0u64
+    pub head_ix: u64 = 0u64
+    pub dragging: bool = false
+}
+
+pub fn BlockSelection.new() -> BlockSelection {
+    BlockSelection {}
+}
+
+pub fn BlockSelection.clear(mut sel: BlockSelection) {
+    sel.anchor = .None
+    sel.head = .None
+    sel.anchor_ix = 0u64
+    sel.head_ix = 0u64
+    sel.dragging = false
+}
+
+pub fn BlockSelection.is_empty(sel: BlockSelection) -> bool {
+    sel.anchor is .None || sel.head is .None
+}
+
+pub fn BlockSelection.has_range(sel: BlockSelection) -> bool {
+    match (sel.anchor, sel.head) {
+        (.Some(a), .Some(h)) => a.block_id != h.block_id || a.offset != h.offset
+        _ => false
+    }
+}
+
+pub fn BlockSelection.start_at(mut sel: BlockSelection, block_id: str, block_ix: u64, offset: u64) {
+    let pos = TextPosition { block_id: block_id.clone(), offset }
+    sel.anchor = .Some(pos.clone())
+    sel.head = .Some(pos)
+    sel.anchor_ix = block_ix
+    sel.head_ix = block_ix
+    sel.dragging = true
+}
+
+pub fn BlockSelection.extend_to(mut sel: BlockSelection, block_id: str, block_ix: u64, offset: u64) {
+    sel.head = .Some(TextPosition { block_id: block_id.clone(), offset })
+    sel.head_ix = block_ix
+}
+
+pub fn BlockSelection.end_drag(mut sel: BlockSelection) {
+    sel.dragging = false
+}
+
+/// Returns `true` if `block_ix` lies within the active selection span (O(1)).
+pub fn BlockSelection.covers_index(sel: BlockSelection, block_ix: u64) -> bool {
+    if !sel.has_range() {
+        return false
+    }
+    let lo = std.num.min(sel.anchor_ix, sel.head_ix)
+    let hi = std.num.max(sel.anchor_ix, sel.head_ix)
+    block_ix >= lo && block_ix <= hi
+}
+
+pub fn visible_text(block: SelectableBlock) -> str {
+    if block.kind == "user_text" || block.kind == "system_notice" {
+        return block.body.clone()
+    }
+    if block.kind == "tool_call" {
+        return visible(block.body).text
+    }
+    if block.streaming {
+        return parse(without_loose_mark(block.body)).plain
+    }
+    parse(block.body).plain
+}
+
+/// Extracts visible text between `from` and `to` across any number of blocks, in either direction.
+pub fn selected_text(blocks: Vec<SelectableBlock>, from: TextPosition, to: TextPosition) -> str {
+    let .Some(one) = blocks.find_index(|b| b.id == from.block_id) else { return "" }
+    let .Some(other) = blocks.find_index(|b| b.id == to.block_id) else { return "" }
+    let backwards = other < one || (one == other && to.offset < from.offset)
+    let first = if backwards { other } else { one }
+    let last = if backwards { one } else { other }
+    let out = ""
+    for i in first..last + 1 {
+        let text = visible_text(blocks[i])
+        let raw_start = if i == first {
+            if backwards { to.offset } else { from.offset }
+        } else {
+            0
+        }
+        let raw_end = if i == last {
+            if backwards { from.offset } else { to.offset }
+        } else {
+            text.len()
+        }
+        let start = text.floor_char_boundary(std.num.min(raw_start, text.len()))
+        let end = text.floor_char_boundary(std.num.min(raw_end, text.len()))
+        if start >= end {
+            continue
+        }
+        if !out.is_empty() {
+            out.push("\n\n")
+        }
+        out.push("${text[start..end]}")
+    }
+    out
+}
+
+fn is_word_scalar(scalar: u32) -> bool {
+    if scalar < 128 {
+        return is_ascii_word(scalar.to_u8())
+    }
+    !(scalar <= 0xBF || (scalar >= 0x2000 && scalar <= 0x206F) || (scalar >= 0x3000 && scalar <= 0x303F))
+}
+
+fn is_ascii_word(byte: u8) -> bool {
+    (byte >= '0' && byte <= '9')
+        || (byte >= 'A' && byte <= 'Z')
+        || (byte >= 'a' && byte <= 'z')
+        || byte == '_'
+}
+
+@derive(Copy, std.Eq)
+enum CharKind {
+    Word
+    Space
+    Other
+}
+
+fn char_kind_at(text: str, at: u64) -> CharKind {
+    let (scalar, _) = ui.utf8_scalar(std.bytes.of_str(text), at, text.len())
+    if scalar == 32 || scalar == 9 {
+        .Space
+    } else if is_word_scalar(scalar) {
+        .Word
+    } else {
+        .Other
+    }
+}
+
+pub fn word_around(text: str, offset: u64) -> (u64, u64) {
+    if text.is_empty() {
+        return (0, 0)
+    }
+    let bytes = std.bytes.of_str(text)
+    let from = text.floor_char_boundary(std.num.min(offset, text.len()))
+    if from == text.len() || text.byte(from) == '\n' || (char_kind_at(text, from) != .Word && from > 0) {
+        let before = ui.prev_utf8_cluster(bytes, 0, from)
+        if from == text.len() || (text.byte(before) != '\n' && char_kind_at(text, before) == .Word) {
+            from = before
+        }
+    }
+    if text.byte(from) == '\n' {
+        return (from, from)
+    }
+    let kind = char_kind_at(text, from)
+    let to = ui.next_utf8_cluster(bytes, from, text.len())
+    if kind == .Other {
+        return (from, to)
+    }
+    while to < text.len() && text.byte(to) != '\n' && char_kind_at(text, to) == kind {
+        to = ui.next_utf8_cluster(bytes, to, text.len())
+    }
+    while from > 0 {
+        let before = ui.prev_utf8_cluster(bytes, 0, from)
+        if text.byte(before) == '\n' || char_kind_at(text, before) != kind {
+            break
+        }
+        from = before
+    }
+    (from, to)
+}
+
+pub fn line_around(layout: TextLayout, offset: u64) -> (u64, u64) {
+    let found = (0u64, 0u64)
+    for line in layout.lines {
+        if line.from <= offset {
+            found = (line.from, line.to)
+        }
+    }
+    found
+}

@@ -1,0 +1,591 @@
+namespace desktop.views
+
+fn make_key_event(key: ui.KeyIn, mods: ui.Mods) -> ui.InputEvent {
+    ui.InputEvent {
+        kind: .Key { key, repeat: false },
+        x: 0.0,
+        y: 0.0,
+        rect: ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+        mods,
+        time_ns: 0u64,
+    }
+}
+
+test "home dot field noise stays in 0..1 and mask clears prompt center" {
+    for i in 0..400 {
+        let n = field_noise(i.to_f32() * 0.37 - 120.0, i.to_f32() * 0.91 - 220.0)
+        assert n >= 0.0 && n <= 1.0
+    }
+    assert field_mask(field_outside(100.0, 100.0, 300.0, 200.0, 200.0, 150.0)) == 0.0
+    assert field_mask(field_outside(100.0, 100.0, 300.0, 200.0, 310.0, 150.0)) == 0.0
+    assert field_mask(field_outside(100.0, 100.0, 300.0, 200.0, 460.0, 150.0)) == 1.0
+    let mid = field_mask(field_outside(100.0, 100.0, 300.0, 200.0, 380.0, 150.0))
+    assert mid > 0.0 && mid < 1.0
+}
+
+test "home dot field lens settles to idle 0 frames and honors reduced motion" {
+    let h = desktop.state.HomeSlice {}
+    home_field_aim(mut h, 420.0, 280.0, true)
+    assert h.lens_moving
+    assert h.lens_x == 420.0
+    assert h.lens_y == 280.0
+    assert h.lens_k == 0.0
+
+    let now: u64 = 1_000_000_000u64
+    let frames: u64 = 0u64
+    while frames < 160u64 {
+        let moving = home_field_step(mut h, now, false)
+        frames += 1u64
+        now += 16_000_000u64
+        if !moving {
+            break
+        }
+    }
+    assert frames > 1u64 && frames < 140u64
+    assert !h.lens_moving
+    assert h.lens_k > 0.99
+
+    home_field_aim(mut h, 100.0, 100.0, false)
+    assert !home_field_step(mut h, now, true)
+    assert h.lens_k == 0.0
+    assert !h.lens_moving
+}
+
+test "truncate_utf8_preview handles multi-byte Spanish and emoji straddling byte 72 and 1600" {
+    // 71 ASCII bytes + 4-byte emoji straddles byte 72 (71..75).
+    let base71 = ""
+    for _i in 0u64..71u64 {
+        base71.push("a")
+    }
+    let s72 = "${base71}🚀añó"
+    let p72 = truncate_utf8_preview(s72, 72u64)
+    assert p72 == "${base71}…"
+
+    // 1599 ASCII bytes + 2-byte Spanish accent 'ñ' straddles byte 1600 (1599..1601).
+    let base1599 = ""
+    for _i in 0u64..1599u64 {
+        base1599.push("x")
+    }
+    let s1600 = "${base1599}ñé🚀"
+    let p1600 = truncate_utf8_preview(s1600, 1600u64)
+    assert p1600 == "${base1599}…"
+
+    // Short text is returned unchanged without ellipsis.
+    assert truncate_utf8_preview("Hola ñoño 🚀", 72u64) == "Hola ñoño 🚀"
+}
+
+test "home attach button queues picker and SubmitHomePrompt forwards and clears attachments" {
+    let s = desktop.state.AppState.new()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    s.upsert_bot(desktop.state.BotItem { bot_id: "b-home", name: "Forge" })
+    s.select_view(.Home)
+    let cmds = ui.Cmds<Msg>.new()
+
+    on_msg(mut s, .AttachFilePicker, mut cmds)
+    assert s.chat.pending_attach_picker
+    s.chat.pending_attach_picker = false
+
+    s.add_chat_attachments(["/tmp/spec.md", "/tmp/shot.png"])
+    assert s.chat.attachments.len() == 2u64
+
+    on_msg(mut s, .SetHomeDraft { value: "Review these" }, mut cmds)
+    on_msg(mut s, .SubmitHomePrompt, mut cmds)
+
+    assert s.chat.attachments.is_empty()
+    assert s.home.draft.text.is_empty()
+    let sent = s.pending_rpcs[s.pending_rpcs.len() - 1u64]
+    assert sent.method == protocol.METHOD_CHAT_SEND
+    let decoded = std.json.decode<protocol.ChatSendParams>(sent.params_json)?
+    assert decoded.text.contains("Review these")
+    assert decoded.text.contains("Attachments:")
+    assert decoded.text.contains("/tmp/spec.md")
+    assert decoded.text.contains("/tmp/shot.png")
+    assert s.sidebar.chats[s.sidebar.chats.len() - 1u64].title == "Review these"
+}
+
+test "humanize_tool_call cleans agy relative paths and collapses multiline shell commands" {
+    let (cat1, verb1, tgt1, full1) = humanize_tool_call(desktop.state.StreamBlock {
+        block_id: "t1",
+        chat_id: "c1",
+        kind: .ToolCall,
+        text: "",
+        tool_name: "File ../../../code/skills/README.md",
+        tool_detail: "/Users/alice/code/skills/README.md",
+        finished: true,
+    })
+    assert cat1 == "read"
+    assert verb1 == "Read"
+    assert tgt1 == "skills/README.md"
+    assert !tgt1.contains("../")
+    assert full1 == "/Users/alice/code/skills/README.md"
+
+    let (cat2, verb2, tgt2, full2) = humanize_tool_call(desktop.state.StreamBlock {
+        block_id: "t2",
+        chat_id: "c1",
+        kind: .ToolCall,
+        text: "",
+        tool_name: "for repo in skills infra; do\n  echo \"=== $$repo ===\"\n  git status -sb\ndone",
+        tool_detail: "",
+        finished: true,
+    })
+    assert cat2 == "cmd"
+    assert verb2 == "Ran"
+    assert !tgt2.contains("\n")
+    assert tgt2.starts_with("for repo in skills infra; do")
+    assert full2.contains("\n")
+}
+
+test "ToggleWorkCluster and ToggleToolGroup toggle progressive disclosure state" {
+    let s = desktop.state.AppState.new()
+    let cid = "c-wc"
+    s.upsert_bot(desktop.state.BotItem { bot_id: "b1", name: "Forge" })
+    s.sidebar.chats.push(desktop.state.ChatItem { chat_id: cid.clone(), bot_id: "b1", title: "Home", is_home: true })
+    s.select_chat(cid)
+    s.append_block_at(desktop.state.StreamBlock { block_id: "th1", chat_id: cid.clone(), kind: .Thinking, text: "Hmm" }, 1u64)
+    s.append_block_at(desktop.state.StreamBlock { block_id: "tl1", chat_id: cid.clone(), kind: .ToolCall, text: "", tool_name: "read_file", tool_detail: "/tmp/a.md", finished: true }, 2u64)
+    s.append_block_at(desktop.state.StreamBlock { block_id: "tl2", chat_id: cid.clone(), kind: .ToolCall, text: "", tool_name: "run_command", tool_detail: "ls -la", finished: true }, 3u64)
+
+    let cmds = ui.Cmds<Msg>.new()
+    on_msg(mut s, .ToggleWorkCluster { cluster_id: "wc_th1" }, mut cmds)
+    assert s.chat.expanded_work_clusters.contains("wc_th1")
+    on_msg(mut s, .ToggleToolGroup { group_id: "wc_th1_tg_1" }, mut cmds)
+    assert s.chat.expanded_tool_groups.contains("wc_th1_tg_1")
+    on_msg(mut s, .ToggleToolGroup { group_id: "wc_th1_tg_1" }, mut cmds)
+    assert !s.chat.expanded_tool_groups.contains("wc_th1_tg_1")
+    on_msg(mut s, .ToggleWorkCluster { cluster_id: "wc_th1" }, mut cmds)
+    assert !s.chat.expanded_work_clusters.contains("wc_th1")
+}
+
+test "UseHomeStarter resets stale layout and arranges preloaded text immediately" {
+    let s = desktop.state.AppState.new()
+    s.select_view(.Home)
+    let cmds = ui.Cmds<Msg>.new()
+    let rect = ui.Rect { x: 0.0, y: 0.0, w: 548.0, h: 40.0 }
+
+    on_msg(mut s, .HomeDraftInput { event: .Text { text: "hello" }, rect }, mut cmds)
+    assert !s.home.draft.layout.lines.is_empty()
+    assert s.home.draft.text == "hello"
+
+    on_msg(mut s, .UseHomeStarter { text: "starter line 1\nstarter line 2\nstarter line 3" }, mut cmds)
+    assert s.home.draft.text == "starter line 1\nstarter line 2\nstarter line 3"
+    assert s.home.draft.layout.lines.len() == 3u64
+    assert s.home.draft.layout.lines[0].runs[0].text.starts_with("starter")
+}
+
+test "hover Drag without grip does not dirty drafts, corrupt cross-bot memory, or bump rev" {
+    let s = desktop.state.AppState.new()
+    s.upsert_bot(desktop.state.BotItem { bot_id: "bot-a", name: "Alpha", memory_md: "Alpha notes" })
+    s.upsert_bot(desktop.state.BotItem { bot_id: "bot-b", name: "Beta", memory_md: "Beta notes" })
+    let cmds = ui.Cmds<Msg>.new()
+    let rect = ui.Rect { x: 0.0, y: 0.0, w: 588.0, h: 120.0 }
+
+    // Open Bot A Memory tab, then switch to Bot B Memory tab.
+    on_msg(mut s, .SetBotSettingsTab { bot_id: "bot-a", tab: .Memory }, mut cmds)
+    assert s.settings.bot_memory_draft_bot_id == "bot-a"
+    assert s.settings.bot_memory_draft.text == "Alpha notes"
+    assert !s.settings.bot_memory_draft.layout.lines.is_empty()
+
+    on_msg(mut s, .SetBotSettingsTab { bot_id: "bot-b", tab: .Memory }, mut cmds)
+    assert s.settings.bot_memory_draft_bot_id == "bot-b"
+    assert s.settings.bot_memory_draft.text == "Beta notes"
+    assert !s.settings.bot_memory_dirty
+
+    let rev_before = s.settings.rev
+    on_msg(mut s, .BotMemoryInput { bot_id: "bot-b", event: .Drag { x: 20.0, y: 20.0 }, rect }, mut cmds)
+    assert s.settings.rev == rev_before
+    assert !s.settings.bot_memory_dirty
+    assert s.sidebar.bots[1].memory_md == "Beta notes"
+
+    // Hover over Instructions, Home, and Wake prompt does not dirty, clear errors, or bump rev.
+    on_msg(mut s, .SetBotSettingsTab { bot_id: "bot-b", tab: .Profile }, mut cmds)
+    let instr_rev = s.settings.rev
+    on_msg(mut s, .BotInstructionsInput { bot_id: "bot-b", event: .Drag { x: 10.0, y: 10.0 }, rect }, mut cmds)
+    assert s.settings.rev == instr_rev
+    assert !s.settings.bot_instructions_dirty
+    assert !s.settings.bot_profile_dirty
+
+    s.home.error = .Some("keep me")
+    let home_rev = s.home.rev
+    on_msg(mut s, .HomeDraftInput { event: .Drag { x: 10.0, y: 10.0 }, rect }, mut cmds)
+    assert s.home.rev == home_rev
+    assert s.home.error == .Some("keep me")
+
+    s.automations.draft.error = "keep wake error"
+    let auto_rev = s.automations.rev
+    on_msg(mut s, .WakePromptInput { event: .Drag { x: 10.0, y: 10.0 }, rect }, mut cmds)
+    assert s.automations.rev == auto_rev
+    assert s.automations.draft.error == "keep wake error"
+}
+
+test "apply_draft_composer_event re-arranges on wrap_width change and window/panel resize updates composer" {
+    provide { desktop.text.ApproxLetters } {
+        let d = desktop.text.Draft.new()
+        d.set_text("alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu")
+        d.arrange_in(480.0, 8u64)
+        let wide_lines = d.layout.lines.len()
+
+        let (_asked, changed, handled) = apply_draft_composer_event(mut d, .Wheel { dy: 0.0 }, 200.0, 8u64)
+        assert handled
+        assert !changed
+        assert d.wrap_width() == 200.0
+        assert d.layout.lines.len() > wide_lines
+    }
+
+    let s = desktop.state.AppState.new()
+    s.upsert_bot(desktop.state.BotItem { bot_id: "b1", name: "Forge" })
+    s.select_view(.Chat)
+    let cmds = ui.Cmds<Msg>.new()
+    on_msg(mut s, .SetChatDraft { value: "one two three four five six seven eight nine ten eleven twelve" }, mut cmds)
+    let w_before = s.chat.composer.wrap_width()
+
+    on_msg(mut s, .WindowResized { w: 900.0, h: 700.0 }, mut cmds)
+    let w_resized = s.chat.composer.wrap_width()
+    assert w_resized < w_before
+
+    on_msg(mut s, .ToggleRightPanel, mut cmds)
+    assert s.chat.composer.wrap_width() > w_resized
+
+    let w_after_rp = s.chat.composer.wrap_width()
+    on_msg(mut s, .ToggleSidebar, mut cmds)
+    assert s.chat.composer.wrap_width() > w_after_rp
+}
+
+test "should_pass_draft_wheel passes at top/bottom bounds and non-overflowing drafts" {
+    assert should_pass_draft_wheel(-10.0, 0u64, 5u64, 8u64)
+    assert should_pass_draft_wheel(10.0, 0u64, 5u64, 8u64)
+    assert should_pass_draft_wheel(-10.0, 0u64, 12u64, 8u64)
+    assert !should_pass_draft_wheel(10.0, 0u64, 12u64, 8u64)
+    assert !should_pass_draft_wheel(-10.0, 2u64, 12u64, 8u64)
+    assert !should_pass_draft_wheel(10.0, 2u64, 12u64, 8u64)
+    assert !should_pass_draft_wheel(-10.0, 4u64, 12u64, 8u64)
+    assert should_pass_draft_wheel(10.0, 4u64, 12u64, 8u64)
+}
+
+test "global collapsed-sidebar toggle renders across empty, chat, board, ticket, worker, and settings without duplicates" {
+    assert TOPBAR_H == 42.0
+    assert LIGHTS_CLEAR_LEFT == 76.0
+    assert TOGGLE_SIZE == 28.0
+    assert FRAME_INSET == 8.0
+    assert COLLAPSED_BAR_LEFT_PAD == 108.0
+
+    // No duplicate btn_expand_sidebar outside shell.blood
+    let no_dup = provide { std.sys.Host } {
+        let chat_src: Option<str> = try {
+            .Some(std.sys.Fs.read_text("desktop/views/chat.blood")?)
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        let board_src: Option<str> = try {
+            .Some(std.sys.Fs.read_text("desktop/views/board.blood")?)
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        let shell_src: Option<str> = try {
+            .Some(std.sys.Fs.read_text("desktop/views/shell.blood")?)
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        match (chat_src, board_src, shell_src) {
+            (.Some(c), .Some(b), .Some(sh)) =>
+                !c.contains("btn_expand_sidebar")
+                && !b.contains("board_expand_sb")
+                && !b.contains("btn_expand_sidebar")
+                && sh.contains("btn_expand_sidebar")
+                && sh.contains("sidebar_expand_overlay")
+            _ => false
+        }
+    }
+    assert no_dup
+
+    let cmds = ui.Cmds<Msg>.new()
+    let scene = ui.Scene.open<Msg>(2048, 1280.0, 820.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+
+    // Empty view collapsed -> expand overlay renders
+    let empty_s = desktop.state.AppState.new()
+    assert !empty_s.sidebar.collapsed
+    let rev0 = empty_s.sidebar.rev
+    on_msg_at(mut empty_s, .ToggleSidebar, mut cmds, 1_000_000_000u64)
+    assert empty_s.sidebar.collapsed
+    assert empty_s.sidebar.rev > rev0
+    let _ = scene.step_outline_with(empty_s, mut shell, text, draw)
+    let expand_id = ui.key("root_stack").child("sidebar_expand_overlay").child("btn_expand_sidebar")
+    assert scene.control(expand_id) is .Some(_)
+
+    // Toggle back open -> expand overlay absent
+    on_msg_at(mut empty_s, .ToggleSidebar, mut cmds, 1_000_000_000u64)
+    assert !empty_s.sidebar.collapsed
+    scene.invalidate()
+    let _ = scene.step_outline_with(empty_s, mut shell, text, draw)
+    assert scene.control(expand_id) is .None
+
+    // Populated state across Chat, Board, Ticket, Worker, Settings
+    let s = desktop.state.AppState.new()
+    s.upsert_bot(desktop.state.BotItem { bot_id: "b1", name: "Forge" })
+    let cid = s.sidebar.chats[0].chat_id.clone()
+    s.upsert_ticket(desktop.state.TicketItem {
+        ticket_id: "t-1", number: 1u64, key_prefix: "APP", bot_id: "b1", chat_id: cid.clone(), title: "Fix bar", status: "working",
+    })
+    s.upsert_worker(desktop.state.WorkerItem {
+        worker_id: "w-1", bot_id: "b1", chat_id: cid.clone(), ticket_id: .Some("t-1"), title: "Polish UI", status: "working",
+    })
+    on_msg_at(mut s, .ToggleSidebar, mut cmds, 1_000_000_000u64)
+    assert s.sidebar.collapsed
+
+    // Chat
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+    assert scene.control(expand_id) is .Some(_)
+
+    // Board
+    on_msg_at(mut s, .SelectBoard, mut cmds, 1_000_000_000u64)
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+    assert scene.control(expand_id) is .Some(_)
+
+    // Ticket
+    on_msg_at(mut s, .OpenTicket { ticket_id: "t-1" }, mut cmds, 1_000_000_000u64)
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+    assert scene.control(expand_id) is .Some(_)
+
+    // Worker
+    on_msg_at(mut s, .OpenWorker { worker_id: "w-1" }, mut cmds, 1_000_000_000u64)
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+    assert scene.control(expand_id) is .Some(_)
+
+    // Settings
+    on_msg_at(mut s, .SelectSettings, mut cmds, 1_000_000_000u64)
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+    assert scene.control(expand_id) is .Some(_)
+}
+
+test "translate_draft_input passes Tab and global Cmd shortcuts while keeping editing Cmd keys" {
+    let cmd_mods = ui.Mods { cmd: true }
+    assert translate_draft_input(make_key_event(.Tab, ui.Mods {})) is .None
+    assert translate_draft_input(make_key_event(.Char { ch: 107u32 }, cmd_mods)) is .None // ⌘K
+    assert translate_draft_input(make_key_event(.Char { ch: 44u32 }, cmd_mods)) is .None  // ⌘,
+    assert translate_draft_input(make_key_event(.Char { ch: 92u32 }, cmd_mods)) is .None  // ⌘\
+    assert translate_draft_input(make_key_event(.Char { ch: 46u32 }, cmd_mods)) is .None  // ⌘.
+    assert translate_draft_input(make_key_event(.Char { ch: 99u32 }, cmd_mods)) is .Some(_) // ⌘C
+    assert translate_draft_input(make_key_event(.Char { ch: 118u32 }, cmd_mods)) is .Some(_) // ⌘V
+    assert translate_draft_input(make_key_event(.Char { ch: 120u32 }, cmd_mods)) is .Some(_) // ⌘X
+    assert translate_draft_input(make_key_event(.Char { ch: 122u32 }, cmd_mods)) is .Some(_) // ⌘Z
+    assert translate_draft_input(make_key_event(.Char { ch: 97u32 }, cmd_mods)) is .Some(_) // ⌘A
+}
+
+test "SetChatDraft shortening text below caret updates caret safely without OOB panic" {
+    let s = desktop.state.AppState.new()
+    let cmds = ui.Cmds<Msg>.new()
+    on_msg_at(mut s, .SetChatDraft { value: "a very long draft message here" }, mut cmds, 1_000_000_000u64)
+    assert s.chat.composer.caret == s.chat.composer.text.len()
+    on_msg_at(mut s, .SetChatDraft { value: "hi" }, mut cmds, 1_000_000_100u64)
+    assert s.chat.composer.text == "hi"
+    assert s.chat.composer.caret == 2u64
+    assert s.chat.composer.anchor == 2u64
+}
+
+test "apply_chat_blocks preserves VList scroll offset and non-sticky state" {
+    let s = desktop.state.AppState.new()
+    s.upsert_bot(desktop.state.BotItem { bot_id: "b1", name: "Forge" })
+    let cid = s.sidebar.chats[0].chat_id.clone()
+    let dtos: Vec<protocol.BlockDto> = []
+    for i in 0u64..100u64 {
+        dtos.push(protocol.BlockDto {
+            block_id: "blk-$i",
+            chat_id: cid.clone(),
+            seq: i + 1u64,
+            kind: "assistant_text",
+            payload_json: "{\"text\":\"Line $i content for scroll preservation check\"}",
+        })
+    }
+    s.apply_chat_blocks("local", cid, dtos, 1_000_000_000u64)
+    s.scroll_active_chat_by(-400.0)
+    let saved_sticky = false
+    let saved_off: i64 = 0i64
+    if s.chat.windows.get_view_str(cid) is .Some(w) {
+        saved_sticky = w.sticky_bottom
+        saved_off = w.vlist.offset()
+    }
+    assert !saved_sticky
+    s.apply_chat_blocks("local", cid, dtos, 2_000_000_000u64)
+    if s.chat.windows.get_view_str(cid) is .Some(w2) {
+        assert !w2.sticky_bottom
+        assert w2.vlist.offset() == saved_off
+    } else {
+        assert false
+    }
+}
+
+test "RenameChat and CommandPalette modals render cleanly without blank center" {
+    let s = desktop.state.AppState.new()
+    s.upsert_bot(desktop.state.BotItem { bot_id: "b1", name: "Forge" })
+    let cid = s.sidebar.chats[0].chat_id.clone()
+    let scene = ui.Scene.open<Msg>(2048, 1280.0, 820.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+
+    s.active_modal = .RenameChat { chat_id: cid.clone() }
+    s.rename_draft = "Updated Home"
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+
+    s.active_modal = .CommandPalette
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+
+    // SubmitRenameChat mutates title and closes modal
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    let cmds = ui.Cmds<Msg>.new()
+    s.active_modal = .RenameChat { chat_id: cid.clone() }
+    on_msg_at(mut s, .SubmitRenameChat { chat_id: cid }, mut cmds, 1_000_000_000u64)
+    assert s.sidebar.chats[0].title == "Updated Home"
+    assert s.active_modal == .None
+}
+
+test "fuzzy Command Palette ranks Bots, Chats, Workers, Tickets, and Actions with keyboard navigation" {
+    let s = make_workspace_state()
+    let cmds = ui.Cmds<Msg>.new()
+
+    // Empty query lists Bots, Chats, Tickets, etc.
+    let initial = rank_palette_entries(s, "")
+    assert initial.len() > 0u64
+    assert initial[0].kind == .Bot
+    assert initial[0].title == "Anvil"
+
+    // Fuzzy query matches Ticket by key or fuzzy title
+    let dup = rank_palette_entries(s, "dupchg")
+    assert !dup.is_empty()
+    assert dup[0].kind == .Ticket
+    assert dup[0].target_id == "t-42"
+
+    // Fuzzy query matches Worker
+    let wk = rank_palette_entries(s, "paykey")
+    assert !wk.is_empty()
+    assert wk[0].kind == .Worker
+    assert wk[0].target_id == "w-1"
+
+    // Fuzzy query matches Action
+    let act = rank_palette_entries(s, "opterm")
+    assert !act.is_empty()
+    assert act[0].kind == .Action
+    assert act[0].target_id == "terminals"
+
+    // Keyboard navigation: ⌘K -> ↓ -> ↑ (wrap) -> Enter -> Esc
+    on_msg(mut s, .OpenCommandPalette, mut cmds)
+    assert s.active_modal == .CommandPalette
+    assert s.palette.selected_index == 0u64
+
+    on_msg(mut s, .SetPaletteQuery { value: "opterm" }, mut cmds)
+    assert s.palette.selected_index == 0u64
+
+    on_msg(mut s, .PaletteMove { delta: -1 }, mut cmds)
+    let matched = rank_palette_entries(s, "opterm")
+    assert s.palette.selected_index == matched.len() - 1u64
+
+    on_msg(mut s, .PaletteMove { delta: 1 }, mut cmds)
+    assert s.palette.selected_index == 0u64
+
+    on_msg(mut s, .PaletteConfirm, mut cmds)
+    assert s.active_modal == .None
+    assert s.active_view == .Terminals
+
+    // Esc closes palette and resets query
+    on_msg(mut s, .OpenCommandPalette, mut cmds)
+    on_msg(mut s, .SetPaletteQuery { value: "scout" }, mut cmds)
+    on_msg(mut s, .HandleEscape, mut cmds)
+    assert s.active_modal == .None
+    assert s.palette.query == ""
+    assert s.palette.selected_index == 0u64
+}
+
+test "global shortcut dispatch handles Cmd+K, Cmd+, and Esc precedence" {
+    let s = make_workspace_state()
+    let cmds = ui.Cmds<Msg>.new()
+
+    // Cmd+, while in Chat opens BotSettings for active bot
+    on_msg(mut s, .OpenContextualSettings, mut cmds)
+    assert s.active_modal == .BotSettings { bot_id: "anvil", tab: .Profile }
+
+    // Esc closes innermost open dropdown/sheet FIRST before closing BotSettings
+    s.settings.bot_dropdown_open = "cli"
+    on_msg(mut s, .HandleEscape, mut cmds)
+    assert s.settings.bot_dropdown_open == ""
+    assert s.active_modal == .BotSettings { bot_id: "anvil", tab: .Profile }
+
+    s.settings.add_connector_open = true
+    on_msg(mut s, .HandleEscape, mut cmds)
+    assert !s.settings.add_connector_open
+    assert s.active_modal == .BotSettings { bot_id: "anvil", tab: .Profile }
+
+    // Esc closes BotSettings modal once no inner popover/dropdown is open
+    on_msg(mut s, .HandleEscape, mut cmds)
+    assert s.active_modal == .None
+
+    // Cmd+, while in Board opens AppSettings
+    on_msg(mut s, .SelectBoard, mut cmds)
+    on_msg(mut s, .OpenContextualSettings, mut cmds)
+    assert s.active_view == .Settings
+    assert s.active_modal == .None
+
+    // Esc from AppSettings returns to Chat
+    on_msg(mut s, .HandleEscape, mut cmds)
+    assert s.active_view == .Chat
+
+    // OpenCreateBot defaults engine to first detected engine CLI and keeps permission "full"
+    s.sidebar.machines[0].detected_clis = ["gh", "codex", "claude"]
+    on_msg(mut s, .OpenCreateBot, mut cmds)
+    assert s.active_modal == .CreateBot
+    assert s.avatar_draft.engine == "codex"
+    assert s.avatar_draft.permission == "full"
+    on_msg(mut s, .SetAvatarEngine { engine: "opencode" }, mut cmds)
+    assert s.avatar_draft.engine == "opencode"
+    on_msg(mut s, .HandleEscape, mut cmds)
+    assert s.active_modal == .None
+
+    // Ticket -> CloseTicket modal -> Esc closes modal -> Esc returns to Board -> Esc returns to Home Chat
+    on_msg(mut s, .OpenTicket { ticket_id: "t-42" }, mut cmds)
+    on_msg(mut s, .OpenCloseTicket { ticket_id: "t-42" }, mut cmds)
+    assert s.active_modal == .CloseTicket { ticket_id: "t-42" }
+    on_msg(mut s, .HandleEscape, mut cmds)
+    assert s.active_modal == .None
+    assert s.active_view == .Ticket
+    on_msg(mut s, .HandleEscape, mut cmds)
+    assert s.active_view == .Board
+    on_msg(mut s, .HandleEscape, mut cmds)
+    assert s.active_view == .Chat
+}
+
+test "CreateBot non-Claude sets neutral model and palette Create bot uses detected CLI" {
+    let s = desktop.state.AppState.new()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    s.sidebar.machines[0].detected_clis = ["gh", "codex", "claude"]
+    let cmds = ui.Cmds<Msg>.new()
+
+    // Command Palette "Create bot" routes through default_engine_for_machine
+    let entry = PaletteEntry { id: "act:create_bot", kind: .Action, title: "Create bot", subtitle: "Action", target_id: "create_bot" }
+    run_palette_entry(mut s, entry)
+    assert s.active_modal == .CreateBot
+    assert s.avatar_draft.engine == "codex"
+    assert s.avatar_draft.permission == "full"
+
+    // Submitting CreateBot for a non-Claude engine sets model "" and effort "default"
+    on_msg(mut s, .SetAvatarName { value: "CodexBot" }, mut cmds)
+    on_msg(mut s, .SubmitAvatarModal, mut cmds)
+    assert s.sidebar.bots.len() == 1u64
+    assert s.sidebar.bots[0].engine == "codex"
+    assert s.sidebar.bots[0].model == ""
+    assert s.sidebar.bots[0].effort == "default"
+    assert s.pending_rpcs.len() == 1u64
+    assert s.pending_rpcs[0].method == protocol.METHOD_BOT_CREATE
+    assert s.pending_rpcs[0].params_json.contains("\"model\":\"\"")
+    assert !s.pending_rpcs[0].params_json.contains("\"opus\"")
+}

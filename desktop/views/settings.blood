@@ -1,0 +1,91 @@
+/// App Settings & Bot Settings views.
+///
+/// Intentional MVP deltas preserved (docs/ui-spec.md §1):
+/// - NO legacy IDE tabs (`Files & Editor`, `Diff & Graph`, `Browser`) in App Settings.
+/// - NO GitHub `Bot identity` (GitHub App) section in Bot Settings → Projects & GitHub.
+/// - Color-only avatar picker (no manual pose selector).
+namespace desktop.views
+
+fn draw_toggle_btn(
+    mut v: ui.View<Msg>,
+    key: str,
+    enabled: bool,
+    p: desktop.theme.Palette,
+    move msg: Msg,
+) {
+    let response = motion.SNAP.enter
+    let track_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_3)),
+        border: .Some(desktop.theme.color_of(if enabled { p.transparent } else { p.separator_strong })),
+        border_w: 1.0,
+        corners: .Capsule,
+    })
+    let accent_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.ember)),
+        corners: .Capsule,
+        opacity: if enabled { 1.0 } else { 0.0 },
+        transition: .Curve(response),
+    })
+    let knob_left: f32 = if enabled { 16.0 } else { 2.0 }
+    let knob_right: f32 = if enabled { 2.0 } else { 16.0 }
+    let rail_st = v.style(ui.Style {
+        pad: ui.Insets { left: knob_left, top: 2.0, right: knob_right, bottom: 2.0, specified: true },
+    })
+    let knob_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(if enabled { p.ember_text_on } else { p.toggle_knob_off })),
+        corners: .Circle,
+        shadow_blur: 2.0,
+        shadow_dy: 0.5,
+        shadow_alpha: 0.22,
+        transition: .Curve(response),
+    })
+    // Pure paint-only spring transition via `Style.transition` (never calls `v.spring`, so memo isn't poisoned!).
+    v.stack(key, ui.Box {
+        w: .Fixed { pt: 34.0 },
+        h: .Fixed { pt: 20.0 },
+        style: track_st,
+    }) { mut v =>
+        v.on_click(move msg)
+        v.rect("${key}_accent", ui.Box { w: .Fill, h: .Fill, style: accent_st })
+        v.row("${key}_rail", ui.Box { w: .Fill, h: .Fill, align: .Center, style: rail_st }) { mut v =>
+            v.rect("${key}_knob", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: knob_st })
+        }
+    }
+}
+
+fn app_settings_nav_icon(sec: desktop.state.AppSettingsSection, atlas: desktop.theme.IconAtlas) -> ui.ImageId {
+    match sec {
+        .Appearance => atlas.appearance
+        .Notifications => atlas.inbox
+        .Keyboard => atlas.board
+        .Clis => atlas.terminal
+        .Accounts => atlas.chat
+        .Automations => atlas.bolt
+        .Machines => atlas.computer
+        .Projects => atlas.folder
+        .Terminal => atlas.terminal
+        .SidebarAndInbox => atlas.sidebar_collapse
+    }
+}
+
+fn bot_tab_chip(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    active: bool,
+    p: desktop.theme.Palette,
+    move msg: Msg,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(if active { p.surface } else { p.transparent })),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        border: .Some(desktop.theme.color_of(if active { p.hairline } else { p.transparent })),
+        border_w: if active { 1.0 } else { 0.0 },
+        corners: .Capsule,
+        pad: ui.Insets.xy(9.0, 5.0),
+        color: .Some(if active { desktop.theme.color_of(p.text) } else { desktop.theme.color_of(p.text_2) }),
+        font: ui_font(12.0, if active { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, 1.25),
+    })
+    v.button_styled(key, label, st, move msg)
+}
+

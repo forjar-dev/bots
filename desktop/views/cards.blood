@@ -1,0 +1,656 @@
+/// Inline Permission (`Ask` mode) and AskUserQuestion cards with enforced security guards:
+/// 1. `SETTLE_NS = 500_000_000`: ignores Allow/Deny/Answer until 500 ms after the card became visible
+///    or switched to a new approval id.
+/// 2. Scroll-before-allow: disables Allow (visually and functionally) when a command/payload exceeds
+///    the compact preview height or has no tracked read state until scrolled to bottom or expanded.
+namespace desktop.views
+
+@derive(Copy, std.Eq, std.Show)
+pub enum CardRisk {
+    Standard
+    Elevated
+    Destructive
+}
+
+pub struct PermissionCardProps {
+    pub key: str
+    pub approval_id: str
+    pub title: str
+    pub command: str
+    pub details: Vec<(str, str)> = []
+    /// Present for `knowledge_diff` approvals: the shared diff card replaces the command box.
+    pub knowledge: Option<desktop.state.KnowledgeDiffInfo> = .None
+    pub knowledge_status: str = "proposed"
+    pub risk: CardRisk = .Standard
+    pub answered: bool = false
+    pub decision_label: str = ""
+    pub expanded: bool = false
+    pub allow_enabled: bool = false
+    pub overflows: bool = false
+    pub settled: bool = true
+    pub motion_pref: ui.MotionPref = .Full
+    pub approve_label: str = "Allow once"
+}
+
+/// Shown wherever `Full` is the selected permission. Information only: it never blocks.
+pub const FULL_TRUST_NOTE: str = "Full runs commands and edits files without asking, with your local user account: the same one the Forjar daemon uses."
+
+pub fn draw_full_trust_note(mut v: ui.View<Msg>, key: str, p: desktop.theme.Palette) {
+    let note_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(11.5, ui.FACE_REGULAR, 1.35),
+    })
+    v.text(key, FULL_TRUST_NOTE, note_st)
+}
+
+/// What a card says while `Allow` is closed because only a preview of the change is on screen.
+pub fn preview_only_hint(info: desktop.state.KnowledgeDiffInfo) -> str {
+    let size = if info.total_lines > 0u64 { " of a ${info.total_lines}-line change" } else { "" }
+    "This is a preview$size. Approval stays off until you load all of it."
+}
+
+pub fn load_full_diff_label(info: desktop.state.KnowledgeDiffInfo) -> str {
+    if info.loading_full { "Loading full diff…" } else { "Load full diff to approve" }
+}
+
+pub struct QuestionAnswerEntry {
+    pub question: str = ""
+    pub options: Vec<str> = []
+    pub selected_option: Option<str> = .None
+    pub text_draft: str = ""
+}
+
+pub struct QuestionCardProps {
+    pub key: str
+    pub approval_id: str
+    pub prompt: str
+    pub options: Vec<str> = []
+    pub selected_option: Option<str> = .None
+    pub text_draft: str = ""
+    pub entries: Vec<QuestionAnswerEntry> = []
+    pub settled: bool = false
+    pub answered: bool = false
+    pub decision_label: str = ""
+    pub motion_pref: ui.MotionPref = .Full
+}
+
+pub fn question_entries_for_approval(
+    s: desktop.state.AppState,
+    guards: desktop.state.CardGuards,
+    approval_id: str,
+    questions: Vec<desktop.state.QuestionPromptItem>,
+) -> Vec<QuestionAnswerEntry> {
+    let out: Vec<QuestionAnswerEntry> = []
+    let multi = questions.len() > 1u64
+    for qi in 0..questions.len() {
+        let q = questions[qi]
+        let qkey = desktop.state.question_answer_key(approval_id, qi)
+        let q_sel = guards.selected_question_option(approval_id, qi)
+        let sel = if !multi && q_sel is .None {
+            guards.selected_option(approval_id)
+        } else {
+            q_sel
+        }
+        let q_draft = s.question_text_draft(qkey)
+        let draft = if !multi && q_draft.is_empty() {
+            s.question_text_draft(approval_id)
+        } else {
+            q_draft
+        }
+        out.push(QuestionAnswerEntry {
+            question: q.question.clone(),
+            options: q.options.clone(),
+            selected_option: sel,
+            text_draft: draft,
+        })
+    }
+    out
+}
+
+fn draw_approval_details(
+    mut v: ui.View<Msg>,
+    key: str,
+    details: Vec<(str, str)>,
+    p: desktop.theme.Palette,
+) {
+    if details.is_empty() {
+        return
+    }
+    let box_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets.xy(11.0, 8.0),
+    })
+    let lbl_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui.Font { size_pt: 11.5, face: ui.FACE_MEDIUM, explicit_face: true, line_height: 15.5 },
+    })
+    let val_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui.Font { size_pt: 11.5, face: ui.FACE_MONO, explicit_face: true, line_height: 15.5 },
+    })
+    v.col("${key}_details", ui.Box { w: .Fill, h: .Hug, gap: 5.0, style: box_st }) { mut v =>
+        for di in 0..details.len() {
+            let (lbl, val) = details[di]
+            v.row("${key}_det_$di", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.text("${key}_det_l_$di", lbl, lbl_st)
+                v.spacer("${key}_det_sp_$di", .Fill, .Fixed { pt: 1.0 })
+                v.text("${key}_det_v_$di", val, val_st)
+            }
+        }
+    }
+}
+
+pub fn draw_approval_card_for_item(
+    s: desktop.state.AppState,
+    guards: desktop.state.CardGuards,
+    now_ns: u64,
+    key: str,
+    apr: desktop.state.InboxApprovalItem,
+    p: desktop.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let settled = guards.is_settled(apr.approval_id, now_ns)
+    if apr.kind == "question" {
+        let entries = question_entries_for_approval(s, guards, apr.approval_id, apr.questions)
+        draw_question_card(
+            mut v,
+            QuestionCardProps {
+                key: key.clone(),
+                approval_id: apr.approval_id.clone(),
+                prompt: apr.command.clone(),
+                options: apr.options.clone(),
+                selected_option: guards.selected_option(apr.approval_id),
+                text_draft: s.question_text_draft(apr.approval_id),
+                entries,
+                settled,
+                answered: false,
+                motion_pref: s.motion_pref,
+            },
+            p,
+        )
+    } else {
+        let est_h = desktop.state.estimate_payload_height(apr.command)
+        let overflows = est_h > desktop.state.COMPACT_PREVIEW_H
+        let expanded = !guards.needs_scroll_guard(apr.approval_id)
+        let allow_ok = guards.can_allow(apr.approval_id, false, now_ns)
+        draw_permission_card(
+            mut v,
+            PermissionCardProps {
+                key: key.clone(),
+                approval_id: apr.approval_id.clone(),
+                title: apr.title.clone(),
+                command: apr.command.clone(),
+                details: apr.details.clone(),
+                knowledge: apr.knowledge.clone(),
+                knowledge_status: match apr.knowledge {
+                    .Some(info) => knowledge_approval_status(s, info, false, "")
+                    .None => "proposed"
+                },
+                risk: .Standard,
+                answered: false,
+                expanded: expanded && overflows,
+                allow_enabled: allow_ok,
+                overflows,
+                settled,
+                motion_pref: s.motion_pref,
+                approve_label: desktop.state.approve_label(apr.kind, apr.knowledge),
+            },
+            p,
+        )
+    }
+}
+
+/// Thin 2 pt paint-only GPU progress sweep (`Drift.Fill` over `SETTLE_NS = 500 ms`).
+fn draw_settle_sweep_bar(
+    mut v: ui.View<Msg>,
+    key: str,
+    width: f32,
+    p: desktop.theme.Palette,
+    motion_pref: ui.MotionPref,
+) {
+    if motion_pref != .Full {
+        return
+    }
+    let ink = desktop.theme.color_of(p.ember)
+    v.canvas_static(key, ui.Size { w: width, h: 2.0 }) { mut c =>
+        let st = ui.canvas.StrokeStyle {
+            width: 2.0,
+            ink,
+            drift: .Fill { period_ns: desktop.state.SETTLE_NS },
+        }
+        c.line(ui.canvas.Pt.new(0.0, 1.0), ui.canvas.Pt.new(width, 1.0), st)
+    }
+}
+
+/// View-layer display label for lowercase wire permission values (`"ask" | "full"`).
+pub fn permission_label(wire: str) -> str {
+    if wire.trim().lower() == "full" { "Full" } else { "Ask" }
+}
+
+fn risk_label(risk: CardRisk) -> str {
+    match risk {
+        .Standard => "Needs approval"
+        .Elevated => "Elevated action"
+        .Destructive => "Destructive action"
+    }
+}
+
+pub fn draw_permission_card(
+    mut v: ui.View<Msg>,
+    props: PermissionCardProps,
+    p: desktop.theme.Palette,
+) {
+    let shown = desktop.text.visible(props.command)
+    let card_style = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.card)),
+        border: .Some(if props.answered { desktop.theme.color_of(p.hairline) } else { desktop.theme.color_of(p.ember_border) }),
+        border_w: 1.0,
+        radius: 12.0,
+        pad: ui.Insets.all(14.0),
+    })
+    let title_style = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD, explicit_face: true, line_height: 17.5 },
+    })
+    let badge_box_style = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(if props.answered { p.fill_2 } else { p.ember_bg })),
+        corners: .Capsule,
+        pad: ui.Insets.xy(9.0, 3.0),
+    })
+    let badge_lbl_style = v.style(ui.Style {
+        color: .Some(if props.answered { desktop.theme.color_of(p.success_text) } else { desktop.theme.color_of(p.ember) }),
+        font: ui.Font { size_pt: 11.0, face: ui.FACE_MEDIUM, explicit_face: true, line_height: 14.5 },
+    })
+    let code_box_style = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_2)),
+        radius: 8.0,
+        pad: ui.Insets.xy(12.0, 10.0),
+    })
+    let code_text_style = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui.Font { size_pt: 12.0, face: ui.FACE_MONO, explicit_face: true, line_height: 17.0 },
+    })
+    let muted_style = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui.Font { size_pt: 11.5, face: ui.FACE_REGULAR, explicit_face: true, line_height: 15.5 },
+    })
+    let link_btn_style = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.transparent)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        color: .Some(desktop.theme.color_of(p.markdown_link)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(8.0, 4.0),
+        font: ui.Font { size_pt: 11.5, face: ui.FACE_MEDIUM, explicit_face: true, line_height: 15.0 },
+    })
+    let deny_style = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.transparent)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        pressed_bg: .Some(desktop.theme.color_of(p.fill_3)),
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(12.0, 6.0),
+        font: ui.Font { size_pt: 12.5, face: ui.FACE_MEDIUM, explicit_face: true, line_height: 16.0 },
+    })
+    let deny_disabled_style = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.transparent)),
+        color: .Some(desktop.theme.color_of(p.text_4)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(12.0, 6.0),
+        font: ui.Font { size_pt: 12.5, face: ui.FACE_MEDIUM, explicit_face: true, line_height: 16.0 },
+    })
+    let allow_enabled_style = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.ember)),
+        hover_bg: .Some(desktop.theme.color_of(p.ember_hover)),
+        color: .Some(desktop.theme.color_of(p.ember_text_on)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(14.0, 6.0),
+        font: ui.Font { size_pt: 12.5, face: ui.FACE_SEMIBOLD, explicit_face: true, line_height: 16.0 },
+    })
+    let allow_disabled_style = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_2)),
+        corners: .Capsule,
+        pad: ui.Insets { left: 14.0, top: 6.0, right: 14.0, bottom: 7.0, specified: true },
+    })
+    let allow_disabled_lbl_style = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_4)),
+        font: ui.Font { size_pt: 12.5, face: ui.FACE_MEDIUM, explicit_face: true, line_height: 16.0 },
+    })
+
+    v.col(props.key, ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_style }) { mut v =>
+        v.row("${props.key}_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.text("${props.key}_title", props.title, title_style)
+            v.spacer("${props.key}_sp", .Fill, .Fixed { pt: 1.0 })
+            let badge = if props.answered {
+                if props.decision_label.is_empty() { "Answered" } else { props.decision_label.clone() }
+            } else {
+                risk_label(props.risk)
+            }
+            v.row("${props.key}_badge_wrap", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: badge_box_style }) { mut v =>
+                v.text("${props.key}_badge", badge, badge_lbl_style)
+            }
+        }
+
+        let preview_h: ui.Sizing = if props.expanded || !props.overflows { .Hug } else { .Fixed { pt: desktop.state.COMPACT_PREVIEW_H } }
+        if props.knowledge is .Some(info) {
+            draw_knowledge_diff_card(mut v, "${props.key}_knowledge", KnowledgeDiffCardProps {
+                info: info.clone(),
+                status: props.knowledge_status.clone(),
+                show_diff: true,
+                diff_height: preview_h,
+            }, p)
+        } else {
+            draw_approval_details(mut v, props.key, props.details, p)
+            if !shown.text.is_empty() {
+                v.scroll("${props.key}_cmd_scroll", ui.Box { w: .Fill, h: preview_h, style: code_box_style }) { mut v =>
+                    v.text("${props.key}_cmd_text", shown.text, code_text_style)
+                }
+            }
+        }
+
+        if !props.answered {
+            let can_deny = props.settled || props.allow_enabled
+            let preview: Option<desktop.state.KnowledgeDiffInfo> = match props.knowledge {
+                .Some(info) if desktop.state.needs_full_diff(info) => .Some(info.clone())
+                _ => .None
+            }
+            v.row("${props.key}_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                if preview is .Some(info) {
+                    v.button_styled("${props.key}_load_full", load_full_diff_label(info), link_btn_style, .LoadFullKnowledgeDiff { approval_id: props.approval_id.clone() })
+                } else if props.allow_enabled {
+                    v.button_styled("${props.key}_allow", props.approve_label, allow_enabled_style, .ResolveApproval { approval_id: props.approval_id.clone(), allow: true })
+                } else {
+                    // Disabled non-emitting gate: clicking before settle or while unread never emits ResolveApproval.
+                    let waiting_settle = !props.overflows || props.expanded
+                    let verb = if props.approve_label == "Allow once" { "Allow" } else { props.approve_label.clone() }
+                    let allow_label = if props.overflows && !props.expanded { "$verb (read first)" } else { "$verb (wait…)" }
+                    v.col("${props.key}_allow_disabled", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center, justify: .Center, style: allow_disabled_style }) { mut v =>
+                        v.text("${props.key}_allow_disabled_lbl", allow_label, allow_disabled_lbl_style)
+                        if waiting_settle {
+                            draw_settle_sweep_bar(mut v, "${props.key}_allow_sweep", 74.0, p, props.motion_pref)
+                        }
+                    }
+                }
+                if can_deny {
+                    v.button_styled("${props.key}_deny", "Deny", deny_style, .ResolveApproval { approval_id: props.approval_id.clone(), allow: false })
+                } else {
+                    v.row("${props.key}_deny_disabled", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: deny_disabled_style }) { mut v =>
+                        v.text("${props.key}_deny_dis_lbl", "Deny", allow_disabled_lbl_style)
+                    }
+                }
+                v.spacer("${props.key}_act_sp", .Fill, .Fixed { pt: 1.0 })
+                if preview is .None && props.overflows && !props.expanded {
+                    let expand_label = if props.knowledge is .Some(_) { "Expand full diff" } else { "Expand full command" }
+                    v.button_styled("${props.key}_expand", expand_label, link_btn_style, .ExpandApproval { approval_id: props.approval_id.clone() })
+                }
+            }
+            if preview is .Some(info) {
+                v.text("${props.key}_preview_hint", preview_only_hint(info), muted_style)
+            } else if props.overflows && !props.allow_enabled {
+                let hint = if props.knowledge is .Some(_) {
+                    "Expand full diff to review it before approving."
+                } else {
+                    "Expand full command to review before enabling Allow."
+                }
+                v.text("${props.key}_guard_hint", hint, muted_style)
+            }
+        }
+    }
+}
+
+pub fn draw_question_card(
+    mut v: ui.View<Msg>,
+    props: QuestionCardProps,
+    p: desktop.theme.Palette,
+) {
+    let card_style = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.card)),
+        border: .Some(if props.answered { desktop.theme.color_of(p.hairline) } else { desktop.theme.color_of(p.action) }),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets.all(14.0),
+    })
+    let title_style = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD, explicit_face: true, line_height: 17.5 },
+    })
+    let badge_box_style = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(8.0, 2.0),
+    })
+    let badge_lbl_style = v.style(ui.Style {
+        color: .Some(if props.answered { desktop.theme.color_of(p.success_text) } else { desktop.theme.color_of(p.action) }),
+        font: ui.Font { size_pt: 11.0, face: ui.FACE_MEDIUM, explicit_face: true, line_height: 14.5 },
+    })
+    let body_style = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_body)),
+        font: ui.Font { size_pt: 13.0, face: ui.FACE_REGULAR, explicit_face: true, line_height: 18.0 },
+    })
+    let btn_enabled_style = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.action)),
+        color: .Some(desktop.theme.color_of(p.text_on)),
+        radius: 6.0,
+        pad: ui.Insets.xy(12.0, 6.0),
+        font: ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM, explicit_face: true, line_height: 16.0 },
+    })
+    let btn_disabled_style = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_2)),
+        radius: 6.0,
+        pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 7.0, specified: true },
+    })
+    let btn_disabled_lbl_style = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_4)),
+        font: ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM, explicit_face: true, line_height: 16.0 },
+    })
+    let decline_style = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.transparent)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        radius: 6.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+        font: ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM, explicit_face: true, line_height: 16.0 },
+    })
+    let decline_disabled_style = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.transparent)),
+        color: .Some(desktop.theme.color_of(p.text_4)),
+        radius: 6.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+    })
+
+    let is_multi = props.entries.len() > 1u64
+    let answered_count: u64 = 0u64
+    let has_answer = if is_multi {
+        for entry in props.entries {
+            let ok = if !entry.text_draft.trim().is_empty() {
+                true
+            } else {
+                match entry.selected_option {
+                    .Some(opt) => !opt.trim().is_empty()
+                    .None => false
+                }
+            }
+            if ok {
+                answered_count += 1u64
+            }
+        }
+        answered_count == props.entries.len()
+    } else if props.options.is_empty() {
+        !props.text_draft.trim().is_empty()
+    } else {
+        match props.selected_option {
+            .Some(opt) => !opt.trim().is_empty()
+            .None => !props.text_draft.trim().is_empty()
+        }
+    }
+
+    let header_title = if is_multi { "Questions from bot" } else { "Question from bot" }
+    let q_idx_lbl_style = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui.Font { size_pt: 12.5, face: ui.FACE_MEDIUM, explicit_face: true, line_height: 17.0 },
+    })
+
+    v.col(props.key, ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_style }) { mut v =>
+        v.row("${props.key}_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.text("${props.key}_title", header_title, title_style)
+            v.spacer("${props.key}_sp", .Fill, .Fixed { pt: 1.0 })
+            let badge = if props.answered {
+                if props.decision_label.is_empty() { "Answered" } else { props.decision_label.clone() }
+            } else if is_multi {
+                "${answered_count}/${props.entries.len()} answered"
+            } else {
+                "Needs answer"
+            }
+            v.row("${props.key}_badge_wrap", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: badge_box_style }) { mut v =>
+                v.text("${props.key}_badge", badge, badge_lbl_style)
+            }
+        }
+        if is_multi {
+            v.col("${props.key}_multi", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                for qi in 0..props.entries.len() {
+                    let entry = props.entries[qi]
+                    let qkey = desktop.state.question_answer_key(props.approval_id, qi)
+                    let q_box_st = v.style(ui.Style {
+                        bg: .Some(desktop.theme.color_of(p.fill_1)),
+                        border: .Some(desktop.theme.color_of(p.hairline)),
+                        border_w: 1.0,
+                        radius: 8.0,
+                        pad: ui.Insets.all(10.0),
+                    })
+                    v.col("${props.key}_q_$qi", ui.Box { w: .Fill, h: .Hug, gap: 7.0, style: q_box_st }) { mut v =>
+                        v.text("${props.key}_qt_$qi", "${qi + 1u64}. ${entry.question}", q_idx_lbl_style)
+                        if !props.answered && !entry.options.is_empty() {
+                            v.col("${props.key}_qopts_$qi", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                                let oi: u64 = 0u64
+                                let row_ix: u64 = 0u64
+                                while oi < entry.options.len() {
+                                    v.row("${props.key}_qopt_r_${qi}_$row_ix", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                        let col: u64 = 0u64
+                                        while col < 3u64 && oi + col < entry.options.len() {
+                                            let i = oi + col
+                                            let opt = entry.options[i]
+                                            let is_sel = entry.selected_option == .Some(opt.clone()) && entry.text_draft.trim().is_empty()
+                                            let opt_st = v.style(ui.Style {
+                                                bg: .Some(if is_sel { desktop.theme.color_of(p.fill_3) } else { desktop.theme.color_of(p.surface) }),
+                                                border: .Some(if is_sel { desktop.theme.color_of(p.action) } else { desktop.theme.color_of(p.hairline) }),
+                                                border_w: 1.0,
+                                                radius: 6.0,
+                                                pad: ui.Insets.xy(10.0, 5.0),
+                                                color: .Some(if is_sel { desktop.theme.color_of(p.text) } else { desktop.theme.color_of(p.text_2) }),
+                                                font: ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM, explicit_face: true, line_height: 16.0 },
+                                            })
+                                            v.button_styled(
+                                                "${props.key}_qopt_${qi}_$i",
+                                                opt,
+                                                opt_st,
+                                                .SelectQuestionOption { approval_id: qkey.clone(), option: opt.clone() },
+                                            )
+                                            col += 1u64
+                                        }
+                                    }
+                                    oi += 3u64
+                                    row_ix += 1u64
+                                }
+                            }
+                        }
+                        if !props.answered {
+                            let qkey_in = qkey.clone()
+                            let ph = if entry.options.is_empty() { "Type your answer…" } else { "Or type a custom answer…" }
+                            let draft_st = input_field_st(mut v, p, entry.text_draft.is_empty())
+                            v.field(
+                                "${props.key}_qin_$qi",
+                                ph,
+                                entry.text_draft,
+                                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, style: draft_st },
+                                |move value| Msg.SetQuestionTextDraft { approval_id: qkey_in.clone(), value },
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            v.text("${props.key}_prompt", props.prompt, body_style)
+            if !props.answered && props.options.is_empty() {
+                let aid_in = props.approval_id.clone()
+                let draft_st = input_field_st(mut v, p, props.text_draft.is_empty())
+                v.field(
+                    "${props.key}_input",
+                    "Type your answer…",
+                    props.text_draft,
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: draft_st },
+                    |move value| Msg.SetQuestionTextDraft { approval_id: aid_in.clone(), value },
+                )
+                if props.settled && has_answer {
+                    v.on_key(.Enter, ui.Mods {}, .ResolveApproval { approval_id: props.approval_id.clone(), allow: true })
+                }
+            } else if !props.answered {
+                v.col("${props.key}_options", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    let oi: u64 = 0u64
+                    let row_ix: u64 = 0u64
+                    while oi < props.options.len() {
+                        v.row("${props.key}_opt_r_$row_ix", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                            let col: u64 = 0u64
+                            while col < 3u64 && oi + col < props.options.len() {
+                                let i = oi + col
+                                let opt = props.options[i]
+                                let is_sel = props.selected_option == .Some(opt.clone()) && props.text_draft.trim().is_empty()
+                                let opt_st = v.style(ui.Style {
+                                    bg: .Some(if is_sel { desktop.theme.color_of(p.fill_3) } else { desktop.theme.color_of(p.fill_1) }),
+                                    border: .Some(if is_sel { desktop.theme.color_of(p.action) } else { desktop.theme.color_of(p.hairline) }),
+                                    border_w: 1.0,
+                                    radius: 6.0,
+                                    pad: ui.Insets.xy(10.0, 5.0),
+                                    color: .Some(if is_sel { desktop.theme.color_of(p.text) } else { desktop.theme.color_of(p.text_2) }),
+                                    font: ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM, explicit_face: true, line_height: 16.0 },
+                                })
+                                v.button_styled(
+                                    "${props.key}_opt_$i",
+                                    opt,
+                                    opt_st,
+                                    .SelectQuestionOption { approval_id: props.approval_id.clone(), option: opt.clone() },
+                                )
+                                col += 1u64
+                            }
+                        }
+                        oi += 3u64
+                        row_ix += 1u64
+                    }
+                }
+            }
+        }
+        if !props.answered {
+            v.row("${props.key}_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                if props.settled {
+                    v.button_styled("${props.key}_decline", "Decline", decline_style, .ResolveApproval { approval_id: props.approval_id.clone(), allow: false })
+                } else {
+                    v.row("${props.key}_decline_disabled", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: decline_disabled_style }) { mut v =>
+                        v.text("${props.key}_dec_dis_lbl", "Decline", btn_disabled_lbl_style)
+                    }
+                }
+                v.spacer("${props.key}_act_sp", .Fill, .Fixed { pt: 1.0 })
+                if props.settled && has_answer {
+                    let submit_lbl = if is_multi { "Submit answers" } else { "Answer" }
+                    v.button_styled("${props.key}_answer", submit_lbl, btn_enabled_style, .ResolveApproval { approval_id: props.approval_id.clone(), allow: true })
+                } else {
+                    let lbl = if !props.settled {
+                        "Answer (wait…)"
+                    } else if is_multi {
+                        "Answer all ($answered_count/${props.entries.len()})"
+                    } else if props.options.is_empty() {
+                        "Type answer"
+                    } else {
+                        "Select an option"
+                    }
+                    v.col("${props.key}_answer_disabled", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center, justify: .Center, style: btn_disabled_style }) { mut v =>
+                        v.text("${props.key}_answer_disabled_lbl", lbl, btn_disabled_lbl_style)
+                        if !props.settled {
+                            draw_settle_sweep_bar(mut v, "${props.key}_ans_sweep", 82.0, p, props.motion_pref)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

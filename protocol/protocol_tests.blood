@@ -1,0 +1,632 @@
+namespace protocol
+
+test "round trips ControlJson frame with exact header layout" {
+    let payload = "{\"ok\":true}"
+    let encoded = encode_control_json(payload)?
+    assert encoded.len() == HEADER_LEN + payload.len()
+    assert encoded[0] == FRAME_KIND_CONTROL_JSON
+    assert encoded[1] == payload.len().to_u8()
+    assert encoded[2] == 0
+    assert encoded[3] == 0
+    assert encoded[4] == 0
+
+    let dec = FrameDecoder.new()
+    dec.push(encoded)
+    let .Some(frame) = dec.next()? else {
+        assert false
+        return
+    }
+    assert frame.kind == .ControlJson
+    let decoded = std.text.from_utf8_slice(frame.payload)?
+    assert decoded == payload
+    assert dec.next()? == .None
+    assert dec.buffered_len() == 0
+}
+
+test "round trips TerminalBytes frame preserving terminal id and raw bytes" {
+    let id: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let raw: [u8; 5] = [0x1b, 0x5b, 0x41, 0xff, 0x00]
+    let encoded = encode_terminal_bytes(id, raw)?
+    assert encoded[0] == FRAME_KIND_TERMINAL_BYTES
+
+    let dec = FrameDecoder.new()
+    dec.push(encoded)
+    let .Some(frame) = dec.next()? else {
+        assert false
+        return
+    }
+    assert frame.kind == .TerminalBytes
+    let chunk = decode_terminal_bytes(frame.payload)?
+    assert chunk.terminal_id == id
+    assert chunk.data == raw.to_vec()
+}
+
+test "round trips ReservedBrowser frame" {
+    let data: [u8; 3] = [0xde, 0xad, 0xbe]
+    let encoded = encode_frame(.ReservedBrowser, data)?
+    assert encoded[0] == FRAME_KIND_RESERVED_BROWSER
+
+    let dec = FrameDecoder.new()
+    dec.push(encoded)
+    let .Some(frame) = dec.next()? else {
+        assert false
+        return
+    }
+    assert frame.kind == .ReservedBrowser
+    assert frame.payload == data.to_vec()
+}
+
+test "decodes frames streamed one byte at a time" {
+    let a = encode_control_json("{\"n\":1}")?
+    let b = encode_frame(.ReservedBrowser, [7, 8, 9])?
+    let combined = std.bytes.Bytes.new()
+    combined.push_bytes(a)
+    combined.push_bytes(b)
+    let stream = combined.view_of()
+
+    let dec = FrameDecoder.new()
+    let got = Vec.new<Frame>()
+    for i in 0..stream.len() {
+        dec.push(stream[i..(i + 1)])
+        loop {
+            let .Some(frame) = dec.next()? else { break }
+            got.push(move frame)
+        }
+    }
+    assert got.len() == 2
+    assert got[0].kind == .ControlJson
+    assert std.text.from_utf8_slice(got[0].payload)? == "{\"n\":1}"
+    assert got[1].kind == .ReservedBrowser
+    let want_bytes: [u8; 3] = [7, 8, 9]
+    assert got[1].payload == want_bytes.to_vec()
+}
+
+test "decodes split header and coalesced frames in a single buffer" {
+    let f1 = encode_control_json("{\"a\":1}")?
+    let f2 = encode_control_json("{\"b\":2}")?
+    let wire = std.bytes.Bytes.new()
+    wire.push_bytes(f1)
+    wire.push_bytes(f2)
+    let all = wire.view_of()
+
+    let dec = FrameDecoder.new()
+    dec.push(all[0..2])
+    assert dec.next()? == .None
+    dec.push(all[2..4])
+    assert dec.next()? == .None
+    dec.push(all[4..all.len()])
+
+    let .Some(first) = dec.next()? else {
+        assert false
+        return
+    }
+    let .Some(second) = dec.next()? else {
+        assert false
+        return
+    }
+    assert std.text.from_utf8_slice(first.payload)? == "{\"a\":1}"
+    assert std.text.from_utf8_slice(second.payload)? == "{\"b\":2}"
+    assert dec.next()? == .None
+}
+
+test "round trips Hello Welcome RpcRequest RpcResponse EventEnvelope and Snapshot" {
+    let hello = Hello {
+        protocol_version: PROTOCOL_VERSION,
+        client_id: "mac-desktop-1",
+        since_seq: 42,
+    }
+    let hello_frame = encode_json_frame(hello.clone())?
+    let dec = FrameDecoder.new()
+    dec.push(hello_frame)
+    let .Some(hf) = dec.next()? else { assert false; return }
+    assert decode_json_frame<Hello>(hf)? == hello
+
+    let welcome = Welcome {
+        protocol_version: PROTOCOL_VERSION,
+        daemon_version: "0.1.0",
+        machine_name: "macbook-pro",
+        detected_clis: ["claude", "codex"].to_vec(),
+        current_seq: 99,
+    }
+    let welcome_frame = encode_json_frame(welcome.clone())?
+    dec.push(welcome_frame)
+    let .Some(wf) = dec.next()? else { assert false; return }
+    assert decode_json_frame<Welcome>(wf)? == welcome
+
+    let req = RpcRequest {
+        id: "req-1",
+        method: METHOD_SYSTEM_PING,
+        params_json: "{}",
+    }
+    let req_frame = encode_json_frame(req.clone())?
+    dec.push(req_frame)
+    let .Some(rf) = dec.next()? else { assert false; return }
+    assert decode_json_frame<RpcRequest>(rf)? == req
+
+    let ok_resp = RpcResponse.success("req-1", "{\"pong\":true}")
+    let ok_frame = encode_json_frame(ok_resp.clone())?
+    dec.push(ok_frame)
+    let .Some(of) = dec.next()? else { assert false; return }
+    assert decode_json_frame<RpcResponse>(of)? == ok_resp
+
+    let err_resp = RpcResponse.failure("req-2", ERR_BOT_NOT_FOUND, "missing bot")
+    let err_frame = encode_json_frame(err_resp.clone())?
+    dec.push(err_frame)
+    let .Some(ef) = dec.next()? else { assert false; return }
+    assert decode_json_frame<RpcResponse>(ef)? == err_resp
+
+    let ev = EventEnvelope {
+        seq: 100,
+        event_type: EVENT_BOT_CREATED,
+        entity_id: "bot-1",
+        occurred_on: "2026-12-30T15:00:00Z",
+        payload_json: "{\"name\":\"Forja\"}",
+    }
+    let ev_frame = encode_json_frame(ev.clone())?
+    dec.push(ev_frame)
+    let .Some(evf) = dec.next()? else { assert false; return }
+    assert decode_json_frame<EventEnvelope>(evf)? == ev
+
+    let snap = Snapshot {
+        current_seq: 100,
+        bots_json: "[]",
+        chats_json: "[]",
+        tickets_json: "[]",
+        workers_json: "[]",
+        approvals_json: "[]",
+        wakes_json: "[]",
+        terminals_json: "[]",
+    }
+    let snap_frame = encode_json_frame(snap.clone())?
+    dec.push(snap_frame)
+    let .Some(sf) = dec.next()? else { assert false; return }
+    assert decode_json_frame<Snapshot>(sf)? == snap
+}
+
+test "fails closed on unknown frame kind" {
+    let dec = FrameDecoder.new()
+    dec.push([99, 0, 0, 0, 0])
+    let failed = try {
+        let _ = dec.next()?
+        false
+    } catch {
+        InvalidFrameError { .. } => true
+    }
+    assert failed
+}
+
+test "fails closed on oversized frame length over 16 MiB" {
+    let too_big: u32 = (MAX_FRAME_LEN + 1).to_u32()
+    let header = std.bytes.Bytes.with_capacity(5)
+    header.push_byte(FRAME_KIND_CONTROL_JSON)
+    header.push_u32_le(too_big)
+
+    let dec = FrameDecoder.new()
+    dec.push(header.view_of())
+    let failed = try {
+        let _ = dec.next()?
+        false
+    } catch {
+        InvalidFrameError { .. } => true
+    }
+    assert failed
+}
+
+test "fails on truncated terminal id shorter than 16 bytes" {
+    let failed = try {
+        let _ = decode_terminal_bytes([1, 2, 3, 4, 5])?
+        false
+    } catch {
+        InvalidFrameError { .. } => true
+    }
+    assert failed
+}
+
+test "fails on invalid UTF-8 and malformed JSON control payloads" {
+    let bad_utf8_failed = try {
+        let _ = decode_control_json<Hello>([0xff, 0xfe, 0x80])?
+        false
+    } catch {
+        InvalidFrameError { .. } => true
+    }
+    assert bad_utf8_failed
+
+    let bad_json_failed = try {
+        let _ = decode_control_json<Hello>("{not json")?
+        false
+    } catch {
+        InvalidFrameError { .. } => true
+    }
+    assert bad_json_failed
+}
+
+test "rejects decoding non-ControlJson frame as JSON" {
+    let id: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    let encoded = encode_terminal_bytes(id, "hi")?
+    let dec = FrameDecoder.new()
+    dec.push(encoded)
+    let .Some(frame) = dec.next()? else { assert false; return }
+    let failed = try {
+        let _ = decode_json_frame<Hello>(frame)?
+        false
+    } catch {
+        InvalidFrameError { .. } => true
+    }
+    assert failed
+}
+
+test "checks protocol version strictly and marks delta as ephemeral" {
+    check_protocol_version(PROTOCOL_VERSION)?
+    let mismatch = try {
+        check_protocol_version(PROTOCOL_VERSION + 1)?
+        false
+    } catch {
+        ProtocolVersionMismatchError { expected, received } => {
+            expected == 1 && received == 2
+        }
+    }
+    assert mismatch
+    assert is_ephemeral_event(EVENT_CHAT_DELTA_EMITTED)
+    assert !is_ephemeral_event(EVENT_CHAT_BLOCK_APPENDED)
+}
+
+test "round trips system DTOs and terminal id hex helpers" {
+    let counts = MachineCounts {
+        bots: 3,
+        open_tickets: 5,
+        active_workers: 2,
+        active_terminals: 1,
+        pending_approvals: 4,
+    }
+    let info = MachineInfo {
+        daemon_version: "0.1.0",
+        protocol_version: PROTOCOL_VERSION,
+        machine_name: "mac-studio",
+        os: "macos",
+        arch: "arm64",
+        detected_clis: ["claude", "codex", "gh"].to_vec(),
+        current_seq: 77,
+        counts,
+    }
+    let info_json = std.json.encode(info.clone())
+    assert std.json.decode<MachineInfo>(info_json)? == info
+    assert std.json.decode<MachineCounts>("{}")? == MachineCounts {}
+
+    let hello = HelloParams { client_id: "desktop-1", since_seq: 9 }
+    assert std.json.decode<HelloParams>(std.json.encode(hello.clone()))? == hello
+    let minimal_hello = std.json.decode<HelloParams>("{\"client_id\":\"c1\"}")?
+    assert minimal_hello.protocol_version == PROTOCOL_VERSION
+    assert minimal_hello.since_seq == 0
+
+    let raw_hex = "0123456789abcdef0011223344556677"
+    let parsed = parse_terminal_id(raw_hex)?
+    assert format_terminal_id(parsed) == raw_hex
+    let upper_parsed = parse_terminal_id("0123456789ABCDEF0011223344556677")?
+    assert upper_parsed == parsed
+
+    let bad_len = try {
+        let _ = parse_terminal_id("abcd")?
+        false
+    } catch {
+        InvalidFrameError { .. } => true
+    }
+    assert bad_len
+
+    let bad_char = try {
+        let _ = parse_terminal_id("0123456789abcdef00112233445566zz")?
+        false
+    } catch {
+        InvalidFrameError { .. } => true
+    }
+    assert bad_char
+}
+
+test "detects raw secret patterns while allowing secret placeholders" {
+    let leaked: [str; 12] = [
+        "sk-live-1234",
+        "ghp_abcdef123",
+        "gho_abcdef123",
+        "github_pat_xyz",
+        "lin_api_secret",
+        "xoxb-123",
+        "xoxp-456",
+        "AIzaSyDummy",
+        "AKIAIOSFODNN7EXAMPLE",
+        "Authorization: Bearer tok123",
+        "bearer raw_token",
+        "Bearer ",
+    ]
+    for sample in leaked {
+        assert contains_raw_secret_pattern(sample)
+    }
+    assert !contains_raw_secret_pattern("")
+    assert !contains_raw_secret_pattern("https://mcp.linear.app/sse")
+    assert !contains_raw_secret_pattern("Authorization: Bearer {{secret:LINEAR_API_KEY}}")
+    assert !contains_raw_secret_pattern("{{secret:API_KEY}}")
+    assert SECRET_REF_PREFIX == "{{secret:"
+    assert SECRET_REF_SUFFIX == "}}"
+}
+
+test "round trips bot chat and approval DTOs with daemon defaults" {
+    let bot = std.json.decode<BotDto>("{\"bot_id\":\"b1\",\"name\":\"Forja\"}")?
+    assert bot.avatar_color == "ink"
+    assert bot.avatar_pose == "idle"
+    assert bot.engine == "claude"
+    assert bot.effort == "medium"
+    assert bot.permission == "full"
+    assert bot.suggest_next_steps
+    assert !bot.nightly_memory_review
+    assert std.json.decode<BotDto>(std.json.encode(bot.clone()))? == bot
+
+    let create_bot = CreateBotParams {
+        bot_id: .Some("b1"),
+        name: "Forja",
+        slug: .Some("forja"),
+        role: "Lead",
+    }
+    assert std.json.decode<CreateBotParams>(std.json.encode(create_bot.clone()))? == create_bot
+
+    let update_bot = UpdateBotParams { bot_id: "b1", paused: .Some(true) }
+    assert std.json.decode<UpdateBotParams>(std.json.encode(update_bot.clone()))? == update_bot
+
+    let del_bot = DeleteBotParams { bot_id: "b1", transfer_to_bot_id: .Some("b2") }
+    assert std.json.decode<DeleteBotParams>(std.json.encode(del_bot.clone()))? == del_bot
+
+    let mem_r = MemoryReadParams { bot_id: "b1", file: "MEMORY.md" }
+    assert std.json.decode<MemoryReadParams>(std.json.encode(mem_r.clone()))? == mem_r
+    let mem_w = MemoryWriteParams { bot_id: "b1", file: "MEMORY.md", content: "# Hi" }
+    assert std.json.decode<MemoryWriteParams>(std.json.encode(mem_w.clone()))? == mem_w
+    let bmsg = BotMessageParams {
+        from_bot_id: "b1",
+        to_bot_id: "b2",
+        message_type: "question",
+        text: "Ready?",
+        ticket_id: .Some("t1"),
+    }
+    assert std.json.decode<BotMessageParams>(std.json.encode(bmsg.clone()))? == bmsg
+
+    let chat = ChatDto { chat_id: "c1", bot_id: "b1", title: "Home Chat", is_home: true }
+    assert std.json.decode<ChatDto>(std.json.encode(chat.clone()))? == chat
+    let cchat = CreateChatParams { chat_id: .Some("c2"), bot_id: "b1", title: "Work" }
+    assert std.json.decode<CreateChatParams>(std.json.encode(cchat.clone()))? == cchat
+    let rchat = RenameChatParams { chat_id: "c2", title: "Renamed" }
+    assert std.json.decode<RenameChatParams>(std.json.encode(rchat.clone()))? == rchat
+    let cblocks = ChatBlocksParams { chat_id: "c2", since_seq: 3, limit: 100 }
+    assert std.json.decode<ChatBlocksParams>(std.json.encode(cblocks.clone()))? == cblocks
+    let csend = ChatSendParams { chat_id: "c2", message_id: "m1", text: "hi" }
+    assert std.json.decode<ChatSendParams>(std.json.encode(csend.clone()))? == csend
+    let cint = ChatInterruptParams { chat_id: "c2" }
+    assert std.json.decode<ChatInterruptParams>(std.json.encode(cint.clone()))? == cint
+
+    let apr = ApprovalDto {
+        approval_id: "a1",
+        bot_id: "b1",
+        chat_id: "c1",
+        kind: "permission",
+        payload_json: "{\"cmd\":\"ls\"}",
+    }
+    assert std.json.decode<ApprovalDto>(std.json.encode(apr.clone()))? == apr
+    let ares = ApprovalResolveParams {
+        approval_id: "a1",
+        decision_json: "{\"decision\":\"allow\"}",
+    }
+    assert std.json.decode<ApprovalResolveParams>(std.json.encode(ares.clone()))? == ares
+
+    let hr = HelperReplyPayload {
+        message_id: "bmsg-1",
+        from_bot_id: "scout",
+        from_bot_name: "Scout",
+        to_bot_id: "forge",
+        to_bot_name: "Forge",
+        message_type: "question",
+        text: "All green",
+        ticket_id: .Some("t-42"),
+    }
+    assert std.json.decode<HelperReplyPayload>(std.json.encode(hr.clone()))? == hr
+}
+
+test "round trips board ticket worker and inbox DTOs" {
+    let tkt = TicketDto {
+        ticket_id: "t1",
+        number: 42,
+        bot_id: "b1",
+        chat_id: "c1",
+        title: "Ship P1",
+    }
+    assert std.json.decode<TicketDto>(std.json.encode(tkt.clone()))? == tkt
+
+    let ct = CreateTicketParams { bot_id: "b1", title: "New task" }
+    assert std.json.decode<CreateTicketParams>(std.json.encode(ct.clone()))? == ct
+    let lt = ListTicketsParams { bot_id: .Some("b1"), status: .Some("working") }
+    assert std.json.decode<ListTicketsParams>(std.json.encode(lt.clone()))? == lt
+    let ut = UpdateTicketParams { ticket_id: "t1", status: .Some("waiting") }
+    assert std.json.decode<UpdateTicketParams>(std.json.encode(ut.clone()))? == ut
+    let tc = TicketCommentParams { ticket_id: "t1", body: "Looks good" }
+    assert std.json.decode<TicketCommentParams>(std.json.encode(tc.clone()))? == tc
+    let lp = LinkPrParams { ticket_id: "t1", repo: "acme/app", number: 7, merged: true }
+    assert std.json.decode<LinkPrParams>(std.json.encode(lp.clone()))? == lp
+
+    let seen_json = encode_seen_map_json([
+        WorktreeSeenEntry { worker_id: "w1", seen: "abc" },
+        WorktreeSeenEntry { worker_id: "w2", seen: "def" },
+    ])
+    assert seen_json == "{\"w1\":\"abc\",\"w2\":\"def\"}"
+
+    let close = CloseTicketParams {
+        ticket_id: "t1",
+        close_note: "Done",
+        stop_workers: true,
+        delete_worktrees: true,
+        seen_map: .Some(seen_json),
+    }
+    assert std.json.decode<CloseTicketParams>(std.json.encode(close.clone()))? == close
+
+    let reopen = ReopenTicketParams { ticket_id: "t1", note: "Regressed" }
+    assert std.json.decode<ReopenTicketParams>(std.json.encode(reopen.clone()))? == reopen
+    let xfer = TransferTicketParams { ticket_id: "t1", to_bot_id: "b2" }
+    assert std.json.decode<TransferTicketParams>(std.json.encode(xfer.clone()))? == xfer
+    let proof = PrProofParams { ticket_id: "t1", repo: "acme/app", number: 7 }
+    assert std.json.decode<PrProofParams>(std.json.encode(proof.clone()))? == proof
+    let merge = PrMergeParams { ticket_id: "t1", repo: "acme/app", number: 7, method: "rebase" }
+    assert std.json.decode<PrMergeParams>(std.json.encode(merge.clone()))? == merge
+
+    let wrk = WorkerDto {
+        worker_id: "w1",
+        bot_id: "b1",
+        chat_id: "c1",
+        ticket_id: .Some("t1"),
+        title: "Fix bug",
+        pid: .Some(12345),
+    }
+    assert std.json.decode<WorkerDto>(std.json.encode(wrk.clone()))? == wrk
+    let lw = LaunchWorkerParams { bot_id: "b1", chat_id: "c1", title: "Fix bug" }
+    assert std.json.decode<LaunchWorkerParams>(std.json.encode(lw.clone()))? == lw
+    let lstw = ListWorkersParams { bot_id: .Some("b1"), include_archived: true }
+    assert std.json.decode<ListWorkersParams>(std.json.encode(lstw.clone()))? == lstw
+    let sw = WorkerSendParams { worker_id: "w1", message: "continue", message_id: .Some("m2") }
+    assert std.json.decode<WorkerSendParams>(std.json.encode(sw.clone()))? == sw
+    let wid = WorkerIdParams { worker_id: "w1" }
+    assert std.json.decode<WorkerIdParams>(std.json.encode(wid.clone()))? == wid
+
+    let inbox = InboxItemDto {
+        seq: 11,
+        event_type: EVENT_TICKET_UPDATED,
+        entity_id: "t1",
+        occurred_on: "2026-12-30T16:00:00Z",
+        payload_json: "{}",
+    }
+    assert std.json.decode<InboxItemDto>(std.json.encode(inbox.clone()))? == inbox
+    let inbox_res = InboxListResult { needs_you: [], updates: [inbox], needs_you_count: 0 }
+    assert std.json.decode<InboxListResult>(std.json.encode(inbox_res.clone()))? == inbox_res
+}
+
+test "round trips wakes terminals skills and connectors DTOs" {
+    let wake = WakeDto {
+        wake_id: "wk1",
+        bot_id: "b1",
+        name: "Daily check",
+        kind: "cron",
+        config_json: "{\"expr\":\"0 9 * * *\"}",
+        next_run_at: .Some("2026-12-31T09:00:00Z"),
+    }
+    assert std.json.decode<WakeDto>(std.json.encode(wake.clone()))? == wake
+    let cw = CreateWakeParams { bot_id: "b1", name: "Daily check", kind: "cron" }
+    assert std.json.decode<CreateWakeParams>(std.json.encode(cw.clone()))? == cw
+    let uw = UpdateWakeParams { wake_id: "wk1", prompt: .Some("Check PRs") }
+    assert std.json.decode<UpdateWakeParams>(std.json.encode(uw.clone()))? == uw
+    let tw = ToggleWakeParams { wake_id: "wk1", enabled: false }
+    assert std.json.decode<ToggleWakeParams>(std.json.encode(tw.clone()))? == tw
+    let wkid = WakeIdParams { wake_id: "wk1" }
+    assert std.json.decode<WakeIdParams>(std.json.encode(wkid.clone()))? == wkid
+
+    let term = TerminalDto {
+        terminal_id: "0123456789abcdef0011223344556677",
+        shell: "/bin/zsh",
+        cwd: "/tmp",
+        rows: 24,
+        cols: 80,
+        pid: 4242,
+    }
+    assert std.json.decode<TerminalDto>(std.json.encode(term.clone()))? == term
+    let ot = OpenTerminalParams { cwd: "/tmp", rows: 30, cols: 100 }
+    assert std.json.decode<OpenTerminalParams>(std.json.encode(ot.clone()))? == ot
+    let rt = ResizeTerminalParams {
+        terminal_id: "0123456789abcdef0011223344556677",
+        rows: 40,
+        cols: 120,
+    }
+    assert std.json.decode<ResizeTerminalParams>(std.json.encode(rt.clone()))? == rt
+    let tid = TerminalIdParams { terminal_id: "0123456789abcdef0011223344556677" }
+    assert std.json.decode<TerminalIdParams>(std.json.encode(tid.clone()))? == tid
+
+    let skill = SkillDto { bot_id: "b1", name: "review-pr", description: "Check PRs" }
+    assert std.json.decode<SkillDto>(std.json.encode(skill.clone()))? == skill
+    let imp = SkillImportParams { bot_id: "b1", name: "review-pr", content: "# Review" }
+    assert std.json.decode<SkillImportParams>(std.json.encode(imp.clone()))? == imp
+
+    let conn = ConnectorDto {
+        name: "linear",
+        url: "https://mcp.linear.app/sse",
+        env_refs: ["LINEAR_API_KEY"].to_vec(),
+        secret_refs: ["LINEAR_API_KEY"].to_vec(),
+        has_secret: true,
+    }
+    assert std.json.decode<ConnectorDto>(std.json.encode(conn.clone()))? == conn
+    let add_conn = AddConnectorParams {
+        bot_id: "b1",
+        name: "linear",
+        url: "https://mcp.linear.app/sse",
+        secrets: [SecretEntryDto { key: "LINEAR_API_KEY", value: "placeholder" }].to_vec(),
+    }
+    assert std.json.decode<AddConnectorParams>(std.json.encode(add_conn.clone()))? == add_conn
+
+    assert ERR_IO == "IoError"
+    assert ERR_DATABASE == "DatabaseError"
+    assert ERR_UNKNOWN_METHOD == "UnknownMethodError"
+    assert ERR_INVALID_ENCODING == "InvalidEncodingError"
+    assert ERR_INVALID_APPROVAL_DECISION == "InvalidApprovalDecisionError"
+    assert ERR_TERMINAL_LIMIT_REACHED == "TerminalLimitReachedError"
+}
+
+test "stage and team template DTOs round trip and decode with safe defaults" {
+    let stage = TicketStageDto {
+        stage_id: "st-1", ticket_id: "t1", ordinal: 2, name: "Review", profile_id: "prf-1", status: "failed",
+        summary: "needs tests", outcome_reason: "changes_requested", revision: 4, started_at: "a", finished_at: "b",
+    }
+    assert std.json.decode<TicketStageDto>(std.json.encode(stage.clone()))? == stage
+    let set = SetTicketStagesParams {
+        ticket_id: "t1",
+        stages: [TicketStageInput { stage_id: "st-1", name: "Plan" }, TicketStageInput { stage_id: "st-2", name: "Build", profile_id: "prf-1" }],
+    }
+    assert std.json.decode<SetTicketStagesParams>(std.json.encode(set.clone()))? == set
+    let retry = RetryTicketStageParams { ticket_id: "t1", stage_id: "st-1", expected_revision: 2, actor: "owner" }
+    assert std.json.decode<RetryTicketStageParams>(std.json.encode(retry.clone()))? == retry
+
+    // Least privilege: a missing actor is a bot, never the owner.
+    let upd = std.json.decode<UpdateTicketStageParams>("{\"ticket_id\":\"t1\",\"stage_id\":\"st-1\",\"expected_revision\":3,\"status\":\"passed\"}")?
+    assert upd.actor == "bot"
+    assert upd.summary.is_none()
+    assert upd.worker_id == ""
+
+    // Legacy payloads without stages keep decoding.
+    let detail = std.json.decode<TicketDetailDto>("{\"ticket\":{\"ticket_id\":\"t1\",\"number\":1,\"bot_id\":\"b\",\"chat_id\":\"c\",\"title\":\"T\"},\"prs\":[],\"comments\":[],\"workers\":[],\"history\":[]}")?
+    assert detail.stages.is_empty()
+    let worker = std.json.decode<WorkerDto>("{\"worker_id\":\"w\",\"bot_id\":\"b\",\"chat_id\":\"c\",\"title\":\"T\"}")?
+    assert worker.stage_id == ""
+    assert worker.review_source_worker_id == ""
+    let launch = std.json.decode<LaunchWorkerParams>("{\"bot_id\":\"b\",\"chat_id\":\"c\",\"title\":\"T\"}")?
+    assert launch.stage_id == ""
+
+    let apply = TeamTemplateApplyParams {
+        request_id: "req-1", template_id: "builder-reviewer", bot_id: "bot-1", bot_name: "Factory", profile_ids: ["p1", "p2"],
+    }
+    assert std.json.decode<TeamTemplateApplyParams>(std.json.encode(apply.clone()))? == apply
+    assert !apply.enable_automations
+    assert apply.permission == ""
+    let preview = std.json.decode<TeamTemplatePreviewParams>("{\"template_id\":\"solo-builder\"}")?
+    assert !preview.enable_automations
+    let applied = TeamTemplateApplyResult { request_id: "req-1", bot_id: "bot-1", already_applied: true, created_profile_ids: ["p1"] }
+    assert std.json.decode<TeamTemplateApplyResult>(std.json.encode(applied.clone()))? == applied
+    assert METHOD_TICKET_STAGES_SET == "ticket.stages.set"
+    assert METHOD_TICKET_STAGE_UPDATE == "ticket.stage.update"
+    assert METHOD_TICKET_STAGE_RETRY == "ticket.stage.retry"
+    assert METHOD_TEAM_TEMPLATE_LIST == "team_template.list"
+    assert METHOD_TEAM_TEMPLATE_PREVIEW == "team_template.preview"
+    assert METHOD_TEAM_TEMPLATE_APPLY == "team_template.apply"
+    assert EVENT_TICKET_STAGES_CONFIGURED == "forjar.tickets.stages.configured"
+    assert EVENT_TICKET_STAGE_UPDATED == "forjar.tickets.stage.updated"
+    assert ERR_TICKET_STAGE_NOT_FOUND == "TicketStageNotFoundError"
+    assert ERR_TICKET_STAGE_CONFLICT == "TicketStageConflictError"
+    assert ERR_TEAM_TEMPLATE_NOT_FOUND == "TeamTemplateNotFoundError"
+    assert ERR_TEAM_TEMPLATE_CONFLICT == "TeamTemplateConflictError"
+}
+
+test "a wake payload without run stats still decodes, and review params default their optional fields" {
+    let wake = std.json.decode<WakeDto>("{\"wake_id\":\"w1\",\"bot_id\":\"b1\",\"name\":\"Nightly\",\"kind\":\"cron\"}")?
+    assert wake.failed_7d_count == 0
+    assert wake.last_success_at == ""
+    let params = std.json.decode<KnowledgeReviewRunParams>("{\"bot_id\":\"b1\",\"kind\":\"reflect\"}")?
+    assert params.ticket_id == "" && params.target == "" && params.dedup_key == ""
+    let runs = std.json.decode<ListWakeRunsParams>("{\"wake_id\":\"w1\"}")?
+    assert runs.limit == 20
+}

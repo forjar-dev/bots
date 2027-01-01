@@ -1,0 +1,358 @@
+namespace daemon.approvals
+
+fn resolve_approval(
+    mut db: bsqlite.Database,
+    approval_id: str,
+    decision_json: str,
+    now: str,
+) -> ApprovalMutated needs { std.sys.Fs } fails { ApprovalNotFoundError, ApprovalAlreadyResolvedError, InvalidApprovalDecisionError, bsqlite.Error } {
+    validate_decision_json(decision_json)?
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let res: Option<ApprovalMutated> = .None
+    let not_found: Option<ApprovalNotFoundError> = .None
+    let already_resolved: Option<ApprovalAlreadyResolvedError> = .None
+    let invalid_decision: Option<InvalidApprovalDecisionError> = .None
+    let db_err: Option<bsqlite.Error> = try {
+        let mutated = resolve_approval_in_tx(mut db, approval_id, decision_json, now)?
+        let _ = db.exec("COMMIT;")?
+        res = .Some(mutated)
+        .None
+    } catch {
+        ApprovalNotFoundError { approval_id: aid } => {
+            not_found = .Some(ApprovalNotFoundError { approval_id: aid })
+            .None
+        }
+        ApprovalAlreadyResolvedError { approval_id: aid } => {
+            already_resolved = .Some(ApprovalAlreadyResolvedError { approval_id: aid })
+            .None
+        }
+        InvalidApprovalDecisionError { reason } => {
+            invalid_decision = .Some(InvalidApprovalDecisionError { reason })
+            .None
+        }
+        e => .Some(e)
+    }
+    if res is .Some(mutated) {
+        return mutated
+    }
+    daemon.storage.rollback_quiet(mut db)
+    if not_found is .Some(e) { fail e }
+    if already_resolved is .Some(e) { fail e }
+    if invalid_decision is .Some(e) { fail e }
+    let .Some(err) = db_err else {
+        fail bsqlite.Error.Transaction
+    }
+    fail err
+}
+
+fn open_test_env(prefix: str) -> (std.r#test.TempDir, bsqlite.Database, str) needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, bsqlite.Error, daemon.bots.BotAlreadyExistsError, daemon.bots.InvalidBotInputError } {
+    let tmp = std.r#test.TempDir.with_prefix(prefix)?
+    errdefer { std.r#test.TempDir.close_quiet(move tmp) }
+    let paths = daemon.storage.Paths.at(tmp.path())
+    daemon.storage.prepare(paths)?
+    let db = daemon.storage.open(paths)?
+    errdefer bsqlite.Database.close(move db)
+    let bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+        bot_id: .Some("bot-1"),
+        name: "Forge",
+    }, "2026-12-30T14:00:00Z")?
+    (move tmp, move db, bot.home_chat_id)
+}
+
+test "approval atomic resolve transitions once and delivers to engine exactly once" {
+    provide { std.sys.Host } {
+        let (tmp, db, home_id) = open_test_env("forjar-apr-race-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-30T14:03:00Z"
+        let created = request_approval(mut db, CreateApprovalParams {
+            approval_id: .Some("apr-1"),
+            bot_id: "bot-1",
+            chat_id: home_id.clone(),
+            kind: "permission",
+            payload_json: "{\"tool\":\"Bash\"}",
+        }, now)?
+        assert created.approval.status == "pending"
+        assert created.event.event_type == protocol.EVENT_APPROVAL_REQUESTED
+
+        let pending = list_approvals(mut db, ListApprovalsParams { status: .Some("pending") })?
+        assert pending.len() == 1
+
+        let delivered_count: u64 = 0
+        // Caller 1 wins the atomic UPDATE ... WHERE status = 'pending'.
+        let r1 = resolve_approval(mut db, "apr-1", "{\"decision\":\"allow\"}", now)?
+        delivered_count += 1
+        assert r1.approval.status == "answered"
+        assert r1.approval.decision_json == "{\"decision\":\"allow\"}"
+        assert r1.event.event_type == protocol.EVENT_APPROVAL_RESOLVED
+
+        // Caller 2 loses the race and MUST receive ApprovalAlreadyResolvedError without delivering.
+        let r2_rejected = try {
+            let _ = resolve_approval(mut db, "apr-1", "{\"decision\":\"deny\"}", now)?
+            delivered_count += 1
+            false
+        } catch {
+            ApprovalAlreadyResolvedError { approval_id } => approval_id == "apr-1"
+            _ => ?
+        }
+        assert r2_rejected
+        assert delivered_count == 1
+
+        // Original decision remained intact in SQLite.
+        let stored_rows = db.query_params(
+            "SELECT status, decision_json FROM approvals WHERE approval_id = ?1 LIMIT 1",
+            [daemon.storage.text("apr-1")],
+        )?
+        assert stored_rows.len() == 1
+        assert daemon.storage.cell_text(stored_rows, 0, 0) == "answered"
+        assert daemon.storage.cell_text(stored_rows, 0, 1) == "{\"decision\":\"allow\"}"
+
+        // Missing approval fails with ApprovalNotFoundError.
+        let missing = try {
+            let _ = resolve_approval(mut db, "apr-missing", "{\"decision\":\"deny\"}", now)?
+            false
+        } catch {
+            ApprovalNotFoundError { .. } => true
+            _ => ?
+        }
+        assert missing
+    }
+}
+
+test "approval validates decision_json, withdraws cleanly, rejects duplicate id, and filters via SQL" {
+    provide { std.sys.Host } {
+        let (tmp, db, home_id) = open_test_env("forjar-apr-sec-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-30T14:10:00Z"
+        let _ = request_approval(mut db, CreateApprovalParams {
+            approval_id: .Some("apr-val"),
+            bot_id: "bot-1",
+            chat_id: home_id.clone(),
+            kind: "permission",
+            payload_json: "{\"tool\":\"Bash\"}",
+        }, now)?
+
+        // Duplicate approval_id fails cleanly with ApprovalAlreadyExistsError.
+        let dup = try {
+            let _ = request_approval(mut db, CreateApprovalParams {
+                approval_id: .Some("apr-val"),
+                bot_id: "bot-1",
+                chat_id: home_id.clone(),
+                kind: "permission",
+                payload_json: "{}",
+            }, now)?
+            false
+        } catch {
+            ApprovalAlreadyExistsError { approval_id } => approval_id == "apr-val"
+            _ => ?
+        }
+        assert dup
+
+        // Invalid decision_json payloads are rejected before mutating SQLite.
+        let bad_decisions = [
+            "NOT_VALID_JSON",
+            "[]",
+            "{}",
+            "{\"decision\":\"maybe\"}",
+            "{\"decision\":\"approve\"}",
+            "{\"answers\":[]}",
+            "{\"answers\":[123]}",
+        ]
+        for bad in bad_decisions {
+            let rejected = try {
+                let _ = resolve_approval(mut db, "apr-val", bad, now)?
+                false
+            } catch {
+                InvalidApprovalDecisionError { .. } => true
+                _ => ?
+            }
+            assert rejected
+        }
+        let still_pending = list_approvals(mut db, ListApprovalsParams {
+            status: .Some("pending"),
+            bot_id: .Some("bot-1"),
+            chat_id: .Some(home_id.clone()),
+        })?
+        assert still_pending.len() == 1
+
+        // Withdraw transitions pending -> withdrawn and emits approval.resolved event.
+        let .Some(withdrawn) = withdraw_approval(mut db, "apr-val", now)? else {
+            assert false
+            return
+        }
+        assert withdrawn.approval.status == "withdrawn"
+        assert withdrawn.approval.resolved_at == .Some(now.clone())
+        assert withdrawn.event.event_type == protocol.EVENT_APPROVAL_RESOLVED
+
+        // Second withdraw is idempotent (.None).
+        let second = withdraw_approval(mut db, "apr-val", now)?
+        assert second.is_none()
+
+        assert list_approvals(mut db, ListApprovalsParams { status: .Some("pending") })?.len() == 0
+        assert list_approvals(mut db, ListApprovalsParams { status: .Some("withdrawn"), bot_id: .Some("bot-1") })?.len() == 1
+        assert list_approvals(mut db, ListApprovalsParams { bot_id: .Some("other-bot") })?.len() == 0
+
+        // Valid answers array resolves question approvals.
+        let _ = request_approval(mut db, CreateApprovalParams {
+            approval_id: .Some("apr-q"),
+            bot_id: "bot-1",
+            chat_id: home_id,
+            kind: "question",
+            payload_json: "{}",
+        }, now)?
+        let answered = resolve_approval(mut db, "apr-q", "{\"answers\":[\"main\"]}", now)?
+        assert answered.approval.status == "answered"
+    }
+}
+
+test "resolve_approval_in_tx commits or rolls back with caller tx and withdraw_pending_wake_approvals_in_tx matches exact wake_id" {
+    provide { std.sys.Host } {
+        let (tmp, db, home_id) = open_test_env("forjar-apr-tx-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-30T14:20:00Z"
+        let bot2 = daemon.bots.create_bot(mut db, daemon.storage.Paths.at(tmp.path()), daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-2"),
+            name: "Other",
+        }, now)?
+
+        let _ = request_approval(mut db, CreateApprovalParams {
+            approval_id: .Some("apr-tx-1"),
+            bot_id: "bot-1",
+            chat_id: home_id.clone(),
+            kind: "permission",
+            payload_json: "{}",
+        }, now)?
+
+        // Rolling back the caller transaction leaves the approval pending.
+        let _ = db.exec("BEGIN IMMEDIATE;")?
+        let rolled = resolve_approval_in_tx(mut db, "apr-tx-1", "{\"decision\":\"allow\"}", now)?
+        assert rolled.approval.status == "answered"
+        assert rolled.event.event_type == protocol.EVENT_APPROVAL_RESOLVED
+        let _ = db.exec("ROLLBACK;")?
+        assert list_approvals(mut db, ListApprovalsParams { status: .Some("pending"), bot_id: .Some("bot-1") })?.len() == 1
+
+        // Committing the caller transaction persists answered status and event.
+        let _ = db.exec("BEGIN IMMEDIATE;")?
+        let committed = resolve_approval_in_tx(mut db, "apr-tx-1", "{\"decision\":\"deny\"}", now)?
+        let _ = db.exec("COMMIT;")?
+        assert committed.approval.status == "answered"
+        assert committed.approval.decision_json == "{\"decision\":\"deny\"}"
+
+        // Second call rejects as already resolved.
+        let already = try {
+            let _ = resolve_approval_in_tx(mut db, "apr-tx-1", "{\"decision\":\"allow\"}", now)?
+            false
+        } catch {
+            ApprovalAlreadyResolvedError { approval_id } => approval_id == "apr-tx-1"
+            _ => ?
+        }
+        assert already
+
+        // Seed wake_activation approvals with prefix collision, other bot, and other kind.
+        let _ = request_approval(mut db, CreateApprovalParams {
+            approval_id: .Some("apr-wk-1"),
+            bot_id: "bot-1",
+            chat_id: home_id.clone(),
+            kind: "wake_activation",
+            payload_json: "{\"wake_id\":\"wk-1\"}",
+        }, now)?
+        let _ = request_approval(mut db, CreateApprovalParams {
+            approval_id: .Some("apr-wk-10"),
+            bot_id: "bot-1",
+            chat_id: home_id.clone(),
+            kind: "wake_activation",
+            payload_json: "{\"wake_id\":\"wk-10\"}",
+        }, now)?
+        let _ = request_approval(mut db, CreateApprovalParams {
+            approval_id: .Some("apr-wk-1-b2"),
+            bot_id: "bot-2",
+            chat_id: bot2.home_chat_id.clone(),
+            kind: "wake_activation",
+            payload_json: "{\"wake_id\":\"wk-1\"}",
+        }, now)?
+        let _ = request_approval(mut db, CreateApprovalParams {
+            approval_id: .Some("apr-perm-wk"),
+            bot_id: "bot-1",
+            chat_id: home_id,
+            kind: "permission",
+            payload_json: "{\"wake_id\":\"wk-1\"}",
+        }, now)?
+
+        let _ = db.exec("BEGIN IMMEDIATE;")?
+        let withdrawn_events = withdraw_pending_wake_approvals_in_tx(mut db, "bot-1", "wk-1", "2026-12-30T14:25:00Z")?
+        let _ = db.exec("COMMIT;")?
+
+        assert withdrawn_events.len() == 1
+        assert withdrawn_events[0].event_type == protocol.EVENT_APPROVAL_RESOLVED
+        assert withdrawn_events[0].entity_id == "apr-wk-1"
+
+        assert daemon.storage.cell_text(db.query("SELECT status FROM approvals WHERE approval_id = 'apr-wk-1'")?, 0, 0) == "withdrawn"
+        assert daemon.storage.cell_text(db.query("SELECT resolved_at FROM approvals WHERE approval_id = 'apr-wk-1'")?, 0, 0) == "2026-12-30T14:25:00Z"
+        assert daemon.storage.cell_text(db.query("SELECT status FROM approvals WHERE approval_id = 'apr-wk-10'")?, 0, 0) == "pending"
+        assert daemon.storage.cell_text(db.query("SELECT status FROM approvals WHERE approval_id = 'apr-wk-1-b2'")?, 0, 0) == "pending"
+        assert daemon.storage.cell_text(db.query("SELECT status FROM approvals WHERE approval_id = 'apr-perm-wk'")?, 0, 0) == "pending"
+    }
+}
+
+test "withdrawing a ticket's pending approvals touches only the matching ticket_id and kind" {
+    provide { std.sys.Host } {
+        let (tmp, db, home_id) = open_test_env("forjar-apr-withdraw-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-31T14:00:00Z"
+        let _ = db.exec_params(
+            "INSERT INTO tickets (ticket_id, number, key_prefix, bot_id, chat_id, title, status, created_at, updated_at) VALUES ('tkt-a', 1, 'FB', 'bot-1', ?1, 'A', 'todo', ?2, ?2)",
+            [daemon.storage.text(home_id), daemon.storage.text(now)],
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO tickets (ticket_id, number, key_prefix, bot_id, chat_id, title, status, created_at, updated_at) VALUES ('tkt-b', 2, 'FB', 'bot-1', ?1, 'B', 'todo', ?2, ?2)",
+            [daemon.storage.text(home_id), daemon.storage.text(now)],
+        )?
+
+        let _ = request_approval(mut db, CreateApprovalParams {
+            approval_id: .Some("apr-ta-wl"),
+            bot_id: "bot-1",
+            chat_id: home_id.clone(),
+            ticket_id: .Some("tkt-a"),
+            kind: "worker_launch",
+            payload_json: "{\"title\":\"stale\"}",
+        }, now)?
+        let _ = request_approval(mut db, CreateApprovalParams {
+            approval_id: .Some("apr-ta-pm"),
+            bot_id: "bot-1",
+            chat_id: home_id.clone(),
+            ticket_id: .Some("tkt-a"),
+            kind: "pr_merge",
+            payload_json: "{}",
+        }, now)?
+        let _ = request_approval(mut db, CreateApprovalParams {
+            approval_id: .Some("apr-tb-wl"),
+            bot_id: "bot-1",
+            chat_id: home_id.clone(),
+            ticket_id: .Some("tkt-b"),
+            kind: "worker_launch",
+            payload_json: "{}",
+        }, now)?
+
+        let _ = db.exec("BEGIN IMMEDIATE;")?
+        let evs = withdraw_pending_ticket_approvals_in_tx(mut db, "tkt-a", "worker_launch", "2026-12-31T14:05:00Z")?
+        let _ = db.exec("COMMIT;")?
+
+        assert evs.len() == 1
+        assert evs[0].event_type == protocol.EVENT_APPROVAL_RESOLVED
+        assert evs[0].entity_id == "apr-ta-wl"
+        assert daemon.storage.cell_text(db.query("SELECT status FROM approvals WHERE approval_id = 'apr-ta-wl'")?, 0, 0) == "withdrawn"
+        assert daemon.storage.cell_text(db.query("SELECT status FROM approvals WHERE approval_id = 'apr-ta-pm'")?, 0, 0) == "pending"
+        assert daemon.storage.cell_text(db.query("SELECT status FROM approvals WHERE approval_id = 'apr-tb-wl'")?, 0, 0) == "pending"
+    }
+}

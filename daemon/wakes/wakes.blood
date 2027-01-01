@@ -1,0 +1,1190 @@
+/// Scheduled wakes (`once_at`, `cron` via `pkg/schedule`) and PR watchers (`pr_watch`),
+/// with `Full`/`Ask` permission gating, separate PR cursors, anti-self-loop guards,
+/// and non-auto-closing PR merge notifications.
+namespace daemon.wakes
+
+pub const PR_WATCH_INTERVAL_S: i64 = 60
+pub const PR_WATCH_INTERVAL_NS: u64 = 60_000_000_000
+pub const DEFAULT_BOT_ACTOR_MARKER: str = "forjar-bot"
+
+const WAKE_COLUMNS: str = "wake_id, bot_id, chat_id, ticket_id, name, created_by, kind, config_json, cursor_json, prompt, enabled, status, last_event, last_note, next_run_at, created_at"
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Wake {
+    pub wake_id: str
+    pub bot_id: str
+    pub chat_id: Option<str> = .None
+    pub ticket_id: Option<str> = .None
+    pub name: str
+    pub created_by: str = "owner"
+    pub kind: str
+    pub config_json: str = "{}"
+    pub cursor_json: str = "{}"
+    pub prompt: str = ""
+    pub enabled: bool = true
+    pub status: str = "active"
+    pub last_event: str = ""
+    pub last_note: str = ""
+    pub next_run_at: Option<str> = .None
+    pub created_at: str = ""
+    /// Derived from `wake_runs` by `with_run_stats`; not stored on the wake row.
+    pub failed_7d_count: i64 = 0
+    pub last_success_at: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CreateWakeParams {
+    pub wake_id: Option<str> = .None
+    pub bot_id: str
+    pub chat_id: Option<str> = .None
+    pub ticket_id: Option<str> = .None
+    pub name: str
+    pub created_by: str = "owner"
+    pub kind: str
+    pub config_json: str = "{}"
+    pub prompt: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ListWakesParams {
+    pub bot_id: Option<str> = .None
+    pub ticket_id: Option<str> = .None
+    pub kind: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct UpdateWakeParams {
+    pub wake_id: str
+    pub name: Option<str> = .None
+    pub config_json: Option<str> = .None
+    pub prompt: Option<str> = .None
+    pub chat_id: Option<str> = .None
+    pub ticket_id: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ToggleWakeParams {
+    pub wake_id: str
+    pub enabled: bool
+    /// `"owner"` or `"bot"`; the MCP bridge always forces `"bot"`.
+    pub actor: str = "owner"
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WakeIdParams {
+    pub wake_id: str
+}
+
+/// Separate cursors stored in `wakes.cursor_json` for `pr_watch`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct PrCursor {
+    pub last_sha: str = ""
+    pub last_checks_hash: str = ""
+    pub last_review_id: str = ""
+    pub last_comment_id: str = ""
+    pub last_merged: bool = false
+    pub last_bot_turn_sha: str = ""
+}
+
+@derive(std.Eq, std.Show)
+pub struct WakeNotFoundError {
+    pub wake_id: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct WakeAlreadyExistsError {
+    pub wake_id: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct InvalidWakeInputError {
+    pub reason: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct WakeCreated {
+    pub wake: Wake
+    pub approval: Option<daemon.approvals.Approval>
+    pub approval_block: Option<daemon.chats.Block>
+    pub events: Vec<protocol.EventEnvelope>
+}
+
+@derive(std.Eq, std.Show)
+pub struct WakeMutated {
+    pub wake: Wake
+    pub event: protocol.EventEnvelope
+}
+
+@derive(std.Eq, std.Show)
+pub struct WakeUpdated {
+    pub wake: Wake
+    pub approval: Option<daemon.approvals.Approval>
+    pub approval_block: Option<daemon.chats.Block>
+    pub events: Vec<protocol.EventEnvelope>
+}
+
+@derive(std.Eq, std.Show)
+pub struct WakeFired {
+    pub wake: Wake
+    pub fired: bool
+    pub events: Vec<protocol.EventEnvelope>
+    pub notice_block: Option<daemon.chats.Block>
+    pub wake_bot: bool
+    pub wake_text: str
+    /// The `running` run recorded by a schedule fire; the caller must close it with `finish_wake_run`.
+    pub run: Option<WakeRun> = .None
+}
+
+@derive(std.Eq, std.Show)
+pub struct WakeDeleted {
+    pub wake_id: str
+    pub event: protocol.EventEnvelope
+    pub events: Vec<protocol.EventEnvelope>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WakeRunNowResult {
+    pub wake: Wake
+    pub fired: bool
+    pub wake_bot: bool
+    pub last_event: str
+    pub last_note: str
+}
+
+/// Validates wake kind strictly (`"once_at" | "cron" | "pr_watch"`).
+pub fn validate_kind(kind: str) fails { InvalidWakeInputError } {
+    match kind {
+        "once_at" | "cron" | "pr_watch" => {}
+        _ => fail InvalidWakeInputError { reason: "invalid wake kind '$kind' (expected once_at|cron|pr_watch)" }
+    }
+}
+
+/// Strictly validates GitHub repository slug via `daemon.tickets.validate_repo_slug`.
+pub fn validate_repo(raw: str) -> str fails { InvalidWakeInputError } {
+    try {
+        daemon.tickets.validate_repo_slug(raw)?
+    } catch {
+        daemon.tickets.InvalidTicketInputError { reason } => fail InvalidWakeInputError { reason }
+    }
+}
+
+pub fn validate_pr_number(number: u64) fails { InvalidWakeInputError } {
+    if number == 0 {
+        fail InvalidWakeInputError { reason: "PR number must be a positive integer" }
+    }
+}
+
+fn validate_wake_id(raw: str) -> str fails { InvalidWakeInputError } {
+    try {
+        daemon.bots.validate_identifier(raw, "wake_id")?
+    } catch {
+        daemon.bots.InvalidBotInputError { reason } => fail InvalidWakeInputError { reason }
+    }
+}
+
+fn wake_from_row(rows: bsqlite.RowSet, i: u64) -> Wake {
+    Wake {
+        wake_id: daemon.storage.cell_text(rows, i, 0),
+        bot_id: daemon.storage.cell_text(rows, i, 1),
+        chat_id: daemon.storage.opt_text(rows, i, 2),
+        ticket_id: daemon.storage.opt_text(rows, i, 3),
+        name: daemon.storage.cell_text(rows, i, 4),
+        created_by: daemon.storage.cell_text(rows, i, 5),
+        kind: daemon.storage.cell_text(rows, i, 6),
+        config_json: daemon.storage.cell_text(rows, i, 7),
+        cursor_json: daemon.storage.cell_text(rows, i, 8),
+        prompt: daemon.storage.cell_text(rows, i, 9),
+        enabled: daemon.storage.cell_u64(rows, i, 10) != 0,
+        status: daemon.storage.cell_text(rows, i, 11),
+        last_event: daemon.storage.cell_text(rows, i, 12),
+        last_note: daemon.storage.cell_text(rows, i, 13),
+        next_run_at: daemon.storage.opt_text(rows, i, 14),
+        created_at: daemon.storage.cell_text(rows, i, 15),
+    }
+}
+
+pub fn reassign_for_chat_in_tx(
+    mut db: bsqlite.Database,
+    from_chat_id: str,
+    to_chat_id: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "UPDATE wakes SET chat_id = ?1 WHERE chat_id = ?2",
+        [daemon.storage.text(to_chat_id), daemon.storage.text(from_chat_id)],
+    )?
+}
+
+pub fn reassign_for_ticket_in_tx(
+    mut db: bsqlite.Database,
+    ticket_id: str,
+    to_bot_id: str,
+    to_chat_id: str,
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let moved = db.exec_params(
+        "UPDATE wakes SET bot_id = ?1, chat_id = ?2 WHERE ticket_id = ?3",
+        [daemon.storage.text(to_bot_id), daemon.storage.text(to_chat_id), daemon.storage.text(ticket_id)],
+    )?
+    std.num.max(moved, 0).to_u64()
+}
+
+pub fn reassign_for_bot_in_tx(
+    mut db: bsqlite.Database,
+    from_bot_id: str,
+    to_bot_id: str,
+    to_chat_id: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "UPDATE wakes SET bot_id = ?1, chat_id = ?2 WHERE bot_id = ?3",
+        [daemon.storage.text(to_bot_id), daemon.storage.text(to_chat_id), daemon.storage.text(from_bot_id)],
+    )?
+}
+
+pub fn delete_for_bot_in_tx(
+    mut db: bsqlite.Database,
+    bot_id: str,
+    ticket_ids: [str],
+    chat_ids: [str],
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "DELETE FROM wakes WHERE bot_id = ?1",
+        [daemon.storage.text(bot_id)],
+    )?
+    for tid in ticket_ids {
+        let _ = db.exec_params(
+            "DELETE FROM wakes WHERE ticket_id = ?1",
+            [daemon.storage.text(tid)],
+        )?
+    }
+    for cid in chat_ids {
+        let _ = db.exec_params(
+            "DELETE FROM wakes WHERE chat_id = ?1",
+            [daemon.storage.text(cid)],
+        )?
+    }
+}
+
+fn json_get_str(doc: std.json.Value, key: str) -> Option<str> {
+    let .Object { keys, values } = doc else { return .None }
+    for i in 0..keys.len() {
+        if keys.get(i) == key {
+            if values.get(i) is .Str { value } {
+                return .Some(value.clone())
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+fn json_get_u64(doc: std.json.Value, key: str) -> Option<u64> {
+    let .Object { keys, values } = doc else { return .None }
+    for i in 0..keys.len() {
+        if keys.get(i) == key {
+            return values.get(i).as_u64()
+        }
+    }
+    .None
+}
+
+fn parse_epoch_secs_str(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let secs = std.num.parse_i64(s) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    if secs <= 0 || secs > 9_000_000_000 { .None } else { .Some(secs) }
+}
+
+fn parse_now_ns(now_rfc3339: str) -> i64 {
+    let ts = std.time.parse_rfc3339(now_rfc3339) catch {
+        std.Malformed { .. } => return 0
+    }
+    ts.ns
+}
+
+fn format_ns_rfc3339(ns: i64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns })
+}
+
+/// Validates a `cron` wake expression using `pkg/schedule` and computes its next UTC run timestamp.
+pub fn compute_next_cron_run(expr: str, after_ns: i64) -> str fails { InvalidWakeInputError } {
+    let trimmed = expr.trim()
+    if trimmed.is_empty() {
+        fail InvalidWakeInputError { reason: "cron expression must not be empty" }
+    }
+    let sched = schedule.CronSchedule.parse(trimmed) catch {
+        err => fail InvalidWakeInputError { reason: "invalid cron expression '$trimmed': $err" }
+    }
+    let next_opt = schedule.CronSchedule.next_after_utc(sched, after_ns)
+    let .Some(next_ns) = next_opt else {
+        fail InvalidWakeInputError { reason: "cron expression '$trimmed' has no upcoming occurrence" }
+    }
+    format_ns_rfc3339(next_ns)
+}
+
+/// Parses and validates `config_json` for a wake kind, returning `(normalized_next_run_at)`.
+pub fn validate_config_and_next_run(
+    kind: str,
+    config_json: str,
+    now_rfc3339: str,
+) -> str fails { InvalidWakeInputError } {
+    validate_kind(kind)?
+    let doc = std.json.decode<std.json.Value>(config_json) catch {
+        std.json.Bad { .. } => fail InvalidWakeInputError { reason: "config_json must be valid JSON" }
+    }
+    if !(doc is .Object { .. }) {
+        fail InvalidWakeInputError { reason: "config_json must be a JSON object" }
+    }
+    let now_ns = parse_now_ns(now_rfc3339)
+    match kind {
+        "cron" => {
+            let expr = match json_get_str(doc, "expr") {
+                .Some(e) => e
+                .None => match json_get_str(doc, "cron") {
+                    .Some(e) => e
+                    .None => fail InvalidWakeInputError { reason: "cron wake requires config_json.expr" }
+                }
+            }
+            compute_next_cron_run(expr, now_ns)?
+        }
+        "once_at" => {
+            let at_rfc3339 = match json_get_str(doc, "at") {
+                .Some(raw) => {
+                    let s = raw.trim()
+                    if s.is_empty() {
+                        fail InvalidWakeInputError { reason: "once_at wake requires non-empty config_json.at" }
+                    }
+                    let parsed_rfc: Option<std.time.Timestamp> = try {
+                        .Some(std.time.parse_rfc3339(s)?)
+                    } catch {
+                        std.Malformed { .. } => .None
+                    }
+                    if parsed_rfc is .Some(ts) {
+                        std.time.format_rfc3339(ts)
+                    } else if parse_epoch_secs_str(s) is .Some(secs) {
+                        format_ns_rfc3339(secs * 1_000_000_000)
+                    } else {
+                        fail InvalidWakeInputError { reason: "invalid once_at timestamp '$s' (expected RFC3339 or epoch seconds)" }
+                    }
+                }
+                .None => {
+                    let .Some(secs_u64) = json_get_u64(doc, "at") else {
+                        let .Some(secs2) = json_get_u64(doc, "at_epoch_s") else {
+                            fail InvalidWakeInputError { reason: "once_at wake requires config_json.at (RFC3339 or epoch seconds)" }
+                        }
+                        if secs2 > 9_000_000_000 {
+                            fail InvalidWakeInputError { reason: "once_at epoch seconds out of range" }
+                        }
+                        return format_ns_rfc3339(secs2.to_i64() * 1_000_000_000)
+                    }
+                    if secs_u64 > 9_000_000_000 {
+                        fail InvalidWakeInputError { reason: "once_at epoch seconds out of range" }
+                    }
+                    format_ns_rfc3339(secs_u64.to_i64() * 1_000_000_000)
+                }
+            }
+            at_rfc3339
+        }
+        "pr_watch" => {
+            let .Some(repo_raw) = json_get_str(doc, "repo") else {
+                fail InvalidWakeInputError { reason: "pr_watch wake requires config_json.repo" }
+            }
+            let _ = validate_repo(repo_raw)?
+            let .Some(number) = json_get_u64(doc, "number") else {
+                fail InvalidWakeInputError { reason: "pr_watch wake requires positive integer config_json.number" }
+            }
+            validate_pr_number(number)?
+            format_ns_rfc3339(now_ns + PR_WATCH_INTERVAL_S * 1_000_000_000)
+        }
+        _ => fail InvalidWakeInputError { reason: "invalid wake kind '$kind'" }
+    }
+}
+
+pub fn get_wake(mut db: bsqlite.Database, wake_id: str) -> Wake needs { std.sys.Fs } fails { WakeNotFoundError, bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT $WAKE_COLUMNS FROM wakes WHERE wake_id = ?1 LIMIT 1",
+        [daemon.storage.text(wake_id)],
+    )?
+    if rows.len() == 0 {
+        fail WakeNotFoundError { wake_id: wake_id.clone() }
+    }
+    wake_from_row(rows, 0)
+}
+
+pub fn list_wakes(mut db: bsqlite.Database, params: ListWakesParams) -> Vec<Wake> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let clauses: Vec<str> = []
+    let bound: Vec<bsqlite.OwnedVal> = []
+    if params.bot_id is .Some(v) && !v.is_empty() {
+        let idx = bound.len() + 1
+        clauses.push("bot_id = ?$idx")
+        bound.push(daemon.storage.text(v))
+    }
+    if params.ticket_id is .Some(v) && !v.is_empty() {
+        let idx = bound.len() + 1
+        clauses.push("ticket_id = ?$idx")
+        bound.push(daemon.storage.text(v))
+    }
+    if params.kind is .Some(v) && !v.is_empty() {
+        let idx = bound.len() + 1
+        clauses.push("kind = ?$idx")
+        bound.push(daemon.storage.text(v))
+    }
+    let sql = if clauses.is_empty() {
+        "SELECT $WAKE_COLUMNS FROM wakes ORDER BY created_at ASC, wake_id ASC"
+    } else {
+        "SELECT $WAKE_COLUMNS FROM wakes WHERE ${std.text.join(clauses, " AND ")} ORDER BY created_at ASC, wake_id ASC"
+    }
+    let rows = if bound.is_empty() {
+        db.query(sql)?
+    } else {
+        db.query_params(sql, bound.view_of())?
+    }
+    let out: Vec<Wake> = []
+    for i in 0..rows.len() {
+        out.push(wake_from_row(rows, i))
+    }
+    out
+}
+
+/// Rejects a wake's ticket link before it reaches the `wakes.ticket_id` foreign key.
+fn require_ticket_of_bot(mut db: bsqlite.Database, ticket_id: str, bot_id: str) needs { std.sys.Fs } fails { daemon.tickets.TicketNotFoundError, InvalidWakeInputError, bsqlite.Error } {
+    if daemon.tickets.get_ticket(mut db, ticket_id)?.bot_id != bot_id {
+        fail InvalidWakeInputError { reason: "ticket '$ticket_id' does not belong to bot '$bot_id'" }
+    }
+}
+
+fn require_chat_of_bot(mut db: bsqlite.Database, chat_id: str, bot_id: str) needs { std.sys.Fs } fails { InvalidWakeInputError, bsqlite.Error } {
+    let chat = try {
+        daemon.chats.get_chat(mut db, chat_id)?
+    } catch {
+        daemon.chats.ChatNotFoundError { .. } => fail InvalidWakeInputError { reason: "chat not found: $chat_id" }
+        err => fail err
+    }
+    if chat.bot_id != bot_id {
+        fail InvalidWakeInputError { reason: "chat '$chat_id' does not belong to bot '$bot_id'" }
+    }
+}
+
+/// Creates a Wake with strict `Full`/`Ask` permission gating:
+/// - Bot in `"full"` mode -> `enabled = true`, `status = "active"`.
+/// - Bot in `"ask"` mode -> `enabled = false`, `status = "needs_approval"` + pending `Approval(kind="wake_activation")`.
+pub fn create_wake(
+    mut db: bsqlite.Database,
+    params: CreateWakeParams,
+    now: str,
+) -> WakeCreated needs { std.sys.Fs, std.sys.Random } fails { WakeAlreadyExistsError, InvalidWakeInputError, daemon.bots.BotNotFoundError, daemon.tickets.TicketNotFoundError, bsqlite.Error } {
+    let name = params.name.trim()
+    if name.is_empty() {
+        fail InvalidWakeInputError { reason: "wake name must not be empty" }
+    }
+    let wake_id = match params.wake_id {
+        .Some(id) if !id.trim().is_empty() => validate_wake_id(id.trim())?
+        _ => daemon.bots.new_id("wake")
+    }
+    let bot = daemon.bots.get_bot(mut db, params.bot_id)?
+    let next_run = validate_config_and_next_run(params.kind, params.config_json, now)?
+    let chat_id = match params.chat_id {
+        .Some(cid) if !cid.trim().is_empty() => {
+            require_chat_of_bot(mut db, cid.trim(), bot.bot_id)?
+            cid.trim()
+        }
+        _ => daemon.bots.home_chat_id(mut db, bot.bot_id)?
+    }
+    let ticket_id: Option<str> = match params.ticket_id {
+        .Some(tid) if !tid.trim().is_empty() => {
+            require_ticket_of_bot(mut db, tid.trim(), bot.bot_id)?
+            .Some(tid.trim())
+        }
+        _ => .None
+    }
+    let is_full = bot.permission == "full"
+    let enabled = is_full
+    let status = if is_full { "active" } else { "needs_approval" }
+    let created_by = if params.created_by.trim().is_empty() { "owner" } else { params.created_by.trim() }
+    let wake = Wake {
+        wake_id: wake_id.clone(),
+        bot_id: bot.bot_id.clone(),
+        chat_id: .Some(chat_id.clone()),
+        ticket_id,
+        name: name.clone(),
+        created_by,
+        kind: params.kind.clone(),
+        config_json: params.config_json.clone(),
+        cursor_json: "{}",
+        prompt: params.prompt.clone(),
+        enabled,
+        status,
+        last_event: "",
+        last_note: "",
+        next_run_at: .Some(next_run),
+        created_at: now.clone(),
+    }
+    let events: Vec<protocol.EventEnvelope> = []
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let dup = try {
+        db.query_params(
+            "SELECT wake_id FROM wakes WHERE wake_id = ?1 LIMIT 1",
+            [daemon.storage.text(wake.wake_id)],
+        )?
+    } catch {
+        e => { daemon.storage.rollback_quiet(mut db); fail e }
+    }
+    if dup.len() > 0 {
+        daemon.storage.rollback_quiet(mut db)
+        fail WakeAlreadyExistsError { wake_id: wake.wake_id.clone() }
+    }
+    let approval_opt: Option<daemon.approvals.Approval> = .None
+    let approval_block: Option<daemon.chats.Block> = .None
+    let tx_err: Option<bsqlite.Error> = try {
+        let _ = db.exec_params(
+            "INSERT INTO wakes ($WAKE_COLUMNS) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, '', '', ?13, ?14)",
+            [
+                daemon.storage.text(wake.wake_id),
+                daemon.storage.text(wake.bot_id),
+                daemon.storage.opt_str_param(wake.chat_id),
+                daemon.storage.opt_str_param(wake.ticket_id),
+                daemon.storage.text(wake.name),
+                daemon.storage.text(wake.created_by),
+                daemon.storage.text(wake.kind),
+                daemon.storage.text(wake.config_json),
+                daemon.storage.text(wake.cursor_json),
+                daemon.storage.text(wake.prompt),
+                daemon.storage.int(if wake.enabled { 1 } else { 0 }),
+                daemon.storage.text(wake.status),
+                daemon.storage.opt_str_param(wake.next_run_at),
+                daemon.storage.text(wake.created_at),
+            ],
+        )?
+        let payload = std.json.encode(wake)
+        let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_WAKE_CREATED,
+            entity_id: wake.wake_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload.clone(),
+        })?
+        events.push(protocol.EventEnvelope {
+            seq,
+            event_type: protocol.EVENT_WAKE_CREATED,
+            entity_id: wake.wake_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload,
+        })
+        if !is_full {
+            let (apr_opt, blk_opt, apr_events) = create_wake_activation_approval_in_tx(mut db, wake, chat_id, now)?
+            approval_opt = apr_opt
+            approval_block = blk_opt
+            for ev in apr_events {
+                events.push(ev.clone())
+            }
+        }
+        let _ = db.exec("COMMIT;")?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if tx_err is .Some(err) {
+        daemon.storage.rollback_quiet(mut db)
+        fail err
+    }
+
+    WakeCreated { wake, approval: approval_opt, approval_block, events }
+}
+
+/// Deterministic SHA-256 revision binding a `wake_activation` approval to a wake's executable config.
+pub fn wake_config_revision(kind: str, config_json: str, prompt: str) -> str {
+    daemon.storage.sha256_hex("${kind}\0${config_json}\0${prompt}")
+}
+
+fn create_wake_activation_approval_in_tx(
+    mut db: bsqlite.Database,
+    wake: Wake,
+    chat_id: str,
+    now: str,
+) -> (Option<daemon.approvals.Approval>, Option<daemon.chats.Block>, Vec<protocol.EventEnvelope>) needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let events: Vec<protocol.EventEnvelope> = []
+    let rev = wake_config_revision(wake.kind, wake.config_json, wake.prompt)
+    let apr_payload = "{\"wake_id\":${std.json.encode(wake.wake_id)},\"name\":${std.json.encode(wake.name)},\"wake_kind\":${std.json.encode(wake.kind)},\"config_json\":${std.json.encode(wake.config_json)},\"prompt\":${std.json.encode(wake.prompt)},\"config_revision\":${std.json.encode(rev)}}"
+    let created_apr = try {
+        daemon.approvals.request_approval_in_tx(mut db, daemon.approvals.CreateApprovalParams {
+            bot_id: wake.bot_id.clone(),
+            chat_id: chat_id.clone(),
+            ticket_id: wake.ticket_id.clone(),
+            kind: "wake_activation",
+            payload_json: apr_payload,
+        }, now)?
+    } catch {
+        daemon.approvals.ApprovalAlreadyExistsError { .. } => {
+            return (.None, .None, events)
+        }
+        e => fail e
+    }
+    events.push(created_apr.event.clone())
+    let approval_block: Option<daemon.chats.Block> = .None
+    let maybe_blk: Option<daemon.chats.BlockAppended> = try {
+        .Some(daemon.chats.append_block_in_tx(mut db, daemon.chats.NewBlock {
+            chat_id: chat_id.clone(),
+            block_id: daemon.bots.new_id("blk"),
+            kind: "Approval",
+            payload_json: std.json.encode(created_apr.approval),
+            created_at: now.clone(),
+        })?)
+    } catch {
+        daemon.chats.InvalidChatInputError { .. } => .None
+        e => fail e
+    }
+    if maybe_blk is .Some(appended) {
+        events.push(appended.event)
+        approval_block = .Some(appended.block)
+    }
+    (.Some(created_apr.approval), approval_block, events)
+}
+
+/// Applies the owner's decision to a pending `wake_activation` approval inside an open transaction,
+/// enforcing `status == "needs_approval"` and exact `config_revision` match when approving (or when supplied).
+pub fn resolve_wake_activation_in_tx(
+    mut db: bsqlite.Database,
+    wake_id: str,
+    expected_revision: str,
+    approved: bool,
+    now: str,
+) -> WakeMutated needs { std.sys.Fs } fails { WakeNotFoundError, InvalidWakeInputError, bsqlite.Error } {
+    let current = get_wake(mut db, wake_id)?
+    if current.status != "needs_approval" {
+        fail InvalidWakeInputError { reason: "wake is not awaiting approval (status: '${current.status}')" }
+    }
+    let current_revision = wake_config_revision(current.kind, current.config_json, current.prompt)
+    if (approved || !expected_revision.is_empty()) && expected_revision != current_revision {
+        fail InvalidWakeInputError { reason: "wake configuration changed since this approval was requested" }
+    }
+    let next_enabled = approved
+    let next_status = if approved { "active" } else { "denied" }
+    let next_run: Option<str> = if approved {
+        .Some(validate_config_and_next_run(current.kind, current.config_json, now)?)
+    } else {
+        current.next_run_at.clone()
+    }
+    let _ = db.exec_params(
+        "UPDATE wakes SET enabled = ?1, status = ?2, next_run_at = ?3 WHERE wake_id = ?4",
+        [
+            daemon.storage.int(if next_enabled { 1 } else { 0 }),
+            daemon.storage.text(next_status),
+            daemon.storage.opt_str_param(next_run),
+            daemon.storage.text(current.wake_id),
+        ],
+    )?
+    let updated = get_wake(mut db, current.wake_id) catch {
+        WakeNotFoundError { .. } => fail bsqlite.Error.NotFound
+        e => fail e
+    }
+    let payload = std.json.encode(updated)
+    let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+        event_type: protocol.EVENT_WAKE_UPDATED,
+        entity_id: updated.wake_id.clone(),
+        occurred_on: now.clone(),
+        payload_json: payload.clone(),
+    })?
+    let event = protocol.EventEnvelope {
+        seq,
+        event_type: protocol.EVENT_WAKE_UPDATED,
+        entity_id: updated.wake_id.clone(),
+        occurred_on: now.clone(),
+        payload_json: payload,
+    }
+    WakeMutated { wake: updated, event }
+}
+
+pub fn update_wake(
+    mut db: bsqlite.Database,
+    params: UpdateWakeParams,
+    now: str,
+) -> WakeUpdated needs { std.sys.Fs, std.sys.Random } fails { WakeNotFoundError, InvalidWakeInputError, daemon.bots.BotNotFoundError, daemon.tickets.TicketNotFoundError, bsqlite.Error } {
+    let current = get_wake(mut db, params.wake_id)?
+    let bot = daemon.bots.get_bot(mut db, current.bot_id)?
+    let next_name = match params.name {
+        .Some(n) => {
+            let trimmed = n.trim()
+            if trimmed.is_empty() {
+                fail InvalidWakeInputError { reason: "wake name must not be empty" }
+            }
+            trimmed
+        }
+        .None => current.name.clone()
+    }
+    let next_cfg = match params.config_json {
+        .Some(c) => c.clone()
+        .None => current.config_json.clone()
+    }
+    let next_run = validate_config_and_next_run(current.kind, next_cfg, now)?
+    let next_prompt = match params.prompt {
+        .Some(p) => p.clone()
+        .None => current.prompt.clone()
+    }
+    let next_chat: Option<str> = match params.chat_id {
+        .Some(c) if !c.trim().is_empty() => .Some(c.trim())
+        _ => current.chat_id.clone()
+    }
+    let next_ticket: Option<str> = match params.ticket_id {
+        .Some(t) if !t.trim().is_empty() => .Some(t.trim())
+        _ => current.ticket_id.clone()
+    }
+    if next_chat is .Some(cid) && next_chat != current.chat_id {
+        require_chat_of_bot(mut db, cid, bot.bot_id)?
+    }
+    if next_ticket is .Some(tid) && next_ticket != current.ticket_id {
+        require_ticket_of_bot(mut db, tid, bot.bot_id)?
+    }
+    let content_changed = (next_prompt != current.prompt) || (next_cfg != current.config_json)
+    let needs_regate = bot.permission == "ask" && content_changed
+    let needs_withdraw = needs_regate || (current.status == "needs_approval" && content_changed)
+    let next_enabled = if needs_regate { false } else { current.enabled }
+    let next_status = if needs_regate { "needs_approval" } else { current.status.clone() }
+    let events: Vec<protocol.EventEnvelope> = []
+    let approval_opt: Option<daemon.approvals.Approval> = .None
+    let approval_block: Option<daemon.chats.Block> = .None
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let tx_err: Option<bsqlite.Error> = try {
+        let _ = db.exec_params(
+            "UPDATE wakes SET name = ?1, config_json = ?2, prompt = ?3, chat_id = ?4, ticket_id = ?5, next_run_at = ?6, enabled = ?7, status = ?8 WHERE wake_id = ?9",
+            [
+                daemon.storage.text(next_name),
+                daemon.storage.text(next_cfg),
+                daemon.storage.text(next_prompt),
+                daemon.storage.opt_str_param(next_chat),
+                daemon.storage.opt_str_param(next_ticket),
+                daemon.storage.text(next_run),
+                daemon.storage.int(if next_enabled { 1 } else { 0 }),
+                daemon.storage.text(next_status),
+                daemon.storage.text(current.wake_id),
+            ],
+        )?
+        let updated = get_wake(mut db, current.wake_id) catch {
+            WakeNotFoundError { .. } => fail bsqlite.Error.NotFound
+            e => fail e
+        }
+        let payload = std.json.encode(updated)
+        let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_WAKE_UPDATED,
+            entity_id: updated.wake_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload.clone(),
+        })?
+        events.push(protocol.EventEnvelope {
+            seq,
+            event_type: protocol.EVENT_WAKE_UPDATED,
+            entity_id: updated.wake_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload,
+        })
+        if needs_withdraw {
+            let withdrawn_events = daemon.approvals.withdraw_pending_wake_approvals_in_tx(mut db, updated.bot_id, updated.wake_id, now)?
+            for ev in withdrawn_events {
+                events.push(ev.clone())
+            }
+        }
+        if needs_regate {
+            let apr_chat_id = resolve_wake_chat_id(mut db, updated) catch {
+                daemon.bots.BotNotFoundError { .. } => fail bsqlite.Error.NotFound
+                e => fail e
+            }
+            let (apr_opt, blk_opt, apr_events) = create_wake_activation_approval_in_tx(mut db, updated, apr_chat_id, now)?
+            approval_opt = apr_opt
+            approval_block = blk_opt
+            for ev in apr_events {
+                events.push(ev.clone())
+            }
+        }
+        let _ = db.exec("COMMIT;")?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if tx_err is .Some(err) {
+        daemon.storage.rollback_quiet(mut db)
+        fail err
+    }
+    let updated = get_wake(mut db, current.wake_id)?
+    WakeUpdated { wake: updated, approval: approval_opt, approval_block, events }
+}
+
+pub fn toggle_wake(
+    mut db: bsqlite.Database,
+    params: ToggleWakeParams,
+    now: str,
+) -> WakeMutated needs { std.sys.Fs } fails { WakeNotFoundError, InvalidWakeInputError, bsqlite.Error } {
+    let current = get_wake(mut db, params.wake_id)?
+    if params.enabled && current.status == "needs_approval" {
+        fail InvalidWakeInputError { reason: "wake requires owner approval before enabling" }
+    }
+    if params.enabled && current.status == "denied" {
+        fail InvalidWakeInputError { reason: "wake activation was denied; create a new wake or approve first" }
+    }
+    if params.enabled && params.actor == "bot" && current.status == "paused" {
+        fail InvalidWakeInputError { reason: "wake is paused; only the owner can resume it" }
+    }
+    let next_status = if params.enabled {
+        "active"
+    } else if current.status == "needs_approval" || current.status == "denied" {
+        current.status.clone()
+    } else {
+        "paused"
+    }
+    let next_run: Option<str> = if params.enabled {
+        .Some(validate_config_and_next_run(current.kind, current.config_json, now)?)
+    } else {
+        current.next_run_at.clone()
+    }
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let tx_err: Option<bsqlite.Error> = try {
+        let _ = db.exec_params(
+            "UPDATE wakes SET enabled = ?1, status = ?2, next_run_at = ?3 WHERE wake_id = ?4",
+            [
+                daemon.storage.int(if params.enabled { 1 } else { 0 }),
+                daemon.storage.text(next_status),
+                daemon.storage.opt_str_param(next_run),
+                daemon.storage.text(current.wake_id),
+            ],
+        )?
+        let updated = get_wake(mut db, current.wake_id) catch {
+            WakeNotFoundError { .. } => fail bsqlite.Error.NotFound
+            e => fail e
+        }
+        let payload = std.json.encode(updated)
+        let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_WAKE_UPDATED,
+            entity_id: updated.wake_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload.clone(),
+        })?
+        let _ = db.exec("COMMIT;")?
+        let event = protocol.EventEnvelope {
+            seq,
+            event_type: protocol.EVENT_WAKE_UPDATED,
+            entity_id: updated.wake_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload,
+        }
+        return WakeMutated { wake: updated, event }
+    } catch {
+        e => .Some(e)
+    }
+    daemon.storage.rollback_quiet(mut db)
+    let .Some(err) = tx_err else { fail bsqlite.Error.Transaction }
+    fail err
+}
+
+pub fn delete_wake(
+    mut db: bsqlite.Database,
+    wake_id: str,
+    now: str,
+) -> WakeDeleted needs { std.sys.Fs } fails { WakeNotFoundError, bsqlite.Error } {
+    let current = get_wake(mut db, wake_id)?
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let tx_err: Option<bsqlite.Error> = try {
+        let _ = db.exec_params(
+            "DELETE FROM wakes WHERE wake_id = ?1",
+            [daemon.storage.text(current.wake_id)],
+        )?
+        let payload = "{\"wake_id\":${std.json.encode(current.wake_id)},\"bot_id\":${std.json.encode(current.bot_id)}}"
+        let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_WAKE_DELETED,
+            entity_id: current.wake_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload.clone(),
+        })?
+        let withdrawn_events = daemon.approvals.withdraw_pending_wake_approvals_in_tx(mut db, current.bot_id, current.wake_id, now)?
+        let _ = db.exec("COMMIT;")?
+        let event = protocol.EventEnvelope {
+            seq,
+            event_type: protocol.EVENT_WAKE_DELETED,
+            entity_id: current.wake_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload,
+        }
+        let events: Vec<protocol.EventEnvelope> = [event.clone()]
+        for ev in withdrawn_events {
+            events.push(ev.clone())
+        }
+        return WakeDeleted { wake_id: current.wake_id.clone(), event, events }
+    } catch {
+        e => .Some(e)
+    }
+    daemon.storage.rollback_quiet(mut db)
+    let .Some(err) = tx_err else { fail bsqlite.Error.Transaction }
+    fail err
+}
+
+fn resolve_wake_chat_id(mut db: bsqlite.Database, wake: Wake) -> str needs { std.sys.Fs } fails { daemon.bots.BotNotFoundError, bsqlite.Error } {
+    match wake.chat_id {
+        .Some(cid) if !cid.trim().is_empty() => cid.trim()
+        _ => daemon.bots.home_chat_id(mut db, wake.bot_id)?
+    }
+}
+
+/// Fires a `once_at` or `cron` wake immediately (updating `next_run_at`, recording a `wake_runs` row, emitting
+/// `forjar.wakes.wake.fired` and appending a `SystemNotice` block to the Bot's chat). An occurrence that was
+/// already recorded only advances the schedule (`fired == false`).
+pub fn fire_schedule_wake(
+    mut db: bsqlite.Database,
+    wake_id: str,
+    now: str,
+) -> WakeFired needs { std.sys.Fs, std.sys.Random } fails { WakeNotFoundError, InvalidWakeInputError, bsqlite.Error } {
+    let current = get_wake(mut db, wake_id)?
+    let next_enabled = if current.kind == "once_at" { false } else { current.enabled }
+    let next_status = if current.kind == "once_at" { "completed" } else { current.status.clone() }
+    let next_run: Option<str> = if current.kind == "cron" {
+        let doc = std.json.decode<std.json.Value>(current.config_json) catch {
+            std.json.Bad { .. } => fail InvalidWakeInputError { reason: "invalid cron config_json" }
+        }
+        let expr = json_get_str(doc, "expr") ?? (json_get_str(doc, "cron") ?? "")
+        .Some(compute_next_cron_run(expr, parse_now_ns(now))?)
+    } else {
+        .None
+    }
+    let note_label = "Wake '${current.name}' fired."
+    let events: Vec<protocol.EventEnvelope> = []
+    let notice_block: Option<daemon.chats.Block> = .None
+    let run_id = daemon.bots.new_id("run")
+    let occurrence_key = match due_occurrence(current, now) {
+        .Some(at) => "scheduled:$at"
+        .None => "manual:$run_id"
+    }
+    let run: Option<WakeRun> = .None
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let tx_err: Option<bsqlite.Error> = try {
+        let chat_id_opt: Option<str> = try {
+            .Some(resolve_wake_chat_id(mut db, current)?)
+        } catch {
+            daemon.bots.BotNotFoundError { .. } => .None
+            _ => ?
+        }
+        let start = record_wake_run_start_in_tx(mut db, NewWakeRun {
+            run_id: run_id.clone(),
+            wake_id: current.wake_id.clone(),
+            occurrence_key: occurrence_key.clone(),
+            started_at: now.clone(),
+            ticket_id: match current.ticket_id {
+                .Some(tid) => tid.clone()
+                .None => ""
+            },
+            chat_id: match chat_id_opt {
+                .Some(cid) => cid.clone()
+                .None => ""
+            },
+        })?
+        if start is .Started(started) {
+            run = .Some(started.clone())
+        }
+        let _ = db.exec_params(
+            "UPDATE wakes SET enabled = ?1, status = ?2, last_event = 'scheduled', last_note = ?3, next_run_at = ?4 WHERE wake_id = ?5",
+            [
+                daemon.storage.int(if next_enabled { 1 } else { 0 }),
+                daemon.storage.text(next_status),
+                daemon.storage.text(note_label),
+                daemon.storage.opt_str_param(next_run),
+                daemon.storage.text(current.wake_id),
+            ],
+        )?
+        let updated = get_wake(mut db, current.wake_id) catch {
+            WakeNotFoundError { .. } => fail bsqlite.Error.NotFound
+            e => fail e
+        }
+        if run.is_none() {
+            let _ = db.exec("COMMIT;")?
+            return WakeFired { wake: updated, fired: false, events: [], notice_block: .None, wake_bot: false, wake_text: "" }
+        }
+        let chat_json = match updated.chat_id {
+            .Some(cid) => std.json.encode(cid)
+            .None => "null"
+        }
+        let tkt_json = match updated.ticket_id {
+            .Some(tid) => std.json.encode(tid)
+            .None => "null"
+        }
+        let payload = "{\"wake_id\":${std.json.encode(updated.wake_id)},\"bot_id\":${std.json.encode(updated.bot_id)},\"chat_id\":$chat_json,\"ticket_id\":$tkt_json,\"kind\":${std.json.encode(updated.kind)},\"event\":\"scheduled\",\"note\":${std.json.encode(note_label)},\"last_event\":${std.json.encode(updated.last_event)},\"last_note\":${std.json.encode(updated.last_note)},\"status\":${std.json.encode(updated.status)},\"enabled\":${updated.enabled}}"
+        let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_WAKE_FIRED,
+            entity_id: updated.wake_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload.clone(),
+        })?
+        events.push(protocol.EventEnvelope {
+            seq,
+            event_type: protocol.EVENT_WAKE_FIRED,
+            entity_id: updated.wake_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload,
+        })
+        if chat_id_opt is .Some(cid) {
+            let blk_payload = "{\"wake_id\":${std.json.encode(updated.wake_id)},\"event\":\"scheduled\",\"text\":${std.json.encode(note_label)}}"
+            let appended_opt: Option<daemon.chats.BlockAppended> = try {
+                .Some(daemon.chats.append_block_in_tx(mut db, daemon.chats.NewBlock {
+                    chat_id: cid,
+                    block_id: daemon.bots.new_id("blk"),
+                    kind: "SystemNotice",
+                    payload_json: blk_payload,
+                    created_at: now.clone(),
+                })?)
+            } catch {
+                daemon.chats.InvalidChatInputError { .. } => .None
+                e => fail e
+            }
+            if appended_opt is .Some(appended) {
+                events.push(appended.event)
+                notice_block = .Some(appended.block)
+            }
+        }
+        let _ = db.exec("COMMIT;")?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if tx_err is .Some(err) {
+        daemon.storage.rollback_quiet(mut db)
+        fail err
+    }
+
+    let updated = get_wake(mut db, current.wake_id)?
+    let wake_text = if updated.prompt.trim().is_empty() {
+        note_label.clone()
+    } else {
+        "$note_label\n${updated.prompt.trim()}"
+    }
+
+    WakeFired {
+        wake: updated,
+        fired: true,
+        events,
+        notice_block,
+        wake_bot: true,
+        wake_text,
+        run,
+    }
+}
+
+/// Runs a wake immediately using an optional injected `PrSnapshot` (deterministic testing) or live `gh`:
+/// the one the daemon resolved on its effective `PATH`, else the process `PATH`.
+pub fn run_wake_now(
+    mut db: bsqlite.Database,
+    wake_id: str,
+    injected_pr: Option<daemon.tickets.PrSnapshot>,
+    gh: Option<daemon.tickets.GhCli>,
+    now: str,
+) -> WakeFired needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { WakeNotFoundError, InvalidWakeInputError, bsqlite.Error } {
+    let wake = get_wake(mut db, wake_id)?
+    if wake.status == "needs_approval" {
+        fail InvalidWakeInputError { reason: "wake requires owner approval before running" }
+    }
+    if wake.status == "denied" {
+        fail InvalidWakeInputError { reason: "wake activation was denied and cannot run" }
+    }
+    if wake.kind == "pr_watch" {
+        let snap = match injected_pr {
+            .Some(s) => s
+            .None => {
+                let target = parse_pr_watch_target(wake.config_json)?
+                try {
+                    daemon.tickets.fetch_pr_snapshot_with(gh ?? daemon.tickets.GhCli { program: "gh" }, target.repo, target.number)?
+                } catch {
+                    daemon.tickets.InvalidTicketInputError { reason } => fail InvalidWakeInputError { reason }
+                }
+            }
+        }
+        evaluate_pr_poll(mut db, wake_id, snap, now)?
+    } else {
+        fire_schedule_wake(mut db, wake_id, now)?
+    }
+}
+
+/// Returns the timeout in nanoseconds until the next enabled active wake belonging to a non-paused bot is due
+/// (capped at 60 s for `pr_watch`), or `.None` when zero eligible wakes are enabled (keeping 0% CPU infinite sleep).
+pub fn next_wake_timeout_ns(
+    mut db: bsqlite.Database,
+    now_rfc3339: str,
+) -> Option<u64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query(
+        "SELECT bot_id, kind, next_run_at FROM wakes WHERE enabled = 1 AND status = 'active'",
+    )?
+    if rows.len() == 0 {
+        return .None
+    }
+    let now_ns = parse_now_ns(now_rfc3339)
+    let best: Option<u64> = .None
+    for i in 0..rows.len() {
+        let bot_id = daemon.storage.cell_text(rows, i, 0)
+        let paused = try {
+            daemon.bots.get_bot(mut db, bot_id)?.paused
+        } catch {
+            daemon.bots.BotNotFoundError { .. } => true
+            e => fail e
+        }
+        if paused {
+            continue
+        }
+        let kind = daemon.storage.cell_text(rows, i, 1)
+        let wait_ns: u64 = match daemon.storage.opt_text(rows, i, 2) {
+            .Some(due_str) if !due_str.trim().is_empty() => {
+                let due_ns = parse_now_ns(due_str)
+                if due_ns == 0 {
+                    PR_WATCH_INTERVAL_NS
+                } else if due_ns <= now_ns {
+                    0
+                } else {
+                    let diff = (due_ns - now_ns).to_u64()
+                    if kind == "pr_watch" && diff > PR_WATCH_INTERVAL_NS {
+                        PR_WATCH_INTERVAL_NS
+                    } else {
+                        diff
+                    }
+                }
+            }
+            _ => PR_WATCH_INTERVAL_NS
+        }
+        match best {
+            .None => { best = .Some(wait_ns) }
+            .Some(cur) if wait_ns < cur => { best = .Some(wait_ns) }
+            _ => {}
+        }
+    }
+    best
+}
+
+/// Sweeps enabled `once_at` and `cron` wakes whose `next_run_at <= now_rfc3339`.
+/// Quietly skips wakes belonging to paused bots (`bots.paused = 1`).
+pub fn sweep_due_wakes(
+    mut db: bsqlite.Database,
+    now_rfc3339: str,
+) -> Vec<WakeFired> needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let now_ns = parse_now_ns(now_rfc3339)
+    let rows = db.query(
+        "SELECT $WAKE_COLUMNS FROM wakes WHERE enabled = 1 AND status = 'active' AND kind IN ('once_at','cron') AND next_run_at IS NOT NULL ORDER BY next_run_at ASC",
+    )?
+    let out: Vec<WakeFired> = []
+    for i in 0..rows.len() {
+        let w = wake_from_row(rows, i)
+        let .Some(due_str) = w.next_run_at else { continue }
+        let due_ns = parse_now_ns(due_str)
+        if due_ns > 0 && now_ns >= due_ns {
+            let is_paused = try {
+                daemon.bots.get_bot(mut db, w.bot_id)?.paused
+            } catch {
+                daemon.bots.BotNotFoundError { .. } => true
+                e => fail e
+            }
+            if is_paused {
+                continue
+            }
+            let fired_opt: Option<WakeFired> = try {
+                .Some(fire_schedule_wake(mut db, w.wake_id, now_rfc3339)?)
+            } catch {
+                WakeNotFoundError { .. } | InvalidWakeInputError { .. } => .None
+                e => fail e
+            }
+            if fired_opt is .Some(fired) && fired.fired {
+                out.push(fired)
+            }
+        }
+    }
+    out
+}

@@ -1,0 +1,625 @@
+/// Deterministic review generators (no LLM calls): `reflect` records one learning from a closed ticket,
+/// `meditate` consolidates `MEMORY.md`, `ruminate` hardens an approved playbook from recurring failures.
+namespace daemon.skills
+
+const MAX_LEARNING_BYTES: u64 = 240
+const MAX_SIGNAL_SUMMARY_BYTES: u64 = 160
+const MAX_SIGNAL_SUMMARIES: u64 = 3
+const MIN_RECURRING_FAILURES: u64 = 2
+const MAX_CONTRADICTION_NOTES: u64 = 5
+
+struct ReviewBot {
+    bot_id: str
+    home_dir: str
+    ask: bool
+}
+
+fn load_review_bot(mut db: bsqlite.Database, req: KnowledgeReviewRequest) -> ReviewBot needs { std.sys.Fs } fails { daemon.bots.BotNotFoundError, KnowledgeChangeConflictError, bsqlite.Error } {
+    let bot = daemon.bots.get_bot(mut db, req.bot_id)?
+    if bot.home_dir != req.bot_home_dir {
+        fail KnowledgeChangeConflictError { change_id: "", reason: "bot home directory does not match bot '${bot.bot_id}'" }
+    }
+    ReviewBot { bot_id: bot.bot_id.clone(), home_dir: bot.home_dir.clone(), ask: bot.permission != "full" }
+}
+
+fn read_review_target(home_dir: str, rel: str) -> Option<str> needs { std.sys.Fs } fails { KnowledgeChangeConflictError, std.sys.IoError } {
+    try {
+        read_guarded(home_dir, GuardedDoc { rel: rel.clone(), max_bytes: MAX_KNOWLEDGE_DOC_BYTES })?
+    } catch {
+        InvalidSkillInputError { reason } => fail KnowledgeChangeConflictError { change_id: "", reason }
+        std.Malformed { .. } => fail KnowledgeChangeConflictError { change_id: "", reason: "'$rel' is not valid UTF-8" }
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+    }
+}
+
+fn submit(mut db: bsqlite.Database, proposal: Proposal, now: str) -> KnowledgeReview needs { std.sys.Fs, std.sys.Random } fails { KnowledgeChangeConflictError, bsqlite.Error, std.sys.IoError } {
+    try {
+        store_proposal(mut db, proposal, now)?
+    } catch {
+        InvalidSkillInputError { reason } => fail KnowledgeChangeConflictError { change_id: "", reason }
+        KnowledgeChangeNotFoundError { change_id } => fail KnowledgeChangeConflictError { change_id, reason: "proposal vanished while being stored" }
+        _ => ?
+    }
+}
+
+// --- Shared text helpers ---
+
+fn is_protected_text(line: str) -> bool {
+    line.contains("DECISION") || std.text.ascii_lower_str(line).contains("protected")
+}
+
+fn heading_level(line: str) -> u64 {
+    let level: u64 = 0
+    while level < line.len() && line.byte(level) == '#' {
+        level += 1
+    }
+    if level > 0 && level < line.len() && line.byte(level) == ' ' { level } else { 0 }
+}
+
+/// `contains_raw_secret_pattern` plus a guard against its `sk-` prefix matching inside words like "task-".
+fn looks_like_secret(text: str) -> bool {
+    let cleaned: Vec<u8> = []
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let next_is_k = i + 2 < text.len() && text.byte(i + 1) == 'k' && text.byte(i + 2) == '-'
+        let after_letter = i > 0 && ((text.byte(i - 1) >= 'a' && text.byte(i - 1) <= 'z') || (text.byte(i - 1) >= 'A' && text.byte(i - 1) <= 'Z'))
+        cleaned.push(if b == 's' && next_is_k && after_letter { '_' } else { b })
+    }
+    protocol.contains_raw_secret_pattern(std.text.from_utf8_lossy(cleaned.view_of()))
+}
+
+/// First meaningful line of free text, bounded, with markers that could make it "protected" or markup removed.
+fn summary_line(text: str, max_bytes: u64) -> str {
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with("```") || line.starts_with("<!--") {
+            continue
+        }
+        let start: u64 = 0
+        while start < line.len() && (line.byte(start) == '-' || line.byte(start) == '*' || line.byte(start) == '>' || line.byte(start) == ' ') {
+            start += 1
+        }
+        let body = line[start..line.len()].clone()
+        let clean = body.replace("DECISION", "decision").replace("protected", "guarded").replace("<!--", "").replace("-->", "")
+        if clean.len() <= max_bytes {
+            return clean
+        }
+        return "${clean[0..clean.floor_char_boundary(max_bytes)]}…"
+    }
+    ""
+}
+
+/// Lowercased, single-spaced, without trailing punctuation: the identity of a bullet or learning.
+fn normalize_entry(text: str) -> str {
+    let words: Vec<str> = []
+    for word in std.text.ascii_lower_str(text).replace("\t", " ").split(" ") {
+        if !word.trim().is_empty() {
+            words.push(word.trim())
+        }
+    }
+    let joined = std.text.join(words, " ")
+    let end = joined.len()
+    while end > 0 && (joined.byte(end - 1) == '.' || joined.byte(end - 1) == ';' || joined.byte(end - 1) == ',' || joined.byte(end - 1) == ':') {
+        end -= 1
+    }
+    joined[0..end].clone()
+}
+
+/// Inserts `bullet` at the end of the `heading` section (or adds the section). Every existing byte is preserved.
+fn append_under_heading(doc: str, heading: str, bullet: str) -> str {
+    let lines: Vec<str> = []
+    for line in doc.split("\n") {
+        lines.push(line.clone())
+    }
+    let found: Option<u64> = .None
+    let in_fence = false
+    for i in 0..lines.len() {
+        if lines[i].trim().starts_with("```") {
+            in_fence = !in_fence
+        }
+        if !in_fence && lines[i].trim() == heading {
+            found = .Some(i)
+        }
+    }
+    let .Some(start) = found else {
+        let gap = if doc.is_empty() { "" } else if doc.ends_with("\n\n") { "" } else if doc.ends_with("\n") { "\n" } else { "\n\n" }
+        return "$doc$gap$heading\n\n$bullet\n"
+    }
+    let last = start
+    let fenced = false
+    for i in start + 1..lines.len() {
+        if lines[i].trim().starts_with("```") {
+            fenced = !fenced
+        }
+        let level = heading_level(lines[i])
+        if !fenced && level > 0 && level <= 2 {
+            break
+        }
+        if !lines[i].trim().is_empty() {
+            last = i
+        }
+    }
+    let out: Vec<str> = []
+    for i in 0..lines.len() {
+        out.push(lines[i].clone())
+        if i == last {
+            if last == start {
+                out.push("")
+            }
+            out.push(bullet.clone())
+        }
+    }
+    let joined = std.text.join(out, "\n")
+    if joined.ends_with("\n") { joined } else { "$joined\n" }
+}
+
+// --- reflect ---
+
+struct TicketEvidence {
+    ticket_id: str
+    entry: str
+    identity: str
+}
+
+fn ticket_evidence(ticket: daemon.tickets.Ticket) -> Option<TicketEvidence> {
+    let summary = summary_line(ticket.report, MAX_LEARNING_BYTES)
+    if summary.is_empty() {
+        summary = summary_line(ticket.close_note, MAX_LEARNING_BYTES)
+    }
+    if summary.is_empty() {
+        return .None
+    }
+    let title = summary_line(ticket.title, MAX_SIGNAL_SUMMARY_BYTES)
+    let key = daemon.tickets.format_display_key(ticket.key_prefix, ticket.number)
+    let identity = "$title — $summary"
+    if looks_like_secret(identity) {
+        return .None
+    }
+    .Some(TicketEvidence { ticket_id: ticket.ticket_id.clone(), entry: "- $key: $identity", identity })
+}
+
+fn already_recorded(memory: str, identity: str) -> bool {
+    normalize_entry(memory).contains(normalize_entry(identity))
+}
+
+/// One dedup key per close of a ticket, so a reopened and re-closed ticket gets its own proposal.
+fn close_event_key(mut db: bsqlite.Database, ticket: daemon.tickets.Ticket) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let marker = ticket.updated_at.clone()
+    for ev in daemon.storage.list_events_for_entity(mut db, ticket.ticket_id)? {
+        if ev.event_type == protocol.EVENT_TICKET_CLOSED {
+            marker = "${ev.seq}"
+        }
+    }
+    "ticket:${ticket.ticket_id}:close:$marker"
+}
+
+/// Proposes appending one learning to `MEMORY.md` from `req.ticket_id` (or the most recently closed ticket
+/// with something new to say). Never writes `MEMORY.md`.
+pub fn run_reflect_review(
+    mut db: bsqlite.Database,
+    req: KnowledgeReviewRequest,
+    now: str,
+) -> KnowledgeReview needs { std.sys.Fs, std.sys.Random } fails { daemon.bots.BotNotFoundError, daemon.tickets.TicketNotFoundError, KnowledgeChangeConflictError, bsqlite.Error, std.sys.IoError } {
+    let bot = load_review_bot(mut db, req)?
+    let base = read_review_target(bot.home_dir, MEMORY_TARGET)?
+    let memory = base ?? ""
+    let evidence: Option<TicketEvidence> = .None
+    let dedup_key = req.dedup_key.clone()
+    if !req.ticket_id.is_empty() {
+        let ticket = daemon.tickets.get_ticket(mut db, req.ticket_id)?
+        if ticket.bot_id != bot.bot_id {
+            fail KnowledgeChangeConflictError { change_id: "", reason: "ticket '${ticket.ticket_id}' belongs to another bot" }
+        }
+        if ticket.status != "closed" {
+            return no_proposal("ticket is not closed")
+        }
+        if dedup_key.is_empty() {
+            dedup_key = close_event_key(mut db, ticket)?
+        }
+        if find_duplicate(mut db, bot.bot_id, (REVIEW_REFLECT, dedup_key.clone()))? is .Some(existing) {
+            return duplicate_review(mut db, existing, bot.ask)?
+        }
+        evidence = ticket_evidence(ticket)
+    } else {
+        let newest = ""
+        for ticket in daemon.tickets.list_tickets(mut db, daemon.tickets.ListTicketsParams { bot_id: .Some(bot.bot_id.clone()), status: .Some("closed") })? {
+            let candidate = ticket_evidence(ticket)
+            if candidate is .Some(found) && !already_recorded(memory, found.identity) && (evidence.is_none() || newest < ticket.updated_at) {
+                newest = ticket.updated_at.clone()
+                evidence = .Some(found)
+            }
+        }
+    }
+    let .Some(found) = evidence else {
+        return no_proposal("no closed ticket with a new report or close note to learn from")
+    }
+    if already_recorded(memory, found.identity) {
+        return no_proposal("MEMORY.md already records this learning")
+    }
+    let document = if memory.is_empty() { "# Memory\n" } else { memory }
+    submit(mut db, Proposal {
+        bot_id: bot.bot_id.clone(),
+        home_dir: bot.home_dir.clone(),
+        requires_owner_approval: bot.ask,
+        target: MEMORY_TARGET,
+        review_kind: REVIEW_REFLECT,
+        base,
+        proposed: append_under_heading(document, LEARNINGS_HEADING, found.entry),
+        reason: "Learning from a closed ticket",
+        evidence: [found.ticket_id.clone()],
+        dedup_key,
+        stored_status: "proposed",
+    }, now)?
+}
+
+// --- meditate ---
+
+struct MemoryBullet {
+    line: u64
+    key: str
+    text: str
+    protected: bool
+    has_children: bool
+}
+
+fn indent_of(line: str) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && (line.byte(n) == ' ' || line.byte(n) == '\t') {
+        n += 1
+    }
+    n
+}
+
+/// Bullets outside code fences, keyed by section so identical text under different headings is kept.
+fn memory_bullets(lines: Vec<str>) -> Vec<MemoryBullet> {
+    let out: Vec<MemoryBullet> = []
+    let in_fence = false
+    let section = ""
+    let protected_level: u64 = 0
+    for i in 0..lines.len() {
+        let trimmed = lines[i].trim()
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence
+            continue
+        }
+        if in_fence {
+            continue
+        }
+        let level = heading_level(lines[i])
+        if level > 0 {
+            section = trimmed.clone()
+            if protected_level >= level {
+                protected_level = 0
+            }
+            if protected_level == 0 && is_protected_text(trimmed) {
+                protected_level = level
+            }
+            continue
+        }
+        if !(trimmed.starts_with("- ") || trimmed.starts_with("* ")) {
+            continue
+        }
+        let text = trimmed[2..trimmed.len()].trim()
+        let has_children = i + 1 < lines.len() && !lines[i + 1].trim().is_empty() && indent_of(lines[i + 1]) > indent_of(lines[i])
+        out.push(MemoryBullet {
+            line: i,
+            key: "$section\n${normalize_entry(text)}",
+            text,
+            protected: protected_level > 0 || is_protected_text(lines[i]),
+            has_children,
+        })
+    }
+    out
+}
+
+struct Stance {
+    subject: str
+    negated: bool
+}
+
+fn stance_of(text: str) -> Stance {
+    let words: Vec<str> = []
+    let negated = false
+    for word in normalize_entry(text).split(" ") {
+        match word {
+            "not" | "no" | "never" | "don't" | "dont" | "avoid" | "nunca" | "jamás" => { negated = true }
+            "always" | "do" | "siempre" | "must" | "should" => {}
+            _ => words.push(word.clone())
+        }
+    }
+    Stance { subject: std.text.join(words, " "), negated }
+}
+
+/// Comments flagging pairs of bullets that say the opposite about the same subject. Nothing is rewritten.
+fn contradiction_notes(doc: str, bullets: Vec<MemoryBullet>) -> Vec<str> {
+    let notes: Vec<str> = []
+    for i in 0..bullets.len() {
+        let first = stance_of(bullets[i].text)
+        if !first.subject.contains(" ") {
+            continue
+        }
+        for j in i + 1..bullets.len() {
+            let second = stance_of(bullets[j].text)
+            if notes.len() >= MAX_CONTRADICTION_NOTES || first.subject != second.subject || first.negated == second.negated {
+                continue
+            }
+            let a = bullets[i].text.replace("--", "- -")
+            let b = bullets[j].text.replace("--", "- -")
+            let note = "<!-- meditate: possible contradiction: \"$a\" vs \"$b\" -->"
+            if !doc.contains(note) && !notes.contains(note) {
+                notes.push(note)
+            }
+        }
+    }
+    notes
+}
+
+fn consolidate_memory(doc: str) -> str {
+    let lines: Vec<str> = []
+    for line in doc.split("\n") {
+        lines.push(line.clone())
+    }
+    let bullets = memory_bullets(lines)
+    let seen: Vec<str> = []
+    for b in bullets {
+        if b.protected {
+            seen.push(b.key.clone())
+        }
+    }
+    let dropped: Vec<u64> = []
+    let kept: Vec<MemoryBullet> = []
+    for b in bullets {
+        if !b.protected && !b.has_children && seen.contains(b.key) {
+            dropped.push(b.line)
+            continue
+        }
+        if !b.protected {
+            seen.push(b.key.clone())
+        }
+        kept.push(MemoryBullet { line: b.line, key: b.key.clone(), text: b.text.clone(), protected: b.protected, has_children: b.has_children })
+    }
+    let out: Vec<str> = []
+    for i in 0..lines.len() {
+        if !dropped.contains(i) {
+            out.push(lines[i].clone())
+        }
+    }
+    let result = std.text.join(out, "\n")
+    let notes = contradiction_notes(doc, kept)
+    if notes.is_empty() {
+        return result
+    }
+    let gap = if result.ends_with("\n") { "" } else { "\n" }
+    "$result$gap${std.text.join(notes, "\n")}\n"
+}
+
+/// Proposes removing repeated bullets from `MEMORY.md` and flagging contradictions; lines marked
+/// `DECISION`/`protected` are never removed. Never writes `MEMORY.md`.
+pub fn run_meditate_review(
+    mut db: bsqlite.Database,
+    req: KnowledgeReviewRequest,
+    now: str,
+) -> KnowledgeReview needs { std.sys.Fs, std.sys.Random } fails { daemon.bots.BotNotFoundError, KnowledgeChangeConflictError, bsqlite.Error, std.sys.IoError } {
+    let bot = load_review_bot(mut db, req)?
+    let base = read_review_target(bot.home_dir, MEMORY_TARGET)?
+    let .Some(memory) = base else {
+        return no_proposal("MEMORY.md does not exist")
+    }
+    let proposed = consolidate_memory(memory)
+    if proposed == memory {
+        return no_proposal("nothing to consolidate")
+    }
+    submit(mut db, Proposal {
+        bot_id: bot.bot_id.clone(),
+        home_dir: bot.home_dir.clone(),
+        requires_owner_approval: bot.ask,
+        target: MEMORY_TARGET,
+        review_kind: REVIEW_MEDITATE,
+        base,
+        proposed,
+        reason: "Consolidate repeated memory entries and flag contradictions",
+        evidence: [],
+        dedup_key: req.dedup_key.clone(),
+        stored_status: "proposed",
+    }, now)?
+}
+
+// --- ruminate ---
+
+struct FailureSignal {
+    key: str
+    stage_id: str
+    reason: str
+    ticket_id: str
+    summary: str
+}
+
+fn stage_signal(stage: daemon.tickets.TicketStage) -> FailureSignal {
+    FailureSignal {
+        key: "${stage.stage_id}:${stage.revision}",
+        stage_id: stage.stage_id.clone(),
+        reason: stage.outcome_reason.clone(),
+        ticket_id: stage.ticket_id.clone(),
+        summary: summary_line(stage.summary, MAX_SIGNAL_SUMMARY_BYTES),
+    }
+}
+
+fn push_signal(mut signals: Vec<FailureSignal>, mut seen: Vec<str>, move signal: FailureSignal) {
+    if !seen.contains(signal.key) {
+        seen.push(signal.key.clone())
+        signals.push(signal)
+    }
+}
+
+/// Failed stages (including attempts later retried, taken from `event_log`) and failed workers of the bot.
+fn failure_signals(mut db: bsqlite.Database, bot_id: str) -> Vec<FailureSignal> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let signals: Vec<FailureSignal> = []
+    let seen: Vec<str> = []
+    for ticket in daemon.tickets.list_tickets(mut db, daemon.tickets.ListTicketsParams { bot_id: .Some(bot_id.clone()) })? {
+        for ev in daemon.storage.list_events_for_entity(mut db, ticket.ticket_id)? {
+            if ev.event_type != protocol.EVENT_TICKET_STAGE_UPDATED {
+                continue
+            }
+            let stage = std.json.decode<daemon.tickets.TicketStage>(ev.payload_json) catch {
+                std.json.Bad { .. } => continue
+            }
+            if stage.status == "failed" {
+                push_signal(mut signals, mut seen, move stage_signal(stage))
+            }
+        }
+        for stage in daemon.tickets.list_ticket_stages(mut db, ticket.ticket_id)? {
+            if stage.status == "failed" {
+                push_signal(mut signals, mut seen, move stage_signal(stage))
+            }
+        }
+    }
+    let failed_stages: Vec<str> = []
+    for s in signals {
+        failed_stages.push(s.stage_id.clone())
+    }
+    for worker in daemon.workers.list_workers(mut db, daemon.workers.ListWorkersParams { bot_id: .Some(bot_id.clone()), status: .Some("failed"), include_archived: true })? {
+        if !worker.stage_id.is_empty() && failed_stages.contains(worker.stage_id) {
+            continue
+        }
+        push_signal(mut signals, mut seen, move FailureSignal {
+            key: worker.worker_id.clone(),
+            stage_id: worker.stage_id.clone(),
+            reason: "execution_failed",
+            ticket_id: match worker.ticket_id {
+                .Some(t) => t.clone()
+                .None => ""
+            },
+            summary: summary_line(worker.summary, MAX_SIGNAL_SUMMARY_BYTES),
+        })
+    }
+    signals
+}
+
+/// The failure reason seen most often, if at least `MIN_RECURRING_FAILURES` times.
+fn recurring_reason(signals: Vec<FailureSignal>) -> Option<str> {
+    let best: Option<str> = .None
+    let best_count: u64 = 0
+    let reasons: [str; 3] = ["changes_requested", "execution_failed", "insufficient_evidence"]
+    for reason in reasons {
+        let count: u64 = 0
+        for s in signals {
+            if s.reason == reason {
+                count += 1
+            }
+        }
+        if count >= MIN_RECURRING_FAILURES && count > best_count {
+            best = .Some(reason.clone())
+            best_count = count
+        }
+    }
+    best
+}
+
+fn advice_for(reason: str) -> str {
+    match reason {
+        "changes_requested" => "Reviews repeatedly requested changes: before reporting done, review your own diff against every requirement."
+        "execution_failed" => "Runs repeatedly failed to execute: check prerequisites and run the verification command before reporting."
+        _ => "Results repeatedly lacked evidence: report the commands you ran and their output."
+    }
+}
+
+fn approved_playbook_name(home_dir: str, requested: str) -> Option<str> needs { std.sys.Fs } fails { KnowledgeChangeConflictError, std.sys.IoError } {
+    let records = try {
+        read_skills_meta(home_dir)?
+    } catch {
+        InvalidSkillInputError { reason } => fail KnowledgeChangeConflictError { change_id: "", reason }
+        std.Malformed { .. } => fail KnowledgeChangeConflictError { change_id: "", reason: "skills metadata is not valid UTF-8" }
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+    }
+    let wanted = skill_name_of_target(requested) ?? requested.trim()
+    let approved: Vec<str> = []
+    for rec in records {
+        if rec.status == "approved" && !rec.content_hash.is_empty() && (wanted.is_empty() || rec.name == wanted) {
+            approved.push(rec.name.clone())
+        }
+    }
+    if approved.is_empty() {
+        return .None
+    }
+    .Some(sort_strings_lex(approved.view_of())[0].clone())
+}
+
+/// Proposes one bounded addition to an approved `SKILL.md` when the same failure happened at least twice.
+/// The approved hash is left untouched and the owner must approve in both `Ask` and `Full`.
+pub fn run_ruminate_review(
+    mut db: bsqlite.Database,
+    req: KnowledgeReviewRequest,
+    now: str,
+) -> KnowledgeReview needs { std.sys.Fs, std.sys.Random } fails { daemon.bots.BotNotFoundError, KnowledgeChangeConflictError, bsqlite.Error, std.sys.IoError } {
+    let bot = load_review_bot(mut db, req)?
+    let signals = failure_signals(mut db, bot.bot_id)?
+    let .Some(reason) = recurring_reason(signals) else {
+        return no_proposal("fewer than 2 recurring failures or review rejections")
+    }
+    let .Some(name) = approved_playbook_name(bot.home_dir, req.target)? else {
+        return no_proposal("no approved playbook to improve")
+    }
+    let target = "skills/$name/SKILL.md"
+    let base = read_review_target(bot.home_dir, target)?
+    let approved: Option<str> = try {
+        approved_skill_hash(bot.home_dir, name)?
+    } catch {
+        InvalidSkillInputError { reason: why } => fail KnowledgeChangeConflictError { change_id: "", reason: why }
+        std.Malformed { .. } => fail KnowledgeChangeConflictError { change_id: "", reason: "skills metadata is not valid UTF-8" }
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+    }
+    let .Some(playbook) = base else {
+        fail KnowledgeChangeConflictError { change_id: "", reason: "approved playbook '$name' is missing on disk" }
+    }
+    if approved != .Some(daemon.storage.sha256_hex(playbook)) {
+        fail KnowledgeChangeConflictError { change_id: "", reason: "playbook '$name' was modified after approval" }
+    }
+    let bullets: Vec<str> = ["- ${advice_for(reason)}"]
+    let evidence: Vec<str> = []
+    let keys: Vec<str> = []
+    for s in signals {
+        if s.reason != reason {
+            continue
+        }
+        keys.push(s.key.clone())
+        if !s.ticket_id.is_empty() && !evidence.contains(s.ticket_id) {
+            evidence.push(s.ticket_id.clone())
+        }
+        let bullet = "- Seen: ${s.summary}"
+        if !s.summary.is_empty() && bullets.len() <= MAX_SIGNAL_SUMMARIES && !bullets.contains(bullet) && !looks_like_secret(s.summary) {
+            bullets.push(bullet)
+        }
+    }
+    let proposed = playbook.clone()
+    for bullet in bullets {
+        if !normalize_entry(proposed).contains(normalize_entry(bullet)) {
+            proposed = append_under_heading(proposed, PLAYBOOK_HEADING, bullet)
+        }
+    }
+    if proposed == playbook {
+        return no_proposal("the playbook already covers this recurring failure")
+    }
+    // Anything past the prompt cap would be silently dropped from the engine prompt.
+    if proposed.len() > MAX_SINGLE_SKILL_PROMPT_BYTES {
+        return no_proposal("playbook '$name' would exceed the $MAX_SINGLE_SKILL_PROMPT_BYTES-byte prompt cap")
+    }
+    let sorted_keys = sort_strings_lex(keys.view_of())
+    let dedup_key = if req.dedup_key.is_empty() {
+        "playbook:$name:${daemon.storage.sha256_hex(std.text.join(sorted_keys, ","))}"
+    } else {
+        req.dedup_key.clone()
+    }
+    submit(mut db, Proposal {
+        bot_id: bot.bot_id.clone(),
+        home_dir: bot.home_dir.clone(),
+        requires_owner_approval: true,
+        target,
+        review_kind: REVIEW_RUMINATE,
+        base,
+        proposed,
+        reason: "Recurring $reason across tickets",
+        evidence,
+        dedup_key,
+        stored_status: "proposed",
+    }, now)?
+}

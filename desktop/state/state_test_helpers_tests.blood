@@ -1,0 +1,48 @@
+namespace desktop.state
+
+fn test_chat_blocks_for(s: AppState, cid: str) -> Vec<StreamBlock> {
+    let out: Vec<StreamBlock> = []
+    if s.chat.windows.get_view_str(cid) is .Some(w) {
+        for blk in w.blocks {
+            out.push(blk.clone())
+        }
+    }
+    out
+}
+
+fn test_chat_block_at(s: AppState, cid: str, ix: u64) -> StreamBlock {
+    if s.chat.windows.get_view_str(cid) is .Some(w) {
+        if ix < w.blocks.len() {
+            return w.blocks[ix].clone()
+        }
+    }
+    StreamBlock { block_id: "", chat_id: "", kind: .SystemNotice, text: "" }
+}
+
+fn make_connected_state() -> AppState {
+    let s = AppState.new()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    s.upsert_bot(BotItem { bot_id: "b1", name: "Forge", permission: "ask" })
+    s
+}
+
+fn domain_event(seq: u64, event_type: str, entity_id: str, payload_json: str) -> protocol.EventEnvelope {
+    protocol.EventEnvelope {
+        seq,
+        event_type: event_type.clone(),
+        entity_id: entity_id.clone(),
+        occurred_on: "2027-01-05T09:00:00Z",
+        payload_json: payload_json.clone(),
+    }
+}
+
+fn queued(s: AppState, method: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for rpc in s.pending_rpcs {
+        if rpc.method == method {
+            out.push(rpc.params_json.clone())
+        }
+    }
+    out
+}

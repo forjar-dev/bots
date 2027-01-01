@@ -1,0 +1,2155 @@
+namespace desktop
+
+struct CliOptions {
+    pub theme_override: Option<desktop.theme.ThemeMode> = .None
+    pub demo: bool = false
+    pub no_daemon: bool = false
+    pub collapsed: bool = false
+    pub view: str = ""
+    pub screenshot_path: Option<str> = .None
+}
+
+fn parse_cli_options(args: [str]) -> CliOptions {
+    let opts = CliOptions {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--demo" {
+            opts.demo = true
+            i += 1u64
+        } else if arg == "--no-daemon" {
+            opts.no_daemon = true
+            i += 1u64
+        } else if arg == "--collapsed" {
+            opts.collapsed = true
+            i += 1u64
+        } else if arg == "--theme" && i + 1u64 < args.len() {
+            let v = args[i + 1u64].lower().trim()
+            if v == "dark" {
+                opts.theme_override = .Some(.Dark)
+            } else if v == "light" {
+                opts.theme_override = .Some(.Light)
+            }
+            i += 2u64
+        } else if arg == "--view" && i + 1u64 < args.len() {
+            opts.view = args[i + 1u64].lower().trim()
+            i += 2u64
+        } else if arg == "--screenshot" && i + 1u64 < args.len() {
+            opts.screenshot_path = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    opts
+}
+
+fn machine_configs_from_state(s: desktop.state.AppState) -> Vec<desktop.hosts.MachineConfig> {
+    let out: Vec<desktop.hosts.MachineConfig> = []
+    for m in s.sidebar.machines {
+        out.push(desktop.hosts.MachineConfig {
+            machine_id: m.machine_id.clone(),
+            name: m.name.clone(),
+            kind: m.kind.clone(),
+            ssh_target: m.ssh_target.clone(),
+            remote_sock: m.remote_sock.clone(),
+            local_sock: m.local_sock.clone(),
+            remote_bin: m.remote_bin.clone(),
+        })
+    }
+    out
+}
+
+fn sync_registry_machines(
+    mut reg: desktop.hosts.HostRegistry,
+    s: desktop.state.AppState,
+) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let to_remove: Vec<str> = []
+    for h in reg.hosts {
+        let mid = h.config.machine_id.clone()
+        if mid != desktop.hosts.LOCAL_MACHINE_ID && s.machine_index(mid) is .None {
+            to_remove.push(mid)
+        }
+    }
+    for mid in to_remove {
+        match try reg.remove(mid) {
+            .Ok(_) => {}
+            .Err(err) => { std.sys.Stdio.eprintln("host remove skipped: ${desktop.hosts.MachineError.summary(err)}") }
+        }
+    }
+    for m in s.sidebar.machines {
+        if reg.index_of(m.machine_id) is .None {
+            match try reg.register(desktop.hosts.MachineConfig {
+                machine_id: m.machine_id.clone(),
+                name: m.name.clone(),
+                kind: m.kind.clone(),
+                ssh_target: m.ssh_target.clone(),
+                remote_sock: m.remote_sock.clone(),
+                local_sock: m.local_sock.clone(),
+                remote_bin: m.remote_bin.clone(),
+            }) {
+                .Ok(_) => {}
+                .Err(err) => { std.sys.Stdio.eprintln("host register skipped: ${desktop.hosts.MachineError.summary(err)}") }
+            }
+        }
+    }
+}
+
+fn load_cached_machine_state(mut state: desktop.state.AppState, cache_dir: str, machine_id: str) needs { std.sys.Fs } {
+    match try desktop.hosts.load_machine_snapshot_cache(cache_dir, machine_id) {
+        .Ok(.Some(cache)) => state.apply_machine_snapshot_cache(cache)
+        _ => {}
+    }
+}
+
+fn requested_terminal_id(params_json: str) -> Option<str> {
+    let parsed = std.json.decode<protocol.OpenTerminalParams>(params_json) catch {
+        std.json.Bad { .. } => return .None
+    }
+    match parsed.terminal_id {
+        .Some(tid) => if tid.is_empty() { .None } else { .Some(tid) }
+        .None => .None
+    }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct CreatedBotResponse {
+    pub bot: protocol.BotDto
+    pub home_chat_id: str = ""
+}
+
+@derive(std.Json)
+struct PrMergeRespDto {
+    pub ticket_id: str = ""
+    pub repo: str = ""
+    pub number: u64 = 0u64
+    pub merged: bool = false
+    pub approval_required: bool = false
+}
+
+fn requested_chat_blocks_params(params_json: str) -> Option<(str, u64)> {
+    let parsed = std.json.decode<protocol.ChatBlocksParams>(params_json) catch {
+        std.json.Bad { .. } => return .None
+    }
+    if parsed.chat_id.is_empty() { .None } else { .Some((parsed.chat_id, parsed.before_seq)) }
+}
+
+fn requested_bot_id(params_json: str) -> Option<str> {
+    let parsed = std.json.decode<protocol.BotIdParams>(params_json) catch {
+        std.json.Bad { .. } => return .None
+    }
+    if parsed.bot_id.is_empty() { .None } else { .Some(parsed.bot_id) }
+}
+
+fn handle_chat_send_failure(mut state: desktop.state.AppState, params_json: str) {
+    let parsed = std.json.decode<protocol.ChatSendParams>(params_json) catch {
+        std.json.Bad { .. } => {
+            state.chat.is_streaming = false
+            return
+        }
+    }
+    if !parsed.chat_id.is_empty() {
+        state.set_chat_streaming(parsed.chat_id, false)
+    } else {
+        state.chat.is_streaming = false
+    }
+    state.restore_chat_draft(parsed.chat_id, parsed.text)
+    state.chat.rev += 1u64
+}
+
+fn route_rpc_error(mut state: desktop.state.AppState, method: str, msg: str) {
+    state.push_toast(msg, true)
+    if state.active_view == .Home {
+        state.home.error = .Some(msg.clone())
+        state.home.rev += 1u64
+    } else if state.active_view == .Chat || method == protocol.METHOD_CHAT_SEND {
+        state.chat.error_banner = .Some(msg.clone())
+        state.chat.rev += 1u64
+    }
+}
+
+fn requested_terminal_attach_id(params_json: str) -> Option<str> {
+    let parsed = std.json.decode<protocol.TerminalAttachParams>(params_json) catch {
+        std.json.Bad { .. } => return .None
+    }
+    if parsed.terminal_id.is_empty() { .None } else { .Some(parsed.terminal_id) }
+}
+
+/// Reconciles `terminal.list` and re-sends `terminal.attach` for every open/known terminal tab on
+/// `machine_id`, and drops any stale buffered shell keystrokes so they never replay on reconnect.
+fn reconcile_machine_terminals(
+    mut reg: desktop.hosts.HostRegistry,
+    mut state: desktop.state.AppState,
+    machine_id: str,
+) {
+    let _ = reg.host_status(machine_id)
+    state.drop_pending_terminal_writes_for_machine(machine_id)
+    state.enqueue_terminal_reconcile(machine_id)
+}
+
+fn handle_rpc_failure(
+    mut state: desktop.state.AppState,
+    machine_id: str,
+    method: str,
+    params_json: str,
+    move meta_opt: Option<desktop.state.PendingRpcMeta>,
+    msg: str,
+) {
+    if method == protocol.METHOD_TERMINAL_ATTACH {
+        if requested_terminal_attach_id(params_json) is .Some(tid) {
+            state.set_terminal_connected(tid, false)
+        }
+        return
+    }
+    if method == protocol.METHOD_BOT_CREATE {
+        let created = std.json.decode<protocol.CreateBotParams>(params_json) catch {
+            std.json.Bad { .. } => protocol.CreateBotParams { name: "" }
+        }
+        if created.bot_id is .Some(bid) {
+            if !bid.is_empty() {
+                state.delete_bot_for_machine(machine_id, bid)
+            }
+        }
+    }
+    if method == protocol.METHOD_BOT_MEMORY_READ {
+        state.abandon_memory_conflict_reread(params_json)
+    }
+    if move meta_opt is .Some(meta) {
+        state.revert_outbound_action(meta, msg)
+    } else if method == protocol.METHOD_CHAT_SEND {
+        handle_chat_send_failure(mut state, params_json)
+    }
+    if method == protocol.METHOD_TICKET_PR_MERGE {
+        if state.pr_proof is .Some(sheet) {
+            let next_sheet = sheet.clone()
+            next_sheet.merging = false
+            state.pr_proof = .Some(next_sheet)
+            state.board.rev += 1u64
+        }
+    }
+    if method == protocol.METHOD_TICKET_PR_PROOF {
+        if state.pr_proof is .Some(sheet) {
+            let next_sheet = sheet.clone()
+            next_sheet.loading = false
+            state.pr_proof = .Some(next_sheet)
+            state.board.rev += 1u64
+        }
+    }
+    if method == protocol.METHOD_WORKER_PROFILE_CREATE || method == protocol.METHOD_WORKER_PROFILE_UPDATE {
+        state.settings.profile_draft.open = true
+        state.settings.profile_draft.error = .Some(msg.clone())
+        state.settings.rev += 1u64
+    }
+    if method == protocol.METHOD_TEAM_TEMPLATE_LIST || method == protocol.METHOD_TEAM_TEMPLATE_PREVIEW || method == protocol.METHOD_TEAM_TEMPLATE_APPLY {
+        state.set_team_template_error(msg)
+        if method == protocol.METHOD_TEAM_TEMPLATE_APPLY {
+            return
+        }
+    }
+    if method == protocol.METHOD_BOT_MEMORY_WRITE {
+        state.restore_memory_save(params_json)
+    }
+    if handle_knowledge_or_runs_failure(mut state, method, params_json, msg) {
+        return
+    }
+    route_rpc_error(mut state, method, msg)
+}
+
+/// Failures of review and history calls stay where the owner asked for them, not in the chat banner.
+fn handle_knowledge_or_runs_failure(mut state: desktop.state.AppState, method: str, params_json: str, msg: str) -> bool {
+    if method == protocol.METHOD_WAKE_RUNS_LIST {
+        state.automations.error_banner = "Couldn't load recent runs: $msg"
+        state.automations.rev += 1u64
+        return true
+    }
+    if method == protocol.METHOD_KNOWLEDGE_REVIEW_RUN {
+        let params = std.json.decode<protocol.KnowledgeReviewRunParams>(params_json) catch {
+            std.json.Bad { .. } => return false
+        }
+        state.finish_knowledge_review(params.bot_id, params.kind)
+        state.set_knowledge_feedback(params.bot_id, msg, true)
+        return true
+    }
+    if method == protocol.METHOD_KNOWLEDGE_CHANGE_LIST {
+        let params = std.json.decode<protocol.KnowledgeChangeListParams>(params_json) catch {
+            std.json.Bad { .. } => return false
+        }
+        state.set_knowledge_feedback(params.bot_id, "Couldn't load proposals: $msg", true)
+        return true
+    }
+    if method == protocol.METHOD_KNOWLEDGE_CHANGE_GET || method == protocol.METHOD_KNOWLEDGE_CHANGE_REVERT {
+        let params = std.json.decode<protocol.KnowledgeChangeIdParams>(params_json) catch {
+            std.json.Bad { .. } => return false
+        }
+        if params.include_full {
+            state.fail_full_knowledge_diff(params.approval_id, "Couldn't load the full diff: $msg")
+            return true
+        }
+        state.finish_knowledge_revert(params.change_id)
+        state.settle_knowledge_cards(params.change_id, "", false)
+        state.set_knowledge_feedback(params.bot_id, msg, true)
+        return true
+    }
+    false
+}
+
+fn apply_rpc_response_with_meta(
+    mut state: desktop.state.AppState,
+    machine_id: str,
+    method: str,
+    params_json: str,
+    resp: protocol.RpcResponse,
+    move meta_opt: Option<desktop.state.PendingRpcMeta>,
+) {
+    if !resp.ok {
+        let msg = match resp.error_message {
+            .Some(m) => m.clone()
+            .None => "Daemon RPC failed ($method)"
+        }
+        handle_rpc_failure(mut state, machine_id, method, params_json, move meta_opt, msg)
+        if method == protocol.METHOD_BOT_MEMORY_WRITE && resp.error_code == .Some(protocol.ERR_MEMORY_CONFLICT) {
+            state.reread_after_memory_conflict(params_json)
+        }
+        return
+    }
+    if move meta_opt is .Some(meta) {
+        state.confirm_outbound_action(meta)
+    }
+    apply_rpc_response(mut state, machine_id, method, params_json, resp)
+}
+
+fn apply_rpc_response(
+    mut state: desktop.state.AppState,
+    machine_id: str,
+    method: str,
+    params_json: str,
+    resp: protocol.RpcResponse,
+) {
+    if !resp.ok {
+        let msg = match resp.error_message {
+            .Some(m) => m.clone()
+            .None => "Daemon RPC failed ($method)"
+        }
+        handle_rpc_failure(mut state, machine_id, method, params_json, .None, msg)
+        return
+    }
+    if method == protocol.METHOD_KNOWLEDGE_REVIEW_RUN {
+        state.apply_knowledge_review_result(machine_id, params_json, resp.result_json)
+        return
+    }
+    if method == protocol.METHOD_KNOWLEDGE_CHANGE_LIST {
+        state.apply_knowledge_change_list(machine_id, params_json, resp.result_json)
+        return
+    }
+    if method == protocol.METHOD_KNOWLEDGE_CHANGE_GET {
+        let params = std.json.decode<protocol.KnowledgeChangeIdParams>(params_json) catch {
+            std.json.Bad { .. } => return
+        }
+        if params.include_full {
+            state.apply_full_knowledge_diff(params.approval_id, resp.result_json)
+            return
+        }
+        state.apply_knowledge_change_result(machine_id, resp.result_json)
+        return
+    }
+    if method == protocol.METHOD_KNOWLEDGE_CHANGE_REVERT {
+        let params = std.json.decode<protocol.KnowledgeChangeIdParams>(params_json) catch {
+            std.json.Bad { .. } => return
+        }
+        state.finish_knowledge_revert(params.change_id)
+        state.apply_knowledge_change_result(machine_id, resp.result_json)
+        return
+    }
+    if method == protocol.METHOD_WAKE_RUNS_LIST {
+        state.apply_wake_run_list(machine_id, params_json, resp.result_json)
+        return
+    }
+    if method == protocol.METHOD_ENGINE_CATALOG {
+        let list = std.json.decode<protocol.EngineCatalogListDto>(resp.result_json) catch {
+            std.json.Bad { .. } => return
+        }
+        state.apply_engine_catalogs_for_machine(machine_id, list)
+        return
+    }
+    if method == protocol.METHOD_BOT_DELETE_CHECK {
+        let check = std.json.decode<protocol.BotDeleteCheckResult>(resp.result_json) catch {
+            std.json.Bad { .. } => return
+        }
+        if state.delete_bot_state.bot_id == check.bot_id {
+            state.delete_bot_state.active_workers = check.active_workers
+            state.sidebar.rev += 1u64
+        }
+        return
+    }
+    if method == protocol.METHOD_TERMINAL_OPEN {
+        if requested_terminal_id(params_json) is .Some(tid) {
+            state.set_terminal_connected(tid, true)
+            let init_cmd = state.take_terminal_initial_command(tid)
+            if !init_cmd.is_empty() {
+                let _ = state.enqueue_terminal_write(machine_id, tid, std.bytes.of_str("$init_cmd\n"))
+            }
+        }
+        return
+    }
+    if method == protocol.METHOD_TERMINAL_ATTACH {
+        if requested_terminal_attach_id(params_json) is .Some(tid) {
+            state.set_terminal_connected(tid, true)
+        }
+        return
+    }
+    if method == protocol.METHOD_TERMINAL_LIST {
+        let terms = std.json.decode<Vec<protocol.TerminalDto>>(resp.result_json) catch {
+            std.json.Bad { .. } => return
+        }
+        let was_connected: Vec<str> = []
+        for tab in state.terminals.tabs {
+            if tab.machine_id == machine_id && tab.connected && !tab.tab_id.is_empty() {
+                was_connected.push(tab.tab_id.clone())
+            }
+        }
+        state.reconcile_terminal_tabs(machine_id, terms.clone())
+        for term in terms {
+            if term.alive && !term.terminal_id.is_empty() && !was_connected.contains(term.terminal_id) {
+                state.enqueue_terminal_attach_dedup(machine_id, term.terminal_id)
+            }
+        }
+        return
+    }
+    if method == protocol.METHOD_BOT_CREATE {
+        let created = std.json.decode<CreatedBotResponse>(resp.result_json) catch {
+            std.json.Bad { .. } => return
+        }
+        state.apply_created_bot_dto(machine_id, created.bot, created.home_chat_id)
+        return
+    }
+    if method == protocol.METHOD_CHAT_BLOCKS {
+        let .Some((cid, before_seq)) = requested_chat_blocks_params(params_json) else { return }
+        let blocks = std.json.decode<Vec<protocol.BlockDto>>(resp.result_json) catch {
+            std.json.Bad { .. } => return
+        }
+        if before_seq > 0u64 {
+            state.apply_chat_blocks_older(machine_id, cid, blocks, std.perf.now_ns())
+        } else {
+            state.apply_chat_blocks(machine_id, cid, blocks, std.perf.now_ns())
+            state.enqueue_chat_ticket_stages(machine_id, cid)
+        }
+        return
+    }
+    if method == protocol.METHOD_TICKET_GET {
+        let detail = std.json.decode<protocol.TicketDetailDto>(resp.result_json) catch {
+            std.json.Bad { .. } => return
+        }
+        state.apply_ticket_detail(machine_id, detail)
+        return
+    }
+    if method == protocol.METHOD_TICKET_PENDING {
+        let res = std.json.decode<protocol.TicketPendingResult>(resp.result_json) catch {
+            std.json.Bad { .. } => return
+        }
+        let worktrees: Vec<desktop.state.PendingWorktreeInfo> = []
+        for wt in res.worktrees {
+            let dirty_files: Vec<str> = if wt.dirty { ["uncommitted changes"] } else { [] }
+            let untracked_files: Vec<str> = if wt.untracked { ["untracked files"] } else { [] }
+            worktrees.push(desktop.state.PendingWorktreeInfo {
+                worker_id: wt.worker_id.clone(),
+                branch: wt.branch.clone(),
+                worktree_path: wt.worktree_path.clone(),
+                dirty_files,
+                untracked_files,
+                unpushed_commits: wt.unpushed_commits,
+                seen: wt.seen.clone(),
+                unreadable: wt.unreadable,
+                error: wt.unreadable_reason.clone(),
+            })
+        }
+        let note = match state.board.pending_close {
+            .Some(prev) if prev.ticket_id == res.ticket_id => prev.note.clone()
+            _ => ""
+        }
+        state.board.pending_close = .Some(desktop.state.PendingCloseInfo {
+            ticket_id: res.ticket_id.clone(),
+            active_worker_count: res.active_worker_ids.len(),
+            worktrees,
+            note,
+            stop_workers: false,
+            delete_worktrees: false,
+            error: .None,
+        })
+        state.board.rev += 1u64
+        return
+    }
+    if method == protocol.METHOD_TICKET_PR_PROOF {
+        let proof = std.json.decode<protocol.PrProofResult>(resp.result_json) catch {
+            std.json.Bad { .. } => return
+        }
+        let prev_title = ""
+        let prev_method = "squash"
+        if state.pr_proof is .Some(prev) {
+            prev_title = prev.title.clone()
+            prev_method = prev.method.clone()
+        }
+        state.pr_proof = .Some(desktop.state.PrProofSheet {
+            ticket_id: proof.ticket_id.clone(),
+            repo: proof.repo.clone(),
+            number: proof.number,
+            title: prev_title,
+            author: if !proof.author.is_empty() { proof.author.clone() } else { "You (gh)" },
+            branch: proof.head_branch.clone(),
+            state: proof.state.clone(),
+            merged: proof.merged,
+            checks_passed: proof.checks_passed,
+            checks_total: proof.checks_total,
+            head_sha: proof.head_sha.clone(),
+            summary: proof.summary.clone(),
+            method: prev_method,
+            loading: false,
+            merging: false,
+        })
+        state.board.rev += 1u64
+        return
+    }
+    if method == protocol.METHOD_TICKET_PR_MERGE {
+        let res = std.json.decode<PrMergeRespDto>(resp.result_json) catch {
+            std.json.Bad { .. } => return
+        }
+        if state.pr_proof is .Some(sheet) {
+            let next_sheet = sheet.clone()
+            next_sheet.merging = false
+            if res.merged {
+                next_sheet.merged = true
+                next_sheet.state = "merged"
+            }
+            state.pr_proof = .Some(next_sheet)
+        }
+        if res.merged {
+            let tid = if !res.ticket_id.is_empty() { res.ticket_id.clone() } else { "" }
+            if !tid.is_empty() {
+                if state.ticket_index_for_machine(machine_id, tid) is .Some(tix) {
+                    for pi in 0..state.board.tickets[tix].prs.len() {
+                        if state.board.tickets[tix].prs[pi].repo == res.repo && state.board.tickets[tix].prs[pi].number == res.number {
+                            state.board.tickets[tix].prs[pi].merged = true
+                        }
+                    }
+                }
+            }
+            state.push_toast("PR #${res.number} merged", false)
+        } else if res.approval_required {
+            state.push_toast("Approval required to merge PR #${res.number}", false)
+        }
+        state.board.rev += 1u64
+        return
+    }
+    if method == protocol.METHOD_WORKER_CHANGES {
+        let ch = std.json.decode<protocol.WorkerChangesDto>(resp.result_json) catch {
+            std.json.Bad { .. } => return
+        }
+        let preview_lines: Vec<str> = []
+        if !ch.diff_preview.is_empty() {
+            for line in std.text.split(ch.diff_preview, "\n") {
+                preview_lines.push(line.clone())
+            }
+        }
+        let files: Vec<desktop.state.WorkerChangeFile> = []
+        for i in 0..ch.files.len() {
+            let f = ch.files[i]
+            let file_lines: Vec<str> = if i == 0u64 { preview_lines.clone() } else { [] }
+            files.push(desktop.state.WorkerChangeFile {
+                path: f.path.clone(),
+                added: f.added,
+                deleted: f.deleted,
+                lines: file_lines,
+            })
+        }
+        if files.is_empty() && !preview_lines.is_empty() {
+            files.push(desktop.state.WorkerChangeFile {
+                path: if ch.branch.is_empty() { "Diff preview" } else { ch.branch.clone() },
+                added: ch.additions,
+                deleted: ch.deletions,
+                lines: preview_lines,
+            })
+        }
+        state.board.worker_changes = .Some(desktop.state.WorkerChangesInfo {
+            worker_id: ch.worker_id.clone(),
+            files_count: ch.files_changed,
+            added: ch.additions,
+            deleted: ch.deletions,
+            files,
+        })
+        state.board.rev += 1u64
+        return
+    }
+    if method == protocol.METHOD_SKILLS_LIST {
+        let .Some(bid) = requested_bot_id(params_json) else { return }
+        let items = std.json.decode<Vec<protocol.SkillDto>>(resp.result_json) catch {
+            std.json.Bad { .. } => return
+        }
+        state.apply_bot_skills(bid, items)
+        return
+    }
+    if method == protocol.METHOD_CONNECTORS_LIST {
+        let .Some(bid) = requested_bot_id(params_json) else { return }
+        let items = std.json.decode<Vec<protocol.ConnectorDto>>(resp.result_json) catch {
+            std.json.Bad { .. } => return
+        }
+        state.apply_bot_connectors(bid, items)
+        return
+    }
+    if method == protocol.METHOD_CONNECTORS_DISCOVER_MAC {
+        let found = std.json.decode<Vec<protocol.DiscoveredConnectorDto>>(resp.result_json) catch {
+            std.json.Bad { .. } => return
+        }
+        state.settings.discovered_connectors = found
+        state.settings.rev += 1u64
+        return
+    }
+    if method == protocol.METHOD_SKILLS_DISCOVER_MAC {
+        let found = std.json.decode<Vec<protocol.DiscoveredSkillDto>>(resp.result_json) catch {
+            std.json.Bad { .. } => return
+        }
+        let names: Vec<str> = []
+        for item in found {
+            if !item.name.is_empty() {
+                names.push(item.name.clone())
+            }
+        }
+        state.settings.discovered_mac_skills = names
+        state.settings.discovered_mac_skill_items = found
+        state.settings.rev += 1u64
+        return
+    }
+    if method == protocol.METHOD_BOT_MEMORY_READ {
+        let file = std.json.decode<protocol.MemoryFileDto>(resp.result_json) catch {
+            std.json.Bad { .. } => {
+                state.abandon_memory_conflict_reread(params_json)
+                return
+            }
+        }
+        state.set_bot_memory_from_reload(file.bot_id, file.content)
+        return
+    }
+    if method == protocol.METHOD_WORKER_PROFILE_LIST {
+        let .Some(bid) = requested_bot_id(params_json) else { return }
+        let items = std.json.decode<Vec<protocol.WorkerProfileDto>>(resp.result_json) catch {
+            std.json.Bad { .. } => return
+        }
+        state.replace_worker_profiles_for_bot(machine_id, bid, items)
+        return
+    }
+    if method == protocol.METHOD_WORKER_PROFILE_CREATE || method == protocol.METHOD_WORKER_PROFILE_UPDATE {
+        let dto = std.json.decode<protocol.WorkerProfileDto>(resp.result_json) catch {
+            std.json.Bad { .. } => return
+        }
+        state.upsert_worker_profile(desktop.state.worker_profile_from_dto(dto, machine_id))
+        return
+    }
+    if method == protocol.METHOD_WORKER_PROFILE_DELETE {
+        let del = std.json.decode<protocol.DeleteWorkerProfileParams>(params_json) catch {
+            std.json.Bad { .. } => return
+        }
+        if !del.profile_id.is_empty() {
+            state.remove_worker_profile_for_machine(machine_id, del.profile_id)
+        }
+        return
+    }
+    if method == protocol.METHOD_TICKET_STAGES_SET {
+        let res = std.json.decode<protocol.TicketStagesResult>(resp.result_json) catch {
+            std.json.Bad { .. } => return
+        }
+        state.apply_ticket_stages(machine_id, res.ticket_id, res.stages)
+        return
+    }
+    if method == protocol.METHOD_TICKET_STAGE_UPDATE || method == protocol.METHOD_TICKET_STAGE_RETRY {
+        let dto = std.json.decode<protocol.TicketStageDto>(resp.result_json) catch {
+            std.json.Bad { .. } => return
+        }
+        state.apply_ticket_stage_update(machine_id, dto)
+        return
+    }
+    if method == protocol.METHOD_TEAM_TEMPLATE_LIST {
+        let res = std.json.decode<protocol.TeamTemplateListResult>(resp.result_json) catch {
+            std.json.Bad { .. } => return
+        }
+        state.apply_team_template_list(res.templates)
+        return
+    }
+    if method == protocol.METHOD_TEAM_TEMPLATE_PREVIEW {
+        let res = std.json.decode<protocol.TeamTemplatePreviewResult>(resp.result_json) catch {
+            std.json.Bad { .. } => return
+        }
+        state.apply_team_template_preview(res)
+        return
+    }
+    if method == protocol.METHOD_TEAM_TEMPLATE_APPLY {
+        let res = std.json.decode<protocol.TeamTemplateApplyResult>(resp.result_json) catch {
+            std.json.Bad { .. } => return
+        }
+        state.templates.applying = false
+        state.templates.error = .None
+        state.reset_team_template_draft()
+        state.forget_team_template_request()
+        if state.active_modal == .CreateBot {
+            state.active_modal = .None
+        }
+        if !res.bot_id.is_empty() {
+            state.select_templated_bot(res.bot_id)
+            let list = protocol.ListWorkerProfilesParams { bot_id: res.bot_id.clone() }
+            state.enqueue_host_rpc(machine_id, protocol.METHOD_WORKER_PROFILE_LIST, std.json.encode(list))
+        }
+        state.push_toast(if res.already_applied { "Team already created." } else { "Team created from template." }, false)
+    }
+}
+
+fn drain_host_streams(
+    mut reg: desktop.hosts.HostRegistry,
+    mut state: desktop.state.AppState,
+    machine_id: str,
+) -> bool needs { std.sys.Net, std.sys.Process, std.sys.Fs } {
+    let now_ns = std.perf.now_ns()
+    let did_work = false
+    for snap in reg.take_snapshots(machine_id) {
+        let snap_seq = snap.current_seq
+        state.apply_snapshot(machine_id, snap, now_ns)
+        reg.reset_seq(machine_id, snap_seq)
+        did_work = true
+    }
+    for ev in reg.take_events(machine_id) {
+        let ev_seq = ev.seq
+        let unreadable_before = state.event_decode_errors.len()
+        if machine_id == desktop.hosts.LOCAL_MACHINE_ID {
+            state.apply_event(ev)
+        } else {
+            state.apply_event_for_machine_at(machine_id, ev, now_ns)
+        }
+        if state.event_decode_errors.len() == unreadable_before {
+            reg.record_seq(machine_id, ev_seq)
+        }
+        did_work = true
+    }
+    for chunk in reg.take_terminal_bytes(machine_id) {
+        state.append_terminal_bytes_for_id_at(chunk.terminal_id, chunk.data.view_of(), now_ns)
+        did_work = true
+    }
+    state.set_machine_live_fd(machine_id, reg.raw_fd(machine_id))
+    did_work
+}
+
+fn drain_readable_machines(
+    mut reg: desktop.hosts.HostRegistry,
+    mut state: desktop.state.AppState,
+    skip_network: bool,
+) -> bool needs { std.sys.Net, std.sys.Process, std.sys.Fs } {
+    if state.pending_readable_machines.is_empty() {
+        return false
+    }
+    let mids = move std.mem.replace(mut state.pending_readable_machines, [])
+    if skip_network {
+        return false
+    }
+    let did_work = false
+    for mid in mids {
+        let alive = reg.read_available(mid)
+        if !alive {
+            state.set_machine_live_fd(mid, .None)
+            if mid == desktop.hosts.LOCAL_MACHINE_ID {
+                state.set_connection_status(.Offline)
+            } else {
+                state.set_machine_status(mid, .Offline, .Some(""))
+            }
+            did_work = true
+            continue
+        }
+        if drain_host_streams(mut reg, mut state, mid) {
+            did_work = true
+        }
+    }
+    did_work
+}
+
+fn flush_pending_terminal_writes(
+    mut reg: desktop.hosts.HostRegistry,
+    mut state: desktop.state.AppState,
+    skip_network: bool,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs } {
+    if state.terminals.pending_writes.is_empty() {
+        return false
+    }
+    let batch = move std.mem.replace(mut state.terminals.pending_writes, [])
+    if skip_network {
+        return false
+    }
+    let did_work = false
+    for item in batch {
+        let mid = item.machine_id.clone()
+        let target_connected = match state.machine_index(mid) {
+            .Some(ix) => state.sidebar.machines[ix].status == .Connected
+            .None => state.conn_status == .Connected
+        }
+        if !target_connected {
+            state.drop_pending_terminal_writes_for_machine(mid)
+            continue
+        }
+        match try reg.send_terminal_bytes(mid, item.terminal_id, item.bytes.view_of()) {
+            .Ok(_) => {
+                did_work = true
+            }
+            .Err(desktop.hosts.HostError.Offline { detail }) => {
+                state.set_machine_live_fd(mid, .None)
+                reg.mark_offline(mid, "")
+                if mid == desktop.hosts.LOCAL_MACHINE_ID {
+                    state.set_connection_status(.Offline)
+                } else {
+                    state.set_machine_status(mid, .Offline, .Some(""))
+                }
+                state.chat.error_banner = .Some("Machine offline: $detail")
+                state.chat.rev += 1u64
+                did_work = true
+            }
+            .Err(desktop.hosts.HostError.Protocol { detail }) => {
+                state.set_machine_live_fd(mid, .None)
+                reg.mark_offline(mid, "")
+                if mid == desktop.hosts.LOCAL_MACHINE_ID {
+                    state.set_connection_status(.Offline)
+                } else {
+                    state.set_machine_status(mid, .Offline, .Some(""))
+                }
+                state.chat.error_banner = .Some("Protocol error: $detail")
+                state.chat.rev += 1u64
+                did_work = true
+            }
+            .Err(desktop.hosts.HostError.Io { detail }) => {
+                state.set_machine_live_fd(mid, .None)
+                reg.mark_offline(mid, "")
+                if mid == desktop.hosts.LOCAL_MACHINE_ID {
+                    state.set_connection_status(.Offline)
+                } else {
+                    state.set_machine_status(mid, .Offline, .Some(""))
+                }
+                state.chat.error_banner = .Some("Socket I/O error: $detail")
+                state.chat.rev += 1u64
+                did_work = true
+            }
+            .Err(desktop.hosts.HostError.VersionMismatch { expected, received }) => {
+                state.set_machine_live_fd(mid, .None)
+                if mid == desktop.hosts.LOCAL_MACHINE_ID {
+                    state.set_connection_status(.VersionMismatch)
+                } else {
+                    state.set_machine_status(mid, .VersionMismatch, .None)
+                }
+                state.chat.error_banner = .Some("Protocol version mismatch (expected $expected, received $received).")
+                state.chat.rev += 1u64
+                did_work = true
+            }
+            .Err(desktop.hosts.HostError.RpcFailed { code, message }) => {
+                state.chat.error_banner = .Some("$code: $message")
+                state.chat.rev += 1u64
+                did_work = true
+            }
+        }
+    }
+    did_work
+}
+
+fn flush_pending_rpcs(
+    mut reg: desktop.hosts.HostRegistry,
+    mut state: desktop.state.AppState,
+    skip_network: bool,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs } {
+    if state.pending_rpcs.is_empty() {
+        return false
+    }
+    let batch = move std.mem.replace(mut state.pending_rpcs, [])
+    if skip_network {
+        return false
+    }
+    let did_work = false
+    for item in batch {
+        let mid = item.machine_id.clone()
+        let meta_opt = state.take_pending_rpc_meta(item.rpc_id)
+        let target_connected = match state.machine_index(mid) {
+            .Some(ix) => state.sidebar.machines[ix].status == .Connected
+            .None => state.conn_status == .Connected
+        }
+        if !target_connected {
+            handle_rpc_failure(mut state, mid, item.method, item.params_json, move meta_opt, "Machine offline — action not sent.")
+            did_work = true
+            continue
+        }
+        if item.method == protocol.METHOD_TERMINAL_ATTACH {
+            if requested_terminal_attach_id(item.params_json) is .Some(tid) {
+                if state.terminal_tab_index(tid) is .None {
+                    continue
+                }
+            }
+        }
+        did_work = true
+        let is_term_open = item.method == protocol.METHOD_TERMINAL_OPEN
+        let req_tid: Option<str> = if is_term_open { requested_terminal_id(item.params_json) } else { .None }
+        let ok = match try reg.route_rpc(mid, item.method, item.params_json) {
+            .Ok(resp) => {
+                apply_rpc_response_with_meta(mut state, mid, item.method, item.params_json, resp, move meta_opt)
+                true
+            }
+            .Err(desktop.hosts.HostError.Offline { detail }) => {
+                state.set_machine_live_fd(mid, .None)
+                reg.mark_offline(mid, "")
+                if mid == desktop.hosts.LOCAL_MACHINE_ID {
+                    state.set_connection_status(.Offline)
+                } else {
+                    state.set_machine_status(mid, .Offline, .Some(""))
+                }
+                handle_rpc_failure(mut state, mid, item.method, item.params_json, move meta_opt, "Machine offline: $detail")
+                false
+            }
+            .Err(desktop.hosts.HostError.VersionMismatch { expected, received }) => {
+                state.set_machine_live_fd(mid, .None)
+                if mid == desktop.hosts.LOCAL_MACHINE_ID {
+                    state.set_connection_status(.VersionMismatch)
+                } else {
+                    state.set_machine_status(mid, .VersionMismatch, .None)
+                }
+                handle_rpc_failure(mut state, mid, item.method, item.params_json, move meta_opt, "Protocol version mismatch (expected $expected, received $received).")
+                false
+            }
+            .Err(desktop.hosts.HostError.RpcFailed { code, message }) => {
+                // How a daemon refusal reaches the app: same path as a refused response.
+                let refused = protocol.RpcResponse.failure("", code, "$code: $message")
+                apply_rpc_response_with_meta(mut state, mid, item.method, item.params_json, refused, move meta_opt)
+                false
+            }
+            .Err(desktop.hosts.HostError.Protocol { detail }) => {
+                state.set_machine_live_fd(mid, .None)
+                reg.mark_offline(mid, "")
+                if mid == desktop.hosts.LOCAL_MACHINE_ID {
+                    state.set_connection_status(.Offline)
+                } else {
+                    state.set_machine_status(mid, .Offline, .Some(""))
+                }
+                handle_rpc_failure(mut state, mid, item.method, item.params_json, move meta_opt, "Protocol error: $detail")
+                false
+            }
+            .Err(desktop.hosts.HostError.Io { detail }) => {
+                state.set_machine_live_fd(mid, .None)
+                reg.mark_offline(mid, "")
+                if mid == desktop.hosts.LOCAL_MACHINE_ID {
+                    state.set_connection_status(.Offline)
+                } else {
+                    state.set_machine_status(mid, .Offline, .Some(""))
+                }
+                handle_rpc_failure(mut state, mid, item.method, item.params_json, move meta_opt, "Socket I/O error: $detail")
+                false
+            }
+        }
+        if is_term_open && !ok {
+            if req_tid is .Some(tid) {
+                state.set_terminal_connected(tid, false)
+                let _ = state.take_terminal_initial_command(tid)
+            }
+        }
+        if ok {
+            let _ = drain_host_streams(mut reg, mut state, mid)
+        }
+    }
+    did_work
+}
+
+priv fn dock_badge_label(show_unread_count: bool, needs_you_count: u64) -> Option<str> {
+    if show_unread_count && needs_you_count > 0u64 {
+        .Some("$needs_you_count")
+    } else {
+        .None
+    }
+}
+
+priv fn should_sync_dock_badge(
+    initialized: bool,
+    prev_show: bool,
+    prev_count: u64,
+    next_show: bool,
+    next_count: u64,
+) -> bool {
+    !initialized || prev_show != next_show || prev_count != next_count
+}
+
+fn apply_ui_prefs_to_state(mut state: desktop.state.AppState, prefs: desktop.hosts.UiPrefs, theme_override: Option<desktop.theme.ThemeMode>) {
+    let initial_mode = match theme_override {
+        .Some(m) => m
+        .None => desktop.hosts.theme_mode_from_pref(prefs.theme_mode)
+    }
+    state.set_theme_mode(initial_mode)
+    state.settings.notifications_enabled = prefs.notifications_enabled
+    state.settings.sounds_enabled = prefs.sounds_enabled
+    state.settings.default_shell = prefs.default_shell.clone()
+    state.settings.show_unread_count = prefs.show_unread_count
+    state.settings.projects = prefs.projects.clone()
+    state.settings.enabled_clis = prefs.enabled_clis.clone()
+    state.motion_pref = if prefs.reduce_motion { .Reduced } else { .Full }
+    state.settings.prefs_dirty = false
+}
+
+fn ui_prefs_from_state(s: desktop.state.AppState) -> desktop.hosts.UiPrefs {
+    desktop.hosts.UiPrefs {
+        theme_mode: desktop.hosts.theme_mode_to_pref(s.settings.theme_mode),
+        notifications_enabled: s.settings.notifications_enabled,
+        sounds_enabled: s.settings.sounds_enabled,
+        default_shell: if s.settings.default_shell.trim().is_empty() { "/bin/zsh" } else { s.settings.default_shell.clone() },
+        show_unread_count: s.settings.show_unread_count,
+        reduce_motion: s.motion_pref != .Full,
+        projects: s.settings.projects.clone(),
+        enabled_clis: s.settings.enabled_clis.clone(),
+    }
+}
+
+fn random_session_id_seed() -> (str, u64) needs { std.sys.Random } {
+    let nonce_raw = std.rand.below(std.u64.MAX) catch { std.os.Errno { .. } => 0u64 }
+    let term_raw = std.rand.below(std.u64.MAX) catch { std.os.Errno { .. } => 0u64 }
+    let bytes = std.bytes.Bytes.with_capacity(8u64)
+    bytes.push_u64_be(nonce_raw)
+    let nonce = std.enc.hex_str(bytes.view_of())
+    let term_hi = if term_raw == 0u64 { 1u64 } else { term_raw }
+    (nonce, term_hi)
+}
+
+fn bootstrap_state(
+    mut reg: desktop.hosts.HostRegistry,
+    machines_path: str,
+    cache_dir: str,
+    opts: CliOptions,
+) -> desktop.state.AppState needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    let state = desktop.state.AppState.new()
+    if !opts.demo {
+        let (nonce, term_hi) = random_session_id_seed()
+        state.seed_id_session(nonce, term_hi)
+    }
+    let prefs_path = desktop.hosts.default_prefs_path()
+    let saved_prefs = desktop.hosts.load_ui_prefs(prefs_path)
+    state.prefs_path = if opts.theme_override is .Some(_) || opts.demo { "" } else { prefs_path }
+    state.terminals.tabs_path = if opts.demo || opts.no_daemon { "" } else { desktop.hosts.default_terminal_tabs_path() }
+    state.run_dir = desktop.hosts.default_run_dir()
+    apply_ui_prefs_to_state(mut state, saved_prefs, opts.theme_override)
+
+    if opts.demo {
+        state.auto_reconnect_enabled = false
+        seed_demo_state(mut state)
+        apply_initial_view(mut state, opts.view)
+        if opts.collapsed {
+            state.sidebar.collapsed = true
+        }
+        return state
+    }
+
+    if !state.terminals.tabs_path.is_empty() {
+        let saved_tabs = desktop.hosts.load_terminal_tabs(state.terminals.tabs_path)
+        state.load_terminal_tab_records(saved_tabs)
+    }
+
+    if opts.no_daemon {
+        state.auto_reconnect_enabled = false
+        state.conn_status = .Offline
+        apply_initial_view(mut state, opts.view)
+        if opts.collapsed {
+            state.sidebar.collapsed = true
+        }
+        return state
+    }
+
+    let local_sock = desktop.hosts.default_socket_path()
+    let configs = desktop.hosts.load_machines(machines_path, local_sock)
+    for cfg in configs {
+        match try reg.register(cfg) {
+            .Ok(_) => {}
+            .Err(err) => { std.sys.Stdio.eprintln("bootstrap host register skipped: ${desktop.hosts.MachineError.summary(err)}") }
+        }
+        state.upsert_machine(desktop.state.MachineEntry {
+            machine_id: cfg.machine_id.clone(),
+            name: cfg.name.clone(),
+            kind: cfg.kind.clone(),
+            ssh_target: cfg.ssh_target.clone(),
+            remote_sock: cfg.remote_sock.clone(),
+            local_sock: cfg.local_sock.clone(),
+            remote_bin: cfg.remote_bin.clone(),
+            status: .Offline,
+        })
+        if cfg.kind == "ssh" {
+            load_cached_machine_state(mut state, cache_dir, cfg.machine_id)
+            if state.machine_index(cfg.machine_id) is .Some(mix) {
+                state.sidebar.machines[mix].next_connect_at_ns = std.perf.now_ns() + 150_000_000u64
+            }
+        }
+    }
+
+    let since_seq = reg.reconnect_since_seq(desktop.hosts.LOCAL_MACHINE_ID)
+    let first_welcome = match connect_local_with_spawn_retry(mut reg) {
+        .Ok(w) => w
+        .Err(err) => {
+            reg.mark_offline(desktop.hosts.LOCAL_MACHINE_ID, "")
+            match err {
+                desktop.hosts.HostError.VersionMismatch { .. } => state.set_connection_status(.VersionMismatch)
+                desktop.hosts.HostError.Offline { .. }
+                | desktop.hosts.HostError.Protocol { .. }
+                | desktop.hosts.HostError.RpcFailed { .. }
+                | desktop.hosts.HostError.Io { .. } => state.set_connection_status(.Offline)
+            }
+            load_cached_machine_state(mut state, cache_dir, desktop.hosts.LOCAL_MACHINE_ID)
+            let _ = since_seq
+            apply_initial_view(mut state, opts.view)
+            if opts.collapsed {
+                state.sidebar.collapsed = true
+            }
+            return state
+        }
+    }
+    state.apply_welcome(first_welcome)
+    reg.set_announced_seq(desktop.hosts.LOCAL_MACHINE_ID, first_welcome.current_seq)
+    let got_snapshot = drain_host_streams(mut reg, mut state, desktop.hosts.LOCAL_MACHINE_ID)
+
+    let info_res: Option<protocol.MachineInfo> = match try reg.route_rpc(desktop.hosts.LOCAL_MACHINE_ID, protocol.METHOD_MACHINE_INFO, "{}") {
+        .Ok(resp) => match try desktop.hosts.parse_machine_info(resp.result_json) {
+            .Ok(info) => .Some(info)
+            .Err(_) => .None
+        }
+        .Err(desktop.hosts.HostError.Offline { detail }) => {
+            state.set_machine_live_fd(desktop.hosts.LOCAL_MACHINE_ID, .None)
+            reg.mark_offline(desktop.hosts.LOCAL_MACHINE_ID, "")
+            state.set_connection_status(.Offline)
+            state.chat.error_banner = .Some("Machine offline: $detail")
+            state.chat.rev += 1u64
+            .None
+        }
+        .Err(desktop.hosts.HostError.Io { detail }) => {
+            state.set_machine_live_fd(desktop.hosts.LOCAL_MACHINE_ID, .None)
+            reg.mark_offline(desktop.hosts.LOCAL_MACHINE_ID, "")
+            state.set_connection_status(.Offline)
+            state.chat.error_banner = .Some("Socket I/O error: $detail")
+            state.chat.rev += 1u64
+            .None
+        }
+        .Err(desktop.hosts.HostError.Protocol { detail }) => {
+            state.set_machine_live_fd(desktop.hosts.LOCAL_MACHINE_ID, .None)
+            reg.mark_offline(desktop.hosts.LOCAL_MACHINE_ID, "")
+            state.set_connection_status(.Offline)
+            state.chat.error_banner = .Some("Protocol error: $detail")
+            state.chat.rev += 1u64
+            .None
+        }
+        .Err(desktop.hosts.HostError.VersionMismatch { expected, received }) => {
+            state.set_machine_live_fd(desktop.hosts.LOCAL_MACHINE_ID, .None)
+            state.set_connection_status(.VersionMismatch)
+            state.chat.error_banner = .Some("Protocol version mismatch (expected $expected, received $received).")
+            state.chat.rev += 1u64
+            .None
+        }
+        .Err(desktop.hosts.HostError.RpcFailed { code, message }) => {
+            state.chat.error_banner = .Some("$code: $message")
+            state.chat.rev += 1u64
+            .None
+        }
+    }
+    if drain_host_streams(mut reg, mut state, desktop.hosts.LOCAL_MACHINE_ID) {
+        got_snapshot = true
+    }
+    if info_res is .Some(info) {
+        reg.set_announced_seq(desktop.hosts.LOCAL_MACHINE_ID, info.current_seq)
+        state.apply_machine_info(desktop.hosts.LOCAL_MACHINE_ID, info)
+    }
+    reconcile_machine_terminals(mut reg, mut state, desktop.hosts.LOCAL_MACHINE_ID)
+    let _ = flush_pending_rpcs(mut reg, mut state, false)
+    let _ = flush_pending_terminal_writes(mut reg, mut state, false)
+    if state.conn_status == .Connected {
+        state.queue_initial_engine_catalog_probes(desktop.hosts.LOCAL_MACHINE_ID)
+        if state.active_modal is .BotSettings { bot_id, .. } {
+            if state.bot_machine_id(bot_id) == desktop.hosts.LOCAL_MACHINE_ID {
+                state.enqueue_worker_profiles_list(bot_id)
+            }
+        }
+        state.refresh_open_knowledge(desktop.hosts.LOCAL_MACHINE_ID)
+        if state.active_view == .Automations {
+            state.refresh_wake_runs(desktop.hosts.LOCAL_MACHINE_ID)
+        }
+    }
+    let should_save_cache = got_snapshot || first_welcome.current_seq == 0u64 || !state.sidebar.bots.is_empty()
+    if should_save_cache {
+        let now_iso = std.time.format_rfc3339(std.sys.Clock.wall())
+        let cache = state.build_snapshot_cache(desktop.hosts.LOCAL_MACHINE_ID, now_iso)
+        match try desktop.hosts.save_machine_snapshot_cache(cache_dir, cache) {
+            .Ok(_) => {}
+            .Err(err) => { std.sys.Stdio.eprintln("snapshot cache save skipped: ${desktop.hosts.MachineError.summary(err)}") }
+        }
+    }
+    if opts.view.is_empty() && !state.sidebar.bots.is_empty() {
+        state.active_view = .Home
+    } else {
+        apply_initial_view(mut state, opts.view)
+    }
+    if opts.collapsed {
+        state.sidebar.collapsed = true
+    }
+    state
+}
+
+fn declare_shell(s: desktop.state.AppState, mut sh: ui.app.Shell<ui.app.Main, desktop.views.Msg>) {
+    sh.window_with(
+        ui.app.MAIN,
+        "Forjar Bots",
+        ui.app.WindowSpec {
+            kind: .Standard {
+                initial_size: ui.Size { w: 1280.0, h: 820.0 },
+                min: .Some(ui.Size { w: 860.0, h: 560.0 }),
+            },
+            theme: s.settings.theme_mode.to_ui_theme(),
+            motion: s.motion_pref,
+        },
+    )
+    for m in s.sidebar.machines {
+        if m.status == .Connected {
+            if m.live_fd is .Some(fd) {
+                if fd >= 0i32 {
+                    sh.fd(fd, desktop.views.Msg.HostReadable { machine_id: m.machine_id.clone() })
+                }
+            }
+        }
+    }
+    let now_ns = std.perf.now_ns()
+    if s.guards.next_settle_deadline_ns(now_ns) is .Some(deadline_ns) {
+        sh.at("approval_settle", deadline_ns, desktop.views.Msg.SettleTick)
+    }
+    if s.next_terminal_tick_deadline_ns(now_ns) is .Some(deadline_ns) {
+        sh.at("term_tick", deadline_ns, desktop.views.Msg.TerminalTick)
+    }
+    if s.next_ssh_reconnect_deadline_ns(now_ns) is .Some(ssh_dl) {
+        sh.at("ssh_reconnect", ssh_dl, desktop.views.Msg.SshReconnectTick)
+    }
+    if !s.toasts.is_empty() {
+        let deadline_ns = if s.next_toast_tick_ns > 0u64 { s.next_toast_tick_ns } else { now_ns + 500_000_000u64 }
+        sh.at("toast_tick", deadline_ns, desktop.views.Msg.ToastTick)
+    }
+    // One-shot idle blink timer on the active bot ONLY (silent for 6.15s -> 0.0% idle CPU).
+    if s.motion_pref == .Full && s.has_idle_active_bot(now_ns) {
+        if s.blink_until_ns > now_ns {
+            sh.at("anvil_blink_end", s.blink_until_ns, desktop.views.Msg.AnvilBlinkEnd)
+        } else if s.next_blink_ns > now_ns {
+            sh.at("anvil_blink", s.next_blink_ns, desktop.views.Msg.AnvilBlink)
+        } else {
+            sh.at("anvil_blink", now_ns + desktop.theme.ANVIL_BLINK_INTERVAL_NS, desktop.views.Msg.AnvilBlink)
+        }
+    }
+    // One-shot expiry timer for 3.2s celebratory .Done hop so bots never stick on happy `^ ^` eyes.
+    if s.earliest_done_until_ns(now_ns) is .Some(done_dl) {
+        sh.at("anvil_done_end", done_dl, desktop.views.Msg.AnvilDoneEnd)
+    }
+    // Gated 30 fps one-shot anim_tick (NEVER sh.frame() busy-spin!).
+    // GPU-only Drift strokes run automatically on Blood's CADisplayLink with zero CPU wakeups.
+    let any_machine_connected = for m in s.sidebar.machines {
+        if m.status == .Connected {
+            break true
+        }
+    } else {
+        false
+    }
+    if !s.pending_catalog_probes.is_empty() && (s.conn_status == .Connected || any_machine_connected) {
+        sh.at("catalog_probe", now_ns + 40_000_000u64, desktop.views.Msg.CatalogProbeTick)
+    }
+    if s.should_schedule_frame(now_ns) {
+        sh.at("anim_tick", now_ns + 33_000_000u64, desktop.views.Msg.AnimTick)
+    }
+    sh.on_change(|info| desktop.views.Msg.WindowResized { w: info.w, h: info.h })
+}
+
+fn draw_window(_id: ui.app.Main, s: desktop.state.AppState, mut v: ui.View<desktop.views.Msg>) {
+    desktop.views.draw(s, mut v)
+}
+
+/// Reconciles UI status when `poll_ssh_connect_nonblocking` returns `.Skipped` so a host
+/// can never stay wedged at `.Connecting`. Returns `true` when UI state changed.
+fn reconcile_skipped_ssh_status(
+    mut reg: desktop.hosts.HostRegistry,
+    mut state: desktop.state.AppState,
+    mid: str,
+    now_ns: u64,
+) -> bool needs { std.sys.Net, std.sys.Process, std.sys.Fs } {
+    let .Some(mix) = state.machine_index(mid) else {
+        return false
+    }
+    let ui_status = state.sidebar.machines[mix].status
+    let actual = reg.host_status(mid)
+    match actual {
+        .Some(.Connected) => {
+            if ui_status != .Connected {
+                state.set_machine_status(mid, .Connected, .None)
+                state.set_machine_live_fd(mid, reg.raw_fd(mid))
+                state.settings.last_check_message = .Some("${state.machine_name(mid)}: Connected")
+                state.settings.rev += 1u64
+                return true
+            }
+            state.sidebar.machines[mix].ssh_connect_in_flight = false
+            false
+        }
+        .Some(.VersionMismatch) => {
+            if ui_status != .VersionMismatch {
+                state.set_machine_status(mid, .VersionMismatch, .None)
+                state.settings.rev += 1u64
+                return true
+            }
+            state.sidebar.machines[mix].ssh_connect_in_flight = false
+            false
+        }
+        .Some(.Connecting) => false
+        .Some(.Offline) | .None => {
+            if ui_status == .Connecting {
+                state.set_machine_status(mid, .Offline, .Some(""))
+                state.schedule_machine_backoff(mid, now_ns, .None)
+                state.settings.rev += 1u64
+                return true
+            }
+            state.sidebar.machines[mix].ssh_connect_in_flight = false
+            false
+        }
+    }
+}
+
+/// Checks an SSH machine without clobbering a live `.Connected` session.
+/// On `.Connected`, probes `machine.info` over the live socket; on `.VersionMismatch`,
+/// disconnects the old host first so reconnect polling will not immediately return `.Skipped`.
+fn check_ssh_machine(
+    mut reg: desktop.hosts.HostRegistry,
+    mut state: desktop.state.AppState,
+    mid: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs } {
+    let .Some(mix) = state.machine_index(mid) else { return }
+    if state.sidebar.machines[mix].kind != "ssh" {
+        return
+    }
+    match reg.host_status(mid) {
+        .Some(.Connected) => {
+            match try reg.route_rpc(mid, protocol.METHOD_MACHINE_INFO, "{}") {
+                .Ok(resp) => {
+                    match try desktop.hosts.parse_machine_info(resp.result_json) {
+                        .Ok(info) => {
+                            reg.set_announced_seq(mid, info.current_seq)
+                            state.apply_machine_info(mid, info)
+                        }
+                        .Err(_) => {}
+                    }
+                    let _ = drain_host_streams(mut reg, mut state, mid)
+                    state.set_machine_status(mid, .Connected, .None)
+                    state.set_machine_live_fd(mid, reg.raw_fd(mid))
+                    state.settings.last_check_message = .Some("${state.machine_name(mid)}: Connected")
+                }
+                .Err(_) => {
+                    reg.mark_offline(mid, "")
+                    state.set_machine_status(mid, .Offline, .Some(""))
+                    state.settings.last_check_message = .Some("${state.machine_name(mid)}: Offline")
+                }
+            }
+        }
+        .Some(.Connecting) => {
+            state.sidebar.machines[mix].ssh_connect_in_flight = true
+            state.pending_ssh_reconnect_tick = true
+        }
+        .Some(.VersionMismatch) => {
+            reg.disconnect_host(mid)
+            reg.reset_backoff(mid)
+            state.reset_machine_backoff(mid)
+            state.set_machine_status(mid, .Connecting, .None)
+            if state.machine_index(mid) is .Some(six) {
+                state.sidebar.machines[six].ssh_connect_in_flight = true
+            }
+            state.pending_ssh_reconnect_tick = true
+        }
+        .Some(.Offline) | .None => {
+            reg.reset_backoff(mid)
+            state.reset_machine_backoff(mid)
+            state.set_machine_status(mid, .Connecting, .None)
+            if state.machine_index(mid) is .Some(six) {
+                state.sidebar.machines[six].ssh_connect_in_flight = true
+            }
+            state.pending_ssh_reconnect_tick = true
+        }
+    }
+}
+
+fn hydrate_local_after_connect(
+    mut reg: desktop.hosts.HostRegistry,
+    mut state: desktop.state.AppState,
+    mid: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs } {
+    let _ = drain_host_streams(mut reg, mut state, mid)
+    match try reg.route_rpc(mid, protocol.METHOD_MACHINE_INFO, "{}") {
+        .Ok(resp) => {
+            match try desktop.hosts.parse_machine_info(resp.result_json) {
+                .Ok(info) => {
+                    reg.set_announced_seq(mid, info.current_seq)
+                    state.apply_machine_info(mid, info)
+                }
+                .Err(_) => {}
+            }
+        }
+        .Err(_) => {}
+    }
+    let _ = drain_host_streams(mut reg, mut state, mid)
+    reconcile_machine_terminals(mut reg, mut state, mid)
+    state.queue_initial_engine_catalog_probes(mid)
+    if state.active_modal is .BotSettings { bot_id, .. } {
+        if state.bot_machine_id(bot_id) == mid {
+            state.enqueue_worker_profiles_list(bot_id)
+        }
+    }
+}
+
+fn check_local_machine(
+    mut reg: desktop.hosts.HostRegistry,
+    mut state: desktop.state.AppState,
+    mid: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    if state.conn_status == .Connected {
+        match try reg.route_rpc(mid, protocol.METHOD_MACHINE_INFO, "{}") {
+            .Ok(resp) => {
+                match try desktop.hosts.parse_machine_info(resp.result_json) {
+                    .Ok(info) => {
+                        reg.set_announced_seq(mid, info.current_seq)
+                        state.apply_machine_info(mid, info)
+                    }
+                    .Err(_) => {}
+                }
+                let _ = drain_host_streams(mut reg, mut state, mid)
+                state.settings.last_check_message = .Some("${state.machine_name(mid)}: Connected")
+            }
+            .Err(_) => {
+                state.set_connection_status(.Offline)
+                state.schedule_machine_backoff(mid, std.perf.now_ns(), .Some("Offline"))
+                state.settings.last_check_message = .Some("${state.machine_name(mid)}: Offline")
+            }
+        }
+    } else {
+        match connect_local_with_spawn_retry(mut reg) {
+            .Ok(welcome) => {
+                state.reset_machine_backoff(mid)
+                state.apply_welcome(welcome)
+                hydrate_local_after_connect(mut reg, mut state, mid)
+                state.settings.last_check_message = .Some("${state.machine_name(mid)}: Connected")
+            }
+            .Err(_) => {
+                state.set_connection_status(.Offline)
+                state.schedule_machine_backoff(mid, std.perf.now_ns(), .Some("Offline"))
+                state.settings.last_check_message = .Some("${state.machine_name(mid)}: Offline")
+            }
+        }
+    }
+}
+
+fn handle_pending_ssh_actions(
+    mut reg: desktop.hosts.HostRegistry,
+    mut state: desktop.state.AppState,
+    check_now: u64,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    let ssh_changed = false
+    let check_mids = move std.mem.replace(mut state.settings.pending_check_machines, [])
+    for mid in check_mids {
+        if mid == desktop.hosts.LOCAL_MACHINE_ID {
+            check_local_machine(mut reg, mut state, mid)
+            state.settings.rev += 1u64
+            ssh_changed = true
+        } else {
+            check_ssh_machine(mut reg, mut state, mid)
+            state.settings.rev += 1u64
+            ssh_changed = true
+        }
+    }
+    if move std.mem.replace(mut state.settings.pending_deploy_machine_id, .None) is .Some(deploy_mid) {
+        if state.machine_index(deploy_mid) is .Some(dix) {
+            let m = state.sidebar.machines[dix]
+            let rbin = if m.remote_bin.is_empty() { desktop.hosts.DEFAULT_REMOTE_BIN } else { m.remote_bin.clone() }
+            let linux_bin = resolve_linux_daemon_bin()
+            match try desktop.hosts.deploy_remote_daemon_cmd(m.ssh_target, linux_bin, rbin) {
+                .Ok(cmd) => {
+                    state.settings.deploy_preview = .Some(cmd.preview())
+                }
+                .Err(_) => {}
+            }
+            match try desktop.hosts.run_deploy_remote_daemon(m.ssh_target, linux_bin, rbin) {
+                .Ok(msg) => {
+                    state.settings.last_check_message = .Some(msg.clone())
+                    state.push_toast(msg, false)
+                    reg.disconnect_host(deploy_mid)
+                    reg.reset_backoff(deploy_mid)
+                    state.reset_machine_backoff(deploy_mid)
+                    state.set_machine_status(deploy_mid, .Connecting, .None)
+                    if state.machine_index(deploy_mid) is .Some(six) {
+                        state.sidebar.machines[six].ssh_connect_in_flight = true
+                    }
+                    state.pending_ssh_reconnect_tick = true
+                }
+                .Err(err) => {
+                    let err_msg = desktop.hosts.MachineError.reason_text(err)
+                    state.settings.last_check_message = .Some(err_msg.clone())
+                    state.chat.error_banner = .Some(err_msg.clone())
+                    state.chat.rev += 1u64
+                    state.push_toast(err_msg, true)
+                }
+            }
+            state.settings.rev += 1u64
+            ssh_changed = true
+        }
+    }
+    if state.pending_ssh_reconnect_tick {
+        state.pending_ssh_reconnect_tick = false
+        let due = state.due_ssh_reconnect_machines(check_now)
+        for mid in due {
+            if mid == desktop.hosts.LOCAL_MACHINE_ID {
+                check_local_machine(mut reg, mut state, mid)
+                state.settings.rev += 1u64
+                ssh_changed = true
+                continue
+            }
+            match reg.poll_ssh_connect_nonblocking(mid, "forjar-bots-desktop", check_now, 3000u64) {
+                .Skipped => {
+                    if reconcile_skipped_ssh_status(mut reg, mut state, mid, check_now) {
+                        ssh_changed = true
+                    }
+                }
+                .Pending => {
+                    state.set_machine_status(mid, .Connecting, .None)
+                    if state.machine_index(mid) is .Some(six) {
+                        state.sidebar.machines[six].ssh_connect_in_flight = true
+                    }
+                    ssh_changed = true
+                }
+                .Connected { welcome } => {
+                    state.reset_machine_backoff(mid)
+                    state.set_machine_status(mid, .Connected, .None)
+                    state.set_machine_live_fd(mid, reg.raw_fd(mid))
+                    reg.set_announced_seq(mid, welcome.current_seq)
+                    if state.machine_index(mid) is .Some(six) {
+                        if welcome.current_seq > state.sidebar.machines[six].announced_seq {
+                            state.sidebar.machines[six].announced_seq = welcome.current_seq
+                        }
+                    }
+                    let _ = drain_host_streams(mut reg, mut state, mid)
+                    match try reg.route_rpc(mid, protocol.METHOD_MACHINE_INFO, "{}") {
+                        .Ok(resp) => {
+                            match try desktop.hosts.parse_machine_info(resp.result_json) {
+                                .Ok(info) => {
+                                    reg.set_announced_seq(mid, info.current_seq)
+                                    state.apply_machine_info(mid, info)
+                                }
+                                .Err(_) => {}
+                            }
+                        }
+                        .Err(_) => {}
+                    }
+                    let _ = drain_host_streams(mut reg, mut state, mid)
+                    reconcile_machine_terminals(mut reg, mut state, mid)
+                    state.queue_initial_engine_catalog_probes(mid)
+                    if state.active_modal is .BotSettings { bot_id, .. } {
+                        if state.bot_machine_id(bot_id) == mid {
+                            state.enqueue_worker_profiles_list(bot_id)
+                        }
+                    }
+                    state.settings.last_check_message = .Some("${state.machine_name(mid)}: Connected")
+                    state.settings.rev += 1u64
+                    ssh_changed = true
+                }
+                .Failed { err } => {
+                    let err_txt = match err {
+                        desktop.hosts.HostError.Offline { detail } => detail.clone()
+                        desktop.hosts.HostError.Io { detail } => detail.clone()
+                        desktop.hosts.HostError.Protocol { detail } => detail.clone()
+                        desktop.hosts.HostError.RpcFailed { message, .. } => message.clone()
+                        desktop.hosts.HostError.VersionMismatch { expected, received } => "Protocol version mismatch (expected $expected, received $received)"
+                    }
+                    if err is desktop.hosts.HostError.VersionMismatch { .. } {
+                        state.set_machine_status(mid, .VersionMismatch, .None)
+                    } else {
+                        state.set_machine_status(mid, .Offline, .Some(""))
+                        state.schedule_machine_backoff(mid, check_now, .Some(err_txt.clone()))
+                    }
+                    state.settings.last_check_message = .Some("${state.machine_name(mid)}: $err_txt")
+                    state.settings.rev += 1u64
+                    ssh_changed = true
+                }
+            }
+        }
+    }
+    ssh_changed
+}
+
+fn rearrange_open_drafts(mut state: desktop.state.AppState) needs { desktop.text.Letters } {
+    if !state.home.draft.text.is_empty() || !state.home.draft.composing.is_empty() {
+        state.home.draft.arrange_in(state.home.draft.layout.width.max(540.0), desktop.text.DRAFT_LINES)
+        state.home.rev += 1u64
+    }
+    if !state.chat.composer.text.is_empty() || !state.chat.composer.composing.is_empty() {
+        state.chat.composer.arrange_in(state.chat.composer_width, desktop.text.DRAFT_LINES)
+        state.chat.rev += 1u64
+    }
+    if !state.settings.bot_instructions_draft.text.is_empty() || !state.settings.bot_instructions_draft.composing.is_empty() {
+        state.settings.bot_instructions_draft.arrange_in(480.0, 10u64)
+        state.settings.rev += 1u64
+    }
+    if !state.settings.bot_memory_draft.text.is_empty() || !state.settings.bot_memory_draft.composing.is_empty() {
+        state.settings.bot_memory_draft.arrange_in(480.0, 16u64)
+        state.settings.rev += 1u64
+    }
+    if !state.automations.draft.prompt_draft.text.is_empty() || !state.automations.draft.prompt_draft.composing.is_empty() {
+        state.automations.draft.prompt_draft.arrange_in(412.0, 8u64)
+        state.automations.rev += 1u64
+    }
+}
+
+pub fn main() -> u8 {
+    let reg = desktop.hosts.HostRegistry.new()
+    let (state, machines_path, opts) = provide { std.sys.Host } {
+        let args = std.os.args()
+        let parsed = parse_cli_options(args.view_of())
+        let mp = desktop.hosts.default_machines_path()
+        let cd = desktop.hosts.default_cache_dir()
+        let st = bootstrap_state(mut reg, mp, cd, parsed)
+        (st, mp, parsed)
+    }
+    let runner = ui.app.Runner<ui.app.Main, desktop.views.Msg>.open()
+    let widths = std.sync.Shared.new_mutex<desktop.text.Widths>(desktop.text.Widths.of(0u64))
+    let letters_host: u64 = 0u64
+    let frames_rendered: u64 = 0u64
+    let shot_taken = false
+    let dock_badge_init = false
+    let last_dock_show = state.settings.show_unread_count
+    let last_dock_count = state.inbox.needs_you_count
+    provide { ui.WindowHost, std.sys.Host } {
+        defer desktop.hosts.HostRegistry.close(move reg)
+        defer runner.close()
+        defer std.sync.Shared.release_mutex(move widths)
+        provide { desktop.text.WindowLetters(widths) } {
+            loop {
+                if runner.is_open(ui.app.MAIN) {
+                    let open: u64 = 0u64
+                    let _ = runner.with_window(ui.app.MAIN, |win| {
+                        open = win.host_handle()
+                    })
+                    if open != 0u64 && open != letters_host {
+                        letters_host = open
+                        std.sync.Shared.with_mutex<desktop.text.Widths, ()>(widths, |mut w: desktop.text.Widths| {
+                            w.host = open
+                        })
+                        rearrange_open_drafts(mut state)
+                        runner.invalidate(ui.app.MAIN)
+                    }
+                }
+                let need_atlas = !state.atlas.loaded || state.atlas.theme_mode != state.settings.theme_mode
+                if need_atlas && runner.is_open(ui.app.MAIN) {
+                    let next_mode = state.settings.theme_mode
+                    let uploaded = desktop.theme.IconAtlas.empty()
+                    let ok = runner.with_window(ui.app.MAIN, |mut win| {
+                        state.atlas.release(mut win)
+                        uploaded = desktop.theme.IconAtlas.upload(mut win, next_mode)
+                    })
+                    if ok {
+                        state.atlas = move uploaded
+                        state.sidebar.rev += 1u64
+                        state.chat.rev += 1u64
+                        state.right_panel.rev += 1u64
+                        state.board.rev += 1u64
+                        state.inbox.rev += 1u64
+                        state.settings.rev += 1u64
+                        runner.invalidate(ui.app.MAIN)
+                    }
+                }
+
+                state.ensure_initial_blink_deadline(std.perf.now_ns())
+                let keep_going = runner.next(mut state, declare_shell, draw_window, desktop.views.on_msg_live)
+            if state.atlas.loaded {
+                frames_rendered += 1u64
+            }
+            let vlist_changed = false
+            if keep_going && state.active_view == .Chat && runner.is_open(ui.app.MAIN) {
+                if state.chat.active_chat_id.clone() is .Some(active_cid) {
+                    if runner.find_slot(ui.app.MAIN) is .Some(slot_ix) {
+                        let list_id = ui.key("root_stack").child("app_shell").child("frame_outer").child("app_frame").child("chat_center_col").child("chat_stream_wrap").child("chat_stream_vlist")
+                        let real_vh: f32 = 0.0
+                        let row_updates: Vec<(u64, str, f32)> = []
+                        let leased = runner.take_slot(slot_ix)
+                        if move leased is .Some(lw) {
+                            defer runner.restore_slot(slot_ix, move lw)
+                            if lw.session.scene.rect_of(list_id) is .Some(lr) {
+                                real_vh = lr.h
+                            }
+                            if state.chat.windows.get_view_str(active_cid) is .Some(w) && w.vlist_ready {
+                                let shown = w.vlist.shown()
+                                let end = std.num.min(shown.end, w.display_rows.len())
+                                for rix in shown.first..end {
+                                    let row = w.display_rows[rix]
+                                    let rk = desktop.state.display_row_key(w, row)
+                                    let nk = desktop.state.display_row_node_key(w, row)
+                                    if lw.session.scene.rect_of(list_id.child(nk)) is .Some(rr) {
+                                        row_updates.push((rix, rk, rr.h))
+                                    }
+                                }
+                            }
+                        }
+                        if real_vh >= 120.0 || !row_updates.is_empty() {
+                            vlist_changed = state.sync_active_chat_vlist_rects(real_vh, row_updates.view_of())
+                        }
+                    }
+                }
+            }
+            if runner.is_open(ui.app.MAIN) {
+                state.mark_active_terminal_presented()
+            }
+            if state.inbox_odometer is .Some(_) {
+                let tick_now = std.perf.now_ns()
+                let dt_s: f32 = if state.last_anim_tick_ns > 0u64 && tick_now > state.last_anim_tick_ns {
+                    std.num.min<f32>((tick_now - state.last_anim_tick_ns).to_f32() / 1_000_000_000.0, 0.05)
+                } else {
+                    1.0 / 60.0
+                }
+                state.last_anim_tick_ns = tick_now
+                if state.tick_inbox_odometer(dt_s) {
+                    state.sidebar.rev += 1u64
+                    state.pending_anim_invalidate = true
+                }
+            }
+            if state.pending_anim_invalidate {
+                state.pending_anim_invalidate = false
+                if runner.is_open(ui.app.MAIN) {
+                    runner.invalidate(ui.app.MAIN)
+                }
+            }
+            if state.pending_haptic is .Some(kind) {
+                state.pending_haptic = .None
+                if state.settings.sounds_enabled && runner.is_open(ui.app.MAIN) {
+                    let _ = runner.with_window(ui.app.MAIN, |win| {
+                        let _ = win.haptic(kind)
+                    })
+                }
+            }
+
+            if opts.screenshot_path is .Some(out_path) {
+                if !shot_taken && frames_rendered >= 3u64 && runner.is_open(ui.app.MAIN) {
+                    let saved = false
+                    let _ = runner.with_window(ui.app.MAIN, |mut win| {
+                        saved = win.screenshot(out_path)
+                    })
+                    shot_taken = true
+                    let _ = runner.with_window(ui.app.MAIN, |mut win| {
+                        state.atlas.release(mut win)
+                    })
+                    state.atlas = desktop.theme.IconAtlas.empty()
+                    runner.request_quit()
+                    if !saved {
+                        return 1u8
+                    }
+                    break
+                }
+            }
+
+            for unreadable in state.event_decode_errors {
+                std.sys.Stdio.eprintln(unreadable)
+            }
+            state.event_decode_errors = []
+
+            if state.settings.prefs_dirty && !state.prefs_path.is_empty() {
+                let _ = desktop.hosts.save_ui_prefs(state.prefs_path, ui_prefs_from_state(state))
+                state.settings.prefs_dirty = false
+            }
+            if state.terminals.tabs_dirty && !state.terminals.tabs_path.is_empty() {
+                let _ = desktop.hosts.save_terminal_tabs(state.terminals.tabs_path, state.terminal_tab_records())
+                state.terminals.tabs_dirty = false
+            }
+            if !opts.demo && !opts.no_daemon && opts.screenshot_path is .None {
+                let cur_show = state.settings.show_unread_count
+                let cur_count = state.inbox.needs_you_count
+                if should_sync_dock_badge(dock_badge_init, last_dock_show, last_dock_count, cur_show, cur_count) {
+                    let badge_label = dock_badge_label(cur_show, cur_count)
+                    provide { ui.desktop.Host.Live } {
+                        match try ui.desktop.set_dock_badge(badge_label) {
+                            .Ok(_) => {}
+                            .Err(err) => { std.sys.Stdio.eprintln("dock badge update skipped: ${err}") }
+                        }
+                    }
+                    dock_badge_init = true
+                    last_dock_show = cur_show
+                    last_dock_count = cur_count
+                }
+            }
+            if state.settings.pending_test_notification {
+                state.settings.pending_test_notification = false
+                if !opts.demo && !opts.no_daemon {
+                    let sent = provide { ui.desktop.Host.Live } {
+                        let res = try desktop.hosts.send_desktop_notification(
+                            "Forjar Bots",
+                            "Notifications are active.",
+                            .None,
+                            .Some("settings-test"),
+                        )
+                        match res {
+                            .Ok(_) => true
+                            .Err(_) => false
+                        }
+                    }
+                    state.settings.last_notification_status = if sent {
+                        .Some("Test notification sent via macOS Notification Center.")
+                    } else {
+                        .Some("Could not deliver test notification.")
+                    }
+                    state.settings.rev += 1u64
+                }
+            }
+            if !state.pending_notifications.is_empty() {
+                let notes = move std.mem.replace(mut state.pending_notifications, [])
+                if !opts.demo && !opts.no_daemon && state.settings.notifications_enabled {
+                    provide { ui.desktop.Host.Live } {
+                        for note in notes {
+                            match try desktop.hosts.send_desktop_notification(
+                                note.title,
+                                note.body,
+                                note.subtitle,
+                                .Some(note.identifier.clone()),
+                            ) {
+                                .Ok(_) => {}
+                                .Err(err) => { std.sys.Stdio.eprintln("notification skipped: ${err}") }
+                            }
+                        }
+                    }
+                }
+            }
+            if !opts.demo && !opts.no_daemon && state.settings.notifications_enabled && opts.screenshot_path is .None {
+                let clicked: Option<str> = provide { ui.desktop.Host.Live } {
+                    match try ui.desktop.poll_notification_click() {
+                        .Ok(opt) => opt
+                        .Err(_) => .None
+                    }
+                }
+                if clicked is .Some(payload) {
+                    if desktop.hosts.parse_notification_payload(payload) is .Some(link) {
+                        if state.apply_notification_deep_link(link) {
+                            state.pending_anim_invalidate = true
+                        }
+                    }
+                }
+            }
+            if state.pending_window_activate {
+                state.pending_window_activate = false
+                if runner.is_open(ui.app.MAIN) {
+                    let _ = runner.with_window(ui.app.MAIN, |mut win| {
+                        win.set_visible(true)
+                    })
+                    runner.invalidate(ui.app.MAIN)
+                }
+            }
+            let secret_changed = false
+            if move std.mem.replace(mut state.settings.pending_secret_store, .None) is .Some((skey, sval)) {
+                let sref = "{{secret:$skey}}"
+                let stored_ok = false
+                if !opts.demo && !opts.no_daemon {
+                    stored_ok = provide { ui.desktop.CredentialHost.Live } {
+                        let wres = try desktop.hosts.store_connector_secret(skey, std.bytes.of_str(sval))
+                        match wres {
+                            .Ok(_) => match try desktop.hosts.read_connector_secret(skey) {
+                                .Ok(bytes) => !bytes.is_empty()
+                                .Err(_) => false
+                            }
+                            .Err(_) => false
+                        }
+                    }
+                    if stored_ok && state.conn_status == .Connected {
+                        let payload = desktop.hosts.encode_secret_set_params(skey, sval)
+                        let sync_ok = match try reg.route_rpc(desktop.hosts.LOCAL_MACHINE_ID, desktop.hosts.METHOD_SECRETS_SET, payload) {
+                            .Ok(resp) => resp.ok
+                            .Err(_) => false
+                        }
+                        state.settings.last_secret_status = if sync_ok {
+                            .Some("Mac Keychain: Saved · Target machine (local daemon): Synced.")
+                        } else {
+                            .Some("Mac Keychain: Saved · Target machine (local daemon): Sync required.")
+                        }
+                    } else if stored_ok {
+                        state.settings.last_secret_status = .Some("Mac Keychain: Saved · Target machine: Sync required.")
+                    } else {
+                        state.settings.last_secret_status = .Some("Mac Keychain: Failed to save secret.")
+                    }
+                } else {
+                    stored_ok = !sval.is_empty()
+                    state.settings.last_secret_status = .Some("${desktop.hosts.connector_secret_status_label(stored_ok)}.")
+                }
+                state.settings.connector_secret_statuses.insert(sref, stored_ok)
+                state.settings.rev += 1u64
+                state.sidebar.rev += 1u64
+                secret_changed = true
+            }
+            if move std.mem.replace(mut state.settings.pending_secret_sync, .None) is .Some((target_mid, skey)) {
+                let sref = "{{secret:$skey}}"
+                let target_name = state.machine_name(target_mid)
+                if !opts.demo && !opts.no_daemon {
+                    let read_res = provide { ui.desktop.CredentialHost.Live } {
+                        try desktop.hosts.read_connector_secret(skey)
+                    }
+                    match read_res {
+                        .Ok(bytes) if !bytes.is_empty() => {
+                            let sval = std.text.from_utf8_lossy(bytes.view_of())
+                            let payload = desktop.hosts.encode_secret_set_params(skey, sval)
+                            let sync_ok = match try reg.route_rpc(target_mid, desktop.hosts.METHOD_SECRETS_SET, payload) {
+                                .Ok(resp) => resp.ok
+                                .Err(_) => false
+                            }
+                            state.settings.connector_secret_statuses.insert(sref, true)
+                            state.settings.last_secret_status = if sync_ok {
+                                .Some("Mac Keychain: Saved · Target machine ($target_name): Synced.")
+                            } else {
+                                .Some("Mac Keychain: Saved · Target machine ($target_name): Sync failed.")
+                            }
+                        }
+                        _ => {
+                            state.settings.connector_secret_statuses.insert(sref, false)
+                            state.settings.last_secret_status = .Some("Mac Keychain: Missing · Save secret before syncing to $target_name.")
+                        }
+                    }
+                } else {
+                    state.settings.last_secret_status = .Some("Mac Keychain: Saved · Target machine ($target_name): Synced.")
+                }
+                state.settings.rev += 1u64
+                state.sidebar.rev += 1u64
+                secret_changed = true
+            }
+            if move std.mem.replace(mut state.settings.pending_secret_delete, .None) is .Some(dkey) {
+                let dref = "{{secret:$dkey}}"
+                if !opts.demo && !opts.no_daemon {
+                    let del_ok = provide { ui.desktop.CredentialHost.Live } {
+                        match try desktop.hosts.delete_connector_secret(dkey) {
+                            .Ok(_) => true
+                            .Err(_) => false
+                        }
+                    }
+                    if state.conn_status == .Connected {
+                        let payload = desktop.hosts.encode_secret_delete_params(dkey)
+                        match try reg.route_rpc(desktop.hosts.LOCAL_MACHINE_ID, desktop.hosts.METHOD_SECRETS_DELETE, payload) {
+                            .Ok(_) => {}
+                            .Err(_) => { std.sys.Stdio.eprintln("daemon secrets.delete sync unavailable") }
+                        }
+                    }
+                    state.settings.last_secret_status = if del_ok {
+                        .Some("Removed from Mac Keychain & local daemon.")
+                    } else {
+                        .Some("Removed from target daemon.")
+                    }
+                } else {
+                    state.settings.last_secret_status = .Some("Secret removed.")
+                }
+                state.settings.connector_secret_statuses.insert(dref, false)
+                state.settings.rev += 1u64
+                state.sidebar.rev += 1u64
+                secret_changed = true
+            }
+            if state.settings.pending_secret_check_ref is .Some(sref) {
+                let ref_copy = sref.clone()
+                state.settings.pending_secret_check_ref = .None
+                if !opts.demo && !opts.no_daemon {
+                    let exists = provide { ui.desktop.CredentialHost.Live } {
+                        desktop.hosts.check_connector_secret_ref(ref_copy)
+                    }
+                    state.settings.connector_secret_statuses.insert(ref_copy, exists)
+                    state.settings.last_secret_status = .Some("${desktop.hosts.connector_secret_status_label(exists)}.")
+                    state.settings.rev += 1u64
+                    state.sidebar.rev += 1u64
+                    secret_changed = true
+                }
+            }
+            let clip_changed = false
+            if state.sidebar.pending_add_project_picker {
+                state.sidebar.pending_add_project_picker = false
+                if !opts.demo && !opts.no_daemon {
+                    let picked: Option<Vec<str>> = provide { ui.desktop.Host.Live } {
+                        let res = try ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                            title: .Some("Add project"),
+                            prompt: .Some("Add project"),
+                            can_choose_files: false,
+                            can_choose_directories: true,
+                            allows_multiple: false,
+                        })
+                        match res {
+                            .Ok(opt) => opt
+                            .Err(_) => .None
+                        }
+                    }
+                    if picked is .Some(paths) && !paths.is_empty() {
+                        let chosen = paths[0].trim()
+                        if state.add_saved_project(chosen) {
+                            state.push_toast("Added project", false)
+                        } else {
+                            state.push_toast("Project already saved", false)
+                        }
+                        clip_changed = true
+                    }
+                }
+            }
+            if state.chat.pending_attach_picker {
+                state.chat.pending_attach_picker = false
+                if !opts.demo && !opts.no_daemon {
+                    let picked: Option<Vec<str>> = provide { ui.desktop.Host.Live } {
+                        let res = try ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                            title: .Some("Attach files"),
+                            allows_multiple: true,
+                        })
+                        match res {
+                            .Ok(opt) => opt
+                            .Err(_) => .None
+                        }
+                    }
+                    if picked is .Some(paths) {
+                        state.add_chat_attachments(paths.view_of())
+                        clip_changed = true
+                    }
+                }
+            }
+            if state.chat.pending_open_url is .Some(url) {
+                let target_url = url.clone()
+                state.chat.pending_open_url = .None
+                if !opts.demo && !opts.no_daemon {
+                    let opened = provide { ui.desktop.Host.Live } {
+                        match try ui.desktop.open_url(target_url) {
+                            .Ok(_) => true
+                            .Err(_) => false
+                        }
+                    }
+                    if !opened {
+                        state.push_toast("Could not open link", true)
+                    }
+                }
+            }
+            if state.chat.pending_clipboard_copy is .Some(copy_text) {
+                let text_to_copy = copy_text.clone()
+                state.chat.pending_clipboard_copy = .None
+                if runner.is_open(ui.app.MAIN) {
+                    let _ = runner.with_window(ui.app.MAIN, |mut win| {
+                        let _ = win.clipboard_write(text_to_copy)
+                    })
+                }
+            }
+            if move std.mem.replace(mut state.chat.pending_clipboard_paste, .None) is .Some(target) {
+                if runner.is_open(ui.app.MAIN) {
+                    let pasted: Option<str> = .None
+                    let _ = runner.with_window(ui.app.MAIN, |mut win| {
+                        pasted = win.clipboard_read()
+                    })
+                    if pasted is .Some(text) {
+                        if !text.is_empty() {
+                            match target {
+                                .Chat => {
+                                    state.chat.composer.max_lines = desktop.text.DRAFT_LINES
+                                    state.chat.composer.insert(text)
+                                    state.chat.composer.arrange_in(state.chat.composer_width, desktop.text.DRAFT_LINES)
+                                    state.chat.draft = state.chat.composer.text.clone()
+                                    state.chat.rev += 1u64
+                                }
+                                .Home => {
+                                    state.home.draft.max_lines = desktop.text.DRAFT_LINES
+                                    state.home.draft.insert(text)
+                                    state.home.error = .None
+                                    state.home.rev += 1u64
+                                }
+                                .BotInstructions => {
+                                    state.settings.bot_instructions_draft.max_lines = 10u64
+                                    state.settings.bot_instructions_draft.insert(text)
+                                    state.settings.bot_profile_instructions_draft = state.settings.bot_instructions_draft.text.clone()
+                                    state.settings.bot_instructions_dirty = true
+                                    state.settings.bot_profile_dirty = true
+                                    state.settings.rev += 1u64
+                                }
+                                .BotMemory => {
+                                    state.settings.bot_memory_draft.max_lines = 16u64
+                                    state.settings.bot_memory_draft.insert(text)
+                                    if state.active_modal is .BotSettings { bot_id, .. } {
+                                        if state.bot_index(bot_id) is .Some(bix) {
+                                            state.sidebar.bots[bix].memory_md = state.settings.bot_memory_draft.text.clone()
+                                        }
+                                    }
+                                    state.settings.bot_memory_dirty = true
+                                    state.settings.rev += 1u64
+                                }
+                                .WakePrompt => {
+                                    state.automations.draft.prompt_draft.max_lines = 8u64
+                                    state.automations.draft.prompt_draft.insert(text)
+                                    state.automations.draft.prompt = state.automations.draft.prompt_draft.text.clone()
+                                    state.automations.draft.error = ""
+                                    state.automations.rev += 1u64
+                                }
+                            }
+                            clip_changed = true
+                        }
+                    }
+                }
+            }
+            if state.chat.ime_cursor_rect is .Some(rect) {
+                if runner.is_open(ui.app.MAIN) {
+                    let r_copy = rect
+                    let _ = runner.with_window(ui.app.MAIN, |mut win| {
+                        let _ = win.set_ime_cursor(ui.ImeCursor.at(r_copy, 0u32, 0u32))
+                    })
+                }
+            } else if state.chat.ime_cursor_needs_clear {
+                state.chat.ime_cursor_needs_clear = false
+                if runner.is_open(ui.app.MAIN) {
+                    let _ = runner.with_window(ui.app.MAIN, |mut win| {
+                        let _ = win.set_ime_cursor(ui.ImeCursor.inactive())
+                    })
+                }
+            }
+            if state.terminals.pending_clipboard_copy is .Some(copy_text) {
+                let text_to_copy = copy_text.clone()
+                state.terminals.pending_clipboard_copy = .None
+                if runner.is_open(ui.app.MAIN) {
+                    let _ = runner.with_window(ui.app.MAIN, |mut win| {
+                        let _ = win.clipboard_write(text_to_copy)
+                    })
+                }
+            }
+            if state.terminals.pending_paste_tab_id is .Some(paste_tid) {
+                let target_tid = paste_tid.clone()
+                state.terminals.pending_paste_tab_id = .None
+                if runner.is_open(ui.app.MAIN) {
+                    let pasted: Option<str> = .None
+                    let _ = runner.with_window(ui.app.MAIN, |mut win| {
+                        pasted = win.clipboard_read()
+                    })
+                    if pasted is .Some(text) {
+                        if !text.is_empty() {
+                            state.handle_terminal_input(target_tid, .Paste(text), std.perf.now_ns())
+                            clip_changed = true
+                        }
+                    }
+                }
+            }
+            let read_changed = drain_readable_machines(mut reg, mut state, opts.demo || opts.no_daemon)
+            let rpc_changed = flush_pending_rpcs(mut reg, mut state, opts.demo || opts.no_daemon)
+            let term_write_changed = flush_pending_terminal_writes(mut reg, mut state, opts.demo || opts.no_daemon)
+            let ssh_changed = false
+            if !opts.demo && !opts.no_daemon {
+                ssh_changed = handle_pending_ssh_actions(mut reg, mut state, std.perf.now_ns())
+            }
+            if (vlist_changed || clip_changed || secret_changed || read_changed || rpc_changed || term_write_changed || ssh_changed) && runner.is_open(ui.app.MAIN) {
+                runner.invalidate(ui.app.MAIN)
+            }
+            if state.settings.machines_dirty && !machines_path.is_empty() {
+                for i in 0..state.sidebar.machines.len() {
+                    if state.sidebar.machines[i].kind == "ssh" && state.sidebar.machines[i].local_sock.is_empty() {
+                        let mid = state.sidebar.machines[i].machine_id.clone()
+                        state.sidebar.machines[i].local_sock = desktop.hosts.default_tunnel_sock_path(mid)
+                    }
+                }
+                sync_registry_machines(mut reg, state)
+                match try desktop.hosts.save_machines(machines_path, machine_configs_from_state(state)) {
+                    .Ok(_) => {}
+                    .Err(err) => { std.sys.Stdio.eprintln("machines save skipped: ${desktop.hosts.MachineError.summary(err)}") }
+                }
+                state.settings.machines_dirty = false
+            }
+            if !keep_going {
+                if state.atlas.loaded && runner.is_open(ui.app.MAIN) {
+                    let _ = runner.with_window(ui.app.MAIN, |mut win| {
+                        state.atlas.release(mut win)
+                    })
+                }
+                break
+            }
+        }
+        }
+    }
+    0u8
+}

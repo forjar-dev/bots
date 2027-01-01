@@ -1,0 +1,477 @@
+/// Worktree path containment, symlink guards, git worktree creation, and diff preview helpers.
+namespace daemon.workers
+
+const DIFF_PREVIEW_MAX_BYTES: u64 = 16_384
+
+pub fn worktrees_dir(paths: daemon.storage.Paths) -> str {
+    "${paths.root}/worktrees"
+}
+
+/// Returns `true` if `root` itself is a symlink/missing/not-a-dir, or if ANY existing path
+/// segment between `root` and `target` is a symlink (also rejects `.`/`..` segments and escapes).
+/// Only inspects segments below `root` so OS symlinks above `root` (e.g. macOS `/var`) are allowed.
+pub fn has_symlink_from_root(root: str, target: str) -> bool needs { std.sys.Fs } {
+    if root.is_empty() || target.is_empty() || root.contains("\0") || target.contains("\0") {
+        return true
+    }
+    let root_norm = daemon.storage.trim_trailing_slashes(root)
+    let target_norm = daemon.storage.trim_trailing_slashes(target)
+    if root_norm.is_empty() || target_norm.is_empty() {
+        return true
+    }
+    let root_stat = try {
+        std.sys.Fs.lstat(root_norm)?
+    } catch {
+        std.sys.IoError { .. } => return true
+    }
+    if root_stat.kind == .Symlink || root_stat.kind != .Dir {
+        return true
+    }
+    if target_norm == root_norm {
+        return false
+    }
+    let prefix = if root_norm == "/" { "/" } else { "$root_norm/" }
+    if !target_norm.starts_with(prefix) {
+        return true
+    }
+    let rel = target_norm[prefix.len()..target_norm.len()].clone()
+    let cur = if root_norm == "/" { "" } else { root_norm.clone() }
+    for seg in std.text.split(rel, "/") {
+        if seg.is_empty() {
+            continue
+        }
+        if seg == "." || seg == ".." {
+            return true
+        }
+        cur = "$cur/$seg"
+        let seg_res: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.lstat(cur)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .NotFound {
+                    .None
+                } else {
+                    return true
+                }
+            }
+        }
+        if seg_res is .Some(st) {
+            if st.kind == .Symlink {
+                return true
+            }
+        } else {
+            return false
+        }
+    }
+    false
+}
+
+/// Checks that `base_dir`, every ancestor segment under `base_dir`, and `candidate` are NOT symlinks
+/// and that `candidate` resolves strictly inside `base_dir`.
+/// Fails closed (returns `false`) on any I/O error, missing base directory, or symlink escape.
+pub fn is_path_strictly_inside(base_dir: str, candidate: str) -> bool needs { std.sys.Fs } {
+    if candidate.is_empty() || base_dir.is_empty() || candidate.contains("\0") || base_dir.contains("\0") {
+        return false
+    }
+    if has_symlink_from_root(base_dir, candidate) {
+        return false
+    }
+    if daemon.storage.trim_trailing_slashes(candidate) == daemon.storage.trim_trailing_slashes(base_dir) {
+        return false
+    }
+    let resolved_base = try {
+        std.sys.Fs.resolve(base_dir)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    let resolved_cand = try {
+        std.sys.Fs.resolve(candidate)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    let prefix = if resolved_base.ends_with("/") { resolved_base.clone() } else { "$resolved_base/" }
+    resolved_cand.starts_with(prefix) && resolved_cand.len() > prefix.len()
+}
+
+/// Checks whether a not-yet-created path under `base_dir` has a safe non-symlink base and ancestors
+/// and does not already exist as a symlink.
+pub fn is_new_worktree_path_safe(base_dir: str, candidate: str) -> bool needs { std.sys.Fs } {
+    if candidate.is_empty() || base_dir.is_empty() || candidate.contains("\0") || base_dir.contains("\0") {
+        return false
+    }
+    if candidate.contains("..") {
+        return false
+    }
+    if has_symlink_from_root(base_dir, candidate) {
+        return false
+    }
+    if daemon.storage.trim_trailing_slashes(candidate) == daemon.storage.trim_trailing_slashes(base_dir) {
+        return false
+    }
+    let resolved_base = try {
+        std.sys.Fs.resolve(base_dir)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    let resolved_cand = try {
+        std.sys.Fs.resolve(candidate)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    let prefix = if resolved_base.ends_with("/") { resolved_base.clone() } else { "$resolved_base/" }
+    resolved_cand.starts_with(prefix) && resolved_cand.len() > prefix.len()
+}
+
+/// Returns `true` when `path` exists and `git -C <path> rev-parse --git-dir` exits 0.
+pub fn is_git_repo_dir(path: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    is_git_repo(path)
+}
+
+/// Creates and returns a private (`0700`) isolated scratch cwd at `${paths.run_dir()}/worker-cwd/$worker_id`
+/// after verifying `has_symlink_from_root(paths.root, ...)` is false.
+pub fn ensure_isolated_worker_scratch_dir(
+    paths: daemon.storage.Paths,
+    worker_id: str,
+) -> str needs { std.sys.Fs } fails { InvalidWorkerInputError } {
+    let safe_id = validate_worker_id(worker_id)?
+    let run_dir = paths.run_dir()
+    if has_symlink_from_root(paths.root, run_dir) {
+        fail InvalidWorkerInputError { reason: "run directory is a symlink or escapes daemon root" }
+    }
+    let scratch_root = "$run_dir/worker-cwd"
+    if has_symlink_from_root(paths.root, scratch_root) {
+        let root_exists = try {
+            let _ = std.sys.Fs.lstat(scratch_root)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if root_exists {
+            fail InvalidWorkerInputError { reason: "worker scratch root is a symlink or escapes daemon root" }
+        }
+    }
+    try {
+        daemon.storage.make_private_dir(scratch_root)?
+    } catch {
+        std.sys.IoError { path, .. } => fail InvalidWorkerInputError { reason: "failed to create worker scratch root: $path" }
+    }
+    let scratch_dir = "$scratch_root/$safe_id"
+    if has_symlink_from_root(paths.root, scratch_dir) || !is_new_worktree_path_safe(scratch_root, scratch_dir) {
+        fail InvalidWorkerInputError { reason: "worker scratch directory is a symlink or escapes run directory" }
+    }
+    try {
+        daemon.storage.make_private_dir(scratch_dir)?
+    } catch {
+        std.sys.IoError { path, .. } => fail InvalidWorkerInputError { reason: "failed to create worker scratch dir: $path" }
+    }
+    if has_symlink_from_root(paths.root, scratch_dir) || !is_path_strictly_inside(scratch_root, scratch_dir) {
+        fail InvalidWorkerInputError { reason: "worker scratch directory failed containment check" }
+    }
+    scratch_dir
+}
+
+fn is_git_repo(repo_path: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    if repo_path.trim().is_empty() {
+        return false
+    }
+    let exists = try {
+        std.sys.Fs.exists(repo_path)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    if !exists {
+        return false
+    }
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, repo_path)
+    std.sys.arg(mut cmd, "rev-parse")
+    std.sys.arg(mut cmd, "--git-dir")
+    cmd.timeout_ns = GIT_TIMEOUT_NS
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    out.status == (std.sys.Exit.Code { code: 0 })
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorktreeRecord {
+    pub mark: str
+    pub project: str
+    pub path: str
+    pub branch: str
+}
+
+/// Resolves the worktree's gitdir via `git -C <wt> rev-parse --git-dir`.
+pub fn worktree_gitdir(wt_path: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, wt_path)
+    std.sys.arg(mut cmd, "rev-parse")
+    std.sys.arg(mut cmd, "--git-dir")
+    cmd.timeout_ns = GIT_TIMEOUT_NS
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if out.status != (std.sys.Exit.Code { code: 0 }) {
+        return .None
+    }
+    let g = out.stdout.trim()
+    if g.is_empty() {
+        return .None
+    }
+    if g.starts_with("/") {
+        .Some(g)
+    } else {
+        .Some("$wt_path/$g")
+    }
+}
+
+/// Reads `<gitdir>/forjar-made` ownership record if present and valid.
+pub fn read_worktree_record(wt_path: str) -> Option<WorktreeRecord> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(gdir) = worktree_gitdir(wt_path) else { return .None }
+    let rec_path = "$gdir/forjar-made"
+    let raw = try {
+        std.sys.Fs.read_text(rec_path)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let rec = std.json.decode<WorktreeRecord>(raw) catch {
+        std.json.Bad { .. } => return .None
+    }
+    .Some(rec)
+}
+
+fn is_hex_commit_sha(raw: str) -> bool {
+    if raw.len() != 40 && raw.len() != 64 {
+        return false
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Resolves and verifies that `sha` names an existing Git commit in `repo_path`,
+/// returning its canonical lowercase full commit SHA.
+pub fn verify_git_commit(
+    repo_path: str,
+    sha: str,
+) -> str needs { std.sys.Process, std.sys.Fs } fails { InvalidWorkerInputError } {
+    let repo = repo_path.trim()
+    if !is_git_repo(repo) {
+        fail InvalidWorkerInputError { reason: "repo_path is not a git repository; cannot verify commit" }
+    }
+    let ref_str = sha.trim()
+    if ref_str.is_empty() || ref_str.starts_with("-") || ref_str.contains("\0") || ref_str.contains(" ") || ref_str.contains("\t") || ref_str.contains("\n") || ref_str.contains("\r") || ref_str.contains("..") {
+        fail InvalidWorkerInputError { reason: "invalid commit SHA '$ref_str'" }
+    }
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, repo)
+    std.sys.arg(mut cmd, "rev-parse")
+    std.sys.arg(mut cmd, "--verify")
+    std.sys.arg(mut cmd, "${ref_str}^{commit}")
+    cmd.timeout_ns = GIT_TIMEOUT_NS
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { path, .. } => fail InvalidWorkerInputError { reason: "failed to run git rev-parse ($path)" }
+    }
+    if out.status != (std.sys.Exit.Code { code: 0 }) {
+        fail InvalidWorkerInputError { reason: "commit not found in repository: $ref_str" }
+    }
+    let canonical = out.stdout.trim()
+    if !is_hex_commit_sha(canonical) {
+        fail InvalidWorkerInputError { reason: "git rev-parse returned unexpected commit SHA: $canonical" }
+    }
+    canonical
+}
+
+fn try_create_worktree_at(
+    paths: daemon.storage.Paths,
+    repo_path: str,
+    worker_id: str,
+    start_ref: str,
+) -> (str, str, str) needs { std.sys.Fs, std.sys.Process } fails { InvalidWorkerInputError } {
+    if !is_git_repo(repo_path) {
+        return ("", "", "")
+    }
+    let target_ref = if start_ref.trim().is_empty() { "HEAD" } else { start_ref.trim() }
+    if target_ref.starts_with("-") || target_ref.contains("\0") {
+        fail InvalidWorkerInputError { reason: "invalid worktree start ref: $target_ref" }
+    }
+    let wt_root = worktrees_dir(paths)
+    if has_symlink_from_root(paths.root, wt_root) {
+        let wt_exists = try {
+            let _ = std.sys.Fs.lstat(wt_root)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if wt_exists {
+            fail InvalidWorkerInputError { reason: "worktrees directory is a symlink or escapes daemon root" }
+        }
+    }
+    try {
+        daemon.storage.make_private_dir(wt_root)?
+    } catch {
+        std.sys.IoError { path, .. } => fail InvalidWorkerInputError { reason: "failed to create worktrees dir: $path" }
+    }
+    let wt_path = "$wt_root/$worker_id"
+    if has_symlink_from_root(paths.root, wt_path) || !is_new_worktree_path_safe(wt_root, wt_path) {
+        fail InvalidWorkerInputError { reason: "worktree path escapes worktrees directory or is a symlink" }
+    }
+    let branch = "forjar/$worker_id"
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, repo_path)
+    std.sys.arg(mut cmd, "worktree")
+    std.sys.arg(mut cmd, "add")
+    std.sys.arg(mut cmd, "-b")
+    std.sys.arg(mut cmd, branch)
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, wt_path)
+    std.sys.arg(mut cmd, target_ref)
+    cmd.timeout_ns = GIT_TIMEOUT_NS
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { path, .. } => fail InvalidWorkerInputError { reason: "failed to run git worktree add ($path)" }
+    }
+    if out.status != (std.sys.Exit.Code { code: 0 }) {
+        fail InvalidWorkerInputError { reason: "git worktree add failed: ${out.stderr.trim()}" }
+    }
+    let mark = daemon.storage.sha256_hex("$repo_path|$wt_path|$branch|$worker_id")
+    if worktree_gitdir(wt_path) is .Some(gdir) {
+        let rec = WorktreeRecord {
+            mark: mark.clone(),
+            project: repo_path.clone(),
+            path: wt_path.clone(),
+            branch: branch.clone(),
+        }
+        let _ = try {
+            daemon.storage.write_private_atomic("$gdir/forjar-made", std.json.encode(rec))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+    (wt_path, branch, mark)
+}
+
+fn parse_u64_ascii(raw: str) -> u64 {
+    let s = raw.trim()
+    if s.is_empty() || s == "-" {
+        return 0
+    }
+    std.num.parse_u64(s) catch {
+        std.Malformed { .. } | std.Overflow { .. } => 0
+    }
+}
+
+/// Returns compact diff stats (`git diff --numstat HEAD`) and a capped preview diff for a worker's worktree.
+pub fn worker_changes(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    worker_id: str,
+) -> WorkerChanges needs { std.sys.Fs, std.sys.Process } fails { WorkerNotFoundError, bsqlite.Error } {
+    let w = get_worker(mut db, worker_id)?
+    let empty = WorkerChanges {
+        worker_id: w.worker_id.clone(),
+        branch: w.branch.clone(),
+        worktree_path: w.worktree_path.clone(),
+        files_changed: 0,
+        additions: 0,
+        deletions: 0,
+        files: [],
+        diff_preview: "",
+    }
+    if w.worktree_path.is_empty() || has_symlink_from_root(paths.root, worktrees_dir(paths)) || has_symlink_from_root(paths.root, w.worktree_path) || !is_path_strictly_inside(worktrees_dir(paths), w.worktree_path) {
+        return empty
+    }
+    let diff_spec = if !w.base_sha.trim().is_empty() && !w.subject_sha.trim().is_empty() && !w.base_sha.trim().starts_with("-") && !w.subject_sha.trim().starts_with("-") {
+        "${w.base_sha.trim()}..${w.subject_sha.trim()}"
+    } else {
+        "HEAD"
+    }
+    let numstat_cmd = std.sys.command("git")
+    std.sys.arg(mut numstat_cmd, "-C")
+    std.sys.arg(mut numstat_cmd, w.worktree_path)
+    std.sys.arg(mut numstat_cmd, "diff")
+    std.sys.arg(mut numstat_cmd, "--numstat")
+    std.sys.arg(mut numstat_cmd, diff_spec)
+    numstat_cmd.timeout_ns = GIT_TIMEOUT_NS
+    let numstat_out = try {
+        std.sys.Process.run_status(numstat_cmd)?
+    } catch {
+        std.sys.IoError { .. } => return empty
+    }
+    if numstat_out.status != (std.sys.Exit.Code { code: 0 }) {
+        return empty
+    }
+    let files: Vec<WorkerFileChange> = []
+    let additions: u64 = 0
+    let deletions: u64 = 0
+    for line in numstat_out.stdout.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let cols = std.text.split(trimmed, "\t")
+        if cols.len() < 3 {
+            continue
+        }
+        let added = parse_u64_ascii(cols[0])
+        let deleted = parse_u64_ascii(cols[1])
+        let path = cols[2].clone()
+        additions += added
+        deletions += deleted
+        files.push(WorkerFileChange { path, added, deleted })
+    }
+    let diff_cmd = std.sys.command("git")
+    std.sys.arg(mut diff_cmd, "-C")
+    std.sys.arg(mut diff_cmd, w.worktree_path)
+    std.sys.arg(mut diff_cmd, "diff")
+    std.sys.arg(mut diff_cmd, diff_spec)
+    diff_cmd.timeout_ns = GIT_TIMEOUT_NS
+    let diff_preview = try {
+        let dout = std.sys.Process.run_status(diff_cmd)?
+        if dout.status == (std.sys.Exit.Code { code: 0 }) {
+            truncate_diff_preview(dout.stdout)
+        } else {
+            "diff unavailable: ${dout.stderr.trim()}"
+        }
+    } catch {
+        std.sys.IoError { path, .. } => "diff unavailable: failed to run git ($path)"
+    }
+    WorkerChanges {
+        worker_id: w.worker_id.clone(),
+        branch: w.branch.clone(),
+        worktree_path: w.worktree_path.clone(),
+        files_changed: files.len(),
+        additions,
+        deletions,
+        files,
+        diff_preview,
+    }
+}
+
+/// Truncates a git diff preview cleanly on a UTF-8 character boundary.
+pub fn truncate_diff_preview(raw: str) -> str {
+    if raw.len() > DIFF_PREVIEW_MAX_BYTES {
+        let end = raw.floor_char_boundary(DIFF_PREVIEW_MAX_BYTES)
+        raw[0..end].clone()
+    } else {
+        raw.clone()
+    }
+}

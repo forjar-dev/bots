@@ -1,0 +1,882 @@
+namespace daemon.wakes
+
+fn resolve_wake_activation(
+    mut db: bsqlite.Database,
+    wake_id: str,
+    approved: bool,
+    now: str,
+) -> WakeMutated needs { std.sys.Fs } fails { WakeNotFoundError, InvalidWakeInputError, bsqlite.Error } {
+    let current = get_wake(mut db, wake_id)?
+    let expected_revision = if approved {
+        wake_config_revision(current.kind, current.config_json, current.prompt)
+    } else {
+        ""
+    }
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let res: Option<WakeMutated> = .None
+    let not_found: Option<WakeNotFoundError> = .None
+    let invalid: Option<InvalidWakeInputError> = .None
+    let db_err: Option<bsqlite.Error> = try {
+        let mutated = resolve_wake_activation_in_tx(mut db, wake_id, expected_revision, approved, now)?
+        let _ = db.exec("COMMIT;")?
+        res = .Some(mutated)
+        .None
+    } catch {
+        WakeNotFoundError { wake_id: wid } => {
+            not_found = .Some(WakeNotFoundError { wake_id: wid })
+            .None
+        }
+        InvalidWakeInputError { reason } => {
+            invalid = .Some(InvalidWakeInputError { reason })
+            .None
+        }
+        e => .Some(e)
+    }
+    if res is .Some(mutated) {
+        return mutated
+    }
+    daemon.storage.rollback_quiet(mut db)
+    if not_found is .Some(e) { fail e }
+    if invalid is .Some(e) { fail e }
+    let .Some(err) = db_err else { fail bsqlite.Error.Transaction }
+    fail err
+}
+
+fn open_test_db(prefix: str) -> (std.r#test.TempDir, daemon.storage.Paths, bsqlite.Database) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    let tmp = std.r#test.TempDir.with_prefix(prefix)?
+    errdefer { std.r#test.TempDir.close_quiet(move tmp) }
+    let paths = daemon.storage.Paths.at(tmp.path())
+    daemon.storage.prepare(paths)?
+    let db = daemon.storage.open(paths)?
+    (move tmp, paths, move db)
+}
+
+test "cron wake parses valid 5-field expressions via pkg/schedule and rejects invalid ones" {
+    provide { std.sys.Host } {
+        let now = "2026-05-01T10:15:00Z"
+        let next = validate_config_and_next_run("cron", "{\"expr\":\"0 12 * * *\"}", now)?
+        assert next == "2026-05-01T12:00:00Z"
+
+        let preset = validate_config_and_next_run("cron", "{\"expr\":\"@hourly\"}", now)?
+        assert preset == "2026-05-01T11:00:00Z"
+
+        let bad_rejected = try {
+            let _ = validate_config_and_next_run("cron", "{\"expr\":\"99 25 * * *\"}", now)?
+            false
+        } catch {
+            InvalidWakeInputError { .. } => true
+        }
+        assert bad_rejected
+
+        let bad_date = try {
+            let _ = validate_config_and_next_run("cron", "{\"expr\":\"0 0 30 2 *\"}", now)?
+            false
+        } catch {
+            InvalidWakeInputError { .. } => true
+        }
+        assert bad_date
+    }
+}
+
+test "once_at validates RFC3339 and epoch seconds and rejects garbage" {
+    provide { std.sys.Host } {
+        let now = "2026-05-01T10:00:00Z"
+        let rfc = validate_config_and_next_run("once_at", "{\"at\":\"2026-05-02T09:30:00Z\"}", now)?
+        assert rfc == "2026-05-02T09:30:00Z"
+
+        let epoch = validate_config_and_next_run("once_at", "{\"at\":1777630000}", now)?
+        assert epoch.ends_with("Z")
+
+        let bad = try {
+            let _ = validate_config_and_next_run("once_at", "{\"at\":\"not-a-timestamp\"}", now)?
+            false
+        } catch {
+            InvalidWakeInputError { .. } => true
+        }
+        assert bad
+    }
+}
+
+test "validate_repo rejects flags, shell injection, traversal, and accepts owner/name" {
+    let ok_repo = validate_repo("acme/forjar-bots_2.0")?
+    assert ok_repo == "acme/forjar-bots_2.0"
+
+    let bad_inputs: Vec<str> = [
+        "-flag/repo",
+        "acme/-flag",
+        "acme/repo;id",
+        "acme/repo$(whoami)",
+        "../escape",
+        "acme/../repo",
+        "only-one-part",
+        "a/b/c",
+        "",
+    ]
+    for bad in bad_inputs {
+        let rejected = try {
+            let _ = validate_repo(bad)?
+            false
+        } catch {
+            InvalidWakeInputError { .. } => true
+        }
+        assert rejected
+    }
+}
+
+test "Full bot auto-activates wake while Ask bot creates pending approval until resolved" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-wakes-perm-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-05-01T10:00:00Z"
+        let full_bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-full"),
+            name: "FullBot",
+            permission: "full",
+        }, now)?
+        let ask_bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-ask"),
+            name: "AskBot",
+            permission: "ask",
+        }, now)?
+
+        let w_full = create_wake(mut db, CreateWakeParams {
+            wake_id: .Some("wk-full"),
+            bot_id: full_bot.bot.bot_id,
+            name: "Hourly full",
+            kind: "cron",
+            config_json: "{\"expr\":\"0 * * * *\"}",
+            prompt: "check queue",
+        }, now)?
+        assert w_full.wake.enabled
+        assert w_full.wake.status == "active"
+        assert w_full.approval.is_none()
+
+        let w_ask = create_wake(mut db, CreateWakeParams {
+            wake_id: .Some("wk-ask"),
+            bot_id: ask_bot.bot.bot_id,
+            name: "Once ask",
+            kind: "once_at",
+            config_json: "{\"at\":\"2026-05-02T09:00:00Z\"}",
+            prompt: "remind owner",
+        }, now)?
+        assert !w_ask.wake.enabled
+        assert w_ask.wake.status == "needs_approval"
+        assert w_ask.approval.is_some()
+        let .Some(apr) = w_ask.approval else { assert false; return }
+        assert apr.kind == "wake_activation"
+        assert apr.status == "pending"
+
+        // Toggling a needs_approval wake to enabled=true must fail cleanly.
+        let toggle_blocked = try {
+            let _ = toggle_wake(mut db, ToggleWakeParams { wake_id: "wk-ask", enabled: true }, now)?
+            false
+        } catch {
+            InvalidWakeInputError { .. } => true
+            e => fail e
+        }
+        assert toggle_blocked
+
+        // Approving activates the wake cleanly.
+        let activated = resolve_wake_activation(mut db, "wk-ask", true, now)?
+        assert activated.wake.enabled
+        assert activated.wake.status == "active"
+        assert activated.event.event_type == protocol.EVENT_WAKE_UPDATED
+    }
+}
+
+test "pr_watch uses separate cursors, blocks self-loops, and never auto-closes ticket on merge" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-wakes-pr-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-05-01T10:00:00Z"
+        let bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-pr"),
+            name: "PrBot",
+            permission: "full",
+        }, now)?
+
+        // Seed ticket + linked PR directly via SQL so daemon.wakes avoids importing daemon.tickets.
+        let _ = db.exec_params(
+            "INSERT INTO tickets (ticket_id, number, key_prefix, bot_id, chat_id, title, status, created_at, updated_at) VALUES ('tkt-pr', 1, 'FB', ?1, ?2, 'PR ticket', 'working', ?3, ?3)",
+            [daemon.storage.text(bot.bot.bot_id), daemon.storage.text(bot.home_chat_id), daemon.storage.text(now)],
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO ticket_prs (ticket_id, repo, number, title, worker_id, merged, created_at) VALUES ('tkt-pr', 'acme/app', 42, 'Fix bug', NULL, 0, ?1)",
+            [daemon.storage.text(now)],
+        )?
+
+        let created = create_wake(mut db, CreateWakeParams {
+            wake_id: .Some("wk-pr"),
+            bot_id: bot.bot.bot_id,
+            ticket_id: .Some("tkt-pr"),
+            name: "Watch PR 42",
+            kind: "pr_watch",
+            config_json: "{\"repo\":\"acme/app\",\"number\":42,\"bot_actor_marker\":\"forjar-bot\"}",
+            prompt: "report status",
+        }, now)?
+        assert created.wake.enabled
+
+        // 1. Initial poll fires ONCE.
+        let s1 = daemon.tickets.PrSnapshot {
+            repo: "acme/app",
+            number: 42,
+            head_sha: "sha1",
+            checks_hash: "chk1",
+            latest_review_id: "rev1",
+            latest_review_author: "alice",
+            latest_comment_id: "cmt1",
+            latest_comment_author: "bob",
+            state: "OPEN",
+            merged: false,
+            checks_passed: 1,
+            checks_total: 2,
+        }
+        let r1 = evaluate_pr_poll(mut db, "wk-pr", s1, "2026-05-01T10:01:00Z")?
+        assert r1.fired
+        assert r1.wake_bot
+
+        // 2. Identical poll does NOT re-fire.
+        let r2 = evaluate_pr_poll(mut db, "wk-pr", s1, "2026-05-01T10:02:00Z")?
+        assert !r2.fired
+        assert !r2.wake_bot
+
+        // 3. Bot's own SHA and own comment/review are ignored (anti-self-loop!).
+        let _ = record_bot_turn_sha(mut db, "wk-pr", "sha-bot")?
+        let s_self = daemon.tickets.PrSnapshot {
+            repo: "acme/app",
+            number: 42,
+            head_sha: "sha-bot",
+            checks_hash: "chk1",
+            latest_review_id: "rev-bot",
+            latest_review_author: "forjar-bot",
+            latest_comment_id: "cmt-bot",
+            latest_comment_author: "forjar-bot[bot]",
+            state: "OPEN",
+            merged: false,
+            checks_passed: 1,
+            checks_total: 2,
+        }
+        let r_self = evaluate_pr_poll(mut db, "wk-pr", s_self, "2026-05-01T10:03:00Z")?
+        assert !r_self.fired
+        assert !r_self.wake_bot
+
+        // 4. New external review fires ONCE.
+        let s_rev = daemon.tickets.PrSnapshot {
+            repo: "acme/app",
+            number: 42,
+            head_sha: "sha-bot",
+            checks_hash: "chk1",
+            latest_review_id: "rev-human-2",
+            latest_review_author: "reviewer",
+            latest_comment_id: "cmt-bot",
+            latest_comment_author: "forjar-bot[bot]",
+            state: "OPEN",
+            merged: false,
+            checks_passed: 1,
+            checks_total: 2,
+        }
+        let r_rev = evaluate_pr_poll(mut db, "wk-pr", s_rev, "2026-05-01T10:04:00Z")?
+        assert r_rev.fired
+        assert r_rev.wake.last_event == "review:rev-human-2"
+
+        // 5. Merge transitions merged=1 on ticket_prs, fires wake, appends TicketEvent,
+        //    and NEVER auto-closes the Ticket!
+        let s_merged = daemon.tickets.PrSnapshot {
+            repo: "acme/app",
+            number: 42,
+            head_sha: "sha-bot",
+            checks_hash: "chk2",
+            latest_review_id: "rev-human-2",
+            latest_review_author: "reviewer",
+            latest_comment_id: "cmt-bot",
+            latest_comment_author: "forjar-bot[bot]",
+            state: "MERGED",
+            merged: true,
+            merged_at: "2026-05-01T10:05:00Z",
+            checks_passed: 2,
+            checks_total: 2,
+        }
+        let r_merged = evaluate_pr_poll(mut db, "wk-pr", s_merged, "2026-05-01T10:05:00Z")?
+        assert r_merged.fired
+        assert r_merged.wake_bot
+        assert r_merged.wake.last_event == "pr_merged"
+        assert r_merged.notice_block.is_some()
+        let .Some(blk) = r_merged.notice_block else { assert false; return }
+        assert blk.kind == "TicketEvent"
+
+        // Ticket PR marked merged = 1.
+        let pr_rows = db.query("SELECT merged FROM ticket_prs WHERE ticket_id = 'tkt-pr' AND repo = 'acme/app' AND number = 42")?
+        assert daemon.storage.cell_u64(pr_rows, 0, 0) == 1
+
+        // Ticket MUST still be open ('working'), NEVER auto-closed!
+        let tkt_rows = db.query("SELECT status FROM tickets WHERE ticket_id = 'tkt-pr'")?
+        assert daemon.storage.cell_text(tkt_rows, 0, 0) == "working"
+
+        // Repeating merged poll does NOT re-fire.
+        let r_merged_dup = evaluate_pr_poll(mut db, "wk-pr", s_merged, "2026-05-01T10:06:00Z")?
+        assert !r_merged_dup.fired
+    }
+}
+
+test "parse_gh_pr_json parses rollup, review/comment authors, and merge state" {
+    let raw = """
+    {
+      "headRefOid": "deadbeef",
+      "state": "OPEN",
+      "mergedAt": null,
+      "url": "https://github.com/acme/app/pull/7",
+      "statusCheckRollup": [
+        {"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"},
+        {"name": "lint", "status": "COMPLETED", "conclusion": "FAILURE"}
+      ],
+      "reviews": [
+        {"id": "R1", "author": {"login": "octocat"}}
+      ],
+      "comments": [
+        {"id": "C1", "author": {"login": "forjar-bot"}}
+      ]
+    }
+    """
+    let snap = daemon.tickets.parse_gh_pr_json("acme/app", 7, raw)?
+    assert snap.head_sha == "deadbeef"
+    assert snap.checks_passed == 1
+    assert snap.checks_total == 2
+    assert !snap.checks_hash.is_empty()
+    assert snap.latest_review_id == "R1"
+    assert snap.latest_review_author == "octocat"
+    assert snap.latest_comment_id == "C1"
+    assert snap.latest_comment_author == "forjar-bot"
+    assert !snap.merged
+    assert snap.url == "https://github.com/acme/app/pull/7"
+}
+
+test "run_wake_now rejects needs_approval and denied wakes without firing or appending notices" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-wakes-run-gate-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-05-01T10:00:00Z"
+        let ask_bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-ask-run"),
+            name: "AskRun",
+            permission: "ask",
+        }, now)?
+        let w = create_wake(mut db, CreateWakeParams {
+            wake_id: .Some("wk-run-gate"),
+            bot_id: ask_bot.bot.bot_id,
+            name: "Blocked wake",
+            kind: "cron",
+            config_json: "{\"expr\":\"0 * * * *\"}",
+            prompt: "ping",
+        }, now)?
+        assert w.wake.status == "needs_approval"
+        let blocks_before = (daemon.chats.list_blocks(mut db, ask_bot.home_chat_id, 0, 50)?).len()
+
+        let blocked_pending = try {
+            let _ = run_wake_now(mut db, "wk-run-gate", .None, .None, now)?
+            false
+        } catch {
+            InvalidWakeInputError { .. } => true
+            e => fail e
+        }
+        assert blocked_pending
+        assert (daemon.chats.list_blocks(mut db, ask_bot.home_chat_id, 0, 50)?).len() == blocks_before
+
+        let denied = resolve_wake_activation(mut db, "wk-run-gate", false, now)?
+        assert denied.wake.status == "denied"
+
+        let blocked_denied = try {
+            let _ = run_wake_now(mut db, "wk-run-gate", .None, .None, now)?
+            false
+        } catch {
+            InvalidWakeInputError { .. } => true
+            e => fail e
+        }
+        assert blocked_denied
+        assert (daemon.chats.list_blocks(mut db, ask_bot.home_chat_id, 0, 50)?).len() == blocks_before
+    }
+}
+
+test "update_wake re-gates Ask-mode wakes on prompt or config_json edits and preserves name-only edits" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-wakes-regate-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-05-01T10:00:00Z"
+        let ask_bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-ask-rg"),
+            name: "AskRegate",
+            permission: "ask",
+        }, now)?
+        let _ = create_wake(mut db, CreateWakeParams {
+            wake_id: .Some("wk-rg"),
+            bot_id: ask_bot.bot.bot_id,
+            name: "Initial",
+            kind: "cron",
+            config_json: "{\"expr\":\"0 9 * * *\"}",
+            prompt: "morning",
+        }, now)?
+        let _ = resolve_wake_activation(mut db, "wk-rg", true, now)?
+
+        // Name-only edit keeps wake active without a new approval.
+        let renamed = update_wake(mut db, UpdateWakeParams {
+            wake_id: "wk-rg",
+            name: .Some("Renamed"),
+        }, now)?
+        assert renamed.wake.enabled
+        assert renamed.wake.status == "active"
+        assert renamed.approval.is_none()
+
+        // Prompt edit resets to needs_approval and creates a fresh wake_activation approval.
+        let prompt_edit = update_wake(mut db, UpdateWakeParams {
+            wake_id: "wk-rg",
+            prompt: .Some("changed prompt"),
+        }, now)?
+        assert !prompt_edit.wake.enabled
+        assert prompt_edit.wake.status == "needs_approval"
+        assert prompt_edit.approval.is_some()
+        let .Some(apr1) = prompt_edit.approval else { assert false; return }
+        assert apr1.kind == "wake_activation"
+        assert apr1.status == "pending"
+
+        // Re-approve, then edit config_json -> re-gates again.
+        let _ = resolve_wake_activation(mut db, "wk-rg", true, now)?
+        let cfg_edit = update_wake(mut db, UpdateWakeParams {
+            wake_id: "wk-rg",
+            config_json: .Some("{\"expr\":\"0 12 * * *\"}"),
+        }, now)?
+        assert !cfg_edit.wake.enabled
+        assert cfg_edit.wake.status == "needs_approval"
+        assert cfg_edit.approval.is_some()
+    }
+}
+
+test "next_wake_timeout_ns returns None when idle and EVENT_WAKE_FIRED includes desktop sync fields" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-wakes-timer-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-05-01T10:00:00Z"
+        assert next_wake_timeout_ns(mut db, now)?.is_none()
+
+        let bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-tm"),
+            name: "TimerBot",
+            permission: "full",
+        }, now)?
+        let _ = create_wake(mut db, CreateWakeParams {
+            wake_id: .Some("wk-tm"),
+            bot_id: bot.bot.bot_id,
+            name: "Due soon",
+            kind: "once_at",
+            config_json: "{\"at\":\"2026-05-01T10:00:30Z\"}",
+            prompt: "tick",
+        }, now)?
+        let wait_opt = next_wake_timeout_ns(mut db, now)?
+        assert wait_opt == .Some(30_000_000_000)
+
+        let fired = sweep_due_wakes(mut db, "2026-05-01T10:00:31Z")?
+        assert fired.len() == 1
+        let ev_payload = fired[0].events[0].payload_json
+        assert ev_payload.contains("\"wake_id\":\"wk-tm\"")
+        assert ev_payload.contains("\"bot_id\":\"bot-tm\"")
+        assert ev_payload.contains("\"chat_id\":")
+        assert ev_payload.contains("\"ticket_id\":")
+        assert ev_payload.contains("\"event\":\"scheduled\"")
+        assert ev_payload.contains("\"note\":")
+        assert ev_payload.contains("\"last_event\":\"scheduled\"")
+        assert ev_payload.contains("\"last_note\":")
+        assert ev_payload.contains("\"status\":\"completed\"")
+        assert ev_payload.contains("\"enabled\":false")
+
+        // After the one-shot wake completes, zero enabled wakes remain -> infinite sleep (.None).
+        assert next_wake_timeout_ns(mut db, "2026-05-01T10:00:31Z")?.is_none()
+    }
+}
+
+test "hydrate_pr_cursor suppresses noisy first poll and sweep_due_wakes skips paused bots" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-wakes-hydrate-pause-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-05-01T10:00:00Z"
+        let bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-hp"),
+            name: "HydratePause",
+            permission: "full",
+            paused: true,
+        }, now)?
+
+        // 1. Paused bot's due scheduled wake MUST be skipped cleanly.
+        let _ = create_wake(mut db, CreateWakeParams {
+            wake_id: .Some("wk-paused"),
+            bot_id: bot.bot.bot_id.clone(),
+            name: "Paused wake",
+            kind: "once_at",
+            config_json: "{\"at\":\"2026-05-01T10:00:00Z\"}",
+            prompt: "should skip",
+        }, now)?
+        let skipped = sweep_due_wakes(mut db, "2026-05-01T10:01:00Z")?
+        assert skipped.is_empty()
+        assert get_wake(mut db, "wk-paused")?.enabled
+        // Paused bot's due wake must NOT cause 1 Hz spin in next_wake_timeout_ns.
+        assert next_wake_timeout_ns(mut db, "2026-05-01T10:01:00Z")?.is_none()
+
+        // 2. hydrate_pr_cursor records baseline snapshot so an unchanged poll does not fire.
+        let _ = create_wake(mut db, CreateWakeParams {
+            wake_id: .Some("wk-hyd"),
+            bot_id: bot.bot.bot_id,
+            name: "Hydrated PR",
+            kind: "pr_watch",
+            config_json: "{\"repo\":\"acme/app\",\"number\":99}",
+        }, now)?
+        let base_snap = daemon.tickets.PrSnapshot {
+            repo: "acme/app",
+            number: 99,
+            head_sha: "base-sha",
+            checks_hash: "base-chk",
+            latest_review_id: "r1",
+            latest_review_author: "alice",
+            latest_comment_id: "c1",
+            latest_comment_author: "bob",
+            state: "OPEN",
+            merged: false,
+        }
+        let _ = hydrate_pr_cursor(mut db, "wk-hyd", base_snap)?
+        let res = evaluate_pr_poll(mut db, "wk-hyd", base_snap, "2026-05-01T10:02:00Z")?
+        assert !res.fired
+        assert !res.wake_bot
+    }
+}
+
+test "pause_pr_watches_for_ticket pauses active watches and record_pr_watch_poll_error keeps transient errors active" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-wakes-pr-resilience-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-05-01T10:00:00Z"
+        let bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-prr"),
+            name: "PrResilience",
+            permission: "full",
+        }, now)?
+        let _ = daemon.tickets.create_ticket(mut db, daemon.tickets.CreateTicketParams {
+            ticket_id: .Some("tkt-prr"),
+            bot_id: bot.bot.bot_id.clone(),
+            chat_id: .Some(bot.home_chat_id.clone()),
+            title: "Watch resilience",
+        }, now)?
+        let _ = create_wake(mut db, CreateWakeParams {
+            wake_id: .Some("wk-prr"),
+            bot_id: bot.bot.bot_id.clone(),
+            ticket_id: .Some("tkt-prr"),
+            name: "PR 10",
+            kind: "pr_watch",
+            config_json: "{\"repo\":\"acme/app\",\"number\":10}",
+        }, now)?
+
+        // Transient timeout keeps status = "active" with last_note + backoff.
+        let s1 = record_pr_watch_poll_error(mut db, "wk-prr", "i/o timeout connecting to github", now)?
+        assert s1 == "active"
+        let w1 = get_wake(mut db, "wk-prr")?
+        assert w1.status == "active"
+        assert w1.last_note.contains("timeout")
+
+        // Auth/401 error moves status to "auth_required".
+        let s2 = record_pr_watch_poll_error(mut db, "wk-prr", "HTTP 401: Bad credentials", now)?
+        assert s2 == "auth_required"
+        assert get_wake(mut db, "wk-prr")?.status == "auth_required"
+
+        // Re-activate and pause via ticket close helper.
+        set_wake_poll_status(mut db, "wk-prr", "active", "Watching")?
+        let paused = pause_pr_watches_for_ticket(mut db, "tkt-prr", "2026-05-01T10:05:00Z")?
+        assert paused.len() == 1
+        assert !paused[0].wake.enabled
+        assert paused[0].wake.status == "paused"
+        assert paused[0].event.event_type == protocol.EVENT_WAKE_UPDATED
+    }
+}
+
+test "disabling unapproved or denied wake preserves status, edit withdraws stale approval, and revision mismatch blocks activation" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-wakes-act-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-05-01T10:00:00Z"
+        let ask_bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-h3"),
+            name: "AskH3",
+            permission: "ask",
+        }, now)?
+
+        // 1. Disabling a needs_approval wake preserves status and keeps toggle(true) blocked.
+        let created = create_wake(mut db, CreateWakeParams {
+            wake_id: .Some("wk-h3"),
+            bot_id: ask_bot.bot.bot_id.clone(),
+            name: "H3 wake",
+            kind: "cron",
+            config_json: "{\"expr\":\"0 9 * * *\"}",
+            prompt: "initial prompt",
+        }, now)?
+        let .Some(apr1) = created.approval else { assert false; return }
+        let rev1 = wake_config_revision("cron", "{\"expr\":\"0 9 * * *\"}", "initial prompt")
+        assert apr1.payload_json.contains("\"config_revision\":\"$rev1\"")
+
+        let disabled_pending = toggle_wake(mut db, ToggleWakeParams { wake_id: "wk-h3", enabled: false }, now)?
+        assert !disabled_pending.wake.enabled
+        assert disabled_pending.wake.status == "needs_approval"
+
+        let enable_pending_blocked = try {
+            let _ = toggle_wake(mut db, ToggleWakeParams { wake_id: "wk-h3", enabled: true }, now)?
+            false
+        } catch {
+            InvalidWakeInputError { .. } => true
+            e => fail e
+        }
+        assert enable_pending_blocked
+
+        // 2. Disabling a denied wake preserves status and keeps toggle(true) blocked.
+        let _ = create_wake(mut db, CreateWakeParams {
+            wake_id: .Some("wk-h3-deny"),
+            bot_id: ask_bot.bot.bot_id.clone(),
+            name: "Denied wake",
+            kind: "once_at",
+            config_json: "{\"at\":\"2026-05-02T09:00:00Z\"}",
+            prompt: "nope",
+        }, now)?
+        let denied = resolve_wake_activation(mut db, "wk-h3-deny", false, now)?
+        assert denied.wake.status == "denied"
+        let disabled_denied = toggle_wake(mut db, ToggleWakeParams { wake_id: "wk-h3-deny", enabled: false }, now)?
+        assert !disabled_denied.wake.enabled
+        assert disabled_denied.wake.status == "denied"
+
+        let enable_denied_blocked = try {
+            let _ = toggle_wake(mut db, ToggleWakeParams { wake_id: "wk-h3-deny", enabled: true }, now)?
+            false
+        } catch {
+            InvalidWakeInputError { .. } => true
+            e => fail e
+        }
+        assert enable_denied_blocked
+
+        // 3. Editing a needs_approval wake withdraws apr1 and creates apr2 with the new config_revision.
+        let edited = update_wake(mut db, UpdateWakeParams {
+            wake_id: "wk-h3",
+            prompt: .Some("updated prompt"),
+        }, "2026-05-01T10:05:00Z")?
+        let .Some(apr2) = edited.approval else { assert false; return }
+        let rev2 = wake_config_revision("cron", "{\"expr\":\"0 9 * * *\"}", "updated prompt")
+        assert rev2 != rev1
+        assert apr2.approval_id != apr1.approval_id
+        assert apr2.payload_json.contains("\"config_revision\":\"$rev2\"")
+        assert daemon.storage.cell_text(db.query_params("SELECT status FROM approvals WHERE approval_id = ?1", [daemon.storage.text(apr1.approval_id)])?, 0, 0) == "withdrawn"
+        assert daemon.storage.cell_text(db.query_params("SELECT status FROM approvals WHERE approval_id = ?1", [daemon.storage.text(apr2.approval_id)])?, 0, 0) == "pending"
+
+        let saw_withdrawn_event = false
+        for ev in edited.events {
+            if ev.event_type == protocol.EVENT_APPROVAL_RESOLVED && ev.entity_id == apr1.approval_id {
+                saw_withdrawn_event = true
+            }
+        }
+        assert saw_withdrawn_event
+
+        // Resolving withdrawn apr1 must fail with ApprovalAlreadyResolvedError.
+        let apr1_rejected = try {
+            let _ = daemon.approvals.resolve_approval_in_tx(mut db, apr1.approval_id, "{\"decision\":\"allow\"}", "2026-05-01T10:06:00Z")?
+            false
+        } catch {
+            daemon.approvals.ApprovalAlreadyResolvedError { .. } => true
+            e => fail e
+        }
+        assert apr1_rejected
+
+        // Stale or empty revision on approve fails and leaves wake inactive.
+        let _ = db.exec("BEGIN IMMEDIATE;")?
+        let stale_rejected = try {
+            let _ = resolve_wake_activation_in_tx(mut db, "wk-h3", rev1, true, "2026-05-01T10:06:00Z")?
+            false
+        } catch {
+            InvalidWakeInputError { .. } => true
+            e => fail e
+        }
+        let _ = db.exec("ROLLBACK;")?
+        assert stale_rejected
+        assert !get_wake(mut db, "wk-h3")?.enabled
+        assert get_wake(mut db, "wk-h3")?.status == "needs_approval"
+
+        let _ = db.exec("BEGIN IMMEDIATE;")?
+        let empty_rejected = try {
+            let _ = resolve_wake_activation_in_tx(mut db, "wk-h3", "", true, "2026-05-01T10:06:00Z")?
+            false
+        } catch {
+            InvalidWakeInputError { .. } => true
+            e => fail e
+        }
+        let _ = db.exec("ROLLBACK;")?
+        assert empty_rejected
+        assert !get_wake(mut db, "wk-h3")?.enabled
+        assert get_wake(mut db, "wk-h3")?.status == "needs_approval"
+
+        // Matching revision approves atomically with resolve_approval_in_tx.
+        let _ = db.exec("BEGIN IMMEDIATE;")?
+        let _ = daemon.approvals.resolve_approval_in_tx(mut db, apr2.approval_id, "{\"decision\":\"allow\"}", "2026-05-01T10:06:00Z")?
+        let activated = resolve_wake_activation_in_tx(mut db, "wk-h3", rev2, true, "2026-05-01T10:06:00Z")?
+        let _ = db.exec("COMMIT;")?
+        assert activated.wake.enabled
+        assert activated.wake.status == "active"
+
+        // Re-resolving an active wake must fail.
+        let _ = db.exec("BEGIN IMMEDIATE;")?
+        let active_rejected = try {
+            let _ = resolve_wake_activation_in_tx(mut db, "wk-h3", rev2, true, "2026-05-01T10:07:00Z")?
+            false
+        } catch {
+            InvalidWakeInputError { .. } => true
+            e => fail e
+        }
+        let _ = db.exec("ROLLBACK;")?
+        assert active_rejected
+
+        // 4. Editing a needs_approval wake even after bot switched to full withdraws the stale approval.
+        let wk_switch = create_wake(mut db, CreateWakeParams {
+            wake_id: .Some("wk-h3-switch"),
+            bot_id: ask_bot.bot.bot_id.clone(),
+            name: "Switch wake",
+            kind: "cron",
+            config_json: "{\"expr\":\"0 8 * * *\"}",
+            prompt: "before",
+        }, now)?
+        let .Some(apr_sw) = wk_switch.approval else { assert false; return }
+        let _ = db.exec_params("UPDATE bots SET permission = 'full' WHERE bot_id = ?1", [daemon.storage.text(ask_bot.bot.bot_id)])?
+        let sw_edited = update_wake(mut db, UpdateWakeParams {
+            wake_id: "wk-h3-switch",
+            prompt: .Some("after"),
+        }, "2026-05-01T10:08:00Z")?
+        assert sw_edited.approval.is_none()
+        assert daemon.storage.cell_text(db.query_params("SELECT status FROM approvals WHERE approval_id = ?1", [daemon.storage.text(apr_sw.approval_id)])?, 0, 0) == "withdrawn"
+    }
+}
+
+test "delete_wake withdraws pending wake_activation approvals in the same transaction and returns withdrawn events" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-wakes-del-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-05-01T10:00:00Z"
+        let ask_bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-del"),
+            name: "AskDel",
+            permission: "ask",
+        }, now)?
+        let created = create_wake(mut db, CreateWakeParams {
+            wake_id: .Some("wk-del"),
+            bot_id: ask_bot.bot.bot_id.clone(),
+            name: "Pending delete",
+            kind: "cron",
+            config_json: "{\"expr\":\"0 9 * * *\"}",
+            prompt: "run report",
+        }, now)?
+        let .Some(apr) = created.approval else { assert false; return }
+        assert apr.status == "pending"
+
+        let deleted = delete_wake(mut db, "wk-del", "2026-05-01T10:05:00Z")?
+        assert deleted.wake_id == "wk-del"
+        assert deleted.events.len() == 2
+        assert deleted.events[0].event_type == protocol.EVENT_WAKE_DELETED
+        assert deleted.events[1].event_type == protocol.EVENT_APPROVAL_RESOLVED
+        assert deleted.events[1].entity_id == apr.approval_id
+
+        let apr_status = daemon.storage.cell_text(
+            db.query_params("SELECT status FROM approvals WHERE approval_id = ?1", [daemon.storage.text(apr.approval_id)])?,
+            0,
+            0,
+        )
+        assert apr_status == "withdrawn"
+    }
+}
+
+test "parse_pr_snapshot_json parses gh stdout for a PrWatchTarget" {
+    let target = parse_pr_watch_target("{\"repo\":\"acme/app\",\"number\":7}")?
+    let snap = parse_pr_snapshot_json(target, "{\"headRefOid\":\"abc123\",\"state\":\"OPEN\",\"mergedAt\":null,\"url\":\"https://github.com/acme/app/pull/7\"}")?
+    assert snap.repo == "acme/app"
+    assert snap.number == 7
+    assert snap.head_sha == "abc123"
+    assert !snap.merged
+}
+
+test "a wake cannot link a missing ticket or another bot's chat, and a bot cannot resume a paused wake" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-wakes-links-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-05-01T10:00:00Z"
+        let _ = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams { bot_id: .Some("bot-a"), name: "A", permission: "full" }, now)?
+        let other = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams { bot_id: .Some("bot-b"), name: "B", permission: "full" }, now)?
+
+        let missing = try {
+            let _ = create_wake(mut db, CreateWakeParams { bot_id: "bot-a", ticket_id: .Some("tkt-none"), name: "W", kind: "cron", config_json: "{\"expr\":\"0 9 * * *\"}" }, now)?
+            false
+        } catch {
+            daemon.tickets.TicketNotFoundError { .. } => true
+            err => fail err
+        }
+        assert missing
+
+        let foreign_chat = try {
+            let _ = create_wake(mut db, CreateWakeParams { bot_id: "bot-a", chat_id: .Some(other.home_chat_id), name: "W", kind: "cron", config_json: "{\"expr\":\"0 9 * * *\"}" }, now)?
+            false
+        } catch {
+            InvalidWakeInputError { .. } => true
+            err => fail err
+        }
+        assert foreign_chat
+        assert list_wakes(mut db, ListWakesParams {})?.is_empty()
+
+        let blank = create_wake(mut db, CreateWakeParams { wake_id: .Some("wk-a"), bot_id: "bot-a", ticket_id: .Some("  "), name: "W", kind: "cron", config_json: "{\"expr\":\"0 9 * * *\"}" }, now)?
+        assert blank.wake.ticket_id.is_none()
+        assert blank.wake.enabled
+
+        let relink = try {
+            let _ = update_wake(mut db, UpdateWakeParams { wake_id: "wk-a", ticket_id: .Some("tkt-none") }, now)?
+            false
+        } catch {
+            daemon.tickets.TicketNotFoundError { .. } => true
+            err => fail err
+        }
+        assert relink
+
+        let _ = toggle_wake(mut db, ToggleWakeParams { wake_id: "wk-a", enabled: false }, now)?
+        let blocked = try {
+            let _ = toggle_wake(mut db, ToggleWakeParams { wake_id: "wk-a", enabled: true, actor: "bot" }, now)?
+            false
+        } catch {
+            InvalidWakeInputError { .. } => true
+            err => fail err
+        }
+        assert blocked
+        assert get_wake(mut db, "wk-a")?.status == "paused"
+        assert toggle_wake(mut db, ToggleWakeParams { wake_id: "wk-a", enabled: true }, now)?.wake.status == "active"
+    }
+}

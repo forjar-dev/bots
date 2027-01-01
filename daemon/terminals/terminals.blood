@@ -1,0 +1,573 @@
+/// Owner-only interactive PTY shells backed by `pkg/pty`, streamed raw over `FrameKind.TerminalBytes`.
+namespace daemon.terminals
+
+pub const MAX_TERMINALS: u64 = 16
+pub const MIN_DIM: u16 = 1
+pub const MAX_DIM: u16 = 500
+pub const READ_CHUNK_BYTES: u64 = 65536
+pub const MAX_READ_BYTES_PER_CALL: u64 = 262_144
+pub const RING_BUFFER_MAX_BYTES: u64 = 65536
+pub const MAX_PTY_OUTBOX_BYTES: u64 = 4_194_304
+
+@derive(std.Eq, std.Show)
+pub struct TerminalNotFoundError {
+    pub terminal_id: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct TerminalAlreadyExistsError {
+    pub terminal_id: str
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct TerminalLimitReachedError {
+    pub active: u64
+    pub limit: u64
+}
+
+@derive(std.Eq, std.Show)
+pub struct InvalidTerminalInputError {
+    pub reason: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TerminalInfo {
+    pub terminal_id: str
+    pub shell: str
+    pub cwd: str
+    pub rows: u16
+    pub cols: u16
+    pub pid: u32
+    pub owner_only: bool = true
+    pub alive: bool = true
+    pub exit_code: Option<i32> = .None
+    pub created_at: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct OpenTerminalParams {
+    pub terminal_id: Option<str> = .None
+    pub cwd: str = ""
+    pub rows: u16 = 24
+    pub cols: u16 = 80
+    pub shell: str = ""
+    pub effective_path: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ResizeTerminalParams {
+    pub terminal_id: str
+    pub rows: u16
+    pub cols: u16
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CloseTerminalParams {
+    pub terminal_id: str
+}
+
+pub struct OwnerTerminal {
+    pub id_bytes: [u8; 16]
+    pub info: TerminalInfo
+    pub poll_token: u64
+    pub master_fd: i32
+    priv pty_handle: Option<pty.Pty>
+    priv outbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv outbox_sent: u64 = 0
+    priv ring: Vec<u8> = []
+}
+
+/// Finds the first safe byte offset `>= min_start` that does not begin mid-UTF-8 character
+/// or mid-ANSI CSI escape sequence (`ESC [ <params> <final>`).
+pub fn find_safe_ring_start(data: [u8], min_start: u64) -> u64 {
+    let n = data.len()
+    if min_start == 0u64 || min_start >= n {
+        return min_start
+    }
+    let pos = min_start
+    // 1. Check if `min_start` lands inside an ANSI CSI sequence started within the preceding 64 bytes.
+    let lookback_start: u64 = if min_start > 64u64 { min_start - 64u64 } else { 0u64 }
+    let inside_csi = false
+    let idx = min_start
+    while idx > lookback_start {
+        idx -= 1u64
+        let b = data[idx]
+        if b == 0x0Au8 || b == 0x0Du8 {
+            break
+        }
+        if b == 0x1Bu8 {
+            if idx + 1u64 < n && data[idx + 1u64] == 0x5Bu8 {
+                let all_params = true
+                let k = idx + 2u64
+                while k < min_start {
+                    let kb = data[k]
+                    if kb < 0x20u8 || kb > 0x3Fu8 {
+                        all_params = false
+                        break
+                    }
+                    k += 1u64
+                }
+                if all_params {
+                    inside_csi = true
+                }
+            }
+            break
+        }
+    }
+    if inside_csi {
+        let adv: u64 = 0u64
+        while pos < n && adv < 64u64 {
+            let b = data[pos]
+            pos += 1u64
+            adv += 1u64
+            if b >= 0x40u8 && b <= 0x7Eu8 {
+                break
+            }
+        }
+    }
+    // 2. Skip any leading UTF-8 continuation bytes (10xxxxxx).
+    while pos < n && (data[pos] & 0xC0u8) == 0x80u8 {
+        pos += 1u64
+    }
+    pos
+}
+
+/// Appends raw terminal output into the bounded 64 KiB replay ring buffer, keeping cuts
+/// aligned to valid UTF-8 and ANSI CSI sequence boundaries.
+pub fn OwnerTerminal.append_ring(mut t: OwnerTerminal, chunk: [u8]) {
+    if chunk.is_empty() {
+        return
+    }
+    if chunk.len() >= RING_BUFFER_MAX_BYTES {
+        let raw_start = chunk.len() - RING_BUFFER_MAX_BYTES
+        let start = find_safe_ring_start(chunk, raw_start)
+        let next: Vec<u8> = Vec.with_capacity(chunk.len() - start)
+        for i in start..chunk.len() {
+            next.push(chunk[i])
+        }
+        t.ring = next
+        return
+    }
+    let overflow = if t.ring.len() + chunk.len() > RING_BUFFER_MAX_BYTES {
+        t.ring.len() + chunk.len() - RING_BUFFER_MAX_BYTES
+    } else {
+        0u64
+    }
+    if overflow > 0u64 {
+        let start = find_safe_ring_start(t.ring.view_of(), overflow)
+        let kept: Vec<u8> = Vec.with_capacity(t.ring.len() - start + chunk.len())
+        for i in start..t.ring.len() {
+            kept.push(t.ring[i])
+        }
+        t.ring = kept
+    }
+    for b in chunk {
+        t.ring.push(b)
+    }
+}
+
+/// Returns a copy of the bounded 64 KiB replay ring buffer for `terminal.attach`.
+pub fn OwnerTerminal.ring_snapshot(t: OwnerTerminal) -> Vec<u8> {
+    t.ring.clone()
+}
+
+pub fn OwnerTerminal.has_pending_write(t: OwnerTerminal) -> bool {
+    t.outbox_sent < t.outbox.len()
+}
+
+pub struct ReadOutcome {
+    pub bytes: Vec<u8>
+    pub eof: bool
+}
+
+fn has_control_bytes(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks admission invariants before spawning a new owner terminal.
+pub fn check_open_admission(active: u64, exists: bool, tid: str) fails { TerminalAlreadyExistsError, TerminalLimitReachedError } {
+    if exists {
+        fail TerminalAlreadyExistsError { terminal_id: tid.clone() }
+    }
+    if active >= MAX_TERMINALS {
+        fail TerminalLimitReachedError { active, limit: MAX_TERMINALS }
+    }
+}
+
+/// Validates and decodes a strictly 32-hex-character terminal id into 16 raw bytes via `protocol.parse_terminal_id`.
+pub fn parse_terminal_id(raw: str) -> [u8; 16] fails { InvalidTerminalInputError } {
+    try {
+        protocol.parse_terminal_id(raw)?
+    } catch {
+        protocol.InvalidFrameError { reason } => fail InvalidTerminalInputError { reason }
+    }
+}
+
+/// Generates a random 16-byte terminal id and its 32-char lowercase hex representation.
+pub fn generate_terminal_id() -> ([u8; 16], str) needs { std.sys.Random } {
+    let hi: u64 = std.rand.below(std.u64.MAX) catch { std.os.Errno { .. } => 0 }
+    let lo: u64 = std.rand.below(std.u64.MAX) catch { std.os.Errno { .. } => 0 }
+    let buf = std.bytes.Bytes.with_capacity(16)
+    buf.push_u64_be(hi)
+    buf.push_u64_be(lo)
+    let view = buf.view_of()
+    let id: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..protocol.TERMINAL_ID_LEN {
+        id[i] = view[i]
+    }
+    (id, protocol.format_terminal_id(id))
+}
+
+/// Enforces `1..=500` bounds on terminal rows and columns.
+pub fn validate_dims(rows: u16, cols: u16) fails { InvalidTerminalInputError } {
+    if rows < MIN_DIM || rows > MAX_DIM {
+        fail InvalidTerminalInputError { reason: "rows must be between 1 and 500" }
+    }
+    if cols < MIN_DIM || cols > MAX_DIM {
+        fail InvalidTerminalInputError { reason: "cols must be between 1 and 500" }
+    }
+}
+
+/// Validates that `cwd` contains no null/control bytes, exists, is a directory, and returns its canonical path.
+pub fn validate_cwd(raw_cwd: str) -> str needs { std.sys.Fs, std.sys.Env } fails { InvalidTerminalInputError } {
+    let cwd = if raw_cwd.is_empty() {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if home.is_empty() { "/" } else { home }
+    } else {
+        raw_cwd.clone()
+    }
+    if has_control_bytes(cwd) {
+        fail InvalidTerminalInputError { reason: "cwd must not contain null or control characters" }
+    }
+    let st = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cwd))?
+    } catch {
+        std.sys.IoError { .. } => fail InvalidTerminalInputError { reason: "cwd does not exist or is unreadable" }
+    }
+    if !(st.kind is .Dir) {
+        fail InvalidTerminalInputError { reason: "cwd must be an existing directory" }
+    }
+    let resolved = try {
+        std.sys.Fs.resolve(cwd)?
+    } catch {
+        std.sys.IoError { .. } => fail InvalidTerminalInputError { reason: "cwd could not be canonicalized" }
+    }
+    if has_control_bytes(resolved) {
+        fail InvalidTerminalInputError { reason: "cwd must not contain null or control characters" }
+    }
+    let resolved_st = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(resolved))?
+    } catch {
+        std.sys.IoError { .. } => fail InvalidTerminalInputError { reason: "cwd does not exist or is unreadable" }
+    }
+    if !(resolved_st.kind is .Dir) {
+        fail InvalidTerminalInputError { reason: "cwd must be an existing directory" }
+    }
+    resolved
+}
+
+fn is_executable_absolute_file(path: str) -> bool needs { std.sys.Fs } {
+    if !path.starts_with("/") || has_control_bytes(path) {
+        return false
+    }
+    let st = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    st.kind is .File && (st.mode & 0o111u16) != 0u16
+}
+
+/// Resolves the interactive shell path for an owner terminal.
+pub fn resolve_shell(requested: str) -> str needs { std.sys.Fs, std.sys.Env } fails { InvalidTerminalInputError } {
+    if !requested.is_empty() {
+        if has_control_bytes(requested) {
+            fail InvalidTerminalInputError { reason: "shell must not contain null or control characters" }
+        }
+        if !is_executable_absolute_file(requested) {
+            fail InvalidTerminalInputError { reason: "shell must be an absolute path to an executable file" }
+        }
+        return requested.clone()
+    }
+    let env_shell = std.sys.Env.var("SHELL") ?? ""
+    if is_executable_absolute_file(env_shell) {
+        return env_shell
+    }
+    let candidates: [str; 3] = match std.os.target() {
+        .MacOs => ["/bin/zsh", "/bin/bash", "/bin/sh"]
+        _ => ["/bin/bash", "/bin/zsh", "/bin/sh"]
+    }
+    for c in candidates {
+        if is_executable_absolute_file(c) {
+            return c.clone()
+        }
+    }
+    "/bin/sh"
+}
+
+fn set_fd_nonblocking(raw_fd: i32) needs { std.os.Libc } fails { std.sys.IoError } {
+    let f = std.os.from_raw(raw_fd)
+    let err: Option<i32> = try {
+        std.os.set_nonblocking(f)?
+        .None
+    } catch {
+        std.os.Errno { code } => .Some(code)
+    }
+    let _ = std.os.into_raw(move f)
+    if err is .Some(code) {
+        fail std.sys.io_of(code, "pty")
+    }
+}
+
+/// Spawns an owner-only PTY shell, sets its master fd non-blocking, and registers it on `poll`.
+pub fn spawn_owner_terminal(
+    mut poll: std.sys.Poller,
+    poll_token: u64,
+    params: OpenTerminalParams,
+    now: str,
+) -> OwnerTerminal needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Random } fails { InvalidTerminalInputError, std.sys.IoError } {
+    validate_dims(params.rows, params.cols)?
+    let cwd = validate_cwd(params.cwd)?
+    let shell = resolve_shell(params.shell)?
+    let (id_bytes, terminal_id) = match params.terminal_id {
+        .Some(raw) if !raw.is_empty() => {
+            let parsed = parse_terminal_id(raw)?
+            (parsed, protocol.format_terminal_id(parsed))
+        }
+        _ => generate_terminal_id()
+    }
+
+    let term_env = std.sys.Env.var("TERM") ?? ""
+    let set_vars: Vec<(str, str)> = []
+    if term_env.is_empty() {
+        set_vars.push(("TERM", "xterm-256color"))
+    }
+    let eff_path = params.effective_path.trim()
+    if !eff_path.is_empty() {
+        set_vars.push(("PATH", eff_path.clone()))
+    }
+    let env_policy = pty.EnvPolicy.Overlay {
+        set: set_vars,
+        unset: ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"],
+    }
+    let opts = pty.SpawnOptions {
+        cwd: cwd.clone(),
+        env: env_policy,
+        size: pty.WinSize.new(params.rows, params.cols),
+    }
+    let spawned = if shell == "/bin/sh" || shell.ends_with("/sh") {
+        pty.Pty.spawn(shell, [], opts)?
+    } else {
+        pty.Pty.spawn(shell, ["-l"], opts)?
+    }
+    errdefer { let _ = pty.Pty.kill_and_close(move spawned) }
+
+    let .Some(master_fd) = spawned.wait_handle().as_raw_fd() else {
+        fail std.sys.io_of(std.os.ENOSYS, shell)
+    }
+    set_fd_nonblocking(master_fd)?
+    std.sys.Poll.register(
+        mut poll,
+        master_fd,
+        std.sys.Token { raw: poll_token },
+        std.sys.Interest.of(.Readable),
+    )?
+    let pid = spawned.process_id().raw()
+    OwnerTerminal {
+        id_bytes,
+        info: TerminalInfo {
+            terminal_id,
+            shell,
+            cwd,
+            rows: params.rows,
+            cols: params.cols,
+            pid,
+            owner_only: true,
+            alive: true,
+            exit_code: .None,
+            created_at: now.clone(),
+        },
+        poll_token,
+        master_fd,
+        pty_handle: .Some(move spawned),
+    }
+}
+
+fn put_pty(mut t: OwnerTerminal, move p: pty.Pty) needs { pty.PtySys, std.os.Libc } {
+    if move std.mem.replace(mut t.pty_handle, .Some(move p)) is .Some(old) {
+        let _ = pty.Pty.kill_and_close(move old)
+    }
+}
+
+/// Non-blocking bounded raw read from the terminal's PTY master (zero base64).
+/// Returns `(outcome, more_pending)` where `more_pending` is `true` when the read capped at
+/// `MAX_READ_BYTES_PER_CALL` (256 KiB) without hitting `WouldBlock` or EOF so the event loop
+/// drains the remainder without stalling on edge-triggered `kqueue`/`epoll`.
+pub fn read_pty_bytes_chunk(mut t: OwnerTerminal) -> (ReadOutcome, bool) needs { pty.PtySys, std.os.Libc } {
+    let .Some(p) = move std.mem.replace(mut t.pty_handle, .None) else {
+        return (ReadOutcome { bytes: [], eof: true }, false)
+    }
+    let buf = std.bytes.Bytes.with_capacity(READ_CHUNK_BYTES)
+    let eof = false
+    let hit_would_block = false
+    let total_read: u64 = 0u64
+    while total_read < MAX_READ_BYTES_PER_CALL {
+        let stop = false
+        try {
+            let n = p.read_some(mut buf)?
+            if n == 0 || p.is_eof() {
+                eof = true
+                stop = true
+            } else {
+                total_read += n
+            }
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock || kind is .TimedOut {
+                    hit_would_block = true
+                } else {
+                    eof = true
+                }
+                stop = true
+            }
+        }
+        if stop {
+            break
+        }
+    }
+    let more_pending = !eof && !hit_would_block && total_read >= MAX_READ_BYTES_PER_CALL
+    put_pty(mut t, move p)
+    let out_vec = std.bytes.Bytes.into_vec(move buf)
+    if !out_vec.is_empty() {
+        t.append_ring(out_vec.view_of())
+    }
+    (ReadOutcome { bytes: out_vec, eof }, more_pending)
+}
+
+/// Pure outbox-enqueue helper for testing bounded buffering without a live PTY.
+pub fn queue_outbox_bytes(mut outbox: std.bytes.Bytes, sent: u64, data: [u8]) -> (bool, u64) {
+    if data.is_empty() {
+        return (true, sent)
+    }
+    let pending = if sent < outbox.len() { outbox.len() - sent } else { 0 }
+    if pending + data.len() > MAX_PTY_OUTBOX_BYTES {
+        return (false, sent)
+    }
+    outbox.push_bytes(data)
+    (true, sent)
+}
+
+/// Flushes queued outbox bytes to the PTY master using non-blocking `write_some`.
+/// Leaves unsent bytes queued on `WouldBlock`/`TimedOut`; returns `false` on permanent error.
+pub fn flush_pty_outbox(mut t: OwnerTerminal) -> bool needs { pty.PtySys, std.os.Libc } {
+    if !t.has_pending_write() {
+        return true
+    }
+    let .Some(p) = move std.mem.replace(mut t.pty_handle, .None) else {
+        t.outbox.clear()
+        t.outbox_sent = 0
+        return false
+    }
+    let ok = true
+    while t.outbox_sent < t.outbox.len() {
+        let view = t.outbox.view_of()
+        try {
+            let n = p.write_some(view[t.outbox_sent..view.len])?
+            if n == 0 {
+                break
+            }
+            t.outbox_sent += n
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) && !(kind is .TimedOut) {
+                    ok = false
+                }
+                break
+            }
+        }
+    }
+    if t.outbox_sent >= t.outbox.len() || !ok {
+        t.outbox.clear()
+        t.outbox_sent = 0
+    } else if t.outbox_sent >= 65536 {
+        let remaining = t.outbox.view_of()[t.outbox_sent..t.outbox.len()].to_vec()
+        t.outbox.clear()
+        t.outbox.push_bytes(remaining.view_of())
+        t.outbox_sent = 0
+    }
+    put_pty(mut t, move p)
+    ok
+}
+
+/// Queues raw bytes into the terminal's bounded outbox and flushes non-blockingly to the PTY master.
+/// Returns `false` if the PTY handle is closed, outbox cap is exceeded, or hits a permanent write error.
+pub fn write_pty_bytes(mut t: OwnerTerminal, data: [u8]) -> bool needs { pty.PtySys, std.os.Libc } {
+    if data.is_empty() {
+        return flush_pty_outbox(mut t)
+    }
+    let (queued, sent) = queue_outbox_bytes(mut t.outbox, t.outbox_sent, data)
+    t.outbox_sent = sent
+    if !queued {
+        return false
+    }
+    flush_pty_outbox(mut t)
+}
+
+/// Resizes the terminal's PTY window after enforcing `1..=500` bounds.
+pub fn resize_owner_terminal(
+    mut t: OwnerTerminal,
+    rows: u16,
+    cols: u16,
+) needs { pty.PtySys, std.os.Libc } fails { InvalidTerminalInputError, std.sys.IoError } {
+    validate_dims(rows, cols)?
+    let .Some(p) = move std.mem.replace(mut t.pty_handle, .None) else {
+        fail std.sys.io_of(std.os.EBADF, t.info.shell)
+    }
+    let resize_err: Option<std.sys.IoError> = try {
+        p.resize(pty.WinSize.new(rows, cols))?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    put_pty(mut t, move p)
+    if resize_err is .Some(e) {
+        fail e
+    }
+    t.info.rows = rows
+    t.info.cols = cols
+}
+
+pub fn exit_status_code(status: pty.ExitStatus) -> Option<i32> {
+    match status {
+        .Exited(code) => .Some(code.to_i32())
+        .Signaled(sig) => .Some(-(sig.to_i32()))
+        .Unknown => .None
+    }
+}
+
+/// Deregisters the PTY master fd, force-terminates/reaps the child, and returns its exit status.
+pub fn close_owner_terminal(
+    move t: OwnerTerminal,
+    mut poll: std.sys.Poller,
+) -> pty.ExitStatus needs { pty.PtySys, std.os.Libc, std.sys.Poll } {
+    let _ = daemon.storage.deregister_quiet(mut poll, t.master_fd)
+    let OwnerTerminal { pty_handle, .. } = move t
+    match move pty_handle {
+        .Some(p) => pty.Pty.kill_and_close(move p)
+        .None => .Unknown
+    }
+}
+
+/// Consumes `t` and kills/reaps its PTY handle if still present.
+pub fn abort_owner_terminal(move t: OwnerTerminal) needs { pty.PtySys, std.os.Libc } {
+    let OwnerTerminal { pty_handle, .. } = move t
+    if move pty_handle is .Some(p) {
+        let _ = pty.Pty.kill_and_close(move p)
+    }
+}

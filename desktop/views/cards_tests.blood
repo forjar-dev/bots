@@ -1,0 +1,493 @@
+namespace desktop.views
+
+test "unified inbox resolution clears badge, chat block, and ticket status atomically with 500ms + scroll guards" {
+    let s = desktop.state.AppState.new()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    let cmds = ui.Cmds<Msg>.new()
+    let t0: u64 = 3_000_000_000u64
+
+    s.upsert_bot(desktop.state.BotItem { bot_id: "b1", name: "Forge" })
+    let cid = s.sidebar.chats[0].chat_id.clone()
+    s.upsert_ticket(desktop.state.TicketItem {
+        ticket_id: "t-apr",
+        number: 7u64,
+        key_prefix: "FB",
+        bot_id: "b1",
+        chat_id: cid.clone(),
+        title: "Deploy check",
+        status: "working",
+    })
+
+    let long_cmd = "echo 1\necho 2\necho 3\necho 4\necho 5\necho 6\necho 7\necho 8\necho 9\necho 10\necho 11\necho 12"
+    s.append_block_at(desktop.state.StreamBlock {
+        block_id: "blk-apr-7",
+        chat_id: cid.clone(),
+        kind: .Permission,
+        text: long_cmd.clone(),
+        approval_id: .Some("apr-sync"),
+        ticket_id: .Some("t-apr"),
+    }, t0)
+
+    let inner = "{\"tool\":\"Bash\",\"tool_use_id\":\"tu7\",\"input_json\":\"{}\",\"fields\":[{\"key\":\"command\",\"value\":${std.json.encode(long_cmd)}}]}"
+    let ev_payload = "{\"approval_id\":\"apr-sync\",\"bot_id\":\"b1\",\"chat_id\":${std.json.encode(cid)},\"ticket_id\":\"t-apr\",\"kind\":\"permission\",\"payload_json\":${std.json.encode(inner)},\"status\":\"pending\"}"
+    s.apply_event_for_machine_at("local", protocol.EventEnvelope {
+        seq: 1u64,
+        event_type: protocol.EVENT_APPROVAL_REQUESTED,
+        entity_id: "apr-sync",
+        occurred_on: "2026-12-30T16:00:00Z",
+        payload_json: ev_payload,
+    }, t0)
+
+    assert s.inbox.needs_you.len() == 1u64
+    assert s.inbox.needs_you_count == 1u64
+    assert s.board.tickets[0].status == "needs_you"
+
+    // Open inbox popover at t0 + 100ms
+    on_msg_at(mut s, .ToggleInbox, mut cmds, t0 + 100_000_000u64)
+    assert s.inbox.open
+
+    // 1. Blocked before 500ms settle guard
+    on_msg_at(mut s, .ResolveApproval { approval_id: "apr-sync", allow: true }, mut cmds, t0 + 200_000_000u64)
+    assert s.inbox.needs_you.len() == 1u64
+    assert !test_block_at(s, cid, 0u64).answered
+    assert s.board.tickets[0].status == "needs_you"
+
+    // 2. Blocked after 500ms while overflowing & unread
+    on_msg_at(mut s, .ResolveApproval { approval_id: "apr-sync", allow: true }, mut cmds, t0 + 600_000_000u64)
+    assert s.inbox.needs_you.len() == 1u64
+    assert !test_block_at(s, cid, 0u64).answered
+
+    // 3. Accepted after expand + settle -> clears Inbox badge + Chat block + Ticket status atomically
+    on_msg_at(mut s, .ExpandApproval { approval_id: "apr-sync" }, mut cmds, t0 + 650_000_000u64)
+    on_msg_at(mut s, .ResolveApproval { approval_id: "apr-sync", allow: true }, mut cmds, t0 + 700_000_000u64)
+    assert s.inbox.needs_you.is_empty()
+    assert s.inbox.needs_you_count == 0u64
+    let b0 = test_block_at(s, cid, 0u64)
+    assert b0.answered
+    assert b0.decision_label == "Allowed"
+    assert s.board.tickets[0].status == "working"
+}
+
+test "Inbox popover resolves ticket title and jump via worker_id fallback" {
+    let s = desktop.state.AppState.new()
+    s.upsert_bot(desktop.state.BotItem { bot_id: "b1", name: "Forge" })
+    let cid = s.sidebar.chats[0].chat_id.clone()
+    s.upsert_ticket(desktop.state.TicketItem {
+        ticket_id: "t-fb",
+        number: 9u64,
+        key_prefix: "FB",
+        bot_id: "b1",
+        chat_id: cid.clone(),
+        title: "Fallback jump",
+        status: "working",
+    })
+    s.upsert_worker(desktop.state.WorkerItem {
+        worker_id: "w-fb",
+        bot_id: "b1",
+        chat_id: cid.clone(),
+        ticket_id: .Some("t-fb"),
+        title: "Subtask",
+        status: "working",
+    })
+    let apr_fb = desktop.state.InboxApprovalItem {
+        approval_id: "apr-fb",
+        bot_id: "b1",
+        chat_id: cid.clone(),
+        ticket_id: .None,
+        worker_id: .Some("w-fb"),
+        kind: "permission",
+        title: "Run tests",
+        command: "blood test",
+    }
+    s.push_inbox_approval_at(apr_fb.clone(), 1_000_000_000u64)
+    assert s.board.tickets[0].status == "needs_you"
+
+    let (hdr_title, jump_msg) = approval_inbox_header_and_jump(s, apr_fb)
+    assert hdr_title == "FB-9 · Fallback jump"
+    assert match jump_msg {
+        .OpenTicket { ticket_id } => ticket_id == "t-fb"
+        _ => false
+    }
+
+    let cmds = ui.Cmds<Msg>.new()
+    on_msg_at(mut s, .ToggleInbox, mut cmds, 1_100_000_000u64)
+    let scene = ui.Scene.open<Msg>(2048, 1280.0, 820.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+
+    // Verify the jump button inside inbox popover renders
+    let jump_id = ui.key("root_stack").child("inbox_overlay").child("inbox_overlay_pos").child("inbox_popover").child("ib_needs_scroll").child("ib_apr_apr-fb").child("ib_apr_apr-fb_hdr").child("ib_apr_apr-fb_jump")
+    assert scene.control(jump_id) is .Some(_)
+}
+
+test "needs_scroll_guard fails closed when approval has no read_states entry" {
+    let guards = desktop.state.CardGuards.new()
+    assert guards.needs_scroll_guard("apr-unknown")
+    assert !guards.can_allow("apr-unknown", false, 10_000_000_000u64)
+
+    // Even after observing visibility and waiting > 500 ms, missing read state still blocks Allow.
+    desktop.state.guard_observe_visible(mut guards, "apr-unknown", 1_000_000_000u64)
+    assert guards.needs_scroll_guard("apr-unknown")
+    assert !guards.can_allow("apr-unknown", false, 2_000_000_000u64)
+    assert desktop.state.guard_try_resolve(guards, "apr-unknown", .Allow, .Pending, 2_000_000_000u64) == .IgnoredUnreadOverflow
+}
+
+test "permission guard ignores click at 100 ms and accepts at 600 ms" {
+    let guards = desktop.state.CardGuards.new()
+    let t0: u64 = 1_000_000_000u64
+    desktop.state.guard_observe_visible(mut guards, "appr-1", t0)
+    desktop.state.guard_init_payload(mut guards, "appr-1", 40.0, desktop.state.COMPACT_PREVIEW_H)
+
+    // Click at +100 ms is ignored
+    let early = desktop.state.guard_try_resolve(guards, "appr-1", .Allow, .Pending, t0 + 100_000_000u64)
+    assert early == .IgnoredUnsettled
+    assert !guards.can_allow("appr-1", false, t0 + 100_000_000u64)
+
+    // Deny at +100 ms is also ignored
+    let early_deny = desktop.state.guard_try_resolve(guards, "appr-1", .Deny, .Pending, t0 + 100_000_000u64)
+    assert early_deny == .IgnoredUnsettled
+
+    // Click at +600 ms is accepted
+    let settled = desktop.state.guard_try_resolve(guards, "appr-1", .Allow, .Pending, t0 + 600_000_000u64)
+    assert settled == .Accepted
+    assert guards.can_allow("appr-1", false, t0 + 600_000_000u64)
+}
+
+test "switching to a new approval id resets the 500 ms settle guard" {
+    let guards = desktop.state.CardGuards.new()
+    let t0: u64 = 2_000_000_000u64
+    desktop.state.guard_observe_visible(mut guards, "appr-old", t0)
+    assert guards.is_settled("appr-old", t0 + 600_000_000u64)
+
+    // Switching to a new approval id resets dwell timer
+    desktop.state.guard_observe_visible(mut guards, "appr-new", t0 + 600_000_000u64)
+    assert !guards.is_settled("appr-new", t0 + 700_000_000u64)
+    assert guards.is_settled("appr-new", t0 + 1_150_000_000u64)
+}
+
+test "long command disables Allow until scrolled to bottom or explicitly expanded" {
+    let guards = desktop.state.CardGuards.new()
+    let t0: u64 = 3_000_000_000u64
+    desktop.state.guard_observe_visible(mut guards, "appr-long", t0)
+    // Content is 400 pt tall, compact preview viewport is 120 pt tall; only top 0..120 seen
+    desktop.state.guard_observe_scroll(mut guards, "appr-long", 400.0, desktop.state.COMPACT_PREVIEW_H, 0.0, 120.0)
+
+    let after_settle = t0 + 600_000_000u64
+    assert guards.needs_scroll_guard("appr-long")
+    assert !guards.can_allow("appr-long", false, after_settle)
+    assert desktop.state.guard_try_resolve(guards, "appr-long", .Allow, .Pending, after_settle) == .IgnoredUnreadOverflow
+    // Deny is always allowed once settled
+    assert desktop.state.guard_try_resolve(guards, "appr-long", .Deny, .Pending, after_settle) == .Accepted
+
+    // Scrolling to the bottom unlocks Allow
+    desktop.state.guard_observe_scroll(mut guards, "appr-long", 400.0, desktop.state.COMPACT_PREVIEW_H, 280.0, 400.0)
+    assert !guards.needs_scroll_guard("appr-long")
+    assert guards.can_allow("appr-long", false, after_settle)
+    assert desktop.state.guard_try_resolve(guards, "appr-long", .Allow, .Pending, after_settle) == .Accepted
+
+    // Second long command unlocked via explicit expand
+    desktop.state.guard_observe_visible(mut guards, "appr-expand", t0)
+    desktop.state.guard_observe_scroll(mut guards, "appr-expand", 400.0, desktop.state.COMPACT_PREVIEW_H, 0.0, 120.0)
+    assert !guards.can_allow("appr-expand", false, after_settle)
+    desktop.state.guard_expand(mut guards, "appr-expand")
+    assert guards.can_allow("appr-expand", false, after_settle)
+    assert desktop.state.guard_try_resolve(guards, "appr-expand", .Allow, .Pending, after_settle) == .Accepted
+
+    // Answered card refuses re-resolution
+    assert desktop.state.guard_try_resolve(guards, "appr-expand", .Allow, .Answered, after_settle) == .IgnoredAlreadyAnswered
+}
+
+test "on_msg ResolveApproval enforces 500 ms settle and scroll-before-allow guards" {
+    let s = desktop.state.AppState.new()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    let cmds = ui.Cmds<Msg>.new()
+    let t0: u64 = 5_000_000_000u64
+
+    // Build an overflowing 12-line command (> 120 pt preview height)
+    let long_cmd = "echo line1\necho line2\necho line3\necho line4\necho line5\necho line6\necho line7\necho line8\necho line9\necho line10\necho line11\necho line12"
+    s.append_block_at(desktop.state.StreamBlock {
+        block_id: "blk-1",
+        chat_id: "chat-1",
+        kind: .Permission,
+        text: long_cmd.clone(),
+        approval_id: .Some("apr-overflow"),
+    }, t0)
+
+    // 1. Rejected before 500 ms
+    on_msg_at(mut s, .ResolveApproval { approval_id: "apr-overflow", allow: true }, mut cmds, t0 + 100_000_000u64)
+    assert !test_block_at(s, "chat-1", 0u64).answered
+
+    // 2. Rejected after 500 ms while overflowing & unread
+    on_msg_at(mut s, .ResolveApproval { approval_id: "apr-overflow", allow: true }, mut cmds, t0 + 600_000_000u64)
+    assert !test_block_at(s, "chat-1", 0u64).answered
+
+    // 3. Accepted after 500 ms + explicit ExpandApproval
+    on_msg_at(mut s, .ExpandApproval { approval_id: "apr-overflow" }, mut cmds, t0 + 650_000_000u64)
+    on_msg_at(mut s, .ResolveApproval { approval_id: "apr-overflow", allow: true }, mut cmds, t0 + 700_000_000u64)
+    let b0 = test_block_at(s, "chat-1", 0u64)
+    assert b0.answered
+    assert b0.decision_label == "Allowed"
+
+    // 4. Second overflowing card accepted after 500 ms + ScrollApprovalBottom
+    s.append_block_at(desktop.state.StreamBlock {
+        block_id: "blk-2",
+        chat_id: "chat-1",
+        kind: .Permission,
+        text: long_cmd,
+        approval_id: .Some("apr-scroll"),
+    }, t0 + 1_000_000_000u64)
+    on_msg_at(mut s, .ScrollApprovalBottom { approval_id: "apr-scroll" }, mut cmds, t0 + 1_100_000_000u64)
+    // Still rejected before settle even if scrolled
+    on_msg_at(mut s, .ResolveApproval { approval_id: "apr-scroll", allow: true }, mut cmds, t0 + 1_200_000_000u64)
+    assert !test_block_at(s, "chat-1", 1u64).answered
+    // Accepted after settle + scrolled
+    on_msg_at(mut s, .ResolveApproval { approval_id: "apr-scroll", allow: true }, mut cmds, t0 + 1_600_000_000u64)
+    let b1 = test_block_at(s, "chat-1", 1u64)
+    assert b1.answered
+    assert b1.decision_label == "Allowed"
+}
+
+test "on_msg question card enforces 500 ms settle guard and option selection" {
+    let s = desktop.state.AppState.new()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    let cmds = ui.Cmds<Msg>.new()
+    let t0: u64 = 7_000_000_000u64
+
+    s.append_block_at(desktop.state.StreamBlock {
+        block_id: "blk-q",
+        chat_id: "chat-1",
+        kind: .Question,
+        text: "Which branch?",
+        approval_id: .Some("apr-q"),
+        options: ["main", "dev"],
+    }, t0)
+
+    on_msg_at(mut s, .SelectQuestionOption { approval_id: "apr-q", option: "dev" }, mut cmds, t0 + 50_000_000u64)
+    assert s.guards.selected_option("apr-q") == .Some("dev")
+
+    // Rejected before 500 ms
+    on_msg_at(mut s, .ResolveApproval { approval_id: "apr-q", allow: true }, mut cmds, t0 + 100_000_000u64)
+    assert !test_block_at(s, "chat-1", 0u64).answered
+
+    // Accepted after 500 ms with selected option label
+    on_msg_at(mut s, .ResolveApproval { approval_id: "apr-q", allow: true }, mut cmds, t0 + 600_000_000u64)
+    let bq = test_block_at(s, "chat-1", 0u64)
+    assert bq.answered
+    assert bq.decision_label == "dev"
+}
+
+test "display labels format lowercase wire values only in view layer" {
+    assert permission_label("ask") == "Ask"
+    assert permission_label("full") == "Full"
+    assert desktop.state.cli_display_name("claude") == "Claude Code"
+    assert desktop.state.cli_display_name("codex") == "Codex"
+}
+
+test "multi-question approval blocks submit until all questions answered and submits full answers array" {
+    let s = desktop.state.AppState.new()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    s.upsert_bot(desktop.state.BotItem { bot_id: "b1", name: "Forge" })
+    let cid = s.sidebar.chats[0].chat_id.clone()
+    let cmds = ui.Cmds<Msg>.new()
+    let t0: u64 = 12_000_000_000u64
+
+    let qs: Vec<desktop.state.QuestionPromptItem> = [
+        desktop.state.QuestionPromptItem { question: "Which branch?", options: ["main", "dev"] },
+        desktop.state.QuestionPromptItem { question: "Deploy target?", options: ["staging", "prod"] },
+    ]
+    s.append_block_at(desktop.state.StreamBlock {
+        block_id: "blk-mq",
+        chat_id: cid.clone(),
+        kind: .Question,
+        text: "Which branch?",
+        approval_id: .Some("apr-mq"),
+        approval_kind: "question",
+        approval_title: "Questions from bot",
+        options: ["main", "dev"],
+        questions: qs.clone(),
+    }, t0)
+
+    // Answer only the first question via chip; submit must stay blocked even after settle.
+    let q0_key = desktop.state.question_answer_key("apr-mq", 0u64)
+    let q1_key = desktop.state.question_answer_key("apr-mq", 1u64)
+    on_msg_at(mut s, .SelectQuestionOption { approval_id: q0_key, option: "ans1" }, mut cmds, t0 + 100_000_000u64)
+    assert desktop.state.question_answers_for(s.guards, s, "apr-mq", qs) is .None
+    on_msg_at(mut s, .ResolveApproval { approval_id: "apr-mq", allow: true }, mut cmds, t0 + 600_000_000u64)
+    assert !test_block_at(s, cid, 0u64).answered
+    assert s.pending_rpcs.is_empty()
+
+    // Answer the second question via custom text draft; submit now emits {"answers":["ans1","ans2"]}.
+    on_msg_at(mut s, .SetQuestionTextDraft { approval_id: q1_key, value: "ans2" }, mut cmds, t0 + 650_000_000u64)
+    assert desktop.state.question_answers_for(s.guards, s, "apr-mq", qs) == .Some(["ans1", "ans2"])
+    on_msg_at(mut s, .ResolveApproval { approval_id: "apr-mq", allow: true }, mut cmds, t0 + 700_000_000u64)
+    assert test_block_at(s, cid, 0u64).answered
+    assert test_block_at(s, cid, 0u64).decision_label == "2 answered"
+    assert s.pending_rpcs.len() == 1u64
+    let req = std.json.decode<protocol.ApprovalResolveParams>(s.pending_rpcs[0].params_json)?
+    assert req.approval_id == "apr-mq"
+    assert req.decision_json == "{\"answers\":[\"ans1\",\"ans2\"]}"
+}
+
+test "structured pr_merge wake_activation worker_launch and multi-question cards render across chat inbox board and ticket" {
+    let s = desktop.state.AppState.new()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    s.upsert_bot(desktop.state.BotItem { bot_id: "b1", name: "Forge" })
+    let cid = s.sidebar.chats[0].chat_id.clone()
+    let t0: u64 = 15_000_000_000u64
+
+    s.upsert_ticket(desktop.state.TicketItem {
+        ticket_id: "t-mq",
+        machine_id: "local",
+        number: 1u64,
+        key_prefix: "FB",
+        bot_id: "b1",
+        chat_id: cid.clone(),
+        title: "Review approvals",
+        status: "needs_you",
+    })
+    s.push_inbox_approval_at(desktop.state.InboxApprovalItem {
+        approval_id: "apr-pm",
+        machine_id: "local",
+        bot_id: "b1",
+        chat_id: cid.clone(),
+        ticket_id: .Some("t-mq"),
+        kind: "pr_merge",
+        title: "Merge pull request",
+        summary: "acme/app #7 (squash)",
+        command: "Repo: acme/app\nPR: #7\nMethod: squash",
+        details: [("Repo", "acme/app"), ("Pull request", "#7"), ("Method", "squash"), ("Head SHA", "abc1234")],
+    }, t0)
+    s.push_inbox_approval_at(desktop.state.InboxApprovalItem {
+        approval_id: "apr-wk",
+        machine_id: "local",
+        bot_id: "b1",
+        chat_id: cid.clone(),
+        kind: "wake_activation",
+        title: "Activate automation",
+        summary: "Daily check (cron)",
+        command: "Check open issues",
+        details: [("Name", "Daily check"), ("Kind", "cron"), ("Trigger", "Daily at 09:00")],
+    }, t0)
+    s.push_inbox_approval_at(desktop.state.InboxApprovalItem {
+        approval_id: "apr-wl",
+        machine_id: "local",
+        bot_id: "b1",
+        chat_id: cid.clone(),
+        kind: "worker_launch",
+        title: "Launch worker",
+        summary: "Build parser",
+        command: "Implement strict parser",
+        details: [("Title", "Build parser"), ("Engine", "codex"), ("Workspace", "Isolated scratch dir")],
+    }, t0)
+    s.push_inbox_approval_at(desktop.state.InboxApprovalItem {
+        approval_id: "apr-q2",
+        machine_id: "local",
+        bot_id: "b1",
+        chat_id: cid.clone(),
+        kind: "question",
+        title: "Questions from bot",
+        summary: "2 questions waiting",
+        command: "Pick branch?",
+        options: ["main", "dev"],
+        questions: [
+            desktop.state.QuestionPromptItem { question: "Pick branch?", options: ["main", "dev"] },
+            desktop.state.QuestionPromptItem { question: "Run CI?", options: ["yes", "no"] },
+        ],
+    }, t0)
+
+    let scene = ui.Scene.open<Msg>(4096, 1280.0, 820.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+
+    assert s.inbox.needs_you.len() == 4u64
+    assert !s.guards.is_settled("apr-pm", t0)
+    assert s.guards.can_allow("apr-pm", false, t0 + desktop.state.SETTLE_NS)
+    assert s.guards.can_allow("apr-wk", false, t0 + desktop.state.SETTLE_NS)
+    assert s.guards.can_allow("apr-wl", false, t0 + desktop.state.SETTLE_NS)
+
+    s.select_chat(cid)
+    s.inbox.open = true
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+    assert s.inbox.open
+
+    s.inbox.open = false
+    s.select_view(.Board)
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+    assert s.active_view == .Board
+
+    s.open_ticket("t-mq")
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+    assert s.active_view == .Ticket
+    assert s.board.selected_ticket_id == .Some("t-mq")
+}
+
+test "a diff preview reads file headers as headers only before the first hunk" {
+    let runs = diff_preview_runs("--- a/MEMORY.md\n+++ b/MEMORY.md\n@@ -1,3 +1,3 @@\n # Memory\n\n--- old rule\n+++ new rule\n+- two")
+    assert runs == [
+        DiffRun { kind: .Meta, text: "--- a/MEMORY.md\n+++ b/MEMORY.md\n@@ -1,3 +1,3 @@" },
+        DiffRun { kind: .Context, text: " # Memory\n " },
+        DiffRun { kind: .Removed, text: "--- old rule" },
+        DiffRun { kind: .Added, text: "+++ new rule\n+- two" },
+    ]
+}
+
+test "HelperReply decodes structured payload, renders in chat and ticket, and navigates to helper chat" {
+    let s = make_handoff_state()
+    let cmds = ui.Cmds<Msg>.new()
+    let forge_chat = s.sidebar.chats[0].chat_id.clone()
+    let scout_chat = s.sidebar.chats[1].chat_id.clone()
+
+    s.apply_event(protocol.EventEnvelope {
+        seq: 30u64,
+        event_type: protocol.EVENT_CHAT_BLOCK_APPENDED,
+        entity_id: forge_chat.clone(),
+        occurred_on: "2026-12-30T12:00:00Z",
+        payload_json: "{\"chat_id\":\"$forge_chat\",\"seq\":1,\"block_id\":\"hr-1\",\"kind\":\"helper_reply\",\"payload_json\":\"{\\\"message_id\\\":\\\"bmsg-0\\\",\\\"from_bot_id\\\":\\\"scout\\\",\\\"from_bot_name\\\":\\\"Scout\\\",\\\"to_bot_id\\\":\\\"forge\\\",\\\"to_bot_name\\\":\\\"Forge\\\",\\\"message_type\\\":\\\"question\\\",\\\"text\\\":\\\"Two retries are safe.\\\"}\"}",
+    })
+    assert s.chat_block_count(forge_chat) == 1u64
+    let hb = test_block_at(s, forge_chat, 0u64)
+    assert hb.kind == .HelperReply
+    assert hb.helper_name == "Scout"
+    assert hb.summary == "Two retries are safe."
+    assert hb.target_chat_id == scout_chat
+
+    let scene = ui.Scene.open<Msg>(2048, 1280.0, 820.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    s.select_chat(forge_chat)
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+
+    on_msg(mut s, .SelectChatId { chat_id: scout_chat.clone() }, mut cmds)
+    assert s.chat.active_chat_id == .Some(scout_chat)
+}
+
+test "HelperReply decodes exact daemon verbatim JSON payload" {
+    let s = make_handoff_state()
+    let forge_chat = s.sidebar.chats[0].chat_id.clone()
+    let scout_chat = s.sidebar.chats[1].chat_id.clone()
+
+    s.apply_event(protocol.EventEnvelope {
+        seq: 31u64,
+        event_type: protocol.EVENT_CHAT_BLOCK_APPENDED,
+        entity_id: forge_chat.clone(),
+        occurred_on: "2026-12-30T12:05:00Z",
+        payload_json: "{\"chat_id\":\"$forge_chat\",\"seq\":2,\"block_id\":\"hr-daemon\",\"kind\":\"HelperReply\",\"payload_json\":\"{\\\"message_id\\\":\\\"bmsg-1\\\",\\\"from_bot_id\\\":\\\"scout\\\",\\\"from_bot_name\\\":\\\"Scout\\\",\\\"to_bot_id\\\":\\\"forge\\\",\\\"to_bot_name\\\":\\\"Forge\\\",\\\"message_type\\\":\\\"question\\\",\\\"text\\\":\\\"Retries are safe with idempotency key.\\\",\\\"ticket_id\\\":\\\"t-42\\\"}\"}",
+    })
+    assert s.chat_block_count(forge_chat) == 1u64
+    let b = test_block_at(s, forge_chat, 0u64)
+    assert b.kind == .HelperReply
+    assert b.helper_bot_id == "scout"
+    assert b.helper_name == "Scout"
+    assert b.text == "Retries are safe with idempotency key."
+    assert b.summary == "Retries are safe with idempotency key."
+    assert b.target_chat_id == scout_chat
+    assert b.helper_color == .Moss
+}

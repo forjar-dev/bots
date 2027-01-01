@@ -1,0 +1,69 @@
+namespace desktop.views
+
+fn handle_toggle_terminal_picker(mut s: desktop.state.AppState) {
+    s.terminals.picker_open = !s.terminals.picker_open
+    if s.terminals.picker_machine_id.is_empty() {
+        s.terminals.picker_machine_id = desktop.hosts.LOCAL_MACHINE_ID
+    }
+    s.terminals.rev += 1u64
+}
+
+fn handle_submit_new_terminal_tab(mut s: desktop.state.AppState) {
+    let mid = if s.terminals.picker_machine_id.is_empty() { desktop.hosts.LOCAL_MACHINE_ID } else { s.terminals.picker_machine_id.clone() }
+    if !s.guard_mutation_for_machine(mid, "open terminal") {
+        return
+    }
+    let cwd = if s.terminals.picker_folder.trim().is_empty() { "~" } else { s.terminals.picker_folder.trim() }
+    let daemon_cwd = if cwd == "~" { "" } else { cwd.clone() }
+    let cmd = s.terminals.picker_command.trim()
+    let tid = s.next_terminal_id_hex()
+    let title = if cmd.is_empty() { cwd.clone() } else { "$cwd · $cmd" }
+    let open_params = protocol.OpenTerminalParams {
+        terminal_id: .Some(tid.clone()),
+        cwd: daemon_cwd,
+        rows: 28u16,
+        cols: 108u16,
+        shell: s.settings.default_shell.trim(),
+    }
+    s.enqueue_host_rpc(mid, protocol.METHOD_TERMINAL_OPEN, std.json.encode(open_params))
+    let _ = s.open_terminal_tab(desktop.state.TerminalTabItem {
+        tab_id: tid,
+        machine_id: mid,
+        title,
+        cwd,
+        command: cmd.clone(),
+        pending_initial_command: cmd,
+        rows: 28u16,
+        cols: 108u16,
+        connected: false,
+    })
+    s.terminals.picker_command = ""
+}
+
+fn handle_resize_terminal_tab(mut s: desktop.state.AppState, tab_id: str, rows: u16, cols: u16) {
+    if s.terminal_tab_index(tab_id) is .Some(ix) {
+        let mid = s.terminals.tabs[ix].machine_id.clone()
+        if !s.guard_mutation_for_machine(mid, "resize terminal") {
+            return
+        }
+        if s.resize_terminal_tab(tab_id, rows, cols) {
+            let resize_params = protocol.ResizeTerminalParams {
+                terminal_id: tab_id.clone(),
+                rows,
+                cols,
+            }
+            s.enqueue_host_rpc(mid, protocol.METHOD_TERMINAL_RESIZE, std.json.encode(resize_params))
+        }
+    }
+}
+
+fn handle_close_terminal_tab(mut s: desktop.state.AppState, tab_id: str) {
+    if s.terminal_tab_index(tab_id) is .Some(ix) {
+        let mid = s.terminals.tabs[ix].machine_id.clone()
+        if !s.guard_mutation_for_machine(mid, "close terminal") {
+            return
+        }
+        s.enqueue_host_rpc(mid, protocol.METHOD_TERMINAL_CLOSE, std.json.encode(protocol.TerminalIdParams { terminal_id: tab_id.clone() }))
+    }
+    let _ = s.close_terminal_tab(tab_id)
+}

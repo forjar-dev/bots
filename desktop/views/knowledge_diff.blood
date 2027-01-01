@@ -1,0 +1,183 @@
+/// `KnowledgeDiffCard`: the one rendering of a knowledge change, shared by the Inbox and Chat approval
+/// cards, Bot Settings → Memory and the Storybook. Every string comes from a bot, so hidden characters
+/// are made visible before drawing.
+namespace desktop.views
+
+@derive(Copy, std.Eq, std.Show)
+pub enum DiffLineKind {
+    Meta
+    Added
+    Removed
+    Context
+}
+
+/// Consecutive diff lines of one kind, drawn as a single text node.
+@derive(std.Eq, std.Show)
+pub struct DiffRun {
+    pub kind: DiffLineKind
+    pub text: str
+}
+
+pub struct KnowledgeDiffCardProps {
+    pub info: desktop.state.KnowledgeDiffInfo
+    pub status: str
+    pub show_diff: bool
+    pub diff_height: ui.Sizing
+}
+
+/// `---`/`+++` are file headers only before the first hunk; inside a hunk they are removed/added lines.
+pub fn diff_preview_runs(diff: str) -> Vec<DiffRun> {
+    let runs: Vec<DiffRun> = []
+    let in_hunk = false
+    // Every line is drawn: the daemon bounds previews, and a full diff is what the owner approves.
+    for line in std.text.split(diff, "\n") {
+        let kind: DiffLineKind = if line.starts_with("@@") {
+            in_hunk = true
+            .Meta
+        } else if !in_hunk && (line.starts_with("--- ") || line.starts_with("+++ ")) {
+            .Meta
+        } else if line.starts_with("+") {
+            .Added
+        } else if line.starts_with("-") {
+            .Removed
+        } else {
+            .Context
+        }
+        let shown = if line.is_empty() { " " } else { line.clone() }
+        if !runs.is_empty() && runs[runs.len() - 1u64].kind == kind {
+            let last = runs.len() - 1u64
+            runs[last].text.push("\n")
+            runs[last].text.push(shown)
+        } else {
+            runs.push(DiffRun { kind, text: shown })
+        }
+    }
+    runs
+}
+
+fn knowledge_status_colors(status: str, p: desktop.theme.Palette) -> (u32, u32) {
+    match status.trim().lower() {
+        "proposed" => (p.ember_bg, p.ember)
+        "authorized" | "applying" => (p.fill_2, p.working)
+        "applied" => (p.fill_2, p.success_text)
+        "conflict" => (p.fill_2, p.waiting_text)
+        "rejected" | "failed" => (p.danger_bg, p.failed_text)
+        _ => (p.fill_2, p.text_2)
+    }
+}
+
+pub fn draw_knowledge_status_pill(mut v: ui.View<Msg>, key: str, status: str, p: desktop.theme.Palette) {
+    let (bg, fg) = knowledge_status_colors(status, p)
+    draw_status_pill(mut v, key, desktop.state.knowledge_status_label(status), bg, fg)
+}
+
+/// Change status behind an approval card.
+pub fn knowledge_approval_status(
+    s: desktop.state.AppState,
+    info: desktop.state.KnowledgeDiffInfo,
+    answered: bool,
+    decision_label: str,
+) -> str {
+    let known = s.knowledge_change_status(info.change_id) ?? "proposed"
+    // A resolved change is authoritative; a `proposed` one can be older than the owner's answer.
+    if known != "proposed" || !answered {
+        return known
+    }
+    match decision_label {
+        "Allowed" => "authorized"
+        "Denied" => "rejected"
+        _ => known
+    }
+}
+
+pub fn draw_knowledge_diff_card(
+    mut v: ui.View<Msg>,
+    key: str,
+    props: KnowledgeDiffCardProps,
+    p: desktop.theme.Palette,
+) {
+    let target_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(12.5, ui.FACE_SEMIBOLD, 1.3),
+    })
+    let reason_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_body)),
+        font: ui_font(12.5, ui.FACE_REGULAR, 1.4),
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(11.5, ui.FACE_REGULAR, 1.35),
+    })
+    let mono_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(11.0, ui.FACE_MONO, 1.35),
+    })
+    let info = props.info
+    let target = desktop.text.visible(info.target).text.clone()
+    let kind_label = desktop.state.knowledge_review_kind_label(info.review_kind)
+
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        v.row("${key}_kd_hdr", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.text("${key}_kd_target", if target.is_empty() { "Memory" } else { target }, target_st)
+            v.spacer("${key}_kd_sp", .Fill, .Fixed { pt: 1.0 })
+            if !kind_label.is_empty() {
+                draw_status_pill(mut v, "${key}_kd_kind", kind_label, p.fill_1, p.text_2)
+            }
+            draw_knowledge_status_pill(mut v, "${key}_kd_status", props.status, p)
+        }
+        if !info.reason.is_empty() {
+            v.text("${key}_kd_reason", desktop.text.visible(info.reason).text.clone(), reason_st)
+        }
+        if !info.evidence_ticket_ids.is_empty() {
+            let evidence = std.text.join(info.evidence_ticket_ids.clone(), ", ")
+            v.text("${key}_kd_evidence", "Evidence: ${desktop.text.visible(evidence).text}", muted_st)
+        }
+        let base = desktop.state.short_content_hash(info.base_hash)
+        let proposed = desktop.state.short_content_hash(info.proposed_hash)
+        if !base.is_empty() || !proposed.is_empty() {
+            let base_lbl = if base.is_empty() { "new file" } else { base }
+            v.text("${key}_kd_hashes", "$base_lbl → $proposed", mono_st)
+        }
+        if props.show_diff {
+            draw_knowledge_diff_lines(mut v, key, info, props.diff_height, p)
+        }
+    }
+}
+
+fn draw_knowledge_diff_lines(
+    mut v: ui.View<Msg>,
+    key: str,
+    info: desktop.state.KnowledgeDiffInfo,
+    height: ui.Sizing,
+    p: desktop.theme.Palette,
+) {
+    let box_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_2)),
+        radius: 8.0,
+        pad: ui.Insets.xy(11.0, 9.0),
+    })
+    let font = ui_font(11.5, ui.FACE_MONO, 1.4)
+    let meta_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text_3)), font })
+    let add_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.diff_added_text)), font })
+    let del_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.diff_removed_text)), font })
+    let ctx_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text_body)), font })
+
+    let shown = desktop.text.visible(info.diff).text.clone()
+    v.scroll("${key}_kd_diff", ui.Box { w: .Fill, h: height, style: box_st }) { mut v =>
+        if shown.is_empty() {
+            let empty_label = if info.loading { "Loading diff…" } else { "Diff unavailable for this change." }
+            v.text("${key}_kd_nodiff", empty_label, meta_st)
+        } else {
+            let runs = diff_preview_runs(shown)
+            for i in 0..runs.len() {
+                let style = match runs[i].kind {
+                    .Meta => meta_st
+                    .Added => add_st
+                    .Removed => del_st
+                    .Context => ctx_st
+                }
+                v.text("${key}_kd_line_$i", runs[i].text, style)
+            }
+        }
+    }
+}

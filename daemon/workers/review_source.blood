@@ -1,0 +1,137 @@
+/// Fail-closed verification of a blind review's `review_target.source_worker_id`:
+/// the claimed implementer must exist, share bot/ticket/repo, and the reviewed commits must really belong to its work.
+namespace daemon.workers
+
+pub struct ReviewSourceCheck {
+    pub source_worker_id: str
+    pub bot_id: str
+    pub ticket_id: Option<str>
+    pub repo_path: str
+    /// Canonical full SHAs already verified with `verify_git_commit`.
+    pub base_sha: str
+    pub subject_sha: str
+}
+
+/// `git merge-base --is-ancestor`: exit 0 = ancestor, exit 1 = not an ancestor, anything else = failure.
+fn git_is_ancestor(
+    repo_path: str,
+    ancestor: str,
+    descendant: str,
+) -> bool needs { std.sys.Process } fails { InvalidWorkerInputError } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, repo_path)
+    std.sys.arg(mut cmd, "merge-base")
+    std.sys.arg(mut cmd, "--is-ancestor")
+    std.sys.arg(mut cmd, ancestor)
+    std.sys.arg(mut cmd, descendant)
+    cmd.timeout_ns = GIT_TIMEOUT_NS
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { path, .. } => fail InvalidWorkerInputError { reason: "failed to run git merge-base ($path)" }
+    }
+    if out.status == (std.sys.Exit.Code { code: 0 }) {
+        return true
+    }
+    if out.status == (std.sys.Exit.Code { code: 1 }) {
+        return false
+    }
+    fail InvalidWorkerInputError { reason: "git merge-base failed: ${out.stderr.trim()}" }
+}
+
+/// Resolves `refs/heads/<branch>` to a commit SHA, or `""` when the branch no longer exists.
+fn branch_tip_sha(
+    repo_path: str,
+    branch: str,
+) -> str needs { std.sys.Process } fails { InvalidWorkerInputError } {
+    if branch.is_empty() || branch.starts_with("-") || branch.contains("\0") || branch.contains("..") || branch.contains(" ") {
+        return ""
+    }
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, repo_path)
+    std.sys.arg(mut cmd, "rev-parse")
+    std.sys.arg(mut cmd, "--verify")
+    std.sys.arg(mut cmd, "--quiet")
+    std.sys.arg(mut cmd, "refs/heads/${branch}^{commit}")
+    cmd.timeout_ns = GIT_TIMEOUT_NS
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { path, .. } => fail InvalidWorkerInputError { reason: "failed to run git rev-parse ($path)" }
+    }
+    if out.status != (std.sys.Exit.Code { code: 0 }) {
+        return ""
+    }
+    out.stdout.trim()
+}
+
+/// HEAD of the source worker's own worktree (it may have switched to another branch there), or `""` when the
+/// stored path is gone or does not resolve strictly inside the daemon's worktrees directory without symlinks.
+fn worktree_head_sha(
+    paths: daemon.storage.Paths,
+    worktree_path: str,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { InvalidWorkerInputError } {
+    let root = worktrees_dir(paths)
+    if worktree_path.is_empty() || has_symlink_from_root(paths.root, root) || has_symlink_from_root(paths.root, worktree_path) || !is_path_strictly_inside(root, worktree_path) {
+        return ""
+    }
+    verify_git_commit(worktree_path, "HEAD")?
+}
+
+/// Returns the trimmed, verified `source_worker_id`. Fails closed with `InvalidWorkerInputError` when:
+/// (a) it is empty or names no worker, (b) the worker belongs to another bot, ticket or repository, or has
+/// no repository at all, (c) `base_sha` equals `subject_sha` or is not its ancestor, or (d) `subject_sha` is
+/// reachable neither from the source worker's branch nor from the HEAD of its worktree.
+pub fn verify_review_source(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    check: ReviewSourceCheck,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { InvalidWorkerInputError, bsqlite.Error } {
+    let source_id = check.source_worker_id.trim()
+    if source_id.is_empty() {
+        fail InvalidWorkerInputError { reason: "review_target.source_worker_id is required" }
+    }
+    let source = try {
+        get_worker(mut db, source_id)?
+    } catch {
+        WorkerNotFoundError { worker_id } => fail InvalidWorkerInputError { reason: "review_target source worker '$worker_id' does not exist" }
+        _ => ?
+    }
+    if source.bot_id != check.bot_id {
+        fail InvalidWorkerInputError { reason: "review_target source worker '$source_id' belongs to another bot" }
+    }
+    let source_ticket = match source.ticket_id {
+        .Some(tid) => tid.trim()
+        .None => ""
+    }
+    let review_ticket = match check.ticket_id {
+        .Some(tid) => tid.trim()
+        .None => ""
+    }
+    if source_ticket != review_ticket {
+        fail InvalidWorkerInputError { reason: "review_target source worker '$source_id' belongs to a different ticket" }
+    }
+    if source.repo_path.is_empty() {
+        fail InvalidWorkerInputError { reason: "review_target source worker '$source_id' worked in no repository" }
+    }
+    if source.repo_path != check.repo_path {
+        fail InvalidWorkerInputError { reason: "review_target source worker '$source_id' worked in a different repository" }
+    }
+    if check.base_sha == check.subject_sha {
+        fail InvalidWorkerInputError { reason: "review_target base_sha equals subject_sha: there is nothing to review" }
+    }
+    if !git_is_ancestor(check.repo_path, check.base_sha, check.subject_sha)? {
+        fail InvalidWorkerInputError { reason: "review_target base_sha is not an ancestor of subject_sha" }
+    }
+    let tip = branch_tip_sha(check.repo_path, source.branch)?
+    if !tip.is_empty() && git_is_ancestor(check.repo_path, check.subject_sha, tip)? {
+        return source_id
+    }
+    let head = worktree_head_sha(paths, source.worktree_path)?
+    if !head.is_empty() && git_is_ancestor(check.repo_path, check.subject_sha, head)? {
+        return source_id
+    }
+    fail InvalidWorkerInputError { reason: "review_target subject_sha is not part of source worker '$source_id' branch or worktree" }
+}

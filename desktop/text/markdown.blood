@@ -1,0 +1,308 @@
+/// Markdown parser producing immutable `Document` passages and visible plain text via `pkg/md`.
+namespace desktop.text
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Tone {
+    Ink
+    Quiet
+    Link
+    Loud
+}
+
+/// A contiguous stretch of `Document.plain` sharing identical inline formatting.
+pub struct Mark {
+    pub from: u64
+    pub to: u64
+    pub strong: bool = false
+    pub emphasis: bool = false
+    pub code: bool = false
+    pub strike: bool = false
+    /// Destination URL for `http://` and `https://` links only; empty otherwise.
+    pub link: str = ""
+    pub tone: Tone = .Ink
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Shape {
+    Paragraph
+    Heading { level: u64 }
+    Code
+    Rule
+    Table { columns: u64 }
+}
+
+pub struct Cell {
+    pub marks: Vec<Mark> = []
+}
+
+pub struct Passage {
+    pub shape: Shape
+    pub from: u64 = 0
+    pub to: u64 = 0
+    pub marks: Vec<Mark> = []
+    pub cells: Vec<Cell> = []
+    pub marker: u64 = 0
+    pub depth: u64 = 0
+    pub quoted: bool = false
+    pub tight: bool = false
+    pub lang: str = ""
+}
+
+pub struct Document {
+    pub passages: Vec<Passage> = []
+    pub plain: str = ""
+}
+
+struct Reader {
+    document: Document = Document {}
+    numbers: Vec<u64> = []
+    marker: str = ""
+    quotes: u64 = 0
+    in_list: bool = false
+}
+
+fn text_of(bytes: [u8]) -> str {
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// Permits only complete `http://` or `https://` URLs with no control bytes or spaces.
+pub fn web_address(destination: str) -> Option<str> {
+    let lower = destination.lower()
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return .None
+    }
+    for byte in std.bytes.of_str(destination) {
+        if byte <= 32 || byte == 127 {
+            return .None
+        }
+    }
+    .Some(destination.clone())
+}
+
+fn read_events(text: [u8], in_table: bool, mut inlines: md.Inlines, take: |md.Inline| -> ()) {
+    if in_table {
+        inlines.parse_cell(text, |event: md.Inline| take(event))
+    } else {
+        inlines.parse(text, |event: md.Inline| take(event))
+    }
+}
+
+fn read_inline(source: [u8], in_table: bool, mut inlines: md.Inlines, mut plain: str) -> Vec<Mark> {
+    let marks: Vec<Mark> = []
+    let strong: u64 = 0
+    let emphasis: u64 = 0
+    let strike: u64 = 0
+    let link = ""
+    read_events(source, in_table, mut inlines) { event =>
+        let written = ""
+        let code = false
+        let leads = link.clone()
+        match event {
+            .Text { text } | .Html { text } => written = text_of(text)
+            .Code { text } => {
+                written = text_of(text)
+                code = true
+            }
+            .Autolink { kind, text, .. } => {
+                written = text_of(text)
+                let candidate = if kind is .Www { "http://$written" } else { written.clone() }
+                leads = web_address(candidate) ?? ""
+            }
+            .Break { kind } => written = if kind == .Hard { "\n" } else { " " }
+            .Open { tag } => match tag {
+                .Strong => strong += 1
+                .Em => emphasis += 1
+                .Del => strike += 1
+            }
+            .Close { tag } => match tag {
+                .Strong => if strong > 0 { strong -= 1 }
+                .Em => if emphasis > 0 { emphasis -= 1 }
+                .Del => if strike > 0 { strike -= 1 }
+            }
+            .Link { dest, .. } | .Image { dest, .. } => link = web_address(text_of(dest)) ?? ""
+            .EndLink | .EndImage => link = ""
+        }
+        if !written.is_empty() {
+            let from = plain.len()
+            plain.push(written)
+            marks.push(Mark {
+                from,
+                to: plain.len(),
+                strong: strong > 0,
+                emphasis: emphasis > 0,
+                code,
+                strike: strike > 0,
+                link: leads,
+            })
+        }
+    }
+    marks
+}
+
+fn Reader.start(mut r: Reader, shape: Shape) -> Passage {
+    let depth = r.numbers.len()
+    let tight = r.in_list && !r.marker.is_empty()
+    r.in_list = depth > 0
+    if shape != .Rule && !r.document.plain.is_empty() {
+        r.document.plain.push(if tight { "\n" } else { "\n\n" })
+        if depth > 1 && !r.marker.is_empty() {
+            for _ in 1..depth {
+                r.document.plain.push("  ")
+            }
+        }
+    }
+    let from = r.document.plain.len()
+    let marker = std.mem.take(mut r.marker)
+    r.document.plain.push(marker)
+    Passage { shape, from, to: from, marker: marker.len(), depth, quoted: r.quotes > 0, tight }
+}
+
+fn Reader.finish(mut r: Reader, move passage: Passage) {
+    passage.to = r.document.plain.len()
+    r.document.passages.push(move passage)
+}
+
+fn Reader.paragraph(mut r: Reader, shape: Shape, text: [u8], mut inlines: md.Inlines) {
+    let passage = r.start(shape)
+    passage.marks = read_inline(text, false, mut inlines, mut r.document.plain)
+    r.finish(move passage)
+}
+
+fn fence_lang(info: [u8]) -> str {
+    let raw = text_of(info).trim()
+    let end: u64 = 0u64
+    let bytes = std.bytes.of_str(raw)
+    while end < bytes.len() && bytes[end] != ' ' && bytes[end] != '\t' && bytes[end] != '\n' {
+        end += 1u64
+    }
+    if end > 0u64 { "${raw[0..end]}" } else { "" }
+}
+
+fn Reader.literal(mut r: Reader, shape: Shape, text: [u8], lang: str) {
+    let passage = r.start(shape)
+    passage.lang = lang.clone()
+    let from = r.document.plain.len()
+    let written = text_of(text)
+    let trimmed = if written.ends_with("\n") {
+        "${written[0..written.len() - 1]}"
+    } else {
+        written
+    }
+    r.document.plain.push(trimmed)
+    passage.marks = [Mark { from, to: r.document.plain.len(), code: shape == .Code }]
+    r.finish(move passage)
+}
+
+fn Reader.table(mut r: Reader, table: [u8], columns: [md.TableColumn], body: u64, mut inlines: md.Inlines) {
+    let passage = r.start(.Table { columns: columns.len })
+    for i in 0..columns.len {
+        if i > 0 {
+            r.document.plain.push("\t")
+        }
+        passage.cells.push(Cell {
+            marks: read_inline(columns[i].cell.slice(table), true, mut inlines, mut r.document.plain),
+        })
+    }
+    let spans: Vec<md.Span> = []
+    let at = body
+    while at < table.len {
+        let end = std.bytes.find_byte(table, at, table.len, '\n')
+        let row = table[at..end]
+        at = end + 1
+        md.split_table_row(row, mut spans)
+        if spans.is_empty() {
+            continue
+        }
+        r.document.plain.push("\n")
+        for i in 0..columns.len {
+            if i > 0 {
+                r.document.plain.push("\t")
+            }
+            let cell_marks = if i < spans.len() {
+                read_inline(spans[i].slice(row), true, mut inlines, mut r.document.plain)
+            } else {
+                []
+            }
+            passage.cells.push(Cell { marks: move cell_marks })
+        }
+    }
+    r.finish(move passage)
+}
+
+fn Reader.drop_marker(mut r: Reader) {
+    if r.marker.is_empty() {
+        return
+    }
+    let passage = r.start(.Paragraph)
+    r.finish(move passage)
+}
+
+fn Reader.item(mut r: Reader, kind: md.ListKind, position: md.ItemPosition, task: md.TaskState) {
+    r.drop_marker()
+    if r.numbers.is_empty() {
+        r.in_list = false
+    }
+    if position is .First { .. } {
+        r.numbers.push(match kind {
+            .Ordered { start } => start
+            .Bullet => 0
+        })
+    }
+    if r.numbers.is_empty() {
+        return
+    }
+    let list = r.numbers.len() - 1
+    r.marker = match kind {
+        .Ordered { .. } => "${r.numbers[list]}. "
+        .Bullet => match task {
+            .Checked => "☑ "
+            .Unchecked => "☐ "
+            .None => "• "
+        }
+    }
+    if kind is .Ordered { .. } {
+        r.numbers[list] += 1
+    }
+}
+
+pub fn parse(markdown: str) -> Document {
+    let r = Reader {}
+    md.parse_events(markdown, .Gfm, |batch, mut inlines| {
+        for event in batch.events {
+            match event {
+                .Quote { count } => r.quotes += count
+                .EndQuote { count } => r.quotes -= std.num.min(count, r.quotes)
+                .Item { kind, position, task } => r.item(kind, position, task)
+                .EndItem => r.drop_marker()
+                .EndList { count, .. } => {
+                    r.drop_marker()
+                    r.numbers.truncate(r.numbers.len() - std.num.min(count, r.numbers.len()))
+                }
+                .Heading { level, text } => r.paragraph(.Heading { level }, text.slice(batch.text), mut inlines)
+                .Para { text, .. } => r.paragraph(.Paragraph, text.slice(batch.text), mut inlines)
+                .Rule => {
+                    let passage = r.start(.Rule)
+                    r.finish(move passage)
+                }
+                .Code { info, text } => r.literal(.Code, text.slice(batch.text), fence_lang(info.slice(batch.text)))
+                .Raw { text } => r.literal(.Paragraph, text.slice(batch.text), "")
+                .Table { text, layout } => r.table(text.slice(batch.text), batch.columns[layout.start..layout.end], layout.body, mut inlines)
+            }
+        }
+    })
+    move r.document
+}
+
+/// While streaming, drops a trailing line containing only Markdown punctuation so `-` under a
+/// paragraph does not momentarily turn it into a setext heading.
+pub fn without_loose_mark(markdown: str) -> str {
+    let start = markdown.len()
+    while start > 0 && markdown.byte(start - 1) != '\n' {
+        start -= 1
+        match markdown.byte(start) {
+            '-' | '=' | '*' | '+' | '_' | '#' | '>' | '`' | '~' | '|' | ' ' => {}
+            _ => return markdown.clone()
+        }
+    }
+    "${markdown[0..start]}"
+}

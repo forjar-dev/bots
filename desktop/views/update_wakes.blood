@@ -1,0 +1,384 @@
+namespace desktop.views
+
+fn handle_open_new_wake(mut s: desktop.state.AppState) {
+    let bot_id = match s.sidebar.selected_bot {
+        .Some(b) => b.clone()
+        .None => if !s.sidebar.bots.is_empty() { s.sidebar.bots[0].bot_id.clone() } else { "" }
+    }
+    let chat_id = match s.home_chat_for_bot(bot_id) {
+        .Some(c) => c.chat_id.clone()
+        .None => ""
+    }
+    s.automations.draft = desktop.state.WakeDraft {
+        editing_wake_id: .None,
+        bot_id,
+        chat_id,
+        ticket_id: "",
+        name: "",
+        kind: "cron",
+        config_json: desktop.state.default_wake_config_json("cron"),
+        prompt: "",
+        prompt_draft: desktop.text.Draft.new(),
+        error: "",
+    }
+    s.active_modal = .WakeEditor
+    s.automations.rev += 1u64
+}
+
+fn handle_open_new_pr_watch(
+    mut s: desktop.state.AppState,
+    ticket_id: str,
+    bot_id: str,
+    repo: str,
+    number: u64,
+) {
+    handle_open_new_wake(mut s)
+    let resolved_bot = if !bot_id.trim().is_empty() { bot_id.clone() } else { s.automations.draft.bot_id.clone() }
+    let chat_id = match s.home_chat_for_bot(resolved_bot) {
+        .Some(c) => c.chat_id.clone()
+        .None => s.automations.draft.chat_id.clone()
+    }
+    s.automations.draft.bot_id = resolved_bot
+    s.automations.draft.chat_id = chat_id
+    s.automations.draft.ticket_id = ticket_id.clone()
+    s.automations.draft.kind = "pr_watch"
+    s.automations.draft.name = "Watch PR #$number"
+    s.automations.draft.config_json = "{\"repo\":${std.json.encode(repo)},\"number\":$number}"
+    s.automations.rev += 1u64
+}
+
+fn handle_open_edit_wake(mut s: desktop.state.AppState, wake_id: str) needs { desktop.text.Letters } {
+    let .Some(ix) = s.wake_index(wake_id) else {
+        return
+    }
+    let w = s.automations.wakes[ix]
+    let prompt_draft = desktop.text.Draft.new()
+    prompt_draft.set_text(w.prompt.clone())
+    prompt_draft.arrange_in(404.0, 8u64)
+    s.automations.draft = desktop.state.WakeDraft {
+        editing_wake_id: .Some(w.wake_id.clone()),
+        bot_id: w.bot_id.clone(),
+        chat_id: match w.chat_id { .Some(c) => c.clone(), .None => "" },
+        ticket_id: match w.ticket_id { .Some(t) => t.clone(), .None => "" },
+        name: w.name.clone(),
+        kind: w.kind.clone(),
+        config_json: if !w.config_json.trim().is_empty() { w.config_json.clone() } else { desktop.state.default_wake_config_json(w.kind) },
+        prompt: w.prompt.clone(),
+        prompt_draft: move prompt_draft,
+        error: "",
+    }
+    s.active_modal = .WakeEditor
+    s.automations.rev += 1u64
+}
+
+fn handle_open_wake_detail(mut s: desktop.state.AppState, wake_id: str) {
+    s.active_modal = .None
+    s.automations.selected_wake_id = .Some(wake_id.clone())
+    s.select_view(.Automations)
+    s.automations.rev += 1u64
+    s.enqueue_wake_runs_list(wake_id)
+}
+
+fn handle_set_wake_draft_bot(mut s: desktop.state.AppState, bot_id: str) {
+    // Owner cannot be changed when editing an existing wake (daemon UpdateWakeParams keeps bot_id).
+    if s.automations.draft.editing_wake_id is .Some(_) {
+        return
+    }
+    // A linked ticket belongs to one bot; the daemon rejects it for any other.
+    if s.ticket_index(s.automations.draft.ticket_id) is .Some(tix) && s.board.tickets[tix].bot_id != bot_id {
+        s.automations.draft.ticket_id = ""
+    }
+    s.automations.draft.bot_id = bot_id.clone()
+    s.automations.draft.chat_id = match s.home_chat_for_bot(bot_id) {
+        .Some(c) => c.chat_id.clone()
+        .None => ""
+    }
+    s.automations.draft.error = ""
+    s.automations.rev += 1u64
+}
+
+fn handle_set_wake_draft_kind(mut s: desktop.state.AppState, kind: str) {
+    // Kind cannot be changed when editing an existing wake (daemon UpdateWakeParams keeps kind).
+    if s.automations.draft.editing_wake_id is .Some(_) {
+        return
+    }
+    let prev_kind = s.automations.draft.kind.clone()
+    let next_kind = desktop.state.normalize_wake_kind_wire(kind)
+    let cur_cfg = s.automations.draft.config_json.trim()
+    if cur_cfg.is_empty() || cur_cfg == desktop.state.default_wake_config_json(prev_kind) {
+        s.automations.draft.config_json = desktop.state.default_wake_config_json(next_kind)
+    }
+    s.automations.draft.kind = next_kind
+    s.automations.draft.error = ""
+    s.automations.rev += 1u64
+}
+
+fn handle_wake_prompt_input(mut s: desktop.state.AppState, move event: ComposerEvent, rect: ui.Rect) needs { desktop.text.Letters } {
+    let wrap_w = if rect.w > 0.0 { std.num.max(rect.w - DRAFT_PAD_X * 2.0, 80.0) } else { 404.0 }
+    let (asked, text_changed, handled) = apply_draft_composer_event(mut s.automations.draft.prompt_draft, move event, wrap_w, 8u64)
+    if !handled {
+        return
+    }
+    if text_changed {
+        s.automations.draft.prompt = s.automations.draft.prompt_draft.text.clone()
+        s.automations.draft.error = ""
+    }
+    s.automations.rev += 1u64
+    match asked {
+        .Copy => {
+            let sel = s.automations.draft.prompt_draft.selected()
+            if !sel.is_empty() {
+                s.chat.pending_clipboard_copy = .Some(sel)
+                s.push_toast("Copied", false)
+            }
+        }
+        .Cut => {
+            let sel = s.automations.draft.prompt_draft.selected()
+            if !sel.is_empty() {
+                s.chat.pending_clipboard_copy = .Some(sel)
+                s.automations.draft.prompt_draft.erase_selection()
+                s.automations.draft.prompt = s.automations.draft.prompt_draft.text.clone()
+                s.automations.draft.error = ""
+                s.push_toast("Cut", false)
+                s.automations.rev += 1u64
+            }
+        }
+        .Paste => {
+            s.chat.pending_clipboard_paste = .Some(.WakePrompt)
+        }
+        _ => {}
+    }
+}
+
+fn handle_submit_wake_editor(mut s: desktop.state.AppState) {
+    let editing_wake_id = s.automations.draft.editing_wake_id.clone()
+    let d_name = s.automations.draft.name.clone()
+    let d_kind = s.automations.draft.kind.clone()
+    let d_config_json = s.automations.draft.config_json.clone()
+    let d_prompt = s.automations.draft.prompt.clone()
+    let d_bot_id = s.automations.draft.bot_id.clone()
+    let d_chat_id = s.automations.draft.chat_id.clone()
+    let d_ticket_id = s.automations.draft.ticket_id.clone()
+    let name = if d_name.trim().is_empty() { "New automation" } else { d_name.trim() }
+    let kind = desktop.state.normalize_wake_kind_wire(d_kind)
+    let config = desktop.state.normalize_wake_config_input(kind, d_config_json)
+    if !desktop.state.is_valid_wake_config_json(config) {
+        let hint = if kind == "cron" {
+            "Enter a 5-field cron in UTC (e.g. 0 9 * * 1-5) or valid JSON (e.g. ${desktop.state.default_wake_config_json(kind)})."
+        } else {
+            "Automation config must be a valid JSON object (e.g. ${desktop.state.default_wake_config_json(kind)})."
+        }
+        s.automations.draft.error = hint
+        s.automations.rev += 1u64
+        return
+    }
+    let prompt = d_prompt.trim()
+    let target_bot = if d_bot_id.is_empty() && !s.sidebar.bots.is_empty() {
+        s.sidebar.bots[0].bot_id.clone()
+    } else {
+        d_bot_id
+    }
+    let target_machine = s.bot_machine_id(target_bot)
+    if !s.guard_mutation_for_machine(target_machine, "save automation") {
+        s.automations.draft.error = s.machine_unavailable_reason(target_machine) ?? ""
+        s.automations.rev += 1u64
+        return
+    }
+    s.automations.draft.error = ""
+    s.automations.error_banner = ""
+    match editing_wake_id {
+        .Some(edit_id) => {
+            let params = protocol.UpdateWakeParams {
+                wake_id: edit_id.clone(),
+                name: .Some(name.clone()),
+                config_json: .Some(config.clone()),
+                prompt: .Some(prompt.clone()),
+            }
+            s.enqueue_host_rpc(s.wake_machine_id(edit_id), protocol.METHOD_WAKE_UPDATE, std.json.encode(params))
+            if s.wake_index(edit_id) is .Some(ix) {
+                let locked_kind = s.automations.wakes[ix].kind.clone()
+                s.automations.wakes[ix].name = name
+                s.automations.wakes[ix].config_json = config.clone()
+                s.automations.wakes[ix].trigger_label = desktop.state.format_wake_trigger(locked_kind, config)
+                s.automations.wakes[ix].prompt = prompt
+            }
+            s.automations.rev += 1u64
+            s.right_panel.rev += 1u64
+        }
+        .None => {
+            let wid = s.next_id("wake")
+            let chat_opt: Option<str> = if d_chat_id.is_empty() { .None } else { .Some(d_chat_id) }
+            let tkt_opt: Option<str> = if d_ticket_id.is_empty() { .None } else { .Some(d_ticket_id) }
+            let params = protocol.CreateWakeParams {
+                wake_id: .Some(wid.clone()),
+                bot_id: target_bot.clone(),
+                chat_id: chat_opt.clone(),
+                ticket_id: tkt_opt.clone(),
+                name: name.clone(),
+                kind: kind.clone(),
+                config_json: config.clone(),
+                prompt: prompt.clone(),
+            }
+            s.enqueue_host_rpc(target_machine, protocol.METHOD_WAKE_CREATE, std.json.encode(params))
+            s.upsert_wake(desktop.state.WakeItem {
+                wake_id: wid,
+                machine_id: target_machine,
+                bot_id: target_bot,
+                chat_id: chat_opt,
+                ticket_id: tkt_opt,
+                name,
+                created_by: "You",
+                kind: kind.clone(),
+                config_json: config.clone(),
+                trigger_label: desktop.state.format_wake_trigger(kind, config),
+                prompt,
+                enabled: true,
+                status: "active",
+                next_run_at: if kind == "pr_watch" { "Next GitHub event" } else { "Scheduled" },
+            })
+        }
+    }
+    s.active_modal = .None
+}
+
+fn handle_toggle_wake(mut s: desktop.state.AppState, wake_id: str) {
+    let target_machine = s.wake_machine_id(wake_id)
+    if !s.guard_mutation_for_machine(target_machine, "toggle automation") {
+        return
+    }
+    if s.toggle_wake(wake_id) is .Some(next_enabled) {
+        let params = protocol.ToggleWakeParams {
+            wake_id: wake_id.clone(),
+            enabled: next_enabled,
+        }
+        s.enqueue_host_rpc(target_machine, protocol.METHOD_WAKE_TOGGLE, std.json.encode(params))
+    }
+}
+
+fn handle_run_wake_now(mut s: desktop.state.AppState, wake_id: str) {
+    let target_machine = s.wake_machine_id(wake_id)
+    if !s.guard_mutation_for_machine(target_machine, "run automation") {
+        return
+    }
+    let params = protocol.WakeIdParams { wake_id: wake_id.clone() }
+    s.enqueue_host_rpc(target_machine, protocol.METHOD_WAKE_RUN_NOW, std.json.encode(params))
+    let ev_title = match s.wake_index(wake_id) {
+        .Some(ix) => if s.automations.wakes[ix].kind == "pr_watch" { "Checked just now" } else { "Ran just now" }
+        .None => "Ran just now"
+    }
+    s.automations.events.push(desktop.state.WakeEventItem {
+        event_id: s.next_id("wev"),
+        wake_id: wake_id.clone(),
+        title: ev_title,
+        detail: "${s.machine_name(target_machine)} · Manual run",
+        status: "ok",
+        occurred_at: "just now",
+    })
+    s.automations.rev += 1u64
+}
+
+fn handle_delete_wake(mut s: desktop.state.AppState, wake_id: str) {
+    s.active_modal = .None
+    let target_machine = s.wake_machine_id(wake_id)
+    if !s.guard_mutation_for_machine(target_machine, "delete automation") {
+        return
+    }
+    let params = protocol.WakeIdParams { wake_id: wake_id.clone() }
+    s.enqueue_host_rpc(target_machine, protocol.METHOD_WAKE_DELETE, std.json.encode(params))
+    s.delete_wake(wake_id)
+}
+
+fn handle_open_pr_proof(mut s: desktop.state.AppState, move ticket_id: str, move repo: str, number: u64) {
+    let target_machine = s.ticket_machine_id(ticket_id)
+    let proof_params = protocol.PrProofParams {
+        ticket_id: ticket_id.clone(),
+        repo: repo.clone(),
+        number,
+    }
+    s.enqueue_host_rpc(target_machine, protocol.METHOD_TICKET_PR_PROOF, std.json.encode(proof_params))
+    if s.machine_unavailable_reason(target_machine) is .Some(reason) {
+        s.push_toast(reason, true)
+    }
+    let pr_title = ""
+    let pr_merged = false
+    let pr_summary = ""
+    if s.ticket_index(ticket_id) is .Some(tix) {
+        pr_summary = s.board.tickets[tix].brief.clone()
+        for pr in s.board.tickets[tix].prs {
+            if pr.repo == repo && pr.number == number {
+                pr_title = pr.title.clone()
+                pr_merged = pr.merged
+                break
+            }
+        }
+    }
+    s.pr_proof = .Some(desktop.state.PrProofSheet {
+        ticket_id,
+        repo,
+        number,
+        title: pr_title,
+        author: "You (gh)",
+        branch: "",
+        state: if pr_merged { "merged" } else { "open" },
+        merged: pr_merged,
+        checks_passed: 0u64,
+        checks_total: 0u64,
+        head_sha: "",
+        summary: pr_summary,
+        method: "squash",
+        loading: s.machine_accepts_rpcs(target_machine),
+        merging: false,
+    })
+    s.active_modal = .PrProof
+    s.board.rev += 1u64
+}
+
+fn handle_set_pr_merge_method(mut s: desktop.state.AppState, method: str) {
+    if s.pr_proof is .Some(pr) {
+        let next = pr.clone()
+        next.method = desktop.state.normalize_pr_merge_method(method)
+        s.pr_proof = .Some(next)
+        s.board.rev += 1u64
+    }
+}
+
+fn handle_merge_ticket_pr(mut s: desktop.state.AppState) {
+    let pr = match s.pr_proof {
+        .Some(p) => p.clone()
+        .None => return
+    }
+    if pr.merged || pr.loading || pr.merging || pr.head_sha.trim().is_empty() {
+        return
+    }
+    let target_machine = s.ticket_machine_id(pr.ticket_id)
+    if !s.guard_mutation_for_machine(target_machine, "merge pull request") {
+        return
+    }
+    let next_pr = pr.clone()
+    next_pr.merging = true
+    s.pr_proof = .Some(next_pr)
+    let merge_params = protocol.PrMergeParams {
+        ticket_id: pr.ticket_id.clone(),
+        repo: pr.repo.clone(),
+        number: pr.number,
+        method: desktop.state.normalize_pr_merge_method(pr.method),
+        expected_head_sha: pr.head_sha.clone(),
+    }
+    s.enqueue_host_rpc(target_machine, protocol.METHOD_TICKET_PR_MERGE, std.json.encode(merge_params))
+    s.push_toast("Merging PR #${pr.number}…", false)
+    s.board.rev += 1u64
+}
+
+fn handle_transfer_ticket(mut s: desktop.state.AppState, ticket_id: str, to_bot_id: str) {
+    let target_machine = s.ticket_machine_id(ticket_id)
+    if !s.guard_mutation_for_machine(target_machine, "transfer ticket") {
+        return
+    }
+    if s.transfer_ticket(ticket_id, to_bot_id) {
+        let tr_params = protocol.TransferTicketParams {
+            ticket_id: ticket_id.clone(),
+            to_bot_id: to_bot_id.clone(),
+        }
+        s.enqueue_host_rpc(target_machine, protocol.METHOD_TICKET_TRANSFER, std.json.encode(tr_params))
+    }
+}

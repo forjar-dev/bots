@@ -1,0 +1,234 @@
+namespace desktop.state
+
+test "terminal write queue validates connection, id hex, and empty payload" {
+    let s = AppState.new()
+    let tid = s.next_terminal_id_hex()
+
+    // Offline machine rejects write.
+    assert !s.enqueue_terminal_write("local", tid, std.bytes.of_str("ls\n"))
+    assert s.terminals.pending_writes.is_empty()
+
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+
+    // Invalid hex id and empty slice rejected.
+    assert !s.enqueue_terminal_write("local", "term-web", std.bytes.of_str("ls\n"))
+    assert !s.enqueue_terminal_write("local", tid, std.bytes.of_str(""))
+    assert s.terminals.pending_writes.is_empty()
+
+    // Valid connected write queued with decoded 16-byte terminal id.
+    assert s.enqueue_terminal_write("local", tid, std.bytes.of_str("ls\n"))
+    assert s.terminals.pending_writes.len() == 1u64
+    assert s.terminals.pending_writes[0].machine_id == "local"
+    assert s.terminals.pending_writes[0].terminal_id == protocol.parse_terminal_id(tid)?
+    assert s.terminals.pending_writes[0].bytes.view_of() == std.bytes.of_str("ls\n")
+}
+
+test "reconcile_terminal_tabs re-attaches live tabs, adds new ones, and prunes dead tabs and orphaned panes" {
+    let s = AppState.new()
+    let live_persisted = desktop.hosts.format_terminal_id_hex(1u64)
+    let dead_persisted = desktop.hosts.format_terminal_id_hex(2u64)
+    let daemon_new = desktop.hosts.format_terminal_id_hex(3u64)
+
+    // Load persisted records (connected starts false).
+    s.load_terminal_tab_records([
+        desktop.hosts.TerminalTabRecord {
+            tab_id: live_persisted.clone(),
+            machine_id: "local",
+            title: "web · pnpm dev",
+            cwd: "~/repos/web",
+            command: "pnpm dev",
+        },
+        desktop.hosts.TerminalTabRecord {
+            tab_id: dead_persisted.clone(),
+            machine_id: "local",
+            title: "stale",
+            cwd: "~/old",
+            command: "",
+        },
+    ])
+    assert s.terminals.tabs.len() == 2u64
+    assert s.terminals.panes.len() == 2u64
+    s.terminals.active_terminal_id = .Some(dead_persisted.clone())
+
+    // Feed output into the live tab's PaneState before reconcile to verify it is preserved.
+    let live_bytes = protocol.parse_terminal_id(live_persisted)?
+    s.append_terminal_bytes_for_id_at(live_bytes, std.bytes.of_str("boot ok\r\n"), 1_000_000_000u64)
+    assert s.terminals.panes[0].fed_bytes == 9u64
+
+    s.reconcile_terminal_tabs("local", [
+        protocol.TerminalDto { terminal_id: live_persisted.clone(), cwd: "~/repos/web", shell: "/bin/zsh", rows: 32u16, cols: 120u16, pid: 1001u32, alive: true },
+        protocol.TerminalDto { terminal_id: daemon_new.clone(), cwd: "/tmp", shell: "/bin/zsh", rows: 24u16, cols: 80u16, pid: 1002u32, alive: true },
+    ])
+
+    // Dead tab and its pane are pruned; live tab preserves title/command/fed_bytes; new live tab added.
+    assert s.terminals.tabs.len() == 2u64
+    assert s.terminals.panes.len() == 2u64
+    assert s.terminal_tab_index(dead_persisted) is .None
+    assert s.terminal_pane_index(dead_persisted) is .None
+    let .Some(lix) = s.terminal_tab_index(live_persisted) else { assert false; return }
+    assert s.terminals.tabs[lix].connected
+    assert s.terminals.tabs[lix].title == "web · pnpm dev"
+    assert s.terminals.tabs[lix].command == "pnpm dev"
+    assert s.terminals.tabs[lix].rows == 32u16
+    assert s.terminals.tabs[lix].cols == 120u16
+    let .Some(lpix) = s.terminal_pane_index(live_persisted) else { assert false; return }
+    assert s.terminals.panes[lpix].fed_bytes == 9u64
+    assert s.terminal_tab_index(daemon_new) is .Some(_)
+    assert s.terminals.active_terminal_id == .Some(live_persisted)
+}
+
+test "apply_terminal_pane_actions routes writes, deduplicated resize, clipboard, and metadata" {
+    let s = AppState.new()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    let tid = s.next_terminal_id_hex()
+    let _ = s.open_terminal_tab(TerminalTabItem {
+        tab_id: tid.clone(),
+        machine_id: "local",
+        cwd: "~",
+        command: "pnpm dev",
+        pending_initial_command: "pnpm dev",
+        rows: 28u16,
+        cols: 108u16,
+        connected: true,
+    })
+
+    // Initial command is consumed exactly once.
+    assert s.take_terminal_initial_command(tid) == "pnpm dev"
+    assert s.take_terminal_initial_command(tid) == ""
+
+    let send_buf = std.bytes.Bytes.new()
+    send_buf.push_bytes(std.bytes.of_str("pwd\n"))
+    s.apply_terminal_pane_actions(tid, [
+        .SendBytes(move send_buf),
+        .ResizePty { size: vt.GridSize.new(28u64, 108u64), pixels: .None },
+        .ResizePty { size: vt.GridSize.new(40u64, 120u64), pixels: .None },
+        .CopyText("copied line"),
+        .RequestPaste,
+        .TitleChanged("dev server"),
+        .CwdChanged("/repo"),
+    ])
+
+    assert s.terminals.pending_writes.len() == 1u64
+    assert s.terminals.pending_writes[0].bytes.view_of() == std.bytes.of_str("pwd\n")
+    // Only the changed (40x120) resize emits an RPC.
+    assert s.pending_rpcs.len() == 1u64
+    assert s.pending_rpcs[0].method == protocol.METHOD_TERMINAL_RESIZE
+    assert s.terminals.pending_clipboard_copy == .Some("copied line")
+    assert s.terminals.pending_paste_tab_id == .Some(tid.clone())
+    assert s.terminals.tabs[0].title == "dev server"
+    assert s.terminals.tabs[0].cwd == "/repo"
+
+    // Feeding bytes schedules idle scrollback compression tick deadline.
+    let tid_bytes = protocol.parse_terminal_id(tid)?
+    s.append_terminal_bytes_for_id_at(tid_bytes, std.bytes.of_str("line\r\n"), 5_000_000_000u64)
+    assert s.next_terminal_tick_deadline_ns(5_000_000_000u64) is .Some(_)
+    s.tick_terminal_panes(9_000_000_000u64)
+}
+
+test "a resize the host cannot receive is not recorded, so the next one is sent" {
+    let s = AppState.new()
+    s.conn_status = .Connecting
+    s.sidebar.machines[0].status = .Connecting
+    let tid = s.next_terminal_id_hex()
+    let _ = s.open_terminal_tab(TerminalTabItem { tab_id: tid.clone(), machine_id: "local", rows: 28u16, cols: 108u16, connected: true })
+
+    s.apply_terminal_pane_actions(tid, [.ResizePty { size: vt.GridSize.new(40u64, 120u64), pixels: .None }])
+    assert s.terminals.tabs[0].rows == 28u16 && s.terminals.tabs[0].cols == 108u16
+
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    s.apply_terminal_pane_actions(tid, [.ResizePty { size: vt.GridSize.new(40u64, 120u64), pixels: .None }])
+    assert s.pending_rpcs.len() == 1u64
+    assert s.terminals.tabs[0].rows == 40u16
+}
+
+test "SafePaste prompt cannot confirm until mark_active_terminal_presented runs on Terminals view" {
+    let s = AppState.new()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    let tid = s.next_terminal_id_hex()
+    let _ = s.open_terminal_tab(TerminalTabItem {
+        tab_id: tid.clone(),
+        machine_id: "local",
+        cwd: "~",
+        rows: 28u16,
+        cols: 108u16,
+        connected: true,
+    })
+
+    // Multi-line paste opens SafePaste (unpresented).
+    let enter = ui.terminal.PaneInput.Key(vt.KeyEvent { key: .Enter, mods: vt.KeyMods.none(), action: .Press })
+    s.handle_terminal_input(tid, .Paste("echo a\necho b"), 1_000_000_000u64)
+    assert s.terminals.pending_writes.is_empty()
+
+    // While view is NOT Terminals, mark_active_terminal_presented is a no-op so Enter still refuses.
+    s.active_view = .Chat
+    s.mark_active_terminal_presented()
+    s.handle_terminal_input(tid, enter, 1_000_000_100u64)
+    assert s.terminals.pending_writes.is_empty()
+
+    // Once presented on the Terminals view, Enter confirms and queues the pasted bytes.
+    s.active_view = .Terminals
+    s.mark_active_terminal_presented()
+    s.handle_terminal_input(tid, enter, 1_000_000_200u64)
+    assert s.terminals.pending_writes.len() == 1u64
+    assert s.terminals.pending_writes[0].bytes.len() > 0u64
+}
+
+test "going offline drops buffered terminal writes" {
+    let s = AppState.new()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    let tid = s.next_terminal_id_hex()
+    let _ = s.open_terminal_tab(TerminalTabItem {
+        tab_id: tid.clone(),
+        machine_id: "local",
+        cwd: "~",
+        connected: true,
+    })
+    assert s.enqueue_terminal_write("local", tid, std.bytes.of_str("rm -rf /tmp/x\n"))
+    assert s.terminals.pending_writes.len() == 1u64
+
+    s.set_machine_status("local", .Offline, .Some("2026-12-31T12:00:00Z"))
+    assert s.terminals.pending_writes.is_empty()
+}
+
+test "terminal reconcile queues terminal.list and terminal.attach without waiting for a snapshot" {
+    let s = AppState.new()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    s.upsert_machine(MachineEntry {
+        machine_id: "vm-1",
+        name: "Remote",
+        kind: "ssh",
+        ssh_target: "u@vm-1",
+        status: .Connected,
+    })
+    let t1 = s.next_terminal_id_hex()
+    let t2 = s.next_terminal_id_hex()
+    let t_other = s.next_terminal_id_hex()
+    let _ = s.open_terminal_tab(TerminalTabItem { tab_id: t1.clone(), machine_id: "local", connected: false })
+    let _ = s.open_terminal_tab(TerminalTabItem { tab_id: t2.clone(), machine_id: "local", connected: true })
+    let _ = s.open_terminal_tab(TerminalTabItem { tab_id: t_other.clone(), machine_id: "vm-1", connected: true })
+
+    s.enqueue_terminal_reconcile("local")
+    assert s.pending_rpcs.len() == 3u64
+    assert s.pending_rpcs[0].method == protocol.METHOD_TERMINAL_LIST
+    assert s.pending_rpcs[0].machine_id == "local"
+    assert s.pending_rpcs[1].method == protocol.METHOD_TERMINAL_ATTACH
+    assert s.pending_rpcs[1].params_json.contains(t1)
+    assert s.pending_rpcs[2].method == protocol.METHOD_TERMINAL_ATTACH
+    assert s.pending_rpcs[2].params_json.contains(t2)
+
+    // Re-calling does not duplicate terminal.attach entries already queued.
+    s.enqueue_terminal_reconcile("local")
+    let attach_count: u64 = 0u64
+    for rpc in s.pending_rpcs {
+        if rpc.method == protocol.METHOD_TERMINAL_ATTACH {
+            attach_count += 1u64
+        }
+    }
+    assert attach_count == 2u64
+}

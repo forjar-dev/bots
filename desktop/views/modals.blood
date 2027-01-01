@@ -1,0 +1,961 @@
+namespace desktop.views
+
+fn color_chip_btn(
+    mut v: ui.View<Msg>,
+    key: str,
+    _label: str,
+    color: desktop.theme.AnvilColor,
+    selected: bool,
+    p: desktop.theme.Palette,
+) {
+    let ring_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.transparent)),
+        border: .Some(if selected { desktop.theme.color_of(p.text) } else { desktop.theme.color_of(p.transparent) }),
+        border_w: if selected { 2.0 } else { 0.0 },
+        corners: .Circle,
+        pad: ui.Insets.all(2.0),
+    })
+    let dot_st = v.style(ui.Style {
+        bg: .Some(color.ui_color(p.mode)),
+        corners: .Circle,
+    })
+    v.row(key, ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: ring_st }) { mut v =>
+        v.on_click(.SetAvatarColor { color })
+        v.rect("${key}_dot", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, style: dot_st })
+    }
+}
+
+fn choice_chip_btn(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    active: bool,
+    p: desktop.theme.Palette,
+    move msg: Msg,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(if active { desktop.theme.color_of(p.text) } else { desktop.theme.color_of(p.fill_1) }),
+        hover_bg: .Some(if active { desktop.theme.color_of(p.text) } else { desktop.theme.color_of(p.fill_2) }),
+        border: .Some(if active { desktop.theme.color_of(p.text) } else { desktop.theme.color_of(p.hairline) }),
+        border_w: 1.0,
+        corners: .Capsule,
+        pad: ui.Insets.xy(11.0, 5.0),
+        color: .Some(if active { desktop.theme.color_of(p.text_on) } else { desktop.theme.color_of(p.text_2) }),
+        font: ui_font(12.0, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, 1.25),
+    })
+    v.button_styled(key, label, st, move msg)
+}
+
+/// Create Bot / Edit Avatar modal with live 104 px anvil preview, pose (`Auto|Idle|Asking|Working`),
+/// 5-color palette (`ink|clay|moss|sky|violet`), name, role, folder, engine/permission (`Ask|Full`).
+pub fn draw_avatar_modal(s: desktop.state.AppState, is_edit: bool, p: desktop.theme.Palette, mut v: ui.View<Msg>) {
+    let sheet_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.popover)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 16.0,
+        squircle: true,
+        shadow_blur: 28.0,
+        shadow_dy: 10.0,
+        shadow_alpha: if p.mode == .Dark { 0.45 } else { 0.14 },
+        pad: ui.Insets.all(24.0),
+    })
+    let title_st = title_st(mut v, p, 16.0)
+    let label_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(11.5, ui.FACE_MEDIUM, 1.3),
+    })
+    let val_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        pressed_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 7.0,
+        pad: ui.Insets.xy(10.0, 7.0),
+        color: .Some(desktop.theme.color_of(if s.avatar_draft.name.is_empty() { p.text_3 } else { p.text })),
+        font: ui_font(13.0, ui.FACE_REGULAR, 1.3),
+    })
+    let btn_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        radius: 7.0,
+        pad: ui.Insets.xy(14.0, 7.0),
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(12.5, ui.FACE_MEDIUM, 1.3),
+    })
+    let primary_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.text)),
+        radius: 7.0,
+        pad: ui.Insets.xy(14.0, 7.0),
+        color: .Some(desktop.theme.color_of(p.text_on)),
+        font: ui_font(12.5, ui.FACE_MEDIUM, 1.3),
+    })
+
+    let preview_pose = desktop.theme.auto_pose(.Available)
+    let is_template_mode = !is_edit && s.templates.mode == .Template
+
+    v.col("avatar_modal_sheet", ui.Box { w: .Fixed { pt: if is_template_mode { 500.0 } else { 420.0 } }, h: .Hug, gap: 14.0, style: sheet_st }) { mut v =>
+        v.row("av_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+            v.spacer("av_hl_btn_bal", .Fixed { pt: 28.0 }, .Fixed { pt: 1.0 })
+            v.spacer("av_hl_sp", .Fill, .Fixed { pt: 1.0 })
+            v.text("av_title", if is_edit { "Edit avatar" } else { "Create new bot" }, title_st)
+            v.spacer("av_sp", .Fill, .Fixed { pt: 1.0 })
+            draw_icon_btn(mut v, "av_close", 28.0, 14.0, s.atlas.close, "×", false, p, .CloseModal)
+        }
+
+        if !is_edit {
+            draw_create_bot_mode_switcher(s.templates.mode, p, mut v)
+        }
+
+        // Live 104 px anvil preview (pose always automatic per product decision)
+        if !is_template_mode {
+            v.row("av_preview_row", ui.Box { w: .Fill, h: .Hug, justify: .Center, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+                desktop.theme.draw_anvil_img(mut v, "modal_anvil_104", 104.0, preview_pose, s.avatar_draft.color, p.mode, s.atlas)
+            }
+        }
+
+        // Name / Role
+        v.col("av_name_c", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            v.text("av_name_l", "Name", label_st)
+            v.field("av_name_v", "Name your bot", s.avatar_draft.name, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: val_st }, |move value| Msg.SetAvatarName { value })
+            v.on_key(.Enter, ui.Mods {}, .SubmitAvatarModal)
+        }
+
+        if is_template_mode {
+            // Header, switcher, name and footer stay put; only the picker scrolls on short windows.
+            let max_picker_h = std.num.max(200.0, s.window_h - 340.0)
+            v.scroll("av_tpl_scroll", ui.Box { w: .Fill, h: .Hug, max_h: max_picker_h }) { mut v =>
+                draw_team_template_picker(s, p, mut v)
+            }
+            draw_team_template_error(s, p, mut v)
+        } else {
+        // Transparent first-bot runtime summary (machine · detected CLI · permission) with inline controls
+        if !is_edit {
+            let target_machine = match s.sidebar.machine_filter {
+                .Some(mid) => mid.clone()
+                .None => desktop.hosts.LOCAL_MACHINE_ID
+            }
+            let mach_lbl = s.machine_name(target_machine)
+            let cur_eng = desktop.state.normalize_engine_wire(s.avatar_draft.engine)
+            let cur_perm = desktop.state.normalize_permission_wire(s.avatar_draft.permission)
+            let perm_summary = if cur_perm == "full" { "Full access" } else { "Ask access" }
+            let summary_card_st = v.style(ui.Style {
+                bg: .Some(desktop.theme.color_of(p.card)),
+                border: .Some(desktop.theme.color_of(p.hairline)),
+                border_w: 1.0,
+                radius: 12.0,
+                pad: ui.Insets.xy(14.0, 12.0),
+            })
+            let summary_line_st = v.style(ui.Style {
+                color: .Some(desktop.theme.color_of(p.text_2)),
+                font: ui_font(12.0, ui.FACE_MEDIUM, 1.3),
+            })
+            let detected_choices: Vec<str> = []
+            let known_clis = desktop.state.known_cli_ids()
+            if s.machine_index(target_machine) is .Some(mix) {
+                for rc in s.sidebar.machines[mix].detected_clis {
+                    let norm = desktop.state.normalize_engine_wire(rc)
+                    if known_clis.contains(norm) && !detected_choices.contains(norm) {
+                        detected_choices.push(norm)
+                    }
+                }
+            }
+            if detected_choices.is_empty() {
+                detected_choices = desktop.state.visible_cli_ids(s.settings.enabled_clis, [cur_eng.clone()])
+            } else if !detected_choices.contains(cur_eng) {
+                detected_choices.push(cur_eng.clone())
+            }
+            v.col("av_runtime_sec", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: summary_card_st }) { mut v =>
+                v.text("av_runtime_summary", "$mach_lbl · ${desktop.state.cli_display_name(cur_eng)} · $perm_summary", summary_line_st)
+                v.col("av_cli_rows", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                    let ci: u64 = 0u64
+                    let rix: u64 = 0u64
+                    while ci < detected_choices.len() {
+                        v.row("av_cli_row_$rix", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                            let col: u64 = 0u64
+                            while col < 3u64 && ci + col < detected_choices.len() {
+                                let cid = detected_choices[ci + col]
+                                choice_chip_btn(mut v, "av_eng_$cid", desktop.state.cli_display_name(cid), cur_eng == cid, p, .SetAvatarEngine { engine: cid.clone() })
+                                col += 1u64
+                            }
+                        }
+                        ci += 3u64
+                        rix += 1u64
+                    }
+                }
+                v.row("av_perm_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    v.text("av_perm_lbl", "Permission", label_st)
+                    v.spacer("av_perm_sp", .Fill, .Fixed { pt: 1.0 })
+                    choice_chip_btn(mut v, "av_perm_full", "Full", cur_perm == "full", p, .SetAvatarPermission { permission: "full" })
+                    choice_chip_btn(mut v, "av_perm_ask", "Ask", cur_perm == "ask", p, .SetAvatarPermission { permission: "ask" })
+                }
+                if cur_perm == "full" {
+                    draw_full_trust_note(mut v, "av_perm_note", p)
+                }
+            }
+        }
+
+        // 5-color palette picker ONLY (ink | clay | moss | sky | violet)
+        let swatch_card_st = v.style(ui.Style {
+            bg: .Some(desktop.theme.color_of(p.card)),
+            border: .Some(desktop.theme.color_of(p.hairline)),
+            border_w: 1.0,
+            radius: 12.0,
+            pad: ui.Insets.xy(16.0, 14.0),
+        })
+        v.col("av_color_sec", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            v.text("av_color_lbl", "Color", label_st)
+            v.row("av_color_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, justify: .Center, align: .Center, style: swatch_card_st }) { mut v =>
+                color_chip_btn(mut v, "col_ink", "Ink", .Ink, s.avatar_draft.color == .Ink, p)
+                color_chip_btn(mut v, "col_clay", "Clay", .Clay, s.avatar_draft.color == .Clay, p)
+                color_chip_btn(mut v, "col_moss", "Moss", .Moss, s.avatar_draft.color == .Moss, p)
+                color_chip_btn(mut v, "col_sky", "Sky", .Sky, s.avatar_draft.color == .Sky, p)
+                color_chip_btn(mut v, "col_violet", "Violet", .Violet, s.avatar_draft.color == .Violet, p)
+            }
+        }
+        }
+
+        let submit_lbl = if is_edit {
+            "Save"
+        } else if is_template_mode {
+            if s.templates.applying { "Creating…" } else { "Create team" }
+        } else {
+            "Create"
+        }
+        v.row("av_footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .Center }) { mut v =>
+            v.button_styled("av_cancel", "Cancel", btn_st, .CloseModal)
+            v.button_styled("av_save", submit_lbl, primary_st, .SubmitAvatarModal)
+        }
+    }
+}
+
+/// New Ticket sheet (`Save for later` vs `Assign and start`).
+pub fn draw_new_ticket_modal(s: desktop.state.AppState, p: desktop.theme.Palette, mut v: ui.View<Msg>) {
+    let sheet_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.popover)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 16.0,
+        squircle: true,
+        shadow_blur: 28.0,
+        shadow_dy: 10.0,
+        shadow_alpha: if p.mode == .Dark { 0.45 } else { 0.14 },
+        pad: ui.Insets.all(24.0),
+    })
+    let title_st = title_st(mut v, p, 16.0)
+    let label_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text_3)), font: ui_font(11.5, ui.FACE_MEDIUM, 1.3) })
+    let d = s.board.new_ticket_draft
+    let title_val_st = input_field_st(mut v, p, d.title.is_empty())
+    let brief_val_st = input_field_st(mut v, p, d.brief.is_empty())
+    let proj_val_st = input_field_st(mut v, p, d.project.is_empty())
+    let btn_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        radius: 7.0,
+        pad: ui.Insets.xy(12.0, 7.0),
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(12.5, ui.FACE_MEDIUM, 1.3),
+    })
+    let primary_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.text)),
+        radius: 7.0,
+        pad: ui.Insets.xy(12.0, 7.0),
+        color: .Some(desktop.theme.color_of(p.text_on)),
+        font: ui_font(12.5, ui.FACE_MEDIUM, 1.3),
+    })
+    v.col("new_ticket_sheet", ui.Box { w: .Fixed { pt: 460.0 }, h: .Hug, gap: 12.0, style: sheet_st }) { mut v =>
+        v.row("nt_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+            v.text("nt_title", "New Ticket", title_st)
+            v.spacer("nt_sp", .Fill, .Fixed { pt: 1.0 })
+            v.button_styled("nt_close", "×", btn_st, .CloseModal)
+        }
+        v.col("nt_t_c", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            v.text("nt_t_l", "TITLE", label_st)
+            v.field("nt_t_v", "Untitled ticket", d.title, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: title_val_st }, |move value| Msg.SetNewTicketTitle { value })
+            v.on_key(.Enter, ui.Mods {}, .SubmitNewTicket { start_now: true })
+        }
+        v.col("nt_b_c", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            v.text("nt_b_l", "BRIEF", label_st)
+            v.field("nt_b_v", "Describe the goal and constraints…", d.brief, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: brief_val_st }, |move value| Msg.SetNewTicketBrief { value })
+        }
+        v.col("nt_p_c", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            v.text("nt_p_l", "PROJECT", label_st)
+            v.field("nt_p_v", "No project", d.project, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: proj_val_st }, |move value| Msg.SetNewTicketProject { value })
+            if !s.settings.projects.is_empty() {
+                v.row("nt_p_chips", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                    let limit = if s.settings.projects.len() > 4u64 { 4u64 } else { s.settings.projects.len() }
+                    for pi in 0..limit {
+                        let sp = s.settings.projects[pi]
+                        choice_chip_btn(mut v, "nt_pc_$pi", sp, d.project == sp, p, .SetTicketProjectChip { path: sp.clone() })
+                    }
+                }
+            }
+        }
+        v.col("nt_owner_c", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            v.text("nt_owner_l", "OWNER", label_st)
+            if s.sidebar.bots.is_empty() {
+                v.text("nt_owner_v", "Unassigned", title_val_st)
+            } else {
+                v.col("nt_owner_rows", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    let bi: u64 = 0u64
+                    let rix: u64 = 0u64
+                    while bi < s.sidebar.bots.len() {
+                        v.row("nt_owner_chips_$rix", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                            let col: u64 = 0u64
+                            while col < 4u64 && bi + col < s.sidebar.bots.len() {
+                                let b = s.sidebar.bots[bi + col]
+                                choice_chip_btn(mut v, "nt_ow_${b.bot_id}", b.name, d.bot_id == b.bot_id, p, .SetNewTicketBot { bot_id: b.bot_id.clone() })
+                                col += 1u64
+                            }
+                        }
+                        bi += 4u64
+                        rix += 1u64
+                    }
+                }
+            }
+        }
+        v.row("nt_prio_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.text("nt_prio_l", "PRIORITY", label_st)
+            choice_chip_btn(mut v, "nt_pr_none", "No priority", d.priority == "none", p, .SetNewTicketPriority { priority: "none" })
+            choice_chip_btn(mut v, "nt_pr_high", "High", d.priority == "high", p, .SetNewTicketPriority { priority: "high" })
+            choice_chip_btn(mut v, "nt_pr_med", "Medium", d.priority == "medium", p, .SetNewTicketPriority { priority: "medium" })
+            choice_chip_btn(mut v, "nt_pr_low", "Low", d.priority == "low", p, .SetNewTicketPriority { priority: "low" })
+        }
+        v.row("nt_footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+            v.button_styled("nt_cancel", "Cancel", btn_st, .CloseModal)
+            v.button_styled("nt_save_later", "Save for later", btn_st, .SubmitNewTicket { start_now: false })
+            v.button_styled("nt_start", "Assign and start", primary_st, .SubmitNewTicket { start_now: true })
+        }
+    }
+}
+
+/// Close Ticket safety sheet: displays `ticket.pending` dirty/untracked/unpushed warning card,
+/// optional `Stop active workers` checkbox, default safe `Keep worktree` vs explicit
+/// `Delete worktree and discard changes` (blocked if active workers aren't stopped OR unreadable).
+pub fn draw_close_ticket_modal(s: desktop.state.AppState, ticket_id: str, p: desktop.theme.Palette, mut v: ui.View<Msg>) {
+    let sheet_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.popover)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 16.0,
+        squircle: true,
+        shadow_blur: 28.0,
+        shadow_dy: 10.0,
+        shadow_alpha: if p.mode == .Dark { 0.45 } else { 0.14 },
+        pad: ui.Insets.all(24.0),
+    })
+    let warn_card_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        border: .Some(desktop.theme.color_of(p.waiting)),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets.all(12.0),
+    })
+    let title_st = title_st(mut v, p, 16.0)
+    let warn_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.waiting_text)), font: ui_font(12.5, ui.FACE_SEMIBOLD, 1.35) })
+    let err_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.failed_text)), font: ui_font(12.0, ui.FACE_MEDIUM, 1.35) })
+    let body_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text_body)), font: ui_font(12.5, ui.FACE_REGULAR, 1.4) })
+    let sub_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text_3)), font: ui_font(11.5, ui.FACE_REGULAR, 1.35) })
+    let btn_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        radius: 7.0,
+        pad: ui.Insets.xy(12.0, 7.0),
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(12.5, ui.FACE_MEDIUM, 1.3),
+    })
+    let primary_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.text)),
+        radius: 7.0,
+        pad: ui.Insets.xy(12.0, 7.0),
+        color: .Some(desktop.theme.color_of(p.text_on)),
+        font: ui_font(12.5, ui.FACE_MEDIUM, 1.3),
+    })
+    let danger_btn_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.failed)),
+        radius: 7.0,
+        pad: ui.Insets.xy(12.0, 7.0),
+        color: .Some(desktop.theme.color_of(p.ember_text_on)),
+        font: ui_font(12.5, ui.FACE_MEDIUM, 1.3),
+    })
+    let disabled_box_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_2)),
+        radius: 7.0,
+        pad: ui.Insets.xy(10.0, 5.0),
+    })
+    let disabled_lbl_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_4)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.3),
+    })
+
+    let t_title = match s.ticket_index(ticket_id) {
+        .Some(ix) => s.board.tickets[ix].title.clone()
+        .None => ticket_id.clone()
+    }
+    let info = match s.board.pending_close {
+        .Some(pi) if pi.ticket_id == ticket_id => pi.clone()
+        _ => desktop.state.PendingCloseInfo { ticket_id: ticket_id.clone() }
+    }
+    let val_st = input_field_st(mut v, p, info.note.is_empty())
+    let can_delete = info.can_delete_worktrees()
+    let has_dirty = info.has_dirty_or_unpushed()
+    let has_unreadable = info.has_unreadable()
+
+    v.col("close_ticket_sheet", ui.Box { w: .Fixed { pt: 480.0 }, h: .Hug, gap: 12.0, style: sheet_st }) { mut v =>
+        v.row("ct_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+            v.text("ct_title", "Close ticket", title_st)
+            v.spacer("ct_sp", .Fill, .Fixed { pt: 1.0 })
+            v.button_styled("ct_close", "×", btn_st, .CloseModal)
+        }
+        v.text("ct_ticket_name", t_title, body_st)
+        v.field("ct_note_val", "Optional close note…", info.note, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: val_st }, |move value| Msg.SetCloseNote { value })
+
+        if info.active_worker_count > 0u64 {
+            let stop_lbl = if info.stop_workers { "☑ Stop active workers (${info.active_worker_count})" } else { "☐ Stop active workers (${info.active_worker_count})" }
+            v.button_styled("ct_stop_workers", stop_lbl, btn_st, .ToggleCloseStopWorkers)
+        }
+
+        if !info.worktrees.is_empty() {
+            if has_dirty {
+                v.col("ct_dirty_warn", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: warn_card_st }) { mut v =>
+                    v.text("ct_warn_title", if has_unreadable { "Unreadable worktree detected" } else { "Unsaved changes in worker worktree" }, warn_st)
+                    for wi in 0..info.worktrees.len() {
+                        let wt = info.worktrees[wi]
+                        if wt.unreadable {
+                            let err_detail = if wt.error.is_empty() { "could not inspect git state" } else { wt.error }
+                            v.text("ct_wt_unr_$wi", "${wt.branch}: unreadable ($err_detail) — discard blocked.", err_st)
+                        } else {
+                            let dirty_n = wt.dirty_files.len()
+                            let untr_n = wt.untracked_files.len()
+                            if dirty_n > 0u64 || untr_n > 0u64 || wt.unpushed_commits > 0u64 {
+                                v.text("ct_wt_d_$wi", "${wt.branch}: $dirty_n modified · $untr_n untracked · ${wt.unpushed_commits} unpushed", body_st)
+                            }
+                        }
+                    }
+                    // Safe default: Keep worktree
+                    v.row("ct_wt_choices", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                        choice_chip_btn(mut v, "ct_keep_wt", "Keep worktree", !info.delete_worktrees, p, .SetCloseDeleteWorktrees { delete: false })
+                        if can_delete {
+                            choice_chip_btn(mut v, "ct_del_wt", "Delete worktree and discard changes", info.delete_worktrees, p, .SetCloseDeleteWorktrees { delete: true })
+                        } else {
+                            v.col("ct_del_wt_blocked", ui.Box { w: .Hug, h: .Hug, style: disabled_box_st }) { mut v =>
+                                let blk_lbl = if has_unreadable {
+                                    "Delete worktree and discard changes (unreadable)"
+                                } else {
+                                    "Delete worktree and discard changes (stop workers first)"
+                                }
+                                v.text("ct_del_wt_blk_lbl", blk_lbl, disabled_lbl_st)
+                            }
+                        }
+                    }
+                }
+            } else {
+                v.row("ct_wt_clean", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    choice_chip_btn(mut v, "ct_keep_clean", "Keep worktree", !info.delete_worktrees, p, .SetCloseDeleteWorktrees { delete: false })
+                    if can_delete {
+                        choice_chip_btn(mut v, "ct_del_clean", "Delete worker worktrees", info.delete_worktrees, p, .SetCloseDeleteWorktrees { delete: true })
+                    }
+                }
+            }
+        }
+
+        if info.error is .Some(err_msg) {
+            v.text("ct_err_msg", err_msg, err_st)
+        }
+        v.text("ct_pr_note", "Closing keeps open PRs on GitHub.", sub_st)
+        v.row("ct_footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+            v.button_styled("ct_cancel", "Cancel", btn_st, .CloseModal)
+            v.button_styled(
+                "ct_confirm",
+                "Close ticket",
+                if info.delete_worktrees { danger_btn_st } else { primary_st },
+                .ConfirmCloseTicket { ticket_id: ticket_id.clone() },
+            )
+        }
+    }
+}
+
+/// Reopen Ticket sheet (with follow-up note).
+pub fn draw_reopen_ticket_modal(s: desktop.state.AppState, ticket_id: str, p: desktop.theme.Palette, mut v: ui.View<Msg>) {
+    let sheet_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.popover)),
+        border: .Some(desktop.theme.color_of(p.separator_strong)),
+        border_w: 1.0,
+        radius: 12.0,
+        pad: ui.Insets.all(20.0),
+    })
+    let title_st = title_st(mut v, p, 16.0)
+    let body_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text_body)), font: ui_font(12.5, ui.FACE_REGULAR, 1.4) })
+    let val_st = input_field_st(mut v, p, s.board.reopen_draft.note.is_empty())
+    let btn_st = btn_st(mut v, p)
+    let primary_st = primary_st(mut v, p)
+
+    v.col("reopen_ticket_sheet", ui.Box { w: .Fixed { pt: 400.0 }, h: .Hug, gap: 12.0, style: sheet_st }) { mut v =>
+        v.text("rt_title", "Reopen ticket", title_st)
+        v.text("rt_sub", "Add a follow-up note for the bot.", body_st)
+        v.field("rt_note", "What should change?", s.board.reopen_draft.note, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: val_st }, |move value| Msg.SetReopenNote { value })
+        v.on_key(.Enter, ui.Mods {}, .ConfirmReopenTicket { ticket_id: ticket_id.clone() })
+        v.row("rt_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+            v.button_styled("rt_cancel", "Cancel", btn_st, .CloseModal)
+            v.button_styled("rt_confirm", "Reopen ticket", primary_st, .ConfirmReopenTicket { ticket_id: ticket_id.clone() })
+        }
+    }
+}
+
+/// Changes diff sheet (from Worker view: `N files · +A −D`, per-file lines).
+pub fn draw_worker_changes_modal(s: desktop.state.AppState, worker_id: str, p: desktop.theme.Palette, mut v: ui.View<Msg>) {
+    let sheet_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.popover)),
+        border: .Some(desktop.theme.color_of(p.separator_strong)),
+        border_w: 1.0,
+        radius: 14.0,
+        pad: ui.Insets.all(20.0),
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.markdown_code_bg)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets.all(10.0),
+    })
+    let title_st = title_st(mut v, p, 16.0)
+    let sub_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text_3)), font: ui_font(12.0, ui.FACE_REGULAR, 1.35) })
+    let file_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text)), font: ui_font(12.5, ui.FACE_SEMIBOLD, 1.3) })
+    let add_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.diff_added_text)), font: ui_font(12.0, ui.FACE_MONO, 1.4) })
+    let rem_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.diff_removed_text)), font: ui_font(12.0, ui.FACE_MONO, 1.4) })
+    let ctx_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text_body)), font: ui_font(12.0, ui.FACE_MONO, 1.4) })
+    let btn_st = v.style(ui.Style { bg: .Some(desktop.theme.color_of(p.fill_1)), radius: 7.0, pad: ui.Insets.xy(12.0, 6.0), color: .Some(desktop.theme.color_of(p.text_2)), font: ui_font(12.0, ui.FACE_MEDIUM, 1.3) })
+
+    let ch = match s.board.worker_changes {
+        .Some(c) if c.worker_id == worker_id => c.clone()
+        _ => desktop.state.WorkerChangesInfo { worker_id: worker_id.clone() }
+    }
+
+    v.col("worker_changes_sheet", ui.Box { w: .Fixed { pt: 640.0 }, h: .Hug, gap: 12.0, style: sheet_st }) { mut v =>
+        v.row("wc_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.text("wc_title", "Changes", title_st)
+            v.text("wc_stats", "${ch.files_count} files · +${ch.added} −${ch.deleted}", sub_st)
+            v.spacer("wc_sp", .Fill, .Fixed { pt: 1.0 })
+            v.button_styled("wc_close", "Back to worker", btn_st, .CloseModal)
+        }
+        if ch.files.is_empty() {
+            v.text("wc_empty", "No changed files reported for this worker.", sub_st)
+        } else {
+            let max_diff_h = std.num.max<f32>(s.window_h - 160.0, 240.0)
+            v.scroll("wc_files_scroll", ui.Box { w: .Fill, h: .Hug, max_h: max_diff_h, gap: 10.0 }) { mut v =>
+                for fi in 0..ch.files.len() {
+                    let f = ch.files[fi]
+                    v.col("wc_f_$fi", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: card_st }) { mut v =>
+                        v.row("wc_f_hdr_$fi", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            v.text("wc_f_path_$fi", f.path, file_st)
+                            v.spacer("wc_f_sp_$fi", .Fill, .Fixed { pt: 1.0 })
+                            v.text("wc_f_add_$fi", "+${f.added}", add_st)
+                            v.text("wc_f_del_$fi", "−${f.deleted}", rem_st)
+                        }
+                        for li in 0..f.lines.len() {
+                            let line = f.lines[li]
+                            let st = if line.starts_with("+") {
+                                add_st
+                            } else if line.starts_with("-") || line.starts_with("−") {
+                                rem_st
+                            } else {
+                                ctx_st
+                            }
+                            v.text("wc_f_${fi}_l_$li", line, st)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// PR Proof / Merge sheet.
+/// Per `docs/ui-spec.md` §1 delta #1: STRICTLY NO `Close on merge` selector exists here.
+pub fn draw_pr_proof_modal(s: desktop.state.AppState, p: desktop.theme.Palette, mut v: ui.View<Msg>) {
+    let sheet_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.popover)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 16.0,
+        squircle: true,
+        shadow_blur: 28.0,
+        shadow_dy: 10.0,
+        shadow_alpha: if p.mode == .Dark { 0.45 } else { 0.14 },
+        pad: ui.Insets.all(24.0),
+    })
+    let sep_st = hairline_sep_st(mut v, p)
+    let title_st = title_st(mut v, p, 16.0)
+    let lbl_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text_2)), font: ui_font(13.0, ui.FACE_REGULAR, 1.35) })
+    let val_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text)), font: ui_font(13.0, ui.FACE_MEDIUM, 1.35) })
+    let body_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text_body)), font: ui_font(13.0, ui.FACE_REGULAR, 1.45) })
+    let key_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text_2)), font: ui_font(12.5, ui.FACE_MEDIUM, 1.25) })
+    let mono_box_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        radius: 5.0,
+        pad: ui.Insets.xy(7.0, 2.0),
+    })
+    let mono_lbl_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(11.5, ui.FACE_MONO, 1.25),
+    })
+    let primary_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.text)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(18.0, 8.0),
+        color: .Some(desktop.theme.color_of(p.text_on)),
+        font: ui_font(13.0, ui.FACE_MEDIUM, 1.25),
+    })
+    let disabled_merge_box_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_2)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(18.0, 8.0),
+    })
+    let disabled_merge_lbl_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_4)),
+        font: ui_font(13.0, ui.FACE_MEDIUM, 1.25),
+    })
+    let merged_pill_box_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(14.0, 7.0),
+    })
+    let merged_pill_lbl_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.merged_text)),
+        font: ui_font(12.5, ui.FACE_SEMIBOLD, 1.25),
+    })
+
+    let .Some(pr) = s.pr_proof else {
+        return
+    }
+    let checks_txt = if pr.merged {
+        "Merged"
+    } else if pr.checks_total > 0u64 {
+        if pr.checks_passed >= pr.checks_total {
+            "Checks passed (${pr.checks_passed}/${pr.checks_total})"
+        } else {
+            "${pr.checks_passed}/${pr.checks_total} checks passed"
+        }
+    } else {
+        match pr.state.trim().lower() {
+            "failed" => "Checks failed"
+            "pending" => "Checks pending"
+            _ => "Checks passed"
+        }
+    }
+    let checks_color = if pr.merged {
+        p.merged_text
+    } else if pr.state.trim().lower() == "failed" {
+        p.failed_text
+    } else if pr.checks_total > 0u64 && pr.checks_passed < pr.checks_total {
+        p.waiting_text
+    } else {
+        p.success_text
+    }
+    let checks_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(checks_color)), font: ui_font(13.0, ui.FACE_MEDIUM, 1.35) })
+    let t_key = match s.ticket_index(pr.ticket_id) {
+        .Some(tix) => s.board.tickets[tix].key()
+        .None => pr.ticket_id.clone()
+    }
+    let title_txt = if pr.title.is_empty() {
+        "PR #${pr.number}"
+    } else {
+        "PR #${pr.number} · ${pr.title}"
+    }
+
+    v.col("pr_proof_sheet", ui.Box { w: .Fixed { pt: 500.0 }, h: .Hug, gap: 14.0, style: sheet_st }) { mut v =>
+        v.row("pr_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+            v.text("pr_title", title_txt, title_st)
+            v.spacer("pr_sp", .Fill, .Fixed { pt: 1.0 })
+            draw_icon_btn(mut v, "pr_close", 28.0, 14.0, s.atlas.close, "×", false, p, .CloseModal)
+        }
+
+        v.col("pr_meta", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+            v.row("pr_r_proj", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                v.text("pr_l_proj", "Project", lbl_st)
+                v.spacer("pr_sp_proj", .Fill, .Fixed { pt: 1.0 })
+                v.text("pr_v_proj", if pr.repo.is_empty() { "Repository" } else { pr.repo }, val_st)
+            }
+            v.row("pr_r_auth", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                v.text("pr_l_auth", "Author", lbl_st)
+                v.spacer("pr_sp_auth", .Fill, .Fixed { pt: 1.0 })
+                v.text("pr_v_auth", if pr.author.is_empty() { "You (gh)" } else { pr.author }, val_st)
+            }
+            if !pr.branch.is_empty() {
+                v.row("pr_r_br", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    v.text("pr_l_br", "Branch", lbl_st)
+                    v.spacer("pr_sp_br", .Fill, .Fixed { pt: 1.0 })
+                    v.text("pr_v_br", pr.branch, val_st)
+                }
+            }
+            if !pr.head_sha.is_empty() {
+                v.row("pr_r_sha", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    v.text("pr_l_sha", "Head SHA", lbl_st)
+                    v.spacer("pr_sp_sha", .Fill, .Fixed { pt: 1.0 })
+                    v.row("pr_v_sha_wrap", ui.Box { w: .Hug, h: .Hug, align: .Center, style: mono_box_st }) { mut v =>
+                        v.text("pr_v_sha", pr.head_sha, mono_lbl_st)
+                    }
+                }
+            }
+        }
+
+        v.rect("pr_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+
+        v.row("pr_r_checks", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+            v.text("pr_l_checks", "Checks", lbl_st)
+            v.spacer("pr_sp_checks", .Fill, .Fixed { pt: 1.0 })
+            v.text("pr_v_checks", checks_txt, checks_st)
+        }
+
+        if !pr.summary.is_empty() {
+            v.text("pr_summary", pr.summary, body_st)
+        }
+
+        if !pr.merged {
+            v.row("pr_method_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.text("pr_l_method", "Method", lbl_st)
+                v.spacer("pr_sp_method", .Fill, .Fixed { pt: 1.0 })
+                choice_chip_btn(mut v, "pr_m_squash", "Squash", pr.method == "squash", p, .SetPrMergeMethod { method: "squash" })
+                choice_chip_btn(mut v, "pr_m_merge", "Merge", pr.method == "merge", p, .SetPrMergeMethod { method: "merge" })
+                choice_chip_btn(mut v, "pr_m_rebase", "Rebase", pr.method == "rebase", p, .SetPrMergeMethod { method: "rebase" })
+            }
+        }
+
+        v.row("pr_footer", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+            if !t_key.is_empty() {
+                v.text("pr_ticket_key", t_key, key_st)
+            }
+            if pr.merged {
+                v.row("pr_merged_badge_wrap", ui.Box { w: .Hug, h: .Hug, align: .Center, style: merged_pill_box_st }) { mut v =>
+                    v.text("pr_merged_badge", "Merged", merged_pill_lbl_st)
+                }
+            } else if pr.loading || pr.merging || pr.head_sha.is_empty() {
+                let m_lbl = if pr.merging { "Merging…" } else if pr.loading { "Loading…" } else { "Merge PR" }
+                v.row("pr_merge_btn_disabled", ui.Box { w: .Hug, h: .Hug, align: .Center, style: disabled_merge_box_st }) { mut v =>
+                    v.text("pr_merge_dis_lbl", m_lbl, disabled_merge_lbl_st)
+                }
+            } else {
+                v.button_styled("pr_merge_btn", "Merge PR", primary_st, .MergeTicketPr)
+            }
+        }
+    }
+}
+
+/// Delete Bot modal with open-ticket count, same-machine transfer picker, and explicit guard
+/// when attempting to delete the last Bot that still owns open Tickets.
+pub fn draw_delete_bot_modal(s: desktop.state.AppState, bot_id: str, p: desktop.theme.Palette, mut v: ui.View<Msg>) {
+    let sheet_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.popover)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 16.0,
+        squircle: true,
+        shadow_blur: 28.0,
+        shadow_dy: 10.0,
+        shadow_alpha: if p.mode == .Dark { 0.45 } else { 0.14 },
+        pad: ui.Insets.all(24.0),
+    })
+    let title_st = title_st(mut v, p, 16.0)
+    let body_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text_body)), font: ui_font(13.0, ui.FACE_REGULAR, 1.45) })
+    let lbl_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text_3)), font: ui_font(11.5, ui.FACE_MEDIUM, 1.3) })
+    let warn_card_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        border: .Some(desktop.theme.color_of(p.failed)),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets.all(12.0),
+    })
+    let err_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.failed_text)), font: ui_font(12.5, ui.FACE_MEDIUM, 1.4) })
+    let btn_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(14.0, 7.0),
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(12.5, ui.FACE_MEDIUM, 1.25),
+    })
+    let danger_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.failed)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(14.0, 7.0),
+        color: .Some(desktop.theme.color_of(p.ember_text_on)),
+        font: ui_font(12.5, ui.FACE_MEDIUM, 1.25),
+    })
+    let disabled_box_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_2)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(14.0, 7.0),
+    })
+    let disabled_lbl_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_4)),
+        font: ui_font(12.5, ui.FACE_MEDIUM, 1.25),
+    })
+
+    let name = match s.bot_index(bot_id) { .Some(i) => s.sidebar.bots[i].name.clone(), .None => "this bot" }
+    let open_n = s.open_tickets_for_bot(bot_id)
+    let others = s.other_bots_on_machine(bot_id)
+    let is_last_with_open = open_n > 0u64 && others.is_empty()
+    let (can_delete, guard_err) = s.can_confirm_delete_bot(bot_id)
+    let selected_dest = s.delete_bot_state.transfer_to_bot_id.clone()
+    let ticket_word = if open_n == 1u64 { "open ticket" } else { "open tickets" }
+
+    v.col("del_bot_sheet", ui.Box { w: .Fixed { pt: 440.0 }, h: .Hug, gap: 14.0, style: sheet_st }) { mut v =>
+        v.row("db_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+            v.text("db_title", "Delete $name?", title_st)
+            v.spacer("db_sp", .Fill, .Fixed { pt: 1.0 })
+            draw_icon_btn(mut v, "db_close", 28.0, 14.0, s.atlas.close, "×", false, p, .CloseModal)
+        }
+
+        if open_n == 0u64 {
+            v.text("db_body", "Its chats will be removed from this view. There are no open tickets to transfer.", body_st)
+        } else if is_last_with_open {
+            v.text("db_count", "$name currently owns $open_n $ticket_word.", body_st)
+            v.col("db_block_card", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: warn_card_st }) { mut v =>
+                v.text("db_block_msg", "Close all open tickets before deleting the last bot.", err_st)
+            }
+        } else {
+            v.text("db_count", "$name currently owns $open_n $ticket_word. Choose another bot on this machine to transfer them before deleting.", body_st)
+            v.col("db_picker_sec", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                v.text("db_picker_lbl", "Transfer open tickets to", lbl_st)
+                v.row("db_picker_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    for i in 0..others.len() {
+                        let b = others[i]
+                        let is_sel = selected_dest == .Some(b.bot_id.clone())
+                        let chip_st = v.style(ui.Style {
+                            bg: .Some(desktop.theme.color_of(if is_sel { p.fill_3 } else { p.fill_1 })),
+                            hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+                            border: .Some(desktop.theme.color_of(if is_sel { p.text } else { p.hairline })),
+                            border_w: 1.0,
+                            corners: .Capsule,
+                            pad: ui.Insets.xy(10.0, 5.0),
+                        })
+                        let chip_txt = v.style(ui.Style {
+                            color: .Some(desktop.theme.color_of(if is_sel { p.text } else { p.text_2 })),
+                            font: ui_font(12.0, if is_sel { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, 1.25),
+                        })
+                        v.row("db_dest_${b.bot_id}", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: chip_st }) { mut v =>
+                            v.on_click(.SetDeleteBotTransfer { bot_id: b.bot_id.clone() })
+                            desktop.theme.draw_anvil_img(mut v, "db_dav_${b.bot_id}", 16.0, desktop.theme.auto_pose(b.live_status), b.avatar_color, p.mode, s.atlas)
+                            v.text("db_dnm_${b.bot_id}", b.name, chip_txt)
+                        }
+                    }
+                }
+            }
+        }
+
+        if s.delete_bot_state.active_workers > 0u64 {
+            let aw_n = s.delete_bot_state.active_workers
+            let aw_word = if aw_n == 1u64 { "active worker" } else { "active workers" }
+            v.col("db_workers_warn", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: warn_card_st }) { mut v =>
+                v.text("db_workers_msg", "$aw_n $aw_word will be stopped before deleting.", err_st)
+            }
+        }
+
+        if !is_last_with_open && s.delete_bot_state.error is .Some(err_msg) {
+            v.text("db_err_msg", err_msg, err_st)
+        } else if !is_last_with_open && guard_err is .Some(_) {
+            // Keep UI clean; button remains disabled until a destination is picked.
+        }
+
+        v.row("db_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+            v.button_styled("db_cancel", "Cancel", btn_st, .CloseModal)
+            let confirm_lbl = if open_n > 0u64 && !is_last_with_open { "Transfer & delete" } else { "Delete bot" }
+            if can_delete {
+                v.button_styled("db_confirm", confirm_lbl, danger_st, .ConfirmDeleteBot { bot_id: bot_id.clone() })
+            } else {
+                v.row("db_confirm_disabled_wrap", ui.Box { w: .Hug, h: .Hug, align: .Center, style: disabled_box_st }) { mut v =>
+                    v.text("db_confirm_disabled", confirm_lbl, disabled_lbl_st)
+                }
+            }
+        }
+    }
+}
+
+
+fn draw_delete_chat_modal(s: desktop.state.AppState, chat_id: str, p: desktop.theme.Palette, mut v: ui.View<Msg>) {
+    let title = match s.chat_index(chat_id) { .Some(i) => s.sidebar.chats[i].title.clone(), .None => "this chat" }
+    draw_confirm_delete_sheet(
+        "Delete $title?",
+        "Its messages are deleted for good. Linked tickets, workers and automations move to the bot's home chat.",
+        "Delete chat",
+        .ConfirmDeleteChat { chat_id: chat_id.clone() },
+        p,
+        mut v,
+    )
+}
+
+fn draw_delete_wake_modal(s: desktop.state.AppState, wake_id: str, p: desktop.theme.Palette, mut v: ui.View<Msg>) {
+    let name = match s.wake_index(wake_id) { .Some(i) => s.automations.wakes[i].name.clone(), .None => "this automation" }
+    draw_confirm_delete_sheet(
+        "Delete $name?",
+        "It stops running and its run history is deleted. This cannot be undone.",
+        "Delete automation",
+        .ConfirmDeleteWake { wake_id: wake_id.clone() },
+        p,
+        mut v,
+    )
+}
+
+/// Irreversible actions have no Enter shortcut: only an explicit click confirms.
+fn draw_confirm_delete_sheet(title: str, body: str, confirm_label: str, confirm: Msg, p: desktop.theme.Palette, mut v: ui.View<Msg>) {
+    let sheet_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.popover)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 16.0,
+        squircle: true,
+        shadow_blur: 28.0,
+        shadow_dy: 10.0,
+        shadow_alpha: if p.mode == .Dark { 0.45 } else { 0.14 },
+        pad: ui.Insets.all(24.0),
+    })
+    let title_st = title_st(mut v, p, 16.0)
+    let body_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text_body)), font: ui_font(13.0, ui.FACE_REGULAR, 1.45) })
+    let btn_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(14.0, 7.0),
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(12.5, ui.FACE_MEDIUM, 1.25),
+    })
+    let danger_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.failed)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(14.0, 7.0),
+        color: .Some(desktop.theme.color_of(p.ember_text_on)),
+        font: ui_font(12.5, ui.FACE_MEDIUM, 1.25),
+    })
+
+    v.col("confirm_delete_sheet", ui.Box { w: .Fixed { pt: 420.0 }, h: .Hug, gap: 14.0, style: sheet_st }) { mut v =>
+        v.text("cd_title", title, title_st)
+        v.text("cd_body", body, body_st)
+        v.row("cd_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+            v.button_styled("cd_cancel", "Cancel", btn_st, .CloseModal)
+            v.button_styled("cd_confirm", confirm_label, danger_st, confirm.clone())
+        }
+    }
+}
+
+fn draw_rename_chat_modal(s: desktop.state.AppState, chat_id: str, p: desktop.theme.Palette, mut v: ui.View<Msg>) {
+    let sheet_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.popover)),
+        border: .Some(desktop.theme.color_of(p.separator_strong)),
+        border_w: 1.0,
+        radius: 12.0,
+        pad: ui.Insets.all(20.0),
+    })
+    let title_st = title_st(mut v, p, 16.0)
+    let val_st = input_field_st(mut v, p, s.rename_draft.is_empty())
+    let btn_st = btn_st(mut v, p)
+    let primary_st = primary_st(mut v, p)
+
+    v.col("rename_chat_sheet", ui.Box { w: .Fixed { pt: 380.0 }, h: .Hug, gap: 12.0, style: sheet_st }) { mut v =>
+        v.text("rc_title", "Rename chat", title_st)
+        v.field("rc_value", "Chat title", s.rename_draft, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: val_st }, |move value| Msg.SetRenameDraft { value })
+        v.on_key(.Enter, ui.Mods {}, .SubmitRenameChat { chat_id: chat_id.clone() })
+        v.row("rc_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+            v.button_styled("rc_cancel", "Cancel", btn_st, .CloseModal)
+            v.button_styled("rc_save", "Save", primary_st, .SubmitRenameChat { chat_id: chat_id.clone() })
+        }
+    }
+}
+

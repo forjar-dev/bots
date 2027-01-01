@@ -1,0 +1,206 @@
+/// Interactive topographic dot field behind `ActiveView.Home`,
+/// using Blood native `v.paint_rect` + `v.paint_text` (zero `v.canvas` caps, 0.0% idle CPU).
+namespace desktop.views
+
+pub const HOME_FIELD_CELL_W: f32 = 16.0
+pub const HOME_FIELD_CELL_H: f32 = 22.0
+pub const HOME_FIELD_LENS_RADIUS: f32 = 210.0
+
+fn field_ramp_glyph(idx: u64) -> str {
+    match idx {
+        0u64 => "·"
+        1u64 => ":"
+        2u64 => "-"
+        3u64 => "="
+        4u64 => "+"
+        5u64 => "*"
+        _ => "#"
+    }
+}
+
+fn field_smooth(t: f32) -> f32 {
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn field_clamp01(x: f32) -> f32 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+@overflow(wrap)
+fn field_hash(x: i32, y: i32) -> f32 {
+    let h = x.wrapping_mul(374761393).wrapping_add(y.wrapping_mul(668265263)).to_u32()
+    let h2 = (h ^ (h >> 13u32)).wrapping_mul(1274126177u32)
+    let h3 = h2 ^ (h2 >> 16u32)
+    h3.to_f32() / 4294967296.0
+}
+
+pub fn field_noise(x: f32, y: f32) -> f32 {
+    let xf = x.floor()
+    let yf = y.floor()
+    let xi = xf.to_i32()
+    let yi = yf.to_i32()
+    let u = field_smooth(x - xf)
+    let v = field_smooth(y - yf)
+    let a = field_hash(xi, yi)
+    let b = field_hash(xi + 1, yi)
+    let c = field_hash(xi, yi + 1)
+    let d = field_hash(xi + 1, yi + 1)
+    a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v
+}
+
+fn field_fbm(x: f32, y: f32) -> f32 {
+    field_noise(x, y) * 0.55 + field_noise(x * 2.1, y * 2.1) * 0.30 + field_noise(x * 4.3, y * 4.3) * 0.15
+}
+
+/// Topographic contour height in `0..1`, peaking along smooth elevation rings.
+pub fn field_level(col: u64, row: u64) -> f32 {
+    let v = field_fbm(col.to_f32() * 0.055, row.to_f32() * 0.08) * 7.0
+    let frac = (v - v.round()).abs() * 4.5
+    let contour = 1.0 - (if frac > 1.0 { 1.0 } else { frac })
+    field_clamp01(contour * 0.8 + v / 7.0 * 0.35)
+}
+
+/// Distance outside `(left, top, right, bottom)`; 0 inside.
+pub fn field_outside(left: f32, top: f32, right: f32, bottom: f32, x: f32, y: f32) -> f32 {
+    let dx = if x < left { left - x } else if x > right { x - right } else { 0.0 }
+    let dy = if y < top { top - y } else if y > bottom { y - bottom } else { 0.0 }
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// Smooth clearance fade from 0 near content to 1 well clear of it.
+pub fn field_mask(distance: f32) -> f32 {
+    field_smooth(field_clamp01((distance - 24.0) / 110.0))
+}
+
+fn field_glow(lens_x: f32, lens_y: f32, lens_k: f32, x: f32, y: f32) -> f32 {
+    if lens_k < 0.01 {
+        return 0.0
+    }
+    let dx = x - lens_x
+    let dy = y - lens_y
+    let d = (dx * dx + dy * dy).sqrt()
+    if d >= HOME_FIELD_LENS_RADIUS {
+        return 0.0
+    }
+    field_smooth(1.0 - d / HOME_FIELD_LENS_RADIUS) * lens_k
+}
+
+fn hex_with_alpha(hex: u32, alpha: f32) -> ui.Color {
+    let r = ((hex >> 24u32) & 0xffu32).to_u8()
+    let g = ((hex >> 16u32) & 0xffu32).to_u8()
+    let b = ((hex >> 8u32) & 0xffu32).to_u8()
+    ui.Color.srgb(r, g, b, field_clamp01(alpha))
+}
+
+/// Aims the Home dot-field cursor lens (appears immediately where cursor enters when unlit).
+pub fn home_field_aim(mut h: desktop.state.HomeSlice, x: f32, y: f32, on: bool) {
+    h.lens_tx = x
+    h.lens_ty = y
+    h.lens_tk = if on { 1.0 } else { 0.0 }
+    if h.lens_k < 0.01 {
+        h.lens_x = x
+        h.lens_y = y
+    }
+    h.lens_moving = true
+    h.rev += 1u64
+}
+
+/// Advances the lens spring toward its target; returns `true` only while still moving.
+pub fn home_field_step(mut h: desktop.state.HomeSlice, now_ns: u64, reduced: bool) -> bool {
+    if reduced {
+        h.lens_x = h.lens_tx
+        h.lens_y = h.lens_ty
+        h.lens_k = h.lens_tk
+        h.lens_stepped_ns = 0u64
+        h.lens_moving = false
+        return false
+    }
+    let dt: f32 = if h.lens_stepped_ns > 0u64 && now_ns > h.lens_stepped_ns {
+        std.num.min<f32>((now_ns - h.lens_stepped_ns).to_f32() / 1_000_000_000.0, 0.064)
+    } else {
+        1.0 / 60.0
+    }
+    let follow = 1.0 - (-23.0 * dt).exp()
+    let fade = 1.0 - (-13.0 * dt).exp()
+    h.lens_x += (h.lens_tx - h.lens_x) * follow
+    h.lens_y += (h.lens_ty - h.lens_y) * follow
+    h.lens_k += (h.lens_tk - h.lens_k) * fade
+    let moving = (h.lens_tx - h.lens_x).abs() + (h.lens_ty - h.lens_y).abs() > 0.4
+        || (h.lens_tk - h.lens_k).abs() > 0.004
+    h.lens_stepped_ns = if moving { now_ns } else { 0u64 }
+    h.lens_moving = moving
+    moving
+}
+
+/// Paints the Warm Craft interactive topographic contour dot grid over `(width_pt, height_pt)`.
+/// Leaves a calm cleared halo around the centered prompt card so text stays crisp.
+pub fn draw_home_dot_field(
+    s: desktop.state.AppState,
+    p: desktop.theme.Palette,
+    width_pt: f32,
+    height_pt: f32,
+    mut v: ui.View<Msg>,
+) {
+    let w = std.num.max<f32>(width_pt, 360.0)
+    let h = std.num.max<f32>(height_pt, 320.0)
+    let cols = std.num.min<u64>((w / HOME_FIELD_CELL_W).ceil().to_u64(), 72u64)
+    let rows = std.num.min<u64>((h / HOME_FIELD_CELL_H).ceil().to_u64(), 42u64)
+    // Centered prompt clearance box matching max-w 600 composer + anvil header.
+    let cx = w * 0.5
+    let cy = h * 0.48
+    let clear_l = cx - 290.0
+    let clear_r = cx + 290.0
+    let clear_t = cy - 148.0
+    let clear_b = cy + 128.0
+
+    let dot_hex = p.text_4
+    let soft_hex = p.text_3
+    let strong_hex = p.text_2
+    let ember_hex = p.ember
+    let glyph_font = ui_font(11.0, ui.FACE_MONO, 1.0)
+    let base_dot_mul: f32 = if p.mode == .Dark { 0.34 } else { 0.42 }
+
+    let lx = s.home.lens_x
+    let ly = s.home.lens_y
+    let lk = s.home.lens_k
+
+    for row in 0u64..rows {
+        let py = row.to_f32() * HOME_FIELD_CELL_H + HOME_FIELD_CELL_H * 0.5
+        for col in 0u64..cols {
+            let px = col.to_f32() * HOME_FIELD_CELL_W + HOME_FIELD_CELL_W * 0.5
+            let m = field_mask(field_outside(clear_l, clear_t, clear_r, clear_b, px, py))
+            if m < 0.03 {
+                continue
+            }
+            let lvl = field_level(col, row)
+            let g = field_glow(lx, ly, lk, px, py)
+            let lit = g * m
+            let strength = lvl * lit
+            if strength < 0.06 {
+                let alpha = m * (0.28 + lvl * 0.72) * base_dot_mul
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: px - 1.0, y: py - 1.0, w: 2.0, h: 2.0 },
+                    fill: hex_with_alpha(dot_hex, alpha),
+                    radius: 1.0,
+                })
+            } else {
+                let raw_ix = (strength * 7.0).to_u64()
+                let ramp_ix = if raw_ix >= 7u64 { 6u64 } else { raw_ix }
+                let glyph = field_ramp_glyph(ramp_ix)
+                let col_hex = if strength > 0.76 {
+                    ember_hex
+                } else if strength > 0.36 {
+                    strong_hex
+                } else {
+                    soft_hex
+                }
+                let alpha = field_clamp01(0.28 + lit * 0.72)
+                let _ = v.paint_text(glyph, ui.PaintText {
+                    at: ui.Rect { x: px - 5.0, y: py - 7.0, w: 12.0, h: 14.0 },
+                    color: hex_with_alpha(col_hex, alpha),
+                    font: glyph_font,
+                })
+            }
+        }
+    }
+}

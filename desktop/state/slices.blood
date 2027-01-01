@@ -1,0 +1,1417 @@
+namespace desktop.state
+
+pub struct SidebarSlice {
+    pub rev: u64 = 0
+    pub collapsed: bool = false
+    pub machines: Vec<MachineEntry> = [default_local_machine_entry()]
+    pub machine_filter: Option<str> = .None
+    pub machine_menu_open: bool = false
+    pub search_query: str = ""
+    pub bot_count: u64 = 0
+    pub selected_bot: Option<str> = .None
+    pub selected_chat: Option<str> = .None
+    pub bots: Vec<BotItem> = []
+    pub chats: Vec<ChatItem> = []
+    pub bot_menu_id: Option<str> = .None
+    pub chat_menu_id: Option<str> = .None
+    pub add_project_menu_open: bool = false
+    pub pending_add_project_picker: bool = false
+}
+
+pub struct HomeSlice {
+    pub rev: u64 = 0u64
+    pub bot_id: Option<str> = .None
+    pub bot_picker_open: bool = false
+    pub draft: desktop.text.Draft = desktop.text.Draft.new()
+    pub draft_focused: bool = false
+    pub draft_chat: Option<(str, str)> = .None
+    pub error: Option<str> = .None
+    pub lens_x: f32 = 0.0
+    pub lens_y: f32 = 0.0
+    pub lens_k: f32 = 0.0
+    pub lens_tx: f32 = 0.0
+    pub lens_ty: f32 = 0.0
+    pub lens_tk: f32 = 0.0
+    pub lens_stepped_ns: u64 = 0u64
+    pub lens_moving: bool = false
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum PasteTarget {
+    Chat
+    Home
+    BotInstructions
+    BotMemory
+    WakePrompt
+}
+
+pub struct ChatSlice {
+    pub rev: u64 = 0
+    pub load_state: LoadState = .Ready
+    pub active_chat_id: Option<str> = .None
+    pub message_count: u64 = 0
+    pub draft: str = ""
+    pub is_streaming: bool = false
+    pub streaming_chats: Map<str, bool> = Map.new()
+    pub sticky_bottom: bool = true
+    pub auto_scroll_bottom: bool = true
+    pub unseen_count: u64 = 0u64
+    pub oldest_seq: u64 = 0u64
+    pub has_more_older: bool = false
+    pub expanded_chat_tickets: Vec<str> = []
+    pub expanded_work_clusters: Vec<str> = []
+    pub expanded_tool_groups: Vec<str> = []
+    pub show_scroll_pill: bool = false
+    pub attach_menu_open: bool = false
+    pub pending_attach_picker: bool = false
+    pub attachments: Vec<str> = []
+    /// `⌥Enter` messages waiting for their own chat's turn to finish, keyed by `chat_id`.
+    pub queued_messages: Map<str, Vec<str>> = Map.new()
+    pub error_banner: Option<str> = .None
+    pub windows: Map<str, ChatBlockWindow> = Map.new()
+    pub approval_chat_index: Map<str, str> = Map.new()
+    pub md_cache: Map<str, CachedMarkdown> = Map.new()
+    pub drafts: Map<str, desktop.text.Draft> = Map.new()
+    pub composer: desktop.text.Draft = desktop.text.Draft.new()
+    pub composer_focused: bool = false
+    pub composer_width: f32 = 480.0
+    pub selection: desktop.text.BlockSelection = desktop.text.BlockSelection.new()
+    pub pending_clipboard_copy: Option<str> = .None
+    pub pending_clipboard_cut: bool = false
+    pub pending_clipboard_paste: Option<PasteTarget> = .None
+    pub pending_open_url: Option<str> = .None
+    pub ime_cursor_rect: Option<ui.Rect> = .None
+    pub ime_cursor_needs_clear: bool = false
+    pub composer_origin_x: f32 = 0.0
+    pub composer_origin_y: f32 = 0.0
+    pub model_menu_open: bool = false
+}
+
+pub struct RightPanelSlice {
+    pub rev: u64 = 0
+    pub open: bool = true
+    pub preview_bot_name: str = "No bot selected"
+    pub preview_status: desktop.theme.BotLiveStatus = .Available
+    pub preview_color: desktop.theme.AnvilColor = .Ink
+    pub preview_pose: Option<desktop.theme.AnvilPose> = .None
+    pub engine_label: str = "claude"
+    pub model_label: str = ""
+    pub effort_label: str = "default"
+    pub computer_name: str = "This Mac"
+    pub permission_mode: str = "ask"
+    pub automations: Vec<AutomationPreview> = []
+    pub show_closed_tickets: bool = false
+}
+
+pub struct BoardSlice {
+    pub rev: u64 = 0
+    pub load_state: LoadState = .Ready
+    pub ticket_count: u64 = 0
+    pub display_list: bool = false
+    pub tickets: Vec<TicketItem> = []
+    pub workers: Vec<WorkerItem> = []
+    pub filter_tab: BoardFilterTab = .All
+    pub search_query: str = ""
+    pub search_open: bool = false
+    pub bot_filter: Option<str> = .None
+    pub display_mode: BoardDisplayMode = .Board
+    pub collapsed_cols: Set<str> = Set.new()
+    pub expanded_cols: Set<str> = Set.new()
+    pub selected_ticket_id: Option<str> = .None
+    pub selected_stage_id: Option<str> = .None
+    pub selected_worker_id: Option<str> = .None
+    pub history_filter: TicketHistoryFilter = .All
+    pub comment_draft: str = ""
+    pub worker_reply_draft: str = ""
+    pub ticket_options_open: bool = false
+    pub transfer_menu_open: bool = false
+    pub pending_close: Option<PendingCloseInfo> = .None
+    pub worker_changes: Option<WorkerChangesInfo> = .None
+    pub new_ticket_draft: NewTicketDraft = NewTicketDraft {}
+    pub reopen_draft: ReopenTicketDraft = ReopenTicketDraft {}
+    pub show_archived_workers: bool = false
+}
+
+pub struct InboxSlice {
+    pub rev: u64 = 0
+    pub load_state: LoadState = .Ready
+    pub needs_you_count: u64 = 0
+    pub updates_count: u64 = 0
+    pub open: bool = false
+    pub tab: InboxTab = .NeedsYou
+    pub needs_you: Vec<InboxApprovalItem> = []
+    pub updates: Vec<InboxUpdateItem> = []
+}
+
+pub struct TerminalsSlice {
+    pub rev: u64 = 0
+    pub tab_count: u64 = 0
+    pub active_terminal_id: Option<str> = .None
+    pub tabs: Vec<TerminalTabItem> = []
+    pub panes: Vec<TerminalPaneEntry> = []
+    pub pending_writes: Vec<PendingTerminalWrite> = []
+    pub pending_clipboard_copy: Option<str> = .None
+    pub pending_paste_tab_id: Option<str> = .None
+    pub picker_open: bool = false
+    pub picker_machine_id: str = "local"
+    pub picker_folder: str = "~"
+    pub picker_command: str = ""
+    pub tabs_dirty: bool = false
+    pub tabs_path: str = ""
+}
+
+pub struct PaletteSlice {
+    pub rev: u64 = 0
+    pub query: str = ""
+    pub selected_index: u64 = 0u64
+}
+
+pub struct SettingsSlice {
+    pub rev: u64 = 0
+    pub load_state: LoadState = .Ready
+    pub theme_mode: desktop.theme.ThemeMode = .Light
+    pub prefs_dirty: bool = false
+    pub machines_dirty: bool = false
+    pub active_section: str = "Appearance"
+    pub section: AppSettingsSection = .Appearance
+    pub search_query: str = ""
+    pub notifications_enabled: bool = true
+    pub sounds_enabled: bool = false
+    pub last_notification_status: Option<str> = .None
+    pub pending_test_notification: bool = false
+    pub pending_secret_check_ref: Option<str> = .None
+    pub pending_secret_store: Option<(str, str)> = .None
+    pub pending_secret_delete: Option<str> = .None
+    pub pending_secret_sync: Option<(str, str)> = .None
+    pub connector_secret_statuses: Map<str, bool> = Map.new()
+    pub last_secret_status: Option<str> = .None
+    pub pending_check_machines: Vec<str> = []
+    pub pending_deploy_machine_id: Option<str> = .None
+    pub enabled_clis: Vec<str> = ["claude", "codex", "opencode", "cursor-agent", "agy", "copilot"]
+    pub gh_account: str = "Your account (gh)"
+    pub projects: Vec<str> = []
+    pub default_shell: str = "/bin/zsh"
+    pub show_unread_count: bool = true
+    pub add_machine_name: str = ""
+    pub add_machine_target: str = ""
+    pub add_machine_remote_sock: str = ""
+    pub machine_form_error: Option<str> = .None
+    pub deploy_preview: Option<str> = .None
+    pub last_check_message: Option<str> = .None
+    pub add_project_draft: str = ""
+    pub add_folder_draft: str = ""
+    pub import_skills_open: bool = false
+    pub discovered_mac_skills: Vec<str> = []
+    pub discovered_mac_skill_items: Vec<protocol.DiscoveredSkillDto> = []
+    pub connectors_import_open: bool = false
+    pub discovered_connectors: Vec<protocol.DiscoveredConnectorDto> = []
+    pub bot_dropdown_open: str = ""
+    pub add_connector_open: bool = false
+    pub connector_name: str = ""
+    pub connector_transport: str = "url"
+    pub connector_target: str = ""
+    pub connector_secret_ref: str = ""
+    pub connector_secret_value: str = ""
+    pub connector_error: Option<str> = .None
+    // Keyed by `catalog_key(machine_id, engine_id)` (`"<machine_id>:<engine_id>"`) so remote catalogs never bleed across machines.
+    pub engine_catalogs: Map<str, protocol.EngineCatalogDto> = Map.new()
+    pub bot_profile_draft_bot_id: str = ""
+    pub bot_profile_name_draft: str = ""
+    pub bot_profile_role_draft: str = ""
+    pub bot_profile_instructions_draft: str = ""
+    pub bot_profile_dirty: bool = false
+    pub bot_instructions_draft: desktop.text.Draft = desktop.text.Draft.new()
+    pub bot_instructions_dirty: bool = false
+    pub bot_memory_draft_bot_id: str = ""
+    pub bot_memory_draft: desktop.text.Draft = desktop.text.Draft.new()
+    pub bot_memory_dirty: bool = false
+    /// Bot whose last save was refused as stale: its next read only moves the base of the unsaved text.
+    pub memory_conflict_bot_id: str = ""
+    pub worker_profiles: Vec<WorkerProfileItem> = []
+    pub profile_draft: ProfileDraft = ProfileDraft {}
+}
+
+@derive(std.Eq, std.Show)
+pub struct PendingHostRpc {
+    pub rpc_id: str = ""
+    pub machine_id: str
+    pub method: str
+    pub params_json: str
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum OutboundActionKind {
+    ChatSend
+    HomeSend
+    WorkerSend
+    ApprovalResolve
+}
+
+pub struct PendingRpcMeta {
+    pub rpc_id: str = ""
+    pub kind: OutboundActionKind
+    pub target_id: str = ""
+    pub block_id: str = ""
+    pub original_draft: str = ""
+    pub prev_approval: Option<InboxApprovalItem> = .None
+    pub prev_approval_label: str = ""
+    pub prev_question_drafts: Vec<(str, str)> = []
+    pub prev_worker_status: str = ""
+    pub prev_worker_archived: bool = false
+    pub prev_worker_line_count: u64 = 0u64
+}
+
+@derive(std.Eq, std.Show)
+pub struct PendingCatalogProbe {
+    pub machine_id: str
+    pub engine: str
+    pub force_refresh: bool = false
+}
+
+@derive(std.Eq, std.Show)
+pub struct PendingNotification {
+    pub title: str
+    pub body: str
+    pub subtitle: Option<str> = .None
+    pub identifier: str
+}
+
+/// Partitioned reactive application state: every slice owns an independent monotonic `u64` revision.
+pub struct AppState {
+    pub active_view: ActiveView = .Chat
+    pub active_modal: ActiveModal = .None
+    pub avatar_draft: AvatarDraft = AvatarDraft {}
+    pub rename_draft: str = ""
+    pub conn_status: desktop.hosts.ConnectionStatus = .Disconnected
+    pub daemon_machine: str = "This Mac"
+    pub daemon_version: str = ""
+    pub current_seq: u64 = 0
+    /// Unreadable events noted by the reducer; the main loop logs and clears them.
+    pub event_decode_errors: Vec<str> = []
+    pub announced_seq: u64 = 0
+    pub prefs_path: str = ""
+    pub run_dir: str = ""
+    pub next_local_id: u64 = 1
+    pub id_session: str = ""
+    pub terminal_id_hi: u64 = 0u64
+    pub guards: CardGuards = CardGuards.new()
+    pub pending_rpcs: Vec<PendingHostRpc> = []
+    pub pending_rpc_meta: Vec<PendingRpcMeta> = []
+    pub pending_catalog_probes: Vec<PendingCatalogProbe> = []
+    pub pending_readable_machines: Vec<str> = []
+    pub pending_notifications: Vec<PendingNotification> = []
+    pub pending_window_activate: bool = false
+    pub pending_ssh_reconnect_tick: bool = false
+    pub auto_reconnect_enabled: bool = true
+    pub window_w: f32 = 1280.0
+    pub window_h: f32 = 820.0
+    pub question_text_drafts: Map<str, str> = Map.new()
+    pub sidebar: SidebarSlice = SidebarSlice {}
+    pub home: HomeSlice = HomeSlice {}
+    pub chat: ChatSlice = ChatSlice {}
+    pub right_panel: RightPanelSlice = RightPanelSlice {}
+    pub board: BoardSlice = BoardSlice {}
+    pub inbox: InboxSlice = InboxSlice {}
+    pub automations: AutomationsSlice = AutomationsSlice {}
+    pub terminals: TerminalsSlice = TerminalsSlice {}
+    pub palette: PaletteSlice = PaletteSlice {}
+    pub settings: SettingsSlice = SettingsSlice {}
+    pub templates: TeamTemplatesSlice = TeamTemplatesSlice {}
+    pub knowledge: KnowledgeSlice = KnowledgeSlice {}
+    pub pr_proof: Option<PrProofSheet> = .None
+    pub delete_bot_state: DeleteBotState = DeleteBotState {}
+    pub toasts: ui.kit.ToastQueue = ui.kit.ToastQueue.new()
+    pub toasts_rev: u64 = 0u64
+    pub next_toast_tick_ns: u64 = 0u64
+    pub motion_pref: ui.MotionPref = .Full
+    pub next_blink_ns: u64 = 0u64
+    pub blink_until_ns: u64 = 0u64
+    pub last_anim_tick_ns: u64 = 0u64
+    pub pending_anim_invalidate: bool = false
+    pub pending_haptic: Option<u32> = .None
+    pub inbox_odometer: Option<motion.Odometer> = .None
+    pub atlas: desktop.theme.IconAtlas = desktop.theme.IconAtlas.empty()
+}
+
+pub fn AppState.queue_haptic(mut s: AppState, kind: u32) {
+    if s.settings.sounds_enabled {
+        s.pending_haptic = .Some(kind)
+    }
+}
+
+pub fn AppState.sync_inbox_odometer(mut s: AppState) {
+    let target = s.inbox.needs_you_count
+    let reduced = s.motion_pref != .Full
+    let cols: u64 = if target >= 100u64 { 3u64 } else if target >= 10u64 { 2u64 } else { 1u64 }
+    match move s.inbox_odometer {
+        .Some(odo) => {
+            let owned = move odo
+            if owned.target() != target {
+                let prev_val = owned.target()
+                if !owned.set(target, reduced) {
+                    // Crossed a decimal-place boundary (e.g. 9 -> 10): seed at prev_val so it rolls smoothly.
+                    match motion.Odometer.new(prev_val, cols, 0.25) {
+                        .Some(reseeded) => {
+                            let o = move reseeded
+                            let _ = o.set(target, reduced)
+                            s.inbox_odometer = .Some(move o)
+                        }
+                        .None => s.inbox_odometer = motion.Odometer.new(target, cols, 0.25)
+                    }
+                } else {
+                    s.inbox_odometer = .Some(move owned)
+                }
+            } else {
+                s.inbox_odometer = .Some(move owned)
+            }
+        }
+        .None => {
+            s.inbox_odometer = motion.Odometer.new(target, cols, 0.25)
+        }
+    }
+}
+
+pub fn AppState.tick_inbox_odometer(mut s: AppState, dt_s: f32) -> bool {
+    match move s.inbox_odometer {
+        .Some(odo) => {
+            let owned = move odo
+            let was_moving = owned.is_moving()
+            let still_moving = owned.advance(dt_s)
+            s.inbox_odometer = .Some(move owned)
+            was_moving || still_moving
+        }
+        .None => {
+            s.inbox_odometer = .None
+            false
+        }
+    }
+}
+
+pub fn AppState.earliest_done_until_ns(s: AppState, now_ns: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    for bot in s.sidebar.bots {
+        if !bot.paused && bot.done_until_ns > now_ns {
+            match best {
+                .Some(b) => if bot.done_until_ns < b { best = .Some(bot.done_until_ns) }
+                .None => best = .Some(bot.done_until_ns)
+            }
+        }
+    }
+    best
+}
+
+pub fn AppState.clear_expired_done(mut s: AppState, now_ns: u64) {
+    let cleared = false
+    let active_cleared = false
+    for i in 0..s.sidebar.bots.len() {
+        if s.sidebar.bots[i].done_until_ns != 0u64 && s.sidebar.bots[i].done_until_ns <= now_ns {
+            s.sidebar.bots[i].done_until_ns = 0u64
+            s.sidebar.bots[i].done_started_ns = 0u64
+            cleared = true
+            if s.sidebar.selected_bot == .Some(s.sidebar.bots[i].bot_id.clone()) {
+                active_cleared = true
+            }
+        }
+    }
+    if cleared {
+        s.sidebar.rev += 1u64
+        if active_cleared {
+            s.right_panel.rev += 1u64
+            s.chat.rev += 1u64
+        }
+        s.pending_anim_invalidate = true
+    }
+}
+
+pub fn AppState.ensure_initial_blink_deadline(mut s: AppState, now_ns: u64) {
+    if s.motion_pref == .Full && s.has_idle_active_bot(now_ns) {
+        if s.blink_until_ns <= now_ns && s.next_blink_ns == 0u64 {
+            s.next_blink_ns = now_ns + desktop.theme.ANVIL_BLINK_INTERVAL_NS
+        }
+    }
+}
+
+pub fn AppState.toggle_reduce_motion(mut s: AppState) {
+    s.motion_pref = if s.motion_pref == .Full { .Reduced } else { .Full }
+    s.end_anvil_blink()
+    s.next_blink_ns = 0u64
+    s.sync_inbox_odometer()
+    s.settings.rev += 1u64
+    s.sidebar.rev += 1u64
+    s.chat.rev += 1u64
+    s.right_panel.rev += 1u64
+    s.board.rev += 1u64
+    s.inbox.rev += 1u64
+    s.pending_anim_invalidate = true
+}
+
+pub fn AppState.handle_anim_tick(mut s: AppState, now_ns: u64) {
+    s.clear_expired_done(now_ns)
+    if s.active_view == .Home && s.home.lens_moving {
+        s.home.rev += 1u64
+        s.pending_anim_invalidate = true
+        return
+    }
+    if !s.has_active_animation(now_ns) {
+        return
+    }
+    s.sidebar.rev += 1u64
+    let active_animating = s.chat.is_streaming || s.blink_until_ns > now_ns
+    if !active_animating {
+        if s.sidebar.selected_bot is .Some(bid) {
+            if s.bot_index(bid) is .Some(bix) {
+                let b = s.sidebar.bots[bix]
+                if !b.paused && (b.live_status == .Working || b.live_status == .NeedsYou || b.done_until_ns > now_ns) {
+                    active_animating = true
+                }
+            }
+        }
+    }
+    if active_animating {
+        s.right_panel.rev += 1u64
+        s.chat.rev += 1u64
+    }
+    s.pending_anim_invalidate = true
+}
+
+pub fn AppState.mark_bot_done(mut s: AppState, bot_id: str, now_ns: u64) {
+    if s.bot_index(bot_id) is .Some(bix) {
+        s.sidebar.bots[bix].done_started_ns = now_ns
+        s.sidebar.bots[bix].done_until_ns = now_ns + desktop.theme.ANVIL_DONE_DURATION_NS
+        s.sidebar.rev += 1u64
+        if s.sidebar.selected_bot == .Some(bot_id.clone()) {
+            s.right_panel.rev += 1u64
+            s.chat.rev += 1u64
+        }
+    }
+}
+
+pub fn AppState.bot_anim_state(
+    s: AppState,
+    bot: BotItem,
+    is_active_bot: bool,
+    now_ns: u64,
+) -> (desktop.theme.AnvilAnimState, u64) {
+    if s.motion_pref != .Full || bot.paused {
+        return (.Static, 0u64)
+    }
+    if is_active_bot && s.chat.is_streaming {
+        return (.Thinking, 0u64)
+    }
+    if bot.done_until_ns > now_ns {
+        return (.Done, bot.done_started_ns)
+    }
+    if bot.live_status == .Working {
+        return (.Working, 0u64)
+    }
+    if bot.live_status == .NeedsYou {
+        return (.Asking, 0u64)
+    }
+    if is_active_bot && s.blink_until_ns > now_ns {
+        let start = if s.blink_until_ns >= desktop.theme.ANVIL_BLINK_DURATION_NS {
+            s.blink_until_ns - desktop.theme.ANVIL_BLINK_DURATION_NS
+        } else {
+            now_ns
+        }
+        return (.Blinking, start)
+    }
+    (.Static, 0u64)
+}
+
+pub fn AppState.has_idle_active_bot(s: AppState, now_ns: u64) -> bool {
+    let .Some(bid) = s.sidebar.selected_bot else { return false }
+    let .Some(bix) = s.bot_index(bid) else { return false }
+    let bot = s.sidebar.bots[bix]
+    !bot.paused && bot.live_status == .Available && bot.done_until_ns <= now_ns && !s.chat.is_streaming
+}
+
+pub fn AppState.handle_anvil_blink(mut s: AppState, now_ns: u64) {
+    if s.motion_pref != .Full || !s.has_idle_active_bot(now_ns) {
+        s.blink_until_ns = 0u64
+        s.next_blink_ns = 0u64
+        return
+    }
+    s.blink_until_ns = now_ns + desktop.theme.ANVIL_BLINK_DURATION_NS
+    s.next_blink_ns = now_ns + desktop.theme.ANVIL_BLINK_INTERVAL_NS
+    s.sidebar.rev += 1u64
+    s.right_panel.rev += 1u64
+    s.chat.rev += 1u64
+}
+
+pub fn AppState.end_anvil_blink(mut s: AppState) {
+    if s.blink_until_ns != 0u64 {
+        s.blink_until_ns = 0u64
+        s.sidebar.rev += 1u64
+        s.right_panel.rev += 1u64
+        s.chat.rev += 1u64
+        s.pending_anim_invalidate = true
+    }
+}
+
+/// Returns `true` ONLY while a CPU-driven animation (anvil overlay, blink, done hop, stream,
+/// or moving odometer) needs a gated 33 ms `anim_tick` under `MotionPref.Full`.
+/// GPU-only `Drift` strokes (`worker` glyph, settle sweep, shimmer) run on Blood's CADisplayLink
+/// automatically without CPU wakeups. Empty/idle views return `false` (0.0% idle CPU).
+pub fn AppState.has_active_animation(s: AppState, now_ns: u64) -> bool {
+    if s.motion_pref != .Full {
+        return false
+    }
+    if s.active_view == .Home && s.home.lens_moving {
+        return true
+    }
+    if s.chat.is_streaming {
+        return true
+    }
+    if s.blink_until_ns > now_ns {
+        return true
+    }
+    if s.inbox_odometer is .Some(odo) {
+        if odo.is_moving() {
+            return true
+        }
+    }
+    for bot in s.sidebar.bots {
+        if !bot.paused && (bot.live_status == .Working || bot.live_status == .NeedsYou || bot.done_until_ns > now_ns) {
+            return true
+        }
+    }
+    false
+}
+
+/// Gates `sh.at("anim_tick", ...)` in `declare_shell`: strictly requires `MotionPref.Full` and
+/// an active CPU-driven animation (never `sh.frame()` busy-spin!).
+pub fn AppState.should_schedule_frame(s: AppState, now_ns: u64) -> bool {
+    s.motion_pref == .Full && s.has_active_animation(now_ns)
+}
+
+pub fn AppState.push_toast(mut s: AppState, message: str, is_error: bool) {
+    let tone: ui.kit.ToastTone = if is_error { .Error } else { .Success }
+    let ttl_ms: u32 = if is_error { 5000u32 } else { 2500u32 }
+    let _ = s.toasts.push(tone, message.clone(), "", ttl_ms, true)
+    if s.next_toast_tick_ns == 0u64 {
+        s.next_toast_tick_ns = std.perf.now_ns() + 500_000_000u64
+    }
+    if is_error {
+        s.queue_haptic(ui.HAPTIC_GENERIC)
+    }
+    s.toasts_rev += 1u64
+}
+
+pub fn AppState.dismiss_toast(mut s: AppState, id: u64) {
+    if s.toasts.dismiss(id) {
+        if s.toasts.is_empty() {
+            s.next_toast_tick_ns = 0u64
+        }
+        s.toasts_rev += 1u64
+    }
+}
+
+pub fn AppState.tick_toasts(mut s: AppState, dt_ms: u32) -> u64 {
+    let removed = s.toasts.tick(dt_ms)
+    if s.toasts.is_empty() {
+        s.next_toast_tick_ns = 0u64
+    }
+    if removed > 0u64 {
+        s.toasts_rev += 1u64
+    }
+    removed
+}
+
+pub fn AppState.set_chat_load_state(mut s: AppState, move st: LoadState) {
+    s.chat.load_state = move st
+    s.chat.rev += 1u64
+}
+
+pub fn AppState.set_board_load_state(mut s: AppState, move st: LoadState) {
+    s.board.load_state = move st
+    s.board.rev += 1u64
+}
+
+pub fn AppState.set_inbox_load_state(mut s: AppState, move st: LoadState) {
+    s.inbox.load_state = move st
+    s.inbox.rev += 1u64
+}
+
+pub fn AppState.set_automations_load_state(mut s: AppState, move st: LoadState) {
+    s.automations.load_state = move st
+    s.automations.rev += 1u64
+}
+
+pub fn AppState.set_settings_load_state(mut s: AppState, move st: LoadState) {
+    s.settings.load_state = move st
+    s.settings.rev += 1u64
+}
+
+pub fn AppState.new() -> AppState {
+    AppState {}
+}
+
+/// An RPC to a machine that is not `.Connected` is discarded, so nothing may be painted for it.
+pub fn AppState.machine_accepts_rpcs(s: AppState, machine_id: str) -> bool {
+    let target = if machine_id.is_empty() { desktop.hosts.LOCAL_MACHINE_ID } else { machine_id.clone() }
+    match s.machine_index(target) {
+        .Some(ix) => s.sidebar.machines[ix].status == .Connected
+        .None => s.conn_status == .Connected
+    }
+}
+
+pub fn AppState.enqueue_host_rpc(mut s: AppState, machine_id: str, method: str, params_json: str) {
+    let target = if machine_id.is_empty() { desktop.hosts.LOCAL_MACHINE_ID } else { machine_id.clone() }
+    if !s.machine_accepts_rpcs(target) {
+        return
+    }
+    s.pending_rpcs.push(PendingHostRpc {
+        machine_id: target,
+        method: method.clone(),
+        params_json: params_json.clone(),
+    })
+}
+
+/// Enqueues an outbound mutation RPC with delivery metadata so offline/I/O/RPC failures can
+/// restore drafts, mark optimistic chat blocks `Failed`, and revert optimistic approvals.
+/// Returns `Some(rpc_id)` when enqueued, or `None` when the target machine is not connected.
+pub fn AppState.enqueue_host_rpc_tracked(
+    mut s: AppState,
+    machine_id: str,
+    method: str,
+    params_json: str,
+    move meta: PendingRpcMeta,
+) -> Option<str> {
+    let target = if machine_id.is_empty() { desktop.hosts.LOCAL_MACHINE_ID } else { machine_id.clone() }
+    if !s.machine_accepts_rpcs(target) {
+        return .None
+    }
+    let rpc_id = s.next_id("rpc")
+    meta.rpc_id = rpc_id.clone()
+    s.pending_rpcs.push(PendingHostRpc {
+        rpc_id: rpc_id.clone(),
+        machine_id: target,
+        method: method.clone(),
+        params_json: params_json.clone(),
+    })
+    s.pending_rpc_meta.push(move meta)
+    .Some(rpc_id)
+}
+
+pub fn AppState.take_pending_rpc_meta(mut s: AppState, rpc_id: str) -> Option<PendingRpcMeta> {
+    if rpc_id.is_empty() {
+        return .None
+    }
+    for i in 0..s.pending_rpc_meta.len() {
+        if s.pending_rpc_meta[i].rpc_id == rpc_id {
+            return try {
+                .Some(s.pending_rpc_meta.remove(i)?)
+            } catch {
+                std.NotFound { .. } => .None
+            }
+        }
+    }
+    .None
+}
+
+pub fn AppState.mark_block_delivery(mut s: AppState, chat_id: str, block_id: str, status: DeliveryStatus) {
+    if chat_id.is_empty() || block_id.is_empty() {
+        return
+    }
+    let changed = false
+    if s.chat.windows.index_of_opt(chat_id) is .Some(idx) {
+        s.chat.windows.with_value_mut(idx) { mut w =>
+            if w.block_index.get_cloned_str(block_id) is .Some(bix) && bix < w.blocks.len() {
+                if w.blocks[bix].delivery != status {
+                    w.blocks[bix].delivery = status
+                    if w.display_row_for_block(bix) is .Some(rix) && rix < w.display_rows.len() {
+                        let rk = display_row_key(w, w.display_rows[rix])
+                        let _ = w.measured_heights.remove(rk)
+                    }
+                    changed = true
+                }
+            }
+        }
+    }
+    if changed {
+        s.chat.rev += 1u64
+    }
+}
+
+pub fn AppState.confirm_outbound_action(mut s: AppState, meta: PendingRpcMeta) {
+    match meta.kind {
+        .ChatSend | .HomeSend => {
+            s.mark_block_delivery(meta.target_id, meta.block_id, .Sent)
+        }
+        .WorkerSend | .ApprovalResolve => {}
+    }
+}
+
+/// Restores a failed message draft into the active composer if `chat_id` is open,
+/// or into `s.chat.drafts[chat_id]` when the user has switched to another chat.
+/// Never overwrites an existing non-empty draft.
+pub fn AppState.restore_chat_draft(mut s: AppState, chat_id: str, text: str) {
+    if text.trim().is_empty() {
+        return
+    }
+    if chat_id.is_empty() || s.chat.active_chat_id == .Some(chat_id.clone()) {
+        if s.chat.composer.text.trim().is_empty() {
+            s.chat.composer.set_text(text)
+            s.chat.draft = text.clone()
+        }
+        return
+    }
+    if s.chat.drafts.index_of_opt(chat_id) is .Some(idx) {
+        s.chat.drafts.with_value_mut(idx) { mut d =>
+            if d.text.trim().is_empty() {
+                d.set_text(text.clone())
+            }
+        }
+    } else {
+        let d = desktop.text.Draft.new()
+        d.set_text(text)
+        s.chat.drafts.insert(chat_id.clone(), move d)
+    }
+}
+
+/// Reverts an optimistic outbound action after offline guard, socket I/O error, or daemon rejection.
+/// Preserves existing non-empty typing so a late failure never clobbers a newer draft.
+pub fn AppState.revert_outbound_action(mut s: AppState, meta: PendingRpcMeta, reason: str) {
+    match meta.kind {
+        .ChatSend => {
+            s.mark_block_delivery(meta.target_id, meta.block_id, .Failed)
+            if !meta.target_id.is_empty() {
+                s.set_chat_streaming(meta.target_id, false)
+            } else {
+                s.chat.is_streaming = false
+            }
+            s.restore_chat_draft(meta.target_id, meta.original_draft)
+            s.chat.rev += 1u64
+        }
+        .HomeSend => {
+            s.mark_block_delivery(meta.target_id, meta.block_id, .Failed)
+            if !meta.target_id.is_empty() {
+                s.set_chat_streaming(meta.target_id, false)
+            } else {
+                s.chat.is_streaming = false
+            }
+            if !meta.original_draft.trim().is_empty() && s.home.draft.text.trim().is_empty() {
+                s.home.draft.set_text(meta.original_draft.clone())
+            }
+            s.restore_chat_draft(meta.target_id, meta.original_draft)
+            s.home.error = .Some(reason.clone())
+            s.home.rev += 1u64
+            s.chat.rev += 1u64
+        }
+        .WorkerSend => {
+            let trimmed = meta.original_draft.trim()
+            if !trimmed.is_empty() && s.board.worker_reply_draft.trim().is_empty() {
+                s.board.worker_reply_draft = meta.original_draft.clone()
+            }
+            if s.worker_index(meta.target_id) is .Some(wix) {
+                let expected_line = "You: $trimmed"
+                let len = s.board.workers[wix].stream_lines.len()
+                if len > 0u64 && s.board.workers[wix].stream_lines[len - 1u64] == expected_line {
+                    let trimmed: Vec<str> = []
+                    for li in 0u64..(len - 1u64) {
+                        trimmed.push(s.board.workers[wix].stream_lines[li].clone())
+                    }
+                    s.board.workers[wix].stream_lines = trimmed
+                }
+                if !meta.prev_worker_status.is_empty() {
+                    s.board.workers[wix].status = meta.prev_worker_status.clone()
+                    s.board.workers[wix].archived = meta.prev_worker_archived
+                }
+            }
+            s.board.rev += 1u64
+            s.sidebar.rev += 1u64
+        }
+        .ApprovalResolve => {
+            let aid = meta.target_id.clone()
+            let now_ns = std.perf.now_ns()
+            if meta.prev_approval is .Some(prev_item) {
+                let exists = for item in s.inbox.needs_you {
+                    if item.approval_id == aid {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !exists {
+                    let bot_id = prev_item.bot_id.clone()
+                    let tid_opt = prev_item.ticket_id.clone()
+                    s.inbox.needs_you.push(prev_item.clone())
+                    s.inbox.needs_you_count = s.inbox.needs_you.len()
+                    s.sync_inbox_odometer()
+                    if !bot_id.is_empty() {
+                        s.recompute_bot_live_status(bot_id)
+                    }
+                    if tid_opt is .Some(tid) {
+                        if s.ticket_index(tid) is .Some(tix) {
+                            if s.board.tickets[tix].status == "working" || s.board.tickets[tix].status == "waiting" {
+                                s.board.tickets[tix].status = "needs_you"
+                            }
+                        }
+                    }
+                }
+            }
+            if s.chat.approval_chat_index.get_cloned_str(aid) is .Some(cid) {
+                if s.chat.windows.index_of_opt(cid) is .Some(idx) {
+                    s.chat.windows.with_value_mut(idx) { mut w =>
+                        for i in 0..w.blocks.len() {
+                            if w.blocks[i].approval_id == .Some(aid.clone()) {
+                                w.blocks[i].answered = false
+                                w.blocks[i].decision_label = ""
+                            }
+                        }
+                    }
+                }
+            }
+            for (dk, dv) in meta.prev_question_drafts {
+                if !dv.is_empty() && s.question_text_draft(dk).is_empty() {
+                    s.question_text_drafts.insert(dk.clone(), dv.clone())
+                }
+            }
+            guard_observe_visible(mut s.guards, aid, now_ns)
+            s.chat.rev += 1u64
+            s.inbox.rev += 1u64
+            s.board.rev += 1u64
+        }
+    }
+}
+
+/// Enqueues `terminal.attach` for `terminal_id` on `machine_id` if not already pending.
+pub fn AppState.enqueue_terminal_attach_dedup(mut s: AppState, machine_id: str, terminal_id: str) {
+    if terminal_id.is_empty() {
+        return
+    }
+    let target = if machine_id.is_empty() { desktop.hosts.LOCAL_MACHINE_ID } else { machine_id.clone() }
+    let params_json = std.json.encode(protocol.TerminalAttachParams { terminal_id: terminal_id.clone() })
+    let already = for rpc in s.pending_rpcs {
+        if rpc.machine_id == target && rpc.method == protocol.METHOD_TERMINAL_ATTACH && rpc.params_json == params_json {
+            break true
+        }
+    } else {
+        false
+    }
+    if !already {
+        s.enqueue_host_rpc(target, protocol.METHOD_TERMINAL_ATTACH, params_json)
+    }
+}
+
+/// Enqueues `terminal.list` and re-sends `terminal.attach` for every open/known terminal tab on `machine_id`.
+/// Called on every local and SSH reconnect (both full snapshot and incremental `since_seq > 0` replay).
+pub fn AppState.enqueue_terminal_reconcile(mut s: AppState, machine_id: str) {
+    let target = if machine_id.is_empty() { desktop.hosts.LOCAL_MACHINE_ID } else { machine_id.clone() }
+    s.enqueue_host_rpc(target, protocol.METHOD_TERMINAL_LIST, "{}")
+    for tab in s.terminals.tabs {
+        if tab.machine_id == target && !tab.tab_id.is_empty() {
+            s.enqueue_terminal_attach_dedup(target, tab.tab_id)
+        }
+    }
+}
+
+pub fn AppState.seed_id_session(mut s: AppState, nonce: str, terminal_hi: u64) {
+    s.id_session = nonce.trim()
+    s.terminal_id_hi = terminal_hi
+}
+
+pub fn AppState.next_id(mut s: AppState, prefix: str) -> str {
+    let n = s.next_local_id
+    s.next_local_id += 1
+    if !s.id_session.is_empty() {
+        "$prefix-${s.id_session}-$n"
+    } else {
+        "$prefix-$n"
+    }
+}
+
+/// Generates a deterministic lowercase 32-hex-character terminal id matching daemon's `parse_terminal_id`.
+pub fn AppState.next_terminal_id_hex(mut s: AppState) -> str {
+    let n = s.next_local_id
+    s.next_local_id += 1
+    if s.terminal_id_hi != 0u64 {
+        desktop.hosts.format_terminal_id_hex_with_hi(s.terminal_id_hi, n)
+    } else {
+        desktop.hosts.format_terminal_id_hex(n)
+    }
+}
+
+pub fn AppState.toggle_sidebar(mut s: AppState) {
+    s.sidebar.collapsed = !s.sidebar.collapsed
+    s.sidebar.rev += 1
+}
+
+pub fn AppState.set_machine_filter(mut s: AppState, machine_id: Option<str>) {
+    s.sidebar.machine_filter = machine_id.clone()
+    s.sidebar.machine_menu_open = false
+    s.sidebar.rev += 1
+}
+
+pub fn AppState.machine_index(s: AppState, machine_id: str) -> Option<u64> {
+    for i in 0..s.sidebar.machines.len() {
+        if s.sidebar.machines[i].machine_id == machine_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn AppState.machine_filter_label(s: AppState) -> str {
+    let .Some(mid) = s.sidebar.machine_filter else {
+        return "All machines"
+    }
+    match s.machine_index(mid) {
+        .Some(ix) => s.sidebar.machines[ix].name.clone()
+        .None => mid.clone()
+    }
+}
+
+pub fn AppState.machine_name(s: AppState, machine_id: str) -> str {
+    match s.machine_index(machine_id) {
+        .Some(ix) => s.sidebar.machines[ix].name.clone()
+        .None => machine_id
+    }
+}
+
+pub fn AppState.bot_matches_machine_filter(s: AppState, bot: BotItem) -> bool {
+    match s.sidebar.machine_filter {
+        .None => true
+        .Some(mid) => bot.machine_id == mid
+    }
+}
+
+pub fn AppState.visible_bots(s: AppState) -> Vec<BotItem> {
+    let out: Vec<BotItem> = []
+    for bot in s.sidebar.bots {
+        if s.bot_matches_machine_filter(bot) {
+            out.push(bot.clone())
+        }
+    }
+    out
+}
+
+pub fn AppState.upsert_machine(mut s: AppState, move entry: MachineEntry) {
+    if s.machine_index(entry.machine_id) is .Some(ix) {
+        s.sidebar.machines[ix] = move entry
+    } else {
+        s.sidebar.machines.push(move entry)
+    }
+    s.sidebar.rev += 1
+    s.settings.rev += 1
+}
+
+pub fn AppState.remove_machine(mut s: AppState, machine_id: str) -> bool {
+    if machine_id == desktop.hosts.LOCAL_MACHINE_ID {
+        return false
+    }
+    let .Some(ix) = s.machine_index(machine_id) else {
+        return false
+    }
+    let removed = s.sidebar.machines.remove(ix) catch {
+        std.NotFound { .. } => return false
+    }
+    let _ = move removed
+    if s.sidebar.machine_filter == .Some(machine_id.clone()) {
+        s.sidebar.machine_filter = .None
+    }
+    s.sidebar.rev += 1
+    s.settings.rev += 1
+    true
+}
+
+pub fn AppState.set_machine_status(
+    mut s: AppState,
+    machine_id: str,
+    status: desktop.hosts.MachineStatus,
+    offline_since: Option<str>,
+) {
+    if s.machine_index(machine_id) is .Some(ix) {
+        s.sidebar.machines[ix].status = status
+        if status == .Connected {
+            s.sidebar.machines[ix].connect_attempts = 0u32
+            s.sidebar.machines[ix].next_connect_at_ns = 0u64
+            s.sidebar.machines[ix].last_connect_error = .None
+            s.sidebar.machines[ix].offline_since = .None
+            s.sidebar.machines[ix].ssh_connect_in_flight = false
+            // A snapshot applied before the link was marked up could not ask for them.
+            s.request_missing_knowledge_diffs(machine_id)
+        } else if status == .Offline {
+            s.sidebar.machines[ix].live_fd = .None
+            s.sidebar.machines[ix].ssh_connect_in_flight = false
+            s.drop_pending_terminal_writes_for_machine(machine_id)
+            if s.sidebar.machines[ix].offline_since is .None {
+                s.sidebar.machines[ix].offline_since = offline_since.clone()
+            }
+        } else if status == .VersionMismatch {
+            s.sidebar.machines[ix].live_fd = .None
+            s.sidebar.machines[ix].ssh_connect_in_flight = false
+            s.drop_pending_terminal_writes_for_machine(machine_id)
+        } else {
+            s.sidebar.machines[ix].live_fd = .None
+            s.drop_pending_terminal_writes_for_machine(machine_id)
+        }
+        s.sidebar.rev += 1
+        s.settings.rev += 1
+        if s.active_bot_machine_id() == machine_id {
+            s.chat.rev += 1
+        }
+    }
+}
+
+pub fn AppState.set_machine_live_fd(mut s: AppState, machine_id: str, fd: Option<i32>) {
+    if s.machine_index(machine_id) is .Some(ix) {
+        s.sidebar.machines[ix].live_fd = fd
+    }
+}
+
+pub fn AppState.apply_machine_info(mut s: AppState, machine_id: str, info: protocol.MachineInfo) {
+    if s.machine_index(machine_id) is .Some(ix) {
+        s.sidebar.machines[ix].daemon_version = info.daemon_version.clone()
+        s.sidebar.machines[ix].detected_clis = info.detected_clis.clone()
+        s.sidebar.machines[ix].counts = info.counts
+        s.sidebar.machines[ix].daemon_pid = info.pid
+        s.sidebar.machines[ix].socket_path = info.socket_path.clone()
+        s.sidebar.machines[ix].home_dir = info.home_dir.clone()
+        if info.current_seq > s.sidebar.machines[ix].announced_seq {
+            s.sidebar.machines[ix].announced_seq = info.current_seq
+        }
+        s.sidebar.machines[ix].status = .Connected
+        s.sidebar.machines[ix].offline_since = .None
+        s.sidebar.rev += 1
+        s.settings.rev += 1
+    }
+}
+
+pub fn AppState.apply_machine_snapshot_cache(mut s: AppState, cache: desktop.hosts.MachineSnapshotCache) {
+    if s.machine_index(cache.machine_id) is .Some(ix) {
+        if cache.last_seq > s.sidebar.machines[ix].last_seq {
+            s.sidebar.machines[ix].last_seq = cache.last_seq
+        }
+        if !cache.daemon_version.is_empty() {
+            s.sidebar.machines[ix].daemon_version = cache.daemon_version.clone()
+        }
+        if !cache.detected_clis.is_empty() {
+            s.sidebar.machines[ix].detected_clis = cache.detected_clis.clone()
+        }
+        if s.sidebar.machines[ix].status == .Offline && !cache.cached_at_iso.is_empty() {
+            if s.sidebar.machines[ix].offline_since is .None {
+                s.sidebar.machines[ix].offline_since = .Some(cache.cached_at_iso.clone())
+            }
+        }
+    }
+    let bots = std.json.decode<Vec<protocol.BotDto>>(cache.bots_json) catch {
+        std.json.Bad { .. } => []
+    }
+    for dto in bots {
+        upsert_bot_from_dto_for_machine(mut s, dto, cache.machine_id)
+    }
+    let chats = std.json.decode<Vec<protocol.ChatDto>>(cache.chats_json) catch {
+        std.json.Bad { .. } => []
+    }
+    for c in chats {
+        if !c.chat_id.is_empty() && s.chat_index(c.chat_id) is .None {
+            s.sidebar.chats.push(ChatItem {
+                chat_id: c.chat_id.clone(),
+                bot_id: c.bot_id.clone(),
+                title: c.title.clone(),
+                is_home: c.is_home,
+            })
+        }
+    }
+    let approvals = std.json.decode<Vec<protocol.ApprovalDto>>(cache.approvals_json) catch {
+        std.json.Bad { .. } => []
+    }
+    let now_ns = std.perf.now_ns()
+    for apr in approvals {
+        if apr.status.is_empty() || apr.status == "pending" {
+            apply_approval_dto_for_machine_at(mut s, cache.machine_id, apr, "", now_ns)
+        }
+    }
+    s.recompute_all_bot_live_statuses()
+    s.sidebar.rev += 1
+}
+
+/// Hydrates full persisted state for `machine_id` from a daemon `protocol.Snapshot`,
+/// reconciles renamed chats, prunes entities/approvals deleted or resolved while offline,
+/// selects a default bot/chat when none is selected, and queues `chat.blocks` for history.
+pub fn AppState.apply_snapshot(mut s: AppState, machine_id: str, snap: protocol.Snapshot, now_ns: u64) {
+    // Full snapshot is authoritative: reset `last_seq` unconditionally so daemon DB resets move it downward.
+    if s.machine_index(machine_id) is .Some(mix) {
+        s.sidebar.machines[mix].last_seq = snap.current_seq
+    }
+    if machine_id == desktop.hosts.LOCAL_MACHINE_ID {
+        s.current_seq = snap.current_seq
+    }
+    let machine_bot_ids: Vec<str> = []
+    for b in s.sidebar.bots {
+        if b.machine_id == machine_id {
+            machine_bot_ids.push(b.bot_id.clone())
+        }
+    }
+    let bots = std.json.decode<Vec<protocol.BotDto>>(snap.bots_json) catch {
+        std.json.Bad { .. } => []
+    }
+    let seen_bots: Vec<str> = []
+    for dto in bots {
+        if !dto.bot_id.is_empty() {
+            seen_bots.push(dto.bot_id.clone())
+            if !machine_bot_ids.contains(dto.bot_id) {
+                machine_bot_ids.push(dto.bot_id.clone())
+            }
+            upsert_bot_from_dto_for_machine(mut s, dto, machine_id)
+        }
+    }
+    s.sidebar.bots.retain(|b| b.machine_id != machine_id || seen_bots.contains(b.bot_id))
+    s.sidebar.bot_count = s.sidebar.bots.len()
+
+    let chats = std.json.decode<Vec<protocol.ChatDto>>(snap.chats_json) catch {
+        std.json.Bad { .. } => []
+    }
+    let seen_chats: Vec<str> = []
+    for c in chats {
+        if c.chat_id.is_empty() {
+            continue
+        }
+        seen_chats.push(c.chat_id.clone())
+        if s.chat_index(c.chat_id) is .Some(cix) {
+            s.sidebar.chats[cix].title = c.title.clone()
+            s.sidebar.chats[cix].is_home = c.is_home
+        } else {
+            s.sidebar.chats.push(ChatItem {
+                chat_id: c.chat_id.clone(),
+                bot_id: c.bot_id.clone(),
+                title: c.title.clone(),
+                is_home: c.is_home,
+            })
+        }
+    }
+    s.sidebar.chats.retain(|c| seen_chats.contains(c.chat_id) || !machine_bot_ids.contains(c.bot_id))
+    s.drop_queued_messages_without_chat()
+
+    let tickets = std.json.decode<Vec<protocol.TicketDto>>(snap.tickets_json) catch {
+        std.json.Bad { .. } => []
+    }
+    let seen_tickets: Vec<str> = []
+    for t in tickets {
+        if !t.ticket_id.is_empty() {
+            seen_tickets.push(t.ticket_id.clone())
+            upsert_ticket_from_dto_for_machine(mut s, machine_id, t, "", false)
+        }
+    }
+    s.board.tickets.retain(|t| t.machine_id != machine_id || seen_tickets.contains(t.ticket_id))
+
+    let workers = std.json.decode<Vec<protocol.WorkerDto>>(snap.workers_json) catch {
+        std.json.Bad { .. } => []
+    }
+    let seen_workers: Vec<str> = []
+    for w in workers {
+        if !w.worker_id.is_empty() {
+            seen_workers.push(w.worker_id.clone())
+            upsert_worker_from_dto_for_machine(mut s, machine_id, w, w.status, w.archived, "", "")
+        }
+    }
+    s.board.workers.retain(|w| w.machine_id != machine_id || seen_workers.contains(w.worker_id))
+
+    let approvals = std.json.decode<Vec<protocol.ApprovalDto>>(snap.approvals_json) catch {
+        std.json.Bad { .. } => []
+    }
+    let seen_approvals: Vec<str> = []
+    for apr in approvals {
+        if apr.status.is_empty() || apr.status == "pending" {
+            if !apr.approval_id.is_empty() {
+                seen_approvals.push(apr.approval_id.clone())
+            }
+            apply_approval_dto_for_machine_at(mut s, machine_id, apr, "", now_ns)
+        }
+    }
+    let stale_approvals: Vec<str> = []
+    for item in s.inbox.needs_you {
+        if item.machine_id == machine_id && !seen_approvals.contains(item.approval_id) {
+            stale_approvals.push(item.approval_id.clone())
+        }
+    }
+    for aid in stale_approvals {
+        guard_mark_resolved(mut s.guards, aid)
+    }
+    s.inbox.needs_you.retain(|item| item.machine_id != machine_id || seen_approvals.contains(item.approval_id))
+    s.inbox.needs_you_count = s.inbox.needs_you.len()
+    s.sync_inbox_odometer()
+
+    let wakes = std.json.decode<Vec<protocol.WakeDto>>(snap.wakes_json) catch {
+        std.json.Bad { .. } => []
+    }
+    let seen_wakes: Vec<str> = []
+    for wk in wakes {
+        if !wk.wake_id.is_empty() {
+            seen_wakes.push(wk.wake_id.clone())
+            upsert_wake_from_dto_for_machine(mut s, machine_id, wk, "", WakeRunStatsDto { failed_7d_count: .Some(wk.failed_7d_count), last_success_at: .Some(wk.last_success_at.clone()) })
+        }
+    }
+    s.automations.wakes.retain(|wk| wk.machine_id != machine_id || seen_wakes.contains(wk.wake_id))
+
+    let terms = std.json.decode<Vec<protocol.TerminalDto>>(snap.terminals_json) catch {
+        std.json.Bad { .. } => []
+    }
+    s.reconcile_terminal_tabs(machine_id, terms)
+
+    if s.sidebar.selected_bot is .Some(sel_bid) {
+        if s.bot_index(sel_bid) is .None {
+            s.sidebar.selected_bot = .None
+            s.sidebar.selected_chat = .None
+            s.chat.active_chat_id = .None
+        }
+    }
+    if s.sidebar.selected_chat is .Some(sel_cid) {
+        if s.chat_index(sel_cid) is .None {
+            s.sidebar.selected_chat = .None
+            s.chat.active_chat_id = .None
+        }
+    }
+    if s.sidebar.selected_bot is .None && !s.sidebar.bots.is_empty() {
+        let first_bot = s.sidebar.bots[0].bot_id.clone()
+        s.select_bot(first_bot)
+    }
+    if s.chat.active_chat_id is .Some(cid) {
+        if s.chat_machine_id(cid) == machine_id {
+            s.enqueue_host_rpc(
+                machine_id,
+                protocol.METHOD_CHAT_BLOCKS,
+                std.json.encode(protocol.ChatBlocksParams { chat_id: cid.clone(), since_seq: 0u64, limit: 500u64 }),
+            )
+        }
+    }
+    if s.active_modal is .BotSettings { bot_id, .. } {
+        if s.bot_machine_id(bot_id) == machine_id {
+            s.enqueue_worker_profiles_list(bot_id)
+        }
+    }
+    s.refresh_open_knowledge(machine_id)
+    if s.active_view == .Automations {
+        s.refresh_wake_runs(machine_id)
+    }
+    s.recompute_all_bot_live_statuses()
+    s.sidebar.rev += 1
+    s.set_chat_load_state(.Ready)
+    s.set_board_load_state(.Ready)
+    s.set_inbox_load_state(.Ready)
+    s.set_automations_load_state(.Ready)
+    s.set_settings_load_state(.Ready)
+    s.terminals.rev += 1
+    s.sync_right_panel_from_selected()
+}
+
+/// Serializes real hydrated slice data for `machine_id` into an offline `MachineSnapshotCache`.
+pub fn AppState.build_snapshot_cache(
+    s: AppState,
+    machine_id: str,
+    cached_at_iso: str,
+) -> desktop.hosts.MachineSnapshotCache {
+    let bots: Vec<protocol.BotDto> = []
+    for b in s.sidebar.bots {
+        if b.machine_id == machine_id {
+            bots.push(protocol.BotDto {
+                bot_id: b.bot_id.clone(),
+                name: b.name.clone(),
+                role: b.role.clone(),
+                folder: b.folder.clone(),
+                instructions: b.instructions.clone(),
+                avatar_color: anvil_color_wire(b.avatar_color),
+                avatar_pose: anvil_pose_wire(b.pinned_pose),
+                engine: normalize_engine_wire(b.engine),
+                model: b.model.clone(),
+                effort: b.effort.clone(),
+                worker_clis_json: encode_bot_worker_clis_json(b),
+                permission: normalize_permission_wire(b.permission),
+                pinned: b.pinned,
+                paused: b.paused,
+                suggest_next_steps: b.suggest_next_steps,
+                nightly_memory_review: b.nightly_memory_review,
+                projects_json: std.json.encode(b.projects),
+                folders_json: std.json.encode(b.folders),
+            })
+        }
+    }
+    let chats: Vec<protocol.ChatDto> = []
+    for c in s.sidebar.chats {
+        if s.bot_machine_id(c.bot_id) == machine_id {
+            chats.push(protocol.ChatDto {
+                chat_id: c.chat_id.clone(),
+                bot_id: c.bot_id.clone(),
+                title: c.title.clone(),
+                is_home: c.is_home,
+            })
+        }
+    }
+    let approvals: Vec<protocol.ApprovalDto> = []
+    for a in s.inbox.needs_you {
+        if a.machine_id == machine_id {
+            approvals.push(protocol.ApprovalDto {
+                approval_id: a.approval_id.clone(),
+                bot_id: a.bot_id.clone(),
+                chat_id: a.chat_id.clone(),
+                ticket_id: a.ticket_id.clone(),
+                worker_id: a.worker_id.clone(),
+                kind: a.kind.clone(),
+                payload_json: if a.knowledge is .Some(info) { std.json.encode(info) } else { "{\"text\":${std.json.encode(a.command)}}" },
+                status: "pending",
+                created_at: a.created_at.clone(),
+            })
+        }
+    }
+    let (last_seq, daemon_version, detected_clis): (u64, str, Vec<str>) = match s.machine_index(machine_id) {
+        .Some(ix) => (
+            s.sidebar.machines[ix].last_seq,
+            s.sidebar.machines[ix].daemon_version.clone(),
+            s.sidebar.machines[ix].detected_clis.clone(),
+        )
+        .None => (s.current_seq, s.daemon_version.clone(), [])
+    }
+    desktop.hosts.MachineSnapshotCache {
+        machine_id: machine_id.clone(),
+        cached_at_iso: cached_at_iso.clone(),
+        last_seq,
+        bots_json: std.json.encode(bots),
+        chats_json: std.json.encode(chats),
+        approvals_json: std.json.encode(approvals),
+        detected_clis,
+        daemon_version,
+    }
+}
+
+pub fn AppState.select_view(mut s: AppState, view: ActiveView) {
+    if s.active_view != view {
+        s.active_view = view
+        s.sidebar.rev += 1u64
+    } else {
+        s.active_view = view
+    }
+}
+
+pub fn AppState.apply_welcome(mut s: AppState, welcome: protocol.Welcome) {
+    s.conn_status = .Connected
+    s.daemon_machine = welcome.machine_name.clone()
+    s.daemon_version = welcome.daemon_version.clone()
+    if welcome.current_seq > s.announced_seq {
+        s.announced_seq = welcome.current_seq
+    }
+    s.right_panel.computer_name = welcome.machine_name.clone()
+    s.right_panel.rev += 1
+    if s.machine_index(desktop.hosts.LOCAL_MACHINE_ID) is .Some(ix) {
+        s.sidebar.machines[ix].status = .Connected
+        s.sidebar.machines[ix].offline_since = .None
+        s.sidebar.machines[ix].daemon_version = welcome.daemon_version.clone()
+        s.sidebar.machines[ix].detected_clis = welcome.detected_clis.clone()
+        if welcome.current_seq > s.sidebar.machines[ix].announced_seq {
+            s.sidebar.machines[ix].announced_seq = welcome.current_seq
+        }
+        s.sidebar.rev += 1
+    }
+    // A local reconnect replays events instead of a snapshot, so nothing else would ask again.
+    s.request_missing_knowledge_diffs(desktop.hosts.LOCAL_MACHINE_ID)
+}
+
+pub fn AppState.set_connection_status(mut s: AppState, status: desktop.hosts.ConnectionStatus) {
+    s.conn_status = status
+    let mstatus = desktop.hosts.MachineStatus.from_connection(status)
+    if mstatus != .Connected {
+        s.set_machine_live_fd(desktop.hosts.LOCAL_MACHINE_ID, .None)
+    }
+    let fallback_since: Option<str> = if mstatus == .Offline { .Some("") } else { .None }
+    s.set_machine_status(desktop.hosts.LOCAL_MACHINE_ID, mstatus, fallback_since)
+}

@@ -1,0 +1,372 @@
+namespace desktop.views
+
+test "deleting a chat or an automation asks first, and cancelling keeps it" {
+    let s = desktop.state.AppState.new()
+    s.upsert_bot(desktop.state.BotItem { bot_id: "b-1", name: "Forge" })
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    s.sidebar.chats.push(desktop.state.ChatItem { chat_id: "c-extra", bot_id: "b-1", title: "Extra", is_home: false })
+    s.automations.wakes.push(desktop.state.WakeItem { wake_id: "wk-1", bot_id: "b-1", name: "Standup" })
+    let cmds = ui.Cmds<Msg>.new()
+    let scene = ui.Scene.open<Msg>(2048, 1280.0, 820.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+
+    on_msg_at(mut s, .OpenDeleteChat { chat_id: "c-extra" }, mut cmds, 1_000_000_000u64)
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+    on_msg_at(mut s, .CloseModal, mut cmds, 2_000_000_000u64)
+
+    on_msg_at(mut s, .OpenDeleteWake { wake_id: "wk-1" }, mut cmds, 3_000_000_000u64)
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+    on_msg_at(mut s, .HandleEscape, mut cmds, 4_000_000_000u64)
+
+    assert s.active_modal == .None
+    assert s.sidebar.chats.len() == 2u64
+    assert s.automations.wakes.len() == 1u64
+    assert s.pending_rpcs.is_empty()
+
+    on_msg_at(mut s, .OpenDeleteChat { chat_id: "c-extra" }, mut cmds, 5_000_000_000u64)
+    on_msg_at(mut s, .ConfirmDeleteChat { chat_id: "c-extra" }, mut cmds, 6_000_000_000u64)
+    on_msg_at(mut s, .OpenDeleteWake { wake_id: "wk-1" }, mut cmds, 7_000_000_000u64)
+    on_msg_at(mut s, .ConfirmDeleteWake { wake_id: "wk-1" }, mut cmds, 8_000_000_000u64)
+
+    assert s.active_modal == .None
+    assert s.sidebar.chats.len() == 1u64
+    assert s.automations.wakes.is_empty()
+    assert s.pending_rpcs.len() == 2u64
+    assert s.pending_rpcs[0].method == protocol.METHOD_CHAT_DELETE
+    assert s.pending_rpcs[1].method == protocol.METHOD_WAKE_DELETE
+}
+
+test "Automations asks for run history when shown or expanded and draws the recent runs" {
+    let s = make_workspace_state()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    s.upsert_wake(desktop.state.WakeItem { wake_id: "w1", bot_id: "anvil", name: "Nightly", kind: "cron", status: "active", enabled: true })
+    let cmds = ui.Cmds<Msg>.new()
+    on_msg(mut s, .SelectAutomations, mut cmds)
+    assert pending_params(s, protocol.METHOD_WAKE_RUNS_LIST).len() == 1u64
+
+    let collapsed = rendered_nodes(s)
+    s.pending_rpcs = []
+    on_msg(mut s, .ToggleWakeRuns { wake_id: "w1" }, mut cmds)
+    let sent = pending_params(s, protocol.METHOD_WAKE_RUNS_LIST)
+    assert sent.len() == 1u64
+    s.apply_wake_run_list("local", sent[0], std.json.encode(protocol.WakeRunListResult { runs: [
+        protocol.WakeRunDto { run_id: "r1", wake_id: "w1", occurrence_key: "a", status: "failed", started_at: "2027-01-01T09:00:00Z", failure_reason: "boom" },
+    ] }))
+    assert rendered_nodes(s) > collapsed
+
+    on_msg(mut s, .ToggleWakeRuns { wake_id: "w1" }, mut cmds)
+    assert rendered_nodes(s) == collapsed
+}
+
+test "automation, pull request, transfer and bot message params keep their exact wire shapes" {
+    let wc = protocol.CreateWakeParams {
+        wake_id: .Some("w-1"),
+        bot_id: "forge",
+        chat_id: .Some("forge-home"),
+        ticket_id: .Some("t-42"),
+        name: "Watch PR #811",
+        kind: "pr_watch",
+        config_json: "{\"repo\":\"atlas\",\"number\":811}",
+        prompt: "Check CI",
+    }
+    let wc_dec = std.json.decode<protocol.CreateWakeParams>(std.json.encode(wc))?
+    assert wc_dec == wc
+
+    let wl = protocol.ListWakesParams { bot_id: .Some("forge"), ticket_id: .None }
+    let wl_dec = std.json.decode<protocol.ListWakesParams>(std.json.encode(wl))?
+    assert wl_dec == wl
+
+    let wu = protocol.UpdateWakeParams { wake_id: "w-1", name: .Some("Renamed"), config_json: .None, prompt: .Some("Updated") }
+    let wu_dec = std.json.decode<protocol.UpdateWakeParams>(std.json.encode(wu))?
+    assert wu_dec == wu
+
+    let wt = protocol.ToggleWakeParams { wake_id: "w-1", enabled: false }
+    let wt_dec = std.json.decode<protocol.ToggleWakeParams>(std.json.encode(wt))?
+    assert wt_dec == wt
+
+    let wid = protocol.WakeIdParams { wake_id: "w-1" }
+    let wid_dec = std.json.decode<protocol.WakeIdParams>(std.json.encode(wid))?
+    assert wid_dec == wid
+
+    let prp = protocol.PrProofParams { ticket_id: "t-42", repo: "atlas", number: 811u64 }
+    let prp_dec = std.json.decode<protocol.PrProofParams>(std.json.encode(prp))?
+    assert prp_dec == prp
+
+    let prm = protocol.PrMergeParams { ticket_id: "t-42", repo: "atlas", number: 811u64, method: "squash" }
+    let prm_dec = std.json.decode<protocol.PrMergeParams>(std.json.encode(prm))?
+    assert prm_dec == prm
+
+    let tr = protocol.TransferTicketParams { ticket_id: "t-42", to_bot_id: "scout" }
+    let tr_dec = std.json.decode<protocol.TransferTicketParams>(std.json.encode(tr))?
+    assert tr_dec == tr
+
+    let bm = protocol.BotMessageParams {
+        from_bot_id: "forge",
+        to_bot_id: "scout",
+        message_type: "question",
+        text: "Can we retry?",
+        ticket_id: .Some("t-42"),
+        chat_id: .Some("forge-home"),
+    }
+    let bm_dec = std.json.decode<protocol.BotMessageParams>(std.json.encode(bm))?
+    assert bm_dec == bm
+}
+
+test "wake CRUD, toggle, run_now, and typed wake event decoding update AutomationsSlice and RightPanel" {
+    let s = make_handoff_state()
+    let cmds = ui.Cmds<Msg>.new()
+    let rp_rev_before = s.right_panel.rev
+
+    // Create wake via editor modal
+    on_msg(mut s, .OpenNewWake, mut cmds)
+    assert s.active_modal == .WakeEditor
+    assert desktop.state.is_valid_wake_config_json(s.automations.draft.config_json)
+    on_msg(mut s, .SetWakeDraftName { value: "End-of-day summary" }, mut cmds)
+    on_msg(mut s, .SetWakeDraftKind { kind: "cron" }, mut cmds)
+    on_msg(mut s, .SetWakeDraftConfig { value: "{\"expr\":\"0 18 * * 1-5\"}" }, mut cmds)
+    on_msg(mut s, .SetWakeDraftPrompt { value: "Summarize open tickets." }, mut cmds)
+    on_msg(mut s, .SubmitWakeEditor, mut cmds)
+    assert s.active_modal == .None
+    assert s.automations.wakes.len() == 1u64
+    assert s.right_panel.rev > rp_rev_before
+    let wid = s.automations.wakes[0].wake_id.clone()
+    let create_rpc = s.pending_rpcs[s.pending_rpcs.len() - 1u64]
+    assert create_rpc.method == protocol.METHOD_WAKE_CREATE
+    let create_params = std.json.decode<protocol.CreateWakeParams>(create_rpc.params_json)?
+    assert desktop.state.is_valid_wake_config_json(create_params.config_json)
+
+    // Edit wake
+    on_msg(mut s, .OpenEditWake { wake_id: wid.clone() }, mut cmds)
+    on_msg(mut s, .SetWakeDraftName { value: "EOD digest" }, mut cmds)
+    on_msg(mut s, .SubmitWakeEditor, mut cmds)
+    assert s.automations.wakes[0].name == "EOD digest"
+    assert s.pending_rpcs[s.pending_rpcs.len() - 1u64].method == protocol.METHOD_WAKE_UPDATE
+
+    // Toggle wake off/on
+    on_msg(mut s, .ToggleWake { wake_id: wid.clone() }, mut cmds)
+    assert !s.automations.wakes[0].enabled
+    assert s.automations.wakes[0].status == "paused"
+    assert s.pending_rpcs[s.pending_rpcs.len() - 1u64].method == protocol.METHOD_WAKE_TOGGLE
+    on_msg(mut s, .ToggleWake { wake_id: wid.clone() }, mut cmds)
+    assert s.automations.wakes[0].enabled
+    assert s.automations.wakes[0].status == "active"
+
+    // Run now records recent event
+    on_msg(mut s, .RunWakeNow { wake_id: wid.clone() }, mut cmds)
+    assert s.pending_rpcs[s.pending_rpcs.len() - 1u64].method == protocol.METHOD_WAKE_RUN_NOW
+    assert s.wake_events_for(wid).len() == 1u64
+
+    // Delete wake
+    on_msg(mut s, .ConfirmDeleteWake { wake_id: wid.clone() }, mut cmds)
+    assert s.automations.wakes.is_empty()
+    assert s.pending_rpcs[s.pending_rpcs.len() - 1u64].method == protocol.METHOD_WAKE_DELETE
+
+    // Event decoding: created -> updated -> fired (exact daemon payload) -> deleted
+    s.apply_event(protocol.EventEnvelope {
+        seq: 10u64,
+        event_type: protocol.EVENT_WAKE_CREATED,
+        entity_id: "wk-ev-1",
+        occurred_on: "2026-12-30T10:00:00Z",
+        payload_json: "{\"wake_id\":\"wk-ev-1\",\"bot_id\":\"forge\",\"name\":\"Watch PR\",\"kind\":\"pr_watch\",\"config_json\":\"{\\\"repo\\\":\\\"owner/repo\\\",\\\"number\\\":811}\",\"prompt\":\"Ping Forge\",\"enabled\":true,\"status\":\"active\"}",
+    })
+    assert s.automations.wakes.len() == 1u64
+    assert s.automations.wakes[0].name == "Watch PR"
+
+    s.apply_event(protocol.EventEnvelope {
+        seq: 11u64,
+        event_type: protocol.EVENT_WAKE_UPDATED,
+        entity_id: "wk-ev-1",
+        occurred_on: "2026-12-30T10:01:00Z",
+        payload_json: "{\"wake_id\":\"wk-ev-1\",\"bot_id\":\"forge\",\"name\":\"Watch PR #811\",\"kind\":\"pr_watch\",\"config_json\":\"{\\\"repo\\\":\\\"owner/repo\\\",\\\"number\\\":811}\",\"prompt\":\"Ping Forge\",\"enabled\":false,\"status\":\"paused\"}",
+    })
+    assert s.automations.wakes[0].name == "Watch PR #811"
+    assert !s.automations.wakes[0].enabled
+    assert s.automations.wakes[0].kind == "pr_watch"
+
+    s.apply_event(protocol.EventEnvelope {
+        seq: 12u64,
+        event_type: protocol.EVENT_WAKE_FIRED,
+        entity_id: "wk-ev-1",
+        occurred_on: "2026-12-30T10:02:00Z",
+        payload_json: "{\"wake_id\":\"wk-ev-1\",\"bot_id\":\"forge\",\"chat_id\":\"forge-home\",\"ticket_id\":\"t-42\",\"last_event\":\"checks_passed\",\"last_note\":\"PR #811 checks passed\"}",
+    })
+    assert !s.automations.wakes[0].enabled
+    assert s.automations.wakes[0].status == "paused"
+    assert s.automations.wakes[0].last_event == "checks_passed"
+    assert s.automations.wakes[0].last_note == "PR #811 checks passed"
+    assert s.wake_events_for("wk-ev-1").len() == 1u64
+    assert s.wake_events_for("wk-ev-1")[0].title == "checks_passed"
+    assert s.wake_events_for("wk-ev-1")[0].detail.contains("PR #811 checks passed")
+
+    s.apply_event(protocol.EventEnvelope {
+        seq: 13u64,
+        event_type: protocol.EVENT_WAKE_DELETED,
+        entity_id: "wk-ev-1",
+        occurred_on: "2026-12-30T10:03:00Z",
+        payload_json: "{\"wake_id\":\"wk-ev-1\"}",
+    })
+    assert s.automations.wakes.is_empty()
+}
+
+test "Automations overview, detail, empty state, and collapsed layout render cleanly" {
+    let s = make_handoff_state()
+    let cmds = ui.Cmds<Msg>.new()
+    let scene = ui.Scene.open<Msg>(2048, 1280.0, 820.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+
+    // Empty state
+    on_msg(mut s, .SelectAutomations, mut cmds)
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+
+    // Populated overview
+    s.upsert_wake(desktop.state.WakeItem {
+        wake_id: "w-1",
+        bot_id: "forge",
+        ticket_id: .Some("t-42"),
+        name: "Watch PR #811",
+        created_by: "Forge",
+        kind: "pr_watch",
+        trigger_label: "CI, review or merge",
+        prompt: "Watch CI status.",
+        enabled: true,
+        status: "active",
+    })
+    s.upsert_wake(desktop.state.WakeItem {
+        wake_id: "w-2",
+        bot_id: "scout",
+        name: "Morning briefing",
+        created_by: "You",
+        kind: "cron",
+        trigger_label: "Daily at 09:00",
+        enabled: false,
+        status: "paused",
+    })
+    let (act_n, tot_n, fail_n, needs_n) = s.automations_counts()
+    assert act_n == 1u64 && tot_n == 2u64 && fail_n == 0u64 && needs_n == 0u64
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+
+    // Collapsed sidebar overview (uses COLLAPSED_BAR_LEFT_PAD == 108.0)
+    assert COLLAPSED_BAR_LEFT_PAD == 108.0
+    s.sidebar.collapsed = true
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+
+    // Detail view with events
+    s.automations.events.push(desktop.state.WakeEventItem {
+        event_id: "wev-1",
+        wake_id: "w-1",
+        title: "Last checked 2 minutes ago",
+        detail: "This Mac · Today at 18:00",
+    })
+    on_msg(mut s, .OpenWakeDetail { wake_id: "w-1" }, mut cmds)
+    assert s.automations.selected_wake_id == .Some("w-1")
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+
+    // New/Edit Wake modal
+    on_msg(mut s, .OpenEditWake { wake_id: "w-1" }, mut cmds)
+    assert s.active_modal == .WakeEditor
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+}
+
+test "Wake editor emits valid structured JSON config_json for cron, once_at, and pr_watch and rejects invalid JSON" {
+    let s = make_handoff_state()
+    let cmds = ui.Cmds<Msg>.new()
+
+    // cron
+    on_msg(mut s, .OpenNewWake, mut cmds)
+    on_msg(mut s, .SetWakeDraftName { value: "Weekday cron" }, mut cmds)
+    on_msg(mut s, .SubmitWakeEditor, mut cmds)
+    assert s.active_modal == .None
+    let cron_rpc = std.json.decode<protocol.CreateWakeParams>(s.pending_rpcs[s.pending_rpcs.len() - 1u64].params_json)?
+    assert cron_rpc.kind == "cron"
+    assert cron_rpc.config_json == "{\"expr\":\"0 9 * * 1-5\"}"
+    assert desktop.state.is_valid_wake_config_json(cron_rpc.config_json)
+
+    // once_at
+    on_msg(mut s, .OpenNewWake, mut cmds)
+    on_msg(mut s, .SetWakeDraftKind { kind: "once_at" }, mut cmds)
+    on_msg(mut s, .SetWakeDraftName { value: "One shot" }, mut cmds)
+    on_msg(mut s, .SubmitWakeEditor, mut cmds)
+    assert s.active_modal == .None
+    let once_rpc = std.json.decode<protocol.CreateWakeParams>(s.pending_rpcs[s.pending_rpcs.len() - 1u64].params_json)?
+    assert once_rpc.kind == "once_at"
+    assert once_rpc.config_json == "{\"at\":\"2027-01-01T09:00:00Z\"}"
+    assert desktop.state.is_valid_wake_config_json(once_rpc.config_json)
+
+    // pr_watch
+    on_msg(mut s, .OpenNewWake, mut cmds)
+    on_msg(mut s, .SetWakeDraftKind { kind: "pr_watch" }, mut cmds)
+    on_msg(mut s, .SetWakeDraftName { value: "Watch PR" }, mut cmds)
+    on_msg(mut s, .SubmitWakeEditor, mut cmds)
+    assert s.active_modal == .None
+    let pr_rpc = std.json.decode<protocol.CreateWakeParams>(s.pending_rpcs[s.pending_rpcs.len() - 1u64].params_json)?
+    assert pr_rpc.kind == "pr_watch"
+    assert pr_rpc.config_json == "{\"repo\":\"owner/repo\",\"number\":811}"
+    assert desktop.state.is_valid_wake_config_json(pr_rpc.config_json)
+
+    // Pre-populated OpenNewPrWatch from Ticket Detail
+    on_msg(mut s, .OpenNewPrWatch { ticket_id: "tk-42", bot_id: "forge", repo: "acme/app", number: 99u64 }, mut cmds)
+    assert s.active_modal == .WakeEditor
+    assert s.automations.draft.kind == "pr_watch"
+    assert s.automations.draft.ticket_id == "tk-42"
+    assert s.automations.draft.bot_id == "forge"
+    assert s.automations.draft.name == "Watch PR #99"
+    assert s.automations.draft.config_json == "{\"repo\":\"acme/app\",\"number\":99}"
+    assert desktop.state.is_valid_wake_config_json(s.automations.draft.config_json)
+
+    // Invalid JSON is rejected before enqueueing RPC
+    let rpc_count_before = s.pending_rpcs.len()
+    on_msg(mut s, .OpenNewWake, mut cmds)
+    on_msg(mut s, .SetWakeDraftConfig { value: "Weekdays at 09:00" }, mut cmds)
+    on_msg(mut s, .SubmitWakeEditor, mut cmds)
+    assert s.active_modal == .WakeEditor
+    assert s.pending_rpcs.len() == rpc_count_before
+    assert !s.automations.draft.error.is_empty()
+}
+
+test "toggle_wake refuses to enable wakes with needs_approval or denied status" {
+    let s = make_handoff_state()
+    let cmds = ui.Cmds<Msg>.new()
+
+    s.upsert_wake(desktop.state.WakeItem {
+        wake_id: "wk-ask",
+        bot_id: "scout",
+        name: "Needs owner approval",
+        kind: "cron",
+        config_json: "{\"expr\":\"0 9 * * 1-5\"}",
+        enabled: false,
+        status: "needs_approval",
+    })
+    s.upsert_wake(desktop.state.WakeItem {
+        wake_id: "wk-denied",
+        bot_id: "scout",
+        name: "Denied wake",
+        kind: "cron",
+        config_json: "{\"expr\":\"0 9 * * 1-5\"}",
+        enabled: false,
+        status: "denied",
+    })
+
+    let rpc_count = s.pending_rpcs.len()
+    on_msg(mut s, .ToggleWake { wake_id: "wk-ask" }, mut cmds)
+    assert !s.automations.wakes[0].enabled
+    assert s.automations.wakes[0].status == "needs_approval"
+    assert s.pending_rpcs.len() == rpc_count
+    assert !s.automations.error_banner.is_empty()
+
+    on_msg(mut s, .DismissAutomationsError, mut cmds)
+    assert s.automations.error_banner.is_empty()
+    on_msg(mut s, .ToggleWake { wake_id: "wk-denied" }, mut cmds)
+    assert !s.automations.wakes[1].enabled
+    assert s.automations.wakes[1].status == "denied"
+    assert s.pending_rpcs.len() == rpc_count
+    assert !s.automations.error_banner.is_empty()
+}

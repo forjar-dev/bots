@@ -1,0 +1,1005 @@
+namespace desktop.views
+
+fn handle_submit_home_prompt(mut s: desktop.state.AppState) {
+    let draft_trimmed = s.home.draft.text.trim()
+    let text = s.compose_message_with_attachments(s.home.draft.text)
+    if text.is_empty() {
+        return
+    }
+    let .Some(bid) = s.home_chosen_bot_id() else {
+        s.home.error = .Some("Create a bot first.")
+        s.home.rev += 1u64
+        return
+    }
+    if s.bot_index(bid) is .Some(bix) {
+        if s.sidebar.bots[bix].paused {
+            s.home.error = .Some("${s.sidebar.bots[bix].name} is paused. Resume it before starting a session.")
+            s.home.rev += 1u64
+            return
+        }
+    }
+    let target_machine = s.bot_machine_id(bid)
+    if !s.guard_mutation_for_machine(target_machine, "start session") {
+        s.home.error = s.machine_unavailable_reason(target_machine)
+        s.home.rev += 1u64
+        return
+    }
+    s.home.bot_id = .Some(bid.clone())
+    let cid = s.home_chat_for(bid)
+    let title_src = if !draft_trimmed.is_empty() { draft_trimmed.clone() } else { "Attachments" }
+    let title = if title_src.len() > 42u64 {
+        let end = title_src.floor_char_boundary(42u64)
+        "${title_src[0..end]}…"
+    } else {
+        title_src
+    }
+    if s.chat_index(cid) is .None {
+        s.sidebar.chats.push(desktop.state.ChatItem {
+            chat_id: cid.clone(),
+            bot_id: bid.clone(),
+            title: title.clone(),
+            is_home: false,
+        })
+        let create_params = protocol.CreateChatParams {
+            chat_id: .Some(cid.clone()),
+            bot_id: bid,
+            title,
+        }
+        s.enqueue_host_rpc(target_machine, protocol.METHOD_CHAT_CREATE, std.json.encode(create_params))
+    }
+    let original_draft = s.home.draft.text.clone()
+    let mid = s.next_id("msg")
+    let send_params = protocol.ChatSendParams {
+        chat_id: cid.clone(),
+        message_id: mid.clone(),
+        text: text.clone(),
+    }
+    let rpc_opt = s.enqueue_host_rpc_tracked(
+        target_machine,
+        protocol.METHOD_CHAT_SEND,
+        std.json.encode(send_params),
+        desktop.state.PendingRpcMeta {
+            kind: .HomeSend,
+            target_id: cid.clone(),
+            block_id: mid.clone(),
+            original_draft,
+        },
+    )
+    let enqueued = rpc_opt is .Some(_)
+    s.select_chat(cid)
+    s.append_block(desktop.state.StreamBlock {
+        block_id: mid,
+        chat_id: cid.clone(),
+        kind: .UserText,
+        text,
+        delivery: if enqueued { .Sending } else { .Failed },
+    })
+    if enqueued {
+        s.set_chat_streaming(cid, true)
+        s.home.draft.clear()
+        s.home.draft_chat = .None
+        s.home.error = .None
+        s.clear_chat_attachments()
+    } else {
+        let msg = "Could not send message — machine is not connected."
+        s.home.error = .Some(msg.clone())
+        s.push_toast(msg, true)
+    }
+    s.home.lens_moving = false
+    s.home.lens_k = 0.0
+    s.home.lens_tk = 0.0
+    s.home.rev += 1u64
+}
+
+/// Applies a `ComposerEvent` to any multiline `desktop.text.Draft` (Home, Bot Instructions, MEMORY.md, Wake Prompt).
+/// Returns `(asked, text_changed, handled)`.
+/// Ignores `.Drag` events without an active press grip so mouse hover (`.Move`) never dirties drafts,
+/// clears errors, syncs stale text, or bumps slice revisions.
+fn apply_draft_composer_event(
+    mut draft: desktop.text.Draft,
+    move event: ComposerEvent,
+    wrap_width: f32,
+    max_lines: u64,
+) -> (desktop.text.Asked, bool, bool) needs { desktop.text.Letters } {
+    if event is .Drag { .. } && !draft.is_dragging() {
+        return (.Nothing, false, false)
+    }
+    let width = if wrap_width > 80.0 { wrap_width } else { 480.0 }
+    let limit = std.num.max(max_lines, 1u64)
+    let is_press = event is .Press { .. }
+    if !is_press && ((draft.wrap_width() - width).abs() > 0.5 || draft.max_lines != limit || (!draft.text.is_empty() && draft.layout.lines.is_empty())) {
+        draft.arrange_in(width, limit)
+    } else {
+        draft.max_lines = limit
+    }
+    let before_text = draft.text.clone()
+    let asked: desktop.text.Asked = .Nothing
+    match move event {
+        .Text { text } => desktop.text.draft_type_text(mut draft, text)
+        .Composing { text, caret } => {
+            let _ = caret
+            desktop.text.draft_compose(mut draft, text)
+        }
+        .Key { key, mods } => {
+            asked = desktop.text.draft_key(mut draft, key, mods)
+        }
+        .Press { x, y, clicks, shift } => {
+            let grain: desktop.text.Grain = if clicks >= 3u32 {
+                .Line
+            } else if clicks == 2u32 {
+                .Word
+            } else {
+                .Character
+            }
+            draft.focused = true
+            draft.arrange_in(width, limit)
+            draft.press(x, y, grain, shift)
+        }
+        .Drag { x, y } => draft.drag(x, y)
+        .Release => draft.release()
+        .Wheel { dy } => {
+            let _ = draft.scroll_wheel(dy, limit)
+        }
+        .Focus { focused } => {
+            draft.focused = focused
+            if !focused {
+                draft.release()
+            }
+        }
+    }
+    let text_changed = before_text != draft.text
+    (asked, text_changed, true)
+}
+
+fn handle_home_draft_input(mut s: desktop.state.AppState, move event: ComposerEvent, rect: ui.Rect) needs { desktop.text.Letters } {
+    let wrap_w = if rect.w > 0.0 { std.num.max(rect.w - DRAFT_PAD_X * 2.0, 80.0) } else { 540.0 }
+    let (asked, text_changed, handled) = apply_draft_composer_event(mut s.home.draft, move event, wrap_w, desktop.text.DRAFT_LINES)
+    if !handled {
+        return
+    }
+    s.home.draft_focused = s.home.draft.focused
+    if text_changed {
+        s.home.error = .None
+    }
+    s.home.rev += 1u64
+    match asked {
+        .Send => handle_submit_home_prompt(mut s)
+        .Copy => {
+            let sel = s.home.draft.selected()
+            if !sel.is_empty() {
+                s.chat.pending_clipboard_copy = .Some(sel)
+                s.push_toast("Copied", false)
+            }
+        }
+        .Cut => {
+            let sel = s.home.draft.selected()
+            if !sel.is_empty() {
+                s.chat.pending_clipboard_copy = .Some(sel)
+                s.home.draft.erase_selection()
+                s.push_toast("Cut", false)
+            }
+        }
+        .Paste => {
+            s.chat.pending_clipboard_paste = .Some(.Home)
+        }
+        _ => {}
+    }
+}
+
+fn handle_load_older_messages(mut s: desktop.state.AppState) {
+    let .Some(cid) = s.chat.active_chat_id.clone() else { return }
+    if s.chat.oldest_seq == 0u64 || !s.chat.has_more_older {
+        return
+    }
+    let params = protocol.ChatBlocksParams {
+        chat_id: cid.clone(),
+        since_seq: 0u64,
+        before_seq: s.chat.oldest_seq,
+        limit: 100u64,
+    }
+    s.enqueue_host_rpc(s.chat_machine_id(cid), protocol.METHOD_CHAT_BLOCKS, std.json.encode(params))
+}
+
+fn handle_open_command_palette(mut s: desktop.state.AppState, mut cmds: ui.Cmds<Msg>) {
+    s.palette.query = ""
+    s.palette.selected_index = 0u64
+    s.palette.rev += 1u64
+    s.active_modal = .CommandPalette
+    cmds.focus(palette_query_field_id())
+}
+
+pub fn init_create_bot_draft(mut s: desktop.state.AppState) {
+    let target_machine = match s.sidebar.machine_filter {
+        .Some(mid) => mid.clone()
+        .None => desktop.hosts.LOCAL_MACHINE_ID
+    }
+    let detected_engine = s.default_engine_for_machine(target_machine)
+    s.avatar_draft = desktop.state.AvatarDraft {
+        name: "Forge",
+        role: "Generalist engineer",
+        folder: "Personal",
+        color: .Ink,
+        pose_auto: true,
+        pose: .Idle,
+        engine: detected_engine,
+        permission: "full",
+    }
+    s.reset_team_template_draft()
+    s.active_modal = .CreateBot
+}
+
+fn create_bot_target_machine(s: desktop.state.AppState) -> str {
+    match s.sidebar.machine_filter {
+        .Some(mid) => mid.clone()
+        .None => desktop.hosts.LOCAL_MACHINE_ID
+    }
+}
+
+fn enqueue_team_template_list_if_needed(mut s: desktop.state.AppState) {
+    if s.templates.loaded || s.templates.loading {
+        return
+    }
+    let target_machine = create_bot_target_machine(s)
+    if !s.machine_accepts_rpcs(target_machine) {
+        s.templates.error = s.machine_unavailable_reason(target_machine)
+        s.templates.rev += 1u64
+        return
+    }
+    s.templates.loading = true
+    s.templates.rev += 1u64
+    s.enqueue_host_rpc(target_machine, protocol.METHOD_TEAM_TEMPLATE_LIST, "{}")
+}
+
+fn enqueue_team_template_preview(mut s: desktop.state.AppState) {
+    let target_machine = create_bot_target_machine(s)
+    if !s.machine_accepts_rpcs(target_machine) {
+        s.templates.error = s.machine_unavailable_reason(target_machine)
+        s.templates.rev += 1u64
+        return
+    }
+    let params = s.build_team_template_preview_params(target_machine)
+    s.templates.preview_loading = true
+    s.templates.error = .None
+    s.templates.rev += 1u64
+    s.enqueue_host_rpc(target_machine, protocol.METHOD_TEAM_TEMPLATE_PREVIEW, std.json.encode(params))
+}
+
+fn handle_set_create_bot_mode(mut s: desktop.state.AppState, mode: desktop.state.CreateBotMode) {
+    s.templates.mode = mode
+    s.templates.error = .None
+    s.templates.rev += 1u64
+    if mode == .Template {
+        enqueue_team_template_list_if_needed(mut s)
+        enqueue_team_template_preview(mut s)
+    }
+}
+
+fn handle_select_team_template(mut s: desktop.state.AppState, template_id: str) {
+    if s.templates.selected_template_id == template_id && s.templates.preview is .Some(_) {
+        return
+    }
+    s.templates.selected_template_id = template_id.clone()
+    s.templates.preview = .None
+    s.templates.error = .None
+    s.templates.rev += 1u64
+    enqueue_team_template_preview(mut s)
+}
+
+fn handle_toggle_team_template_automations(mut s: desktop.state.AppState) {
+    s.templates.enable_automations = !s.templates.enable_automations
+    s.templates.rev += 1u64
+    enqueue_team_template_preview(mut s)
+}
+
+fn handle_open_create_bot(mut s: desktop.state.AppState, mut cmds: ui.Cmds<Msg>) {
+    init_create_bot_draft(mut s)
+    enqueue_team_template_list_if_needed(mut s)
+    cmds.focus(avatar_name_field_id(false))
+}
+
+fn handle_open_edit_avatar(mut s: desktop.state.AppState, move bot_id: str, mut cmds: ui.Cmds<Msg>) {
+    s.close_context_menus()
+    if s.bot_index(bot_id) is .Some(bix) {
+        let bot = s.sidebar.bots[bix]
+        s.avatar_draft = desktop.state.AvatarDraft {
+            name: bot.name.clone(),
+            role: bot.role.clone(),
+            folder: bot.folder.clone(),
+            instructions: bot.instructions.clone(),
+            color: bot.avatar_color,
+            pose_auto: bot.pinned_pose is .None,
+            pose: match bot.pinned_pose { .Some(p) => p, .None => .Idle },
+            engine: bot.engine.clone(),
+            permission: bot.permission.clone(),
+            pinned: bot.pinned,
+        }
+        s.active_modal = .EditAvatar { bot_id }
+        cmds.focus(avatar_name_field_id(true))
+    }
+}
+
+fn handle_submit_avatar_modal(mut s: desktop.state.AppState) needs { desktop.text.Letters } {
+    let is_edit = s.active_modal is .EditAvatar { .. }
+    let target_machine = match s.active_modal {
+        .EditAvatar { bot_id } => s.bot_machine_id(bot_id)
+        _ => match s.sidebar.machine_filter {
+            .Some(mid) => mid.clone()
+            .None => desktop.hosts.LOCAL_MACHINE_ID
+        }
+    }
+    if !s.guard_mutation_for_machine(target_machine, "save bot changes") {
+        return
+    }
+    if is_edit {
+        let target_id = match s.active_modal {
+            .EditAvatar { bot_id } => bot_id.clone()
+            _ => return
+        }
+        if s.bot_index(target_id) is .Some(bix) {
+            let clean_name = s.avatar_draft.name.trim()
+            if !clean_name.is_empty() {
+                s.sidebar.bots[bix].name = clean_name
+            }
+            s.sidebar.bots[bix].role = s.avatar_draft.role.clone()
+            if !s.avatar_draft.folder.is_empty() {
+                s.sidebar.bots[bix].folder = s.avatar_draft.folder.clone()
+            }
+            s.sidebar.bots[bix].instructions = s.avatar_draft.instructions.clone()
+            s.sidebar.bots[bix].avatar_color = s.avatar_draft.color
+            s.sidebar.bots[bix].engine = desktop.state.normalize_engine_wire(s.avatar_draft.engine)
+            s.sidebar.bots[bix].permission = desktop.state.normalize_permission_wire(s.avatar_draft.permission)
+            s.sidebar.bots[bix].pinned = s.avatar_draft.pinned
+            s.sidebar.rev += 1
+            s.load_bot_profile_draft(target_id)
+            s.settings.bot_instructions_draft.arrange_in(580.0, 10u64)
+            s.sync_right_panel_from_selected()
+            s.enqueue_bot_update(target_id)
+        }
+        s.active_modal = .None
+        return
+    }
+    if s.templates.mode == .Template {
+        if s.templates.applying {
+            return
+        }
+        let apply_params = s.prepare_team_template_apply_params(target_machine)
+        s.templates.applying = true
+        s.templates.error = .None
+        s.templates.rev += 1u64
+        s.enqueue_host_rpc(target_machine, protocol.METHOD_TEAM_TEMPLATE_APPLY, std.json.encode(apply_params))
+        return
+    }
+    let target_id = s.next_id("bot")
+    let eng = desktop.state.normalize_engine_wire(s.avatar_draft.engine)
+    let (def_model, def_effort) = s.default_model_effort_for_machine_engine(target_machine, eng)
+    let bot = desktop.state.BotItem {
+        bot_id: target_id.clone(),
+        machine_id: target_machine.clone(),
+        name: if s.avatar_draft.name.trim().is_empty() { "Forge" } else { s.avatar_draft.name.trim() },
+        role: s.avatar_draft.role.clone(),
+        folder: if s.avatar_draft.folder.is_empty() { "Personal" } else { s.avatar_draft.folder.clone() },
+        instructions: s.avatar_draft.instructions.clone(),
+        avatar_color: s.avatar_draft.color,
+        pinned_pose: .None,
+        engine: eng,
+        model: def_model,
+        effort: def_effort,
+        permission: desktop.state.normalize_permission_wire(s.avatar_draft.permission),
+        pinned: s.avatar_draft.pinned,
+    }
+    let create_json = std.json.encode(desktop.state.bot_to_create_params(bot))
+    s.upsert_bot(move bot)
+    s.enqueue_host_rpc(target_machine, protocol.METHOD_BOT_CREATE, create_json)
+    s.active_modal = .None
+}
+
+fn handle_select_bot(mut s: desktop.state.AppState, bot_id: str) needs { desktop.text.Letters } {
+    if s.settings.bot_memory_draft_bot_id != bot_id {
+        s.load_bot_memory_draft(bot_id)
+        if s.active_modal is .BotSettings { tab: .Memory, .. } {
+            s.settings.bot_memory_draft.arrange_in(580.0, 16u64)
+        }
+    }
+    s.select_bot(bot_id)
+    if s.chat.active_chat_id is .Some(cid) {
+        let cid_owned = cid.clone()
+        let params = protocol.ChatBlocksParams { chat_id: cid_owned.clone(), since_seq: 0u64, limit: 500u64 }
+        s.enqueue_host_rpc(s.chat_machine_id(cid_owned), protocol.METHOD_CHAT_BLOCKS, std.json.encode(params))
+    }
+}
+
+fn handle_toggle_bot_paused(mut s: desktop.state.AppState, move bot_id: str) {
+    let target_machine = s.bot_machine_id(bot_id)
+    if !s.guard_mutation_for_machine(target_machine, "pause/resume bot") {
+        return
+    }
+    s.toggle_bot_paused(bot_id)
+    if s.bot_index(bot_id) is .Some(bix) {
+        let method = if s.sidebar.bots[bix].paused { protocol.METHOD_BOT_PAUSE } else { protocol.METHOD_BOT_RESUME }
+        s.enqueue_host_rpc(target_machine, method, std.json.encode(protocol.BotIdParams { bot_id }))
+    }
+}
+
+fn handle_open_delete_bot(mut s: desktop.state.AppState, move bot_id: str) {
+    s.close_context_menus()
+    s.delete_bot_state = desktop.state.DeleteBotState {
+        bot_id: bot_id.clone(),
+        transfer_to_bot_id: .None,
+        error: .None,
+    }
+    s.active_modal = .DeleteBot { bot_id: bot_id.clone() }
+    s.enqueue_host_rpc(s.bot_machine_id(bot_id), protocol.METHOD_BOT_DELETE_CHECK, std.json.encode(protocol.BotDeleteCheckParams { bot_id }))
+}
+
+fn handle_confirm_delete_bot(mut s: desktop.state.AppState, bot_id: str) {
+    if !s.guard_mutation_for_machine(s.bot_machine_id(bot_id), "delete bot") {
+        return
+    }
+    let (ok, err_msg) = s.can_confirm_delete_bot(bot_id)
+    if !ok {
+        s.delete_bot_state.error = err_msg
+        s.sidebar.rev += 1u64
+        return
+    }
+    let target_machine = s.bot_machine_id(bot_id)
+    let open_n = s.open_tickets_for_bot(bot_id)
+    let transfer_to: Option<str> = if open_n > 0u64 {
+        s.delete_bot_state.transfer_to_bot_id.clone()
+    } else {
+        .None
+    }
+    if transfer_to is .Some(dest_id) {
+        s.transfer_open_tickets(bot_id, dest_id)
+    }
+    let del_params = protocol.DeleteBotParams {
+        bot_id: bot_id.clone(),
+        transfer_to_bot_id: transfer_to,
+        stop_workers: true,
+    }
+    s.enqueue_host_rpc(target_machine, protocol.METHOD_BOT_DELETE, std.json.encode(del_params))
+    s.delete_bot(bot_id)
+    s.delete_bot_state = desktop.state.DeleteBotState {}
+    s.active_modal = .None
+}
+
+fn handle_toggle_bot_pinned(mut s: desktop.state.AppState, bot_id: str) {
+    if !s.guard_mutation_for_machine(s.bot_machine_id(bot_id), "pin/unpin bot") {
+        return
+    }
+    s.toggle_bot_pinned(bot_id)
+    s.enqueue_bot_update(bot_id)
+}
+
+fn handle_new_chat(mut s: desktop.state.AppState, move bot_id: str) {
+    let target_machine = s.bot_machine_id(bot_id)
+    if !s.guard_mutation_for_machine(target_machine, "create chat") {
+        return
+    }
+    let n = s.sidebar.chats.len() + 1
+    let title = "Chat $n"
+    let cid = s.create_chat_for_bot(bot_id, title)
+    let params = protocol.CreateChatParams { chat_id: .Some(cid), bot_id, title }
+    s.enqueue_host_rpc(target_machine, protocol.METHOD_CHAT_CREATE, std.json.encode(params))
+}
+
+fn handle_open_rename_chat(mut s: desktop.state.AppState, move chat_id: str, mut cmds: ui.Cmds<Msg>) {
+    s.close_context_menus()
+    s.rename_draft = match s.chat_index(chat_id) {
+        .Some(ix) => s.sidebar.chats[ix].title.clone()
+        .None => ""
+    }
+    s.active_modal = .RenameChat { chat_id }
+    cmds.focus(rename_chat_field_id())
+}
+
+fn handle_submit_rename_chat(mut s: desktop.state.AppState, move chat_id: str) {
+    let target_machine = s.chat_machine_id(chat_id)
+    if !s.guard_mutation_for_machine(target_machine, "rename chat") {
+        return
+    }
+    let clean = s.rename_draft.trim()
+    if !clean.is_empty() {
+        s.rename_chat(chat_id, clean)
+        let params = protocol.RenameChatParams { chat_id, title: clean }
+        s.enqueue_host_rpc(target_machine, protocol.METHOD_CHAT_RENAME, std.json.encode(params))
+    }
+    s.active_modal = .None
+}
+
+fn handle_open_delete_chat(mut s: desktop.state.AppState, move chat_id: str) {
+    s.close_context_menus()
+    s.active_modal = .DeleteChat { chat_id }
+}
+
+fn handle_delete_chat(mut s: desktop.state.AppState, move chat_id: str) {
+    s.active_modal = .None
+    let target_machine = s.chat_machine_id(chat_id)
+    if !s.guard_mutation_for_machine(target_machine, "delete chat") {
+        return
+    }
+    if s.delete_chat(chat_id) {
+        s.enqueue_host_rpc(target_machine, protocol.METHOD_CHAT_DELETE, std.json.encode(protocol.ChatIdParams { chat_id }))
+    }
+}
+
+fn queue_bot_skills_and_connectors_refresh(mut s: desktop.state.AppState, bot_id: str) {
+    let target_machine = s.bot_machine_id(bot_id)
+    let params = std.json.encode(protocol.BotIdParams { bot_id: bot_id.clone() })
+    s.enqueue_host_rpc(target_machine, protocol.METHOD_SKILLS_LIST, params)
+    s.enqueue_host_rpc(target_machine, protocol.METHOD_CONNECTORS_LIST, params)
+}
+
+fn handle_open_active_bot_settings(mut s: desktop.state.AppState, tab: desktop.state.BotSettingsTab) needs { desktop.text.Letters } {
+    let selected = s.sidebar.selected_bot.clone()
+    if selected is .Some(bid) {
+        if tab == .Profile {
+            s.load_bot_profile_draft(bid)
+            s.settings.bot_instructions_draft.arrange_in(580.0, 10u64)
+        } else if tab == .Memory {
+            if s.settings.bot_memory_draft_bot_id != bid {
+                s.load_bot_memory_draft(bid)
+            }
+            s.settings.bot_memory_draft.arrange_in(580.0, 16u64)
+            let params = protocol.MemoryReadParams { bot_id: bid.clone(), file: "MEMORY.md" }
+            s.enqueue_host_rpc(s.bot_machine_id(bid), protocol.METHOD_BOT_MEMORY_READ, std.json.encode(params))
+            s.enqueue_knowledge_change_list(bid)
+        } else if tab == .SkillsAndConnectors {
+            queue_bot_skills_and_connectors_refresh(mut s, bid)
+        }
+        s.enqueue_worker_profiles_list(bid)
+        s.settings.bot_dropdown_open = ""
+        s.active_modal = .BotSettings { bot_id: bid, tab }
+    } else {
+        s.select_view(.Settings)
+    }
+}
+
+fn handle_set_bot_settings_tab(mut s: desktop.state.AppState, move bot_id: str, tab: desktop.state.BotSettingsTab) needs { desktop.text.Letters } {
+    if tab == .Profile {
+        s.load_bot_profile_draft(bot_id)
+        s.settings.bot_instructions_draft.arrange_in(580.0, 10u64)
+    } else if tab == .HowItWorks {
+        s.enqueue_worker_profiles_list(bot_id)
+    } else if tab == .Memory {
+        if s.settings.bot_memory_draft_bot_id != bot_id {
+            s.load_bot_memory_draft(bot_id)
+        }
+        s.settings.bot_memory_draft.arrange_in(580.0, 16u64)
+        let params = protocol.MemoryReadParams { bot_id: bot_id.clone(), file: "MEMORY.md" }
+        s.enqueue_host_rpc(s.bot_machine_id(bot_id), protocol.METHOD_BOT_MEMORY_READ, std.json.encode(params))
+        s.enqueue_knowledge_change_list(bot_id)
+    } else if tab == .SkillsAndConnectors {
+        queue_bot_skills_and_connectors_refresh(mut s, bot_id)
+    }
+    s.settings.bot_dropdown_open = ""
+    s.active_modal = .BotSettings { bot_id, tab }
+}
+
+fn handle_toggle_active_bot_permission(mut s: desktop.state.AppState) {
+    if s.sidebar.selected_bot is .Some(bid) {
+        if !s.guard_mutation_for_machine(s.bot_machine_id(bid), "change bot permission") {
+            return
+        }
+        s.toggle_bot_permission(bid)
+        s.enqueue_bot_update(bid)
+    }
+}
+
+fn handle_set_bot_permission(mut s: desktop.state.AppState, bot_id: str, permission: str) {
+    if !s.guard_mutation_for_machine(s.bot_machine_id(bot_id), "change bot permission") {
+        return
+    }
+    let prev = match s.bot_index(bot_id) {
+        .Some(ix) => s.sidebar.bots[ix].permission.clone()
+        .None => return
+    }
+    let next = desktop.state.normalize_permission_wire(permission)
+    if prev == next {
+        return
+    }
+    s.set_bot_permission(bot_id, next)
+    s.enqueue_bot_update(bot_id)
+}
+
+fn handle_set_active_bot_model(mut s: desktop.state.AppState, model: str, effort: str) {
+    if s.sidebar.selected_bot is .Some(bid) {
+        if !s.guard_mutation_for_machine(s.bot_machine_id(bid), "change bot model") {
+            return
+        }
+        s.set_bot_model(bid, model, effort)
+        s.enqueue_bot_update(bid)
+    }
+    s.toggle_model_menu()
+}
+
+fn handle_send_starter_prompt(mut s: desktop.state.AppState, text: str) {
+    if !s.guard_mutation_for_machine(s.active_bot_machine_id(), "send message") {
+        return
+    }
+    if s.chat.active_chat_id.clone() is .Some(cid) {
+        let clean = text.trim()
+        if !clean.is_empty() {
+            let bid = s.next_id("msg")
+            let send_params = protocol.ChatSendParams {
+                chat_id: cid.clone(),
+                message_id: bid.clone(),
+                text: clean.clone(),
+            }
+            let rpc_opt = s.enqueue_host_rpc_tracked(
+                s.chat_machine_id(cid),
+                protocol.METHOD_CHAT_SEND,
+                std.json.encode(send_params),
+                desktop.state.PendingRpcMeta {
+                    kind: .ChatSend,
+                    target_id: cid.clone(),
+                    block_id: bid.clone(),
+                    original_draft: clean.clone(),
+                },
+            )
+            let enqueued = rpc_opt is .Some(_)
+            s.append_block(desktop.state.StreamBlock {
+                block_id: bid,
+                chat_id: cid.clone(),
+                kind: .UserText,
+                text: clean,
+                delivery: if enqueued { .Sending } else { .Failed },
+            })
+            if enqueued {
+                s.set_chat_streaming(cid, true)
+                s.end_anvil_blink()
+            } else {
+                s.push_toast("Could not send message — machine is not connected.", true)
+            }
+        }
+    }
+}
+
+fn handle_copy_text(mut s: desktop.state.AppState, move text: str, toast: str) {
+    if !text.is_empty() {
+        s.chat.pending_clipboard_copy = .Some(text)
+        let label = if toast.is_empty() { "Copied" } else { toast }
+        s.push_toast(label, false)
+        s.chat.rev += 1u64
+    }
+}
+
+fn handle_clear_chat_selection(mut s: desktop.state.AppState) {
+    if !s.chat.selection.is_empty() {
+        s.chat.selection.clear()
+        s.chat.rev += 1u64
+    }
+}
+
+fn handle_select_block_range(mut s: desktop.state.AppState, block_id: str, block_ix: u64, from_offset: u64, to_offset: u64) {
+    s.chat.selection.start_at(block_id, block_ix, from_offset)
+    s.chat.selection.extend_to(block_id, block_ix, to_offset)
+    s.chat.selection.end_drag()
+    s.chat.rev += 1u64
+}
+
+fn handle_shift_extend_selection(mut s: desktop.state.AppState, block_id: str, block_ix: u64, offset: u64) {
+    if s.chat.selection.is_empty() {
+        s.chat.selection.start_at(block_id, block_ix, 0u64)
+    }
+    s.chat.selection.extend_to(block_id, block_ix, offset)
+    s.chat.selection.end_drag()
+    s.chat.rev += 1u64
+}
+
+fn handle_extend_block_selection(mut s: desktop.state.AppState, block_id: str, block_ix: u64, offset: u64) {
+    if s.chat.selection.dragging {
+        s.chat.selection.extend_to(block_id, block_ix, offset)
+        s.chat.rev += 1u64
+    }
+}
+
+fn handle_end_block_selection(mut s: desktop.state.AppState) {
+    if s.chat.selection.dragging {
+        s.chat.selection.end_drag()
+        s.chat.rev += 1u64
+    }
+}
+
+fn handle_composer_input(mut s: desktop.state.AppState, move event: ComposerEvent, rect: ui.Rect, mut cmds: ui.Cmds<Msg>, now_ns: u64) needs { desktop.text.Letters } {
+    if rect.w > 0.0 || rect.h > 0.0 {
+        s.chat.composer_origin_x = rect.x
+        s.chat.composer_origin_y = rect.y
+    }
+    if rect.w > 0.0 {
+        s.chat.composer_width = std.num.max(rect.w - DRAFT_PAD_X * 2.0, 80.0)
+    }
+    let was_focused = s.chat.composer_focused
+    let (asked, text_changed, handled) = apply_draft_composer_event(mut s.chat.composer, move event, s.chat.composer_width, desktop.text.DRAFT_LINES)
+    if !handled {
+        return
+    }
+    s.chat.composer_focused = s.chat.composer.focused
+    if s.chat.composer_focused && !s.chat.selection.is_empty() {
+        s.chat.selection.clear()
+    }
+    if text_changed {
+        s.chat.draft = s.chat.composer.text.clone()
+    }
+    let visible_row = if s.chat.composer.caret_row >= s.chat.composer.top {
+        s.chat.composer.caret_row - s.chat.composer.top
+    } else {
+        0u64
+    }
+    if s.chat.composer_focused {
+        s.chat.ime_cursor_rect = .Some(ui.Rect {
+            x: s.chat.composer_origin_x + DRAFT_PAD_X + s.chat.composer.caret_x,
+            y: s.chat.composer_origin_y + DRAFT_PAD_Y + visible_row.to_f32() * desktop.text.LINE_H,
+            w: 1.5,
+            h: desktop.text.LINE_H,
+        })
+        s.chat.ime_cursor_needs_clear = false
+    } else {
+        s.chat.ime_cursor_rect = .None
+        if was_focused {
+            s.chat.ime_cursor_needs_clear = true
+        }
+    }
+    s.chat.rev += 1u64
+    match asked {
+        .Send => {
+            on_msg_at_with_letters(mut s, .SendChat, mut cmds, now_ns)
+        }
+        .Queue => {
+            let body = s.compose_message_with_attachments(s.chat.composer.text)
+            if !body.is_empty() && s.chat.active_chat_id is .Some(cid) {
+                s.queue_chat_message(cid, body)
+                s.chat.composer.clear()
+                s.chat.draft = ""
+                s.clear_chat_attachments()
+                s.push_toast("Queued message", false)
+                s.chat.rev += 1u64
+            }
+        }
+        .Interrupt => {
+            if s.chat.is_streaming {
+                on_msg_at_with_letters(mut s, .InterruptChat, mut cmds, now_ns)
+            } else if !s.chat.selection.is_empty() {
+                s.chat.selection.clear()
+                s.chat.rev += 1u64
+            }
+        }
+        .Copy => {
+            let sel = s.chat.composer.selected()
+            if !sel.is_empty() {
+                s.chat.pending_clipboard_copy = .Some(sel)
+                s.push_toast("Copied", false)
+            } else if s.chat.selection.has_range() {
+                let _ = s.copy_selected_chat_text()
+            }
+        }
+        .Cut => {
+            let sel = s.chat.composer.selected()
+            if !sel.is_empty() {
+                s.chat.pending_clipboard_copy = .Some(sel)
+                s.chat.composer.erase_selection()
+                s.chat.draft = s.chat.composer.text.clone()
+                s.push_toast("Cut", false)
+                s.chat.rev += 1u64
+            }
+        }
+        .Paste => {
+            s.chat.pending_clipboard_paste = .Some(.Chat)
+        }
+        .Nothing => {}
+    }
+}
+
+fn handle_set_chat_draft(mut s: desktop.state.AppState, value: str) needs { desktop.text.Letters } {
+    s.chat.composer.set_text(value)
+    s.chat.composer.arrange_in(s.chat.composer_width, desktop.text.DRAFT_LINES)
+    s.set_chat_draft(value)
+}
+
+fn handle_send_chat(mut s: desktop.state.AppState) {
+    if !s.guard_mutation_for_machine(s.active_bot_machine_id(), "send message") {
+        return
+    }
+    let active = s.chat.active_chat_id.clone()
+    if active is .Some(cid) {
+        let original_draft = s.chat.composer.text.clone()
+        let text = s.compose_message_with_attachments(original_draft)
+        if !text.is_empty() {
+            let bid = s.next_id("msg")
+            let send_params = protocol.ChatSendParams {
+                chat_id: cid.clone(),
+                message_id: bid.clone(),
+                text: text.clone(),
+            }
+            let rpc_opt = s.enqueue_host_rpc_tracked(
+                s.chat_machine_id(cid),
+                protocol.METHOD_CHAT_SEND,
+                std.json.encode(send_params),
+                desktop.state.PendingRpcMeta {
+                    kind: .ChatSend,
+                    target_id: cid.clone(),
+                    block_id: bid.clone(),
+                    original_draft,
+                },
+            )
+            let enqueued = rpc_opt is .Some(_)
+            s.append_block(desktop.state.StreamBlock {
+                block_id: bid,
+                chat_id: cid.clone(),
+                kind: .UserText,
+                text,
+                delivery: if enqueued { .Sending } else { .Failed },
+            })
+            if enqueued {
+                s.set_chat_streaming(cid, true)
+                s.end_anvil_blink()
+                s.chat.composer.clear()
+                s.set_chat_draft("")
+                s.clear_chat_attachments()
+            } else {
+                s.push_toast("Could not send message — machine is not connected.", true)
+            }
+        }
+    }
+}
+
+fn handle_interrupt_chat(mut s: desktop.state.AppState) {
+    if s.chat.active_chat_id is .Some(cid) {
+        let target_machine = s.chat_machine_id(cid)
+        if !s.guard_mutation_for_machine(target_machine, "interrupt chat") {
+            return
+        }
+        s.finish_chat_streaming(cid)
+        s.enqueue_host_rpc(target_machine, protocol.METHOD_CHAT_INTERRUPT, std.json.encode(protocol.ChatInterruptParams { chat_id: cid.clone() }))
+    }
+}
+
+fn handle_resolve_approval(mut s: desktop.state.AppState, approval_id: str, allow: bool, now_ns: u64) {
+    let target_machine = s.active_bot_machine_id()
+    let is_question = false
+    let already_answered = false
+    let questions: Vec<desktop.state.QuestionPromptItem> = []
+    let found_in_blocks = if s.chat.approval_chat_index.get_cloned_str(approval_id) is .Some(aid_cid) {
+        if s.chat.windows.get_view_str(aid_cid) is .Some(w) {
+            for blk in w.blocks {
+                let blk_aid = match blk.approval_id {
+                    .Some(id) => id.clone()
+                    .None => blk.block_id.clone()
+                }
+                if blk_aid == approval_id {
+                    target_machine = s.chat_machine_id(blk.chat_id)
+                    is_question = blk.kind == .Question || blk.approval_kind == "question"
+                    already_answered = blk.answered
+                    questions = blk.questions.clone()
+                    break true
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    let prev_approval: Option<desktop.state.InboxApprovalItem> = .None
+    for item in s.inbox.needs_you {
+        if item.approval_id == approval_id {
+            if !found_in_blocks {
+                target_machine = item.machine_id.clone()
+                is_question = item.kind == "question"
+            }
+            if questions.is_empty() && !item.questions.is_empty() {
+                questions = item.questions.clone()
+            }
+            prev_approval = .Some(item.clone())
+            break
+        }
+    }
+    if !s.guard_mutation_for_machine(target_machine, "resolve approval") {
+        return
+    }
+    let answer_state: desktop.state.CardAnswerState = if already_answered { .Answered } else { .Pending }
+    let outcome = if is_question {
+        desktop.state.guard_try_answer_question(s.guards, approval_id, answer_state, now_ns)
+    } else {
+        let action: desktop.state.CardAction = if allow { .Allow } else { .Deny }
+        desktop.state.guard_try_resolve(s.guards, approval_id, action, answer_state, now_ns)
+    }
+    if outcome != .Accepted {
+        return
+    }
+    let decision_json = ""
+    let label = ""
+    if is_question && !allow {
+        // Never submit {"answers":[]} when declining/dismissing a question.
+        decision_json = desktop.hosts.approval_decision_json(false)
+        label = "Declined"
+    } else if is_question {
+        let .Some(answers) = desktop.state.question_answers_for(s.guards, s, approval_id, questions) else {
+            return
+        }
+        decision_json = desktop.hosts.approval_answers_json(answers)
+        label = if answers.len() > 1u64 { "${answers.len()} answered" } else { answers[0].clone() }
+    } else {
+        decision_json = desktop.hosts.approval_decision_json(allow)
+        label = if allow { "Allowed" } else { "Denied" }
+    }
+    let prev_question_drafts: Vec<(str, str)> = []
+    if is_question {
+        let single_draft = s.question_text_draft(approval_id)
+        if !single_draft.is_empty() {
+            prev_question_drafts.push((approval_id.clone(), single_draft))
+        }
+        for qi in 0..questions.len() {
+            let qkey = desktop.state.question_answer_key(approval_id, qi)
+            let qdraft = s.question_text_draft(qkey)
+            if !qdraft.is_empty() {
+                prev_question_drafts.push((qkey, qdraft))
+            }
+        }
+    }
+    let resolve_params = protocol.ApprovalResolveParams {
+        approval_id: approval_id.clone(),
+        decision_json,
+    }
+    let rpc_opt = s.enqueue_host_rpc_tracked(
+        target_machine,
+        protocol.METHOD_APPROVAL_RESOLVE,
+        std.json.encode(resolve_params),
+        desktop.state.PendingRpcMeta {
+            kind: .ApprovalResolve,
+            target_id: approval_id.clone(),
+            prev_approval,
+            prev_approval_label: label.clone(),
+            prev_question_drafts,
+        },
+    )
+    if rpc_opt is .None {
+        s.push_toast("Could not resolve approval — machine is not connected.", true)
+        return
+    }
+    for qi in 0..questions.len() {
+        s.set_question_text_draft(desktop.state.question_answer_key(approval_id, qi), "")
+    }
+    s.mark_approval_answered(approval_id, label)
+    s.queue_haptic(ui.HAPTIC_ALIGNMENT)
+}
+
+fn handle_palette_confirm(mut s: desktop.state.AppState) {
+    let entries = rank_palette_entries(s, s.palette.query)
+    if !entries.is_empty() {
+        let ix = if s.palette.selected_index < entries.len() { s.palette.selected_index } else { 0u64 }
+        run_palette_entry(mut s, entries[ix])
+    }
+}
+
+fn recompute_and_arrange_composer(mut s: desktop.state.AppState) needs { desktop.text.Letters } {
+    if s.active_view != .Chat {
+        return
+    }
+    let sidebar_w: f32 = if s.sidebar.collapsed { 0.0 } else { 280.0 }
+    let frame_x: f32 = if s.sidebar.collapsed { FRAME_INSET * 2.0 } else { FRAME_INSET }
+    let right_w: f32 = if s.right_panel.open && !s.sidebar.bots.is_empty() { 288.0 } else { 0.0 }
+    s.chat.composer_width = std.num.max(s.window_w - sidebar_w - frame_x - right_w - 160.0, 200.0)
+    if !s.chat.composer.text.is_empty() || !s.chat.composer.composing.is_empty() {
+        s.chat.composer.arrange_in(s.chat.composer_width, desktop.text.DRAFT_LINES)
+        s.chat.rev += 1u64
+    }
+}
+
+fn handle_window_resized(mut s: desktop.state.AppState, w: f32, h: f32, now_ns: u64) needs { desktop.text.Letters } {
+    s.window_w = w
+    s.window_h = h
+    let sidebar_w: f32 = if s.sidebar.collapsed { 0.0 } else { 280.0 }
+    let frame_x: f32 = if s.sidebar.collapsed { FRAME_INSET * 2.0 } else { FRAME_INSET }
+    if s.active_view == .Chat {
+        recompute_and_arrange_composer(mut s)
+        s.resize_active_chat_view(h - 140.0)
+    } else if s.active_view == .Terminals {
+        if s.terminals.active_terminal_id is .Some(tid) {
+            let pane_w = w - sidebar_w - frame_x - 32.0
+            let pane_h = h - FRAME_INSET * 2.0 - TERM_BAR_H - 1.0 - 28.0
+            s.handle_terminal_view_size(tid, pane_w, pane_h, now_ns)
+        }
+    }
+}

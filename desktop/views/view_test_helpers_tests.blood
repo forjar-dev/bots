@@ -1,0 +1,154 @@
+namespace desktop.views
+
+fn on_msg(mut s: desktop.state.AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    on_msg_at(mut s, move msg, mut cmds, std.perf.now_ns())
+}
+
+fn on_msg_at(mut s: desktop.state.AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>, now_ns: u64) {
+    provide { desktop.text.ApproxLetters } {
+        on_msg_at_with_letters(mut s, move msg, mut cmds, now_ns)
+    }
+}
+
+fn test_block_at(s: desktop.state.AppState, cid: str, ix: u64) -> desktop.state.StreamBlock {
+    if s.chat.windows.get_view_str(cid) is .Some(w) {
+        if ix < w.blocks.len() {
+            return w.blocks[ix].clone()
+        }
+    }
+    desktop.state.StreamBlock { block_id: "", chat_id: "", kind: .SystemNotice, text: "" }
+}
+
+fn make_workspace_state() -> desktop.state.AppState {
+    let s = desktop.state.AppState.new()
+    s.upsert_bot(desktop.state.BotItem {
+        bot_id: "anvil",
+        name: "Anvil",
+        role: "Engineering",
+        folder: "Personal",
+        avatar_color: .Ink,
+        engine: "claude",
+        model: "opus",
+        effort: "default",
+        permission: "ask",
+        pinned: true,
+        worker_clis: ["claude", "codex"],
+        projects: ["Atlas"],
+        skills: [
+            desktop.state.SkillItem { skill_id: "sk-1", bot_id: "anvil", name: "Review a PR", proposed: false },
+            desktop.state.SkillItem { skill_id: "sk-2", bot_id: "anvil", name: "Check checkout", proposed: true, content_hash: "hash-reviewed", preview: "# Check checkout" },
+        ],
+        connectors: [
+            desktop.state.ConnectorItem {
+                connector_id: "cn-1",
+                bot_id: "anvil",
+                name: "Linear",
+                transport: "url",
+                target: "https://mcp.linear.app/sse",
+                secret_ref: "{{secret:LINEAR_API_KEY}}",
+            },
+        ],
+    })
+    s.upsert_bot(desktop.state.BotItem {
+        bot_id: "scout",
+        name: "Scout",
+        role: "Research",
+        folder: "Personal",
+        avatar_color: .Moss,
+        live_status: .NeedsYou,
+    })
+    let _ = s.create_chat_for_bot("anvil", "Checkout")
+    s.upsert_ticket(desktop.state.TicketItem {
+        ticket_id: "t-42",
+        number: 42u64,
+        key_prefix: "APP",
+        bot_id: "anvil",
+        title: "Prevent duplicate charges",
+        status: "waiting",
+        project: "Atlas",
+    })
+    s.upsert_worker(desktop.state.WorkerItem {
+        worker_id: "w-1",
+        bot_id: "anvil",
+        chat_id: s.sidebar.chats[0].chat_id.clone(),
+        ticket_id: .Some("t-42"),
+        title: "Reuse payment keys",
+        status: "working",
+    })
+    s.select_bot("anvil")
+    s
+}
+
+fn rendered_nodes(s: desktop.state.AppState) -> u64 {
+    let scene = ui.Scene.open<Msg>(4096, 1280.0, 900.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+    scene.node_count()
+}
+
+fn pending_params(s: desktop.state.AppState, method: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for rpc in s.pending_rpcs {
+        if rpc.method == method {
+            out.push(rpc.params_json.clone())
+        }
+    }
+    out
+}
+
+fn make_handoff_state() -> desktop.state.AppState {
+    let s = desktop.state.AppState.new()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    s.upsert_bot(desktop.state.BotItem {
+        bot_id: "forge",
+        name: "Forge",
+        role: "Engineering",
+        avatar_color: .Ink,
+        engine: "claude",
+        model: "opus",
+        permission: "full",
+        pinned: true,
+    })
+    s.upsert_bot(desktop.state.BotItem {
+        bot_id: "scout",
+        name: "Scout",
+        role: "Research",
+        avatar_color: .Moss,
+        engine: "claude",
+        model: "sonnet",
+        permission: "ask",
+        pinned: true,
+    })
+    s.upsert_ticket(desktop.state.TicketItem {
+        ticket_id: "t-42",
+        number: 42u64,
+        key_prefix: "APP",
+        bot_id: "forge",
+        chat_id: s.sidebar.chats[0].chat_id.clone(),
+        title: "Prevent duplicate charges",
+        brief: "Keep the same payment key on retry.",
+        status: "waiting",
+        project: "Atlas",
+        prs: [
+            desktop.state.TicketPrItem { repo: "Atlas", number: 811u64, title: "Keep key on retry", merged: false },
+        ],
+        helper_replies: [
+            desktop.state.HelperReplyItem {
+                helper_bot_id: "scout",
+                helper_name: "Scout",
+                helper_color: .Moss,
+                summary: "Two retries are safe for network errors.",
+                target_chat_id: s.sidebar.chats[1].chat_id.clone(),
+            },
+        ],
+    })
+    s.select_bot("forge")
+    s
+}
+
+fn view_source(name: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("desktop/views/${name}.blood") ?? ""
+}

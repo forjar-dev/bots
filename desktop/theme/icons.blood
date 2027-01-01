@@ -1,0 +1,339 @@
+/// Retina SVG icon & anvil atlas rasterized via `pkg/svg` and uploaded to Metal via `ui.Window`.
+/// When running headless (unit tests / `perf_tests.blood`), `IconAtlas.empty()` leaves all IDs
+/// as `ui.ImageId.none()` so views fall back cleanly with zero GPU calls.
+namespace desktop.theme
+
+pub const ANVIL_ATLAS_PX: u64 = 168u64
+pub const ICON_ATLAS_PX: u64 = 40u64
+pub const CLAUDE_ACCENT_HEX: str = "#d97757"
+pub const ANTIGRAVITY_ACCENT_HEX: str = "#3186ff"
+
+@derive(Copy, std.Eq, std.Show)
+pub enum IconKind {
+    SidebarCollapse
+    SidebarExpand
+    SidebarRight
+    Inbox
+    Search
+    FolderPlus
+    Plus
+    Settings
+    Board
+    Bolt
+    Terminal
+    ChevronDown
+    ChevronRight
+    ChevronLeft
+    Close
+    ArrowUp
+    Computer
+    Clock
+    PullRequest
+    Branch
+    Chat
+    Claude
+    Appearance
+    Check
+    More
+    StatusTodo
+    StatusHalf
+    StatusPaused
+    StatusNeeds
+    StatusClosed
+    Folder
+    Worktree
+    Stop
+    External
+    Codex
+    OpenCode
+    Cursor
+    Antigravity
+    Copilot
+    Home
+}
+
+priv fn icon_svg_template(kind: IconKind) -> str {
+    match kind {
+        .SidebarCollapse => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"__C__\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M6 3H18C19.6569 3 21 4.34315 21 6V18C21 19.6569 19.6569 21 18 21H6C4.34315 21 3 19.6569 3 18V6C3 4.34315 4.34315 3 6 3ZM9 3V21M16 9L13 12L16 15\"/></svg>"
+        .SidebarExpand => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"__C__\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M6 3H18C19.6569 3 21 4.34315 21 6V18C21 19.6569 19.6569 21 18 21H6C4.34315 21 3 19.6569 3 18V6C3 4.34315 4.34315 3 6 3ZM9 3V21M13 9L16 12L13 15\"/></svg>"
+        .SidebarRight => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"__C__\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"3\" y=\"3\" width=\"18\" height=\"18\" rx=\"2\"/><path d=\"M15 3V21\"/></svg>"
+        .Inbox => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"__C__\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M8.6794 4L15.3206 4C16.364 4 17.3325 4.5422 17.878 5.4317L21.5574 11.4317C21.8468 11.9036 22 12.4464 22 13L22 17C22 18.6569 20.6569 20 19 20L5 20C3.3431 20 2 18.6569 2 17L2 13C2 12.4464 2.1532 11.9036 2.4426 11.4317L6.122 5.4317C6.6675 4.5422 7.636 4 8.6794 4ZM2 13L8 13L10 16L14 16L16 13L22 13\"/></svg>"
+        .Search => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"__C__\" stroke-width=\"1.9\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M17 10C17 13.866 13.866 17 10 17C6.13401 17 3 13.866 3 10C3 6.13401 6.13401 3 10 3C13.866 3 17 6.13401 17 10ZM15 15L21 21\"/></svg>"
+        .FolderPlus => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"__C__\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M10 20L6 20C4.3431 20 3 18.6569 3 17L3 7C3 5.3431 4.3431 4 6 4L8.6716 4C9.202 4 9.7107 4.2107 10.0858 4.5858L11.4142 5.9142C11.7893 6.2893 12.298 6.5 12.8284 6.5L18 6.5C19.6569 6.5 21 7.8431 21 9.5L21 10M18 14V20M15 17H21\"/></svg>"
+        .Plus => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"__C__\" stroke-width=\"1.9\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M5 12H19M11.995 19.005V5.005\"/></svg>"
+        .Settings => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"__C__\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M9.8826 3.31L9.6447 5.26C9.5876 5.73 9.3203 6.14 8.9222 6.37L8.7712 6.46C8.3732 6.7 7.8905 6.73 7.467 6.55L5.6993 5.78C5.0174 5.49 4.228 5.76 3.8579 6.41L3.1967 7.59C2.8267 8.24 2.9918 9.07 3.5819 9.53L5.1117 10.71C5.4781 11 5.6935 11.44 5.6935 11.91V12.09C5.6935 12.56 5.4781 13 5.1117 13.29L3.5819 14.47C2.9918 14.93 2.8267 15.76 3.1967 16.41L3.8579 17.59C4.228 18.24 5.0174 18.51 5.6993 18.22L7.467 17.45C7.8905 17.27 8.3732 17.3 8.7712 17.54L8.9222 17.63C9.3203 17.86 9.5876 18.27 9.6447 18.74L9.8826 20.69C9.9744 21.44 10.5987 22 11.3388 22H12.6612C13.4013 22 14.0256 21.44 14.1173 20.69L14.3554 18.74C14.4124 18.27 14.6798 17.86 15.0778 17.63L15.2287 17.54C15.6268 17.3 16.1095 17.27 16.5329 17.45L18.3007 18.22C18.9826 18.51 19.772 18.24 20.1421 17.59L20.8033 16.41C21.1733 15.76 21.0082 14.93 20.4181 14.47L18.8883 13.29C18.5219 13 18.3066 12.56 18.3066 12.09V11.91C18.3066 11.44 18.5219 11 18.8883 10.71L20.4181 9.53C21.0082 9.07 21.1733 8.24 20.8033 7.59L20.1421 6.41C19.772 5.76 18.9826 5.49 18.3007 5.78L16.5329 6.55C16.1095 6.73 15.6268 6.7 15.2287 6.46L15.0778 6.37C14.6798 6.14 14.4124 5.73 14.3554 5.26L14.1173 3.31C14.0256 2.56 13.4013 2 12.6612 2H11.3388C10.5987 2 9.9744 2.56 9.8826 3.31ZM12 9.5C13.3807 9.5 14.5 10.6193 14.5 12C14.5 13.3807 13.3807 14.5 12 14.5C10.6193 14.5 9.5 13.3807 9.5 12C9.5 10.6193 10.6193 9.5 12 9.5Z\"/></svg>"
+        .Board => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"__C__\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M3 7C3 5.8954 3.8954 5 5 5L9 5C10.1046 5 11 5.8954 11 7L11 13L17 13C18.1046 13 19 13.8954 19 15L19 19C19 20.1046 18.1046 21 17 21L5 21C3.8954 21 3 20.1046 3 19L3 7ZM3 13L11 13M11 13L11 21M15 5C15 3.8954 15.8954 3 17 3L19 3C20.1046 3 21 3.8954 21 5L21 7C21 8.1046 20.1046 9 19 9L17 9C15.8954 9 15 8.1046 15 7L15 5Z\" fill=\"none\"/></svg>"
+        .Bolt => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"__C__\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M12.9611 3.1513L3.1443 13.1497C3.0525 13.2432 3.001 13.369 3.001 13.5C3.001 13.7761 3.2249 14 3.501 14H10.001V20.5C10.001 20.7761 10.2249 21 10.501 21C10.6356 21 10.7644 20.9457 10.8584 20.8495L20.6752 10.8511C20.767 10.7576 20.8185 10.6318 20.8185 10.5008C20.8185 10.2247 20.5946 10.0008 20.3185 10.0008H13.8185V3.5008C13.8185 3.2247 13.5946 3.0008 13.3185 3.0008C13.1839 3.0008 13.0551 3.0551 12.9611 3.1513Z\"/></svg>"
+        .Terminal => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"__C__\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M6 3H18C19.6569 3 21 4.34315 21 6V18C21 19.6569 19.6569 21 18 21H6C4.34315 21 3 19.6569 3 18V6C3 4.34315 4.34315 3 6 3Z\"/><path d=\"M7 7L11 11L7 15M13 17H17\"/></svg>"
+        .ChevronDown => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"__C__\" stroke-width=\"2.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M6 9L12 15L18 9\"/></svg>"
+        .ChevronRight => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"__C__\" stroke-width=\"2.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M9 6L15 12L9 18\"/></svg>"
+        .ChevronLeft => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"__C__\" stroke-width=\"2.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M15 6L9 12L15 18\"/></svg>"
+        .Close => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"__C__\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M7 7L17 17M17 7L7 17\"/></svg>"
+        .ArrowUp => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"__C__\" stroke-width=\"2.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M12 19V5M5 12L12 5L19 12\"/></svg>"
+        .Computer => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"__C__\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"3\" y=\"4\" width=\"18\" height=\"12\" rx=\"2\"/><path d=\"M2 20H22\"/></svg>"
+        .Clock => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"__C__\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M12 7V12L15.5 14\"/></svg>"
+        .PullRequest => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"__C__\" stroke-width=\"1.9\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"6\" cy=\"6\" r=\"3\"/><circle cx=\"6\" cy=\"18\" r=\"3\"/><circle cx=\"18\" cy=\"18\" r=\"3\"/><path d=\"M6 9V15M18 15V9C18 7.34315 16.6569 6 15 6H12M14 4L11 6L14 8\"/></svg>"
+        .Branch => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"__C__\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M6 9V15C6 13.34315 7.34315 12 9 12H15C16.65685 12 18 10.65685 18 9M6 3C7.65685 3 9 4.34315 9 6C9 7.65685 7.65685 9 6 9C4.34315 9 3 7.65685 3 6C3 4.34315 4.34315 3 6 3ZM18 3C19.6569 3 21 4.34315 21 6C21 7.65685 19.6569 9 18 9C16.3431 9 15 7.65685 15 6C15 4.34315 16.3431 3 18 3ZM6 15C7.65685 15 9 16.3431 9 18C9 19.6569 7.65685 21 6 21C4.34315 21 3 19.6569 3 18C3 16.3431 4.34315 15 6 15Z\"/></svg>"
+        .Chat => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"__C__\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M21 12C21 16.4183 16.9706 20 12 20C10.526 20 9.134 19.685 7.906 19.127L3 20.5L4.39 16.29C3.513 15.043 3 13.574 3 12C3 7.5817 7.0294 4 12 4C16.9706 4 21 7.5817 21 12Z\"/></svg>"
+        .Claude => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"__C__\"><path d=\"m4.7144 15.9555 4.7174-2.6471.079-.2307-.079-.1275h-.2307l-.7893-.0486-2.6956-.0729-2.3375-.0971-2.2646-.1214-.5707-.1215-.5343-.7042.0546-.3522.4797-.3218.686.0608 1.5179.1032 2.2767.1578 1.6514.0972 2.4468.255h.3886l.0546-.1579-.1336-.0971-.1032-.0972L6.973 9.8356l-2.55-1.6879-1.3356-.9714-.7225-.4918-.3643-.4614-.1578-1.0078.6557-.7225.8803.0607.2246.0607.8925.686 1.9064 1.4754 2.4893 1.8336.3643.3035.1457-.1032.0182-.0728-.164-.2733-1.3539-2.4467-1.445-2.4893-.6435-1.032-.17-.6194c-.0607-.255-.1032-.4674-.1032-.7285L6.287.1335 6.6997 0l.9957.1336.419.3642.6192 1.4147 1.0018 2.2282 1.5543 3.0296.4553.8985.2429.8318.091.255h.1579v-.1457l.1275-1.706.2368-2.0947.2307-2.6957.0789-.7589.3764-.9107.7468-.4918.5828.2793.4797.686-.0668.4433-.2853 1.8517-.5586 2.9021-.3643 1.9429h.2125l.2429-.2429.9835-1.3053 1.6514-2.0643.7286-.8196.85-.9046.5464-.4311h1.0321l.759 1.1293-.34 1.1657-1.0625 1.3478-.8804 1.1414-1.2628 1.7-.7893 1.36.0729.1093.1882-.0183 2.8535-.607 1.5421-.2794 1.8396-.3157.8318.3886.091.3946-.3278.8075-1.967.4857-2.3072.4614-3.4364.8136-.0425.0304.0486.0607 1.5482.1457.6618.0364h1.621l3.0175.2247.7892.522.4736.6376-.079.4857-1.2142.6193-1.6393-.3886-3.825-.9107-1.3113-.3279h-.1822v.1093l1.0929 1.0686 2.0035 1.8092 2.5075 2.3314.1275.5768-.3218.4554-.34-.0486-2.2039-1.6575-.85-.7468-1.9246-1.621h-.1275v.17l.4432.6496 2.3436 3.5214.1214 1.0807-.17.3521-.6071.2125-.6679-.1214-1.3721-1.9246L14.38 17.959l-1.1414-1.9428-.1397.079-.674 7.2552-.3156.3703-.7286.2793-.6071-.4614-.3218-.7468.3218-1.4753.3886-1.9246.3157-1.53.2853-1.9004.17-.6314-.0121-.0425-.1397.0182-1.4328 1.9672-2.1796 2.9446-1.7243 1.8456-.4128.164-.7164-.3704.0667-.6618.4008-.5889 2.386-3.0357 1.4389-1.882.929-1.0868-.0062-.1579h-.0546l-6.3385 4.1164-1.1293.1457-.4857-.4554.0608-.7467.2307-.2429 1.9064-1.3114Z\"/></svg>"
+        .Appearance => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"__C__\" stroke-width=\"1.9\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M12 2C17.5228 2 22 6.47715 22 12C22 17.5228 17.5228 22 12 22C6.47715 22 2 17.5228 2 12C2 6.47715 6.47715 2 12 2Z\"/><path d=\"M12 6C15.3138 6 18 8.6862 18 12C18 15.3138 15.3138 18 12 18Z\" fill=\"__C__\"/></svg>"
+        .Check => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"__C__\" stroke-width=\"2.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M5 12L9.66667 17L19 7\"/></svg>"
+        .More => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"__C__\"><circle cx=\"5\" cy=\"12\" r=\"2\"/><circle cx=\"12\" cy=\"12\" r=\"2\"/><circle cx=\"19\" cy=\"12\" r=\"2\"/></svg>"
+        .StatusTodo => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"14\" height=\"14\" viewBox=\"0 0 14 14\"><circle cx=\"7\" cy=\"7\" r=\"5.5\" stroke=\"__C__\" stroke-width=\"1.6\" fill=\"none\"/></svg>"
+        .StatusHalf => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"14\" height=\"14\" viewBox=\"0 0 14 14\"><circle cx=\"7\" cy=\"7\" r=\"5.5\" stroke=\"__C__\" stroke-width=\"1.6\" fill=\"none\"/><path d=\"M7 7V3.2a3.8 3.8 0 0 1 0 7.6Z\" fill=\"__C__\"/></svg>"
+        .StatusPaused => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"14\" height=\"14\" viewBox=\"0 0 14 14\"><circle cx=\"7\" cy=\"7\" r=\"6.2\" fill=\"__C__\"/><rect x=\"4.7\" y=\"4.2\" width=\"1.7\" height=\"5.6\" rx=\"0.4\" fill=\"__BG__\"/><rect x=\"7.6\" y=\"4.2\" width=\"1.7\" height=\"5.6\" rx=\"0.4\" fill=\"__BG__\"/></svg>"
+        .StatusNeeds => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"14\" height=\"14\" viewBox=\"0 0 14 14\"><circle cx=\"7\" cy=\"7\" r=\"6.2\" fill=\"__C__\"/><rect x=\"6.2\" y=\"3.2\" width=\"1.6\" height=\"4.8\" rx=\"0.8\" fill=\"__BG__\"/><circle cx=\"7\" cy=\"10.1\" r=\"0.95\" fill=\"__BG__\"/></svg>"
+        .StatusClosed => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"14\" height=\"14\" viewBox=\"0 0 14 14\"><circle cx=\"7\" cy=\"7\" r=\"6.2\" fill=\"__C__\"/><path d=\"M4.2 7.1L6.1 9.0L9.8 5.2\" stroke=\"__BG__\" stroke-width=\"1.6\" stroke-linecap=\"round\" stroke-linejoin=\"round\" fill=\"none\"/></svg>"
+        .Folder => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"__C__\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M3 7C3 5.3431 4.3431 4 6 4L8.6716 4C9.202 4 9.7107 4.2107 10.0858 4.5858L11.4142 5.9142C11.7893 6.2893 12.298 6.5 12.8284 6.5L18 6.5C19.6569 6.5 21 7.8431 21 9.5L21 17C21 18.6569 19.6569 20 18 20L6 20C4.3431 20 3 18.6569 3 17Z\"/></svg>"
+        .Worktree => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"__C__\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M6 9V15C6 13.34315 7.34315 12 9 12H15C16.65685 12 18 10.65685 18 9M6 3C7.65685 3 9 4.34315 9 6C9 7.65685 7.65685 9 6 9C4.34315 9 3 7.65685 3 6C3 4.34315 4.34315 3 6 3ZM18 3C19.6569 3 21 4.34315 21 6C21 7.65685 19.6569 9 18 9C16.3431 9 15 7.65685 15 6C15 4.34315 16.3431 3 18 3ZM6 15C7.65685 15 9 16.3431 9 18C9 19.6569 7.65685 21 6 21C4.34315 21 3 19.6569 3 18C3 16.3431 4.34315 15 6 15Z\"/></svg>"
+        .Stop => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"__C__\"><rect x=\"6\" y=\"6\" width=\"12\" height=\"12\" rx=\"2.5\"/></svg>"
+        .External => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"__C__\" stroke-width=\"1.9\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M14 4H20V10M20 4L10 14M18 14V18C18 19.1046 17.1046 20 16 20H6C4.8954 20 4 19.1046 4 18V8C4 6.8954 4.8954 6 6 6H10\"/></svg>"
+        .Codex => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"__C__\"><path d=\"M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z\"/></svg>"
+        .OpenCode => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"64 64 384 384\" fill=\"none\"><path d=\"M320 224V352H192V224H320Z\" fill=\"__C__\" fill-opacity=\"0.32\"/><path fill-rule=\"evenodd\" d=\"M384 416H128V96H384V416ZM320 160H192V352H320V160Z\" fill=\"__C__\"/></svg>"
+        .Cursor => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"__C__\" fill-rule=\"evenodd\"><path d=\"M11.503.131 1.891 5.678a.84.84 0 0 0-.42.726v11.188c0 .3.162.575.42.724l9.609 5.55a1 1 0 0 0 .998 0l9.61-5.55a.84.84 0 0 0 .42-.724V6.404a.84.84 0 0 0-.42-.726L12.497.131a1.01 1.01 0 0 0-.996 0M2.657 6.338h18.55c.263 0 .43.287.297.515L12.23 22.918c-.062.107-.229.064-.229-.06V12.335a.59.59 0 0 0-.295-.51l-9.11-5.257c-.109-.063-.064-.23.061-.23\"/></svg>"
+        .Antigravity => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"8 10 96 96\"><defs><linearGradient id=\"agh\" x1=\"26\" y1=\"28\" x2=\"86\" y2=\"28\" gradientUnits=\"userSpaceOnUse\"><stop offset=\"0%\" stop-color=\"#00B95C\"/><stop offset=\"42%\" stop-color=\"#FBBC04\"/><stop offset=\"78%\" stop-color=\"#FC413D\"/><stop offset=\"100%\" stop-color=\"#EA4335\"/></linearGradient><linearGradient id=\"agv\" x1=\"56\" y1=\"18\" x2=\"56\" y2=\"66\" gradientUnits=\"userSpaceOnUse\"><stop offset=\"0%\" stop-color=\"#3186FF\" stop-opacity=\"0\"/><stop offset=\"55%\" stop-color=\"#3186FF\" stop-opacity=\"0.72\"/><stop offset=\"85%\" stop-color=\"#3186FF\" stop-opacity=\"1\"/><stop offset=\"100%\" stop-color=\"#3186FF\" stop-opacity=\"1\"/></linearGradient></defs><path d=\"M89.6992 93.695C94.3659 97.195 101.366 94.8617 94.9492 88.445C75.6992 69.7783 79.7825 18.445 55.8659 18.445C31.9492 18.445 36.0325 69.7783 16.7825 88.445C9.78251 95.445 17.3658 97.195 22.0325 93.695C40.1159 81.445 38.9492 59.8617 55.8659 59.8617C72.7825 59.8617 71.6159 81.445 89.6992 93.695Z\" fill=\"url(#agh)\"/><path d=\"M89.6992 93.695C94.3659 97.195 101.366 94.8617 94.9492 88.445C75.6992 69.7783 79.7825 18.445 55.8659 18.445C31.9492 18.445 36.0325 69.7783 16.7825 88.445C9.78251 95.445 17.3658 97.195 22.0325 93.695C40.1159 81.445 38.9492 59.8617 55.8659 59.8617C72.7825 59.8617 71.6159 81.445 89.6992 93.695Z\" fill=\"url(#agv)\"/></svg>"
+        .Copilot => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"__C__\"><path d=\"M23.922 16.997C23.061 18.492 18.063 22.02 12 22.02 5.937 22.02.939 18.492.078 16.997A.641.641 0 0 1 0 16.741v-2.869a.883.883 0 0 1 .053-.22c.372-.935 1.347-2.292 2.605-2.656.167-.429.414-1.055.644-1.517a10.098 10.098 0 0 1-.052-1.086c0-1.331.282-2.499 1.132-3.368.397-.406.89-.717 1.474-.952C7.255 2.937 9.248 1.98 11.978 1.98c2.731 0 4.767.957 6.166 2.093.584.235 1.077.546 1.474.952.85.869 1.132 2.037 1.132 3.368 0 .368-.014.733-.052 1.086.23.462.477 1.088.644 1.517 1.258.364 2.233 1.721 2.605 2.656a.841.841 0 0 1 .053.22v2.869a.641.641 0 0 1-.078.256Zm-11.75-5.992h-.344a4.359 4.359 0 0 1-.355.508c-.77.947-1.918 1.492-3.508 1.492-1.725 0-2.989-.359-3.782-1.259a2.137 2.137 0 0 1-.085-.104L4 11.746v6.585c1.435.779 4.514 2.179 8 2.179 3.486 0 6.565-1.4 8-2.179v-6.585l-.098-.104s-.033.045-.085.104c-.793.9-2.057 1.259-3.782 1.259-1.59 0-2.738-.545-3.508-1.492a4.359 4.359 0 0 1-.355-.508Zm2.328 3.25c.549 0 1 .451 1 1v2c0 .549-.451 1-1 1-.549 0-1-.451-1-1v-2c0-.549.451-1 1-1Zm-5 0c.549 0 1 .451 1 1v2c0 .549-.451 1-1 1-.549 0-1-.451-1-1v-2c0-.549.451-1 1-1Zm3.313-6.185c.136 1.057.403 1.913.878 2.497.442.544 1.134.938 2.344.938 1.573 0 2.292-.337 2.657-.751.384-.435.558-1.15.558-2.361 0-1.14-.243-1.847-.705-2.319-.477-.488-1.319-.862-2.824-1.025-1.487-.161-2.192.138-2.533.529-.269.307-.437.808-.438 1.578v.021c0 .265.021.562.063.893Zm-1.626 0c.042-.331.063-.628.063-.894v-.02c-.001-.77-.169-1.271-.438-1.578-.341-.391-1.046-.69-2.533-.529-1.505.163-2.347.537-2.824 1.025-.462.472-.705 1.179-.705 2.319 0 1.211.175 1.926.558 2.361.365.414 1.084.751 2.657.751 1.21 0 1.902-.394 2.344-.938.475-.584.742-1.44.878-2.497Z\"/></svg>"
+        .Home => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"__C__\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M4 10.5L12 4L20 10.5V19C20 19.5523 19.5523 20 19 20H14.5V14.5H9.5V20H5C4.4477 20 4 19.5523 4 19V10.5Z\"/></svg>"
+    }
+}
+
+pub fn icon_svg(kind: IconKind, color_hex: str, bg_hex: str) -> str {
+    let s = std.text.replace(icon_svg_template(kind), "__C__", color_hex)
+    std.text.replace(s, "__BG__", bg_hex)
+}
+
+fn upload_svg(mut win: ui.Window, markup: str, size_px: u64) -> ui.ImageId needs { ui.WindowHost } {
+    let surf = svg.render(markup, size_px, size_px) catch {
+        svg.Error.CanvasTooLarge => return ui.ImageId.none()
+        svg.Error.InvalidDimension => return ui.ImageId.none()
+        svg.Error.LimitExceeded => return ui.ImageId.none()
+    }
+    win.upload_image(surf.pixels.view_of(), surf.width, surf.height)
+}
+
+priv fn anvil_color_slot_index(color: AnvilColor) -> u64 {
+    match color {
+        .Ink => 0u64
+        .Clay => 1u64
+        .Moss => 2u64
+        .Sky => 3u64
+        .Violet => 4u64
+    }
+}
+
+priv fn anvil_slot_index(pose: AnvilPose, color: AnvilColor) -> u64 {
+    let p_ix: u64 = match pose {
+        .Idle => 0u64
+        .Asking => 1u64
+        .Working => 2u64
+    }
+    p_ix * 5u64 + anvil_color_slot_index(color)
+}
+
+pub struct IconAtlas {
+    pub loaded: bool
+    pub theme_mode: ThemeMode
+    // 15 anvils: pose (0=Idle,1=Asking,2=Working) * 5 + color (0=Ink,1=Clay,2=Moss,3=Sky,4=Violet)
+    pub anvils: [ui.ImageId; 15]
+    // 5 blank anvil bodies (no baked eyes/sparks) for hybrid GPU eye/spark overlays
+    pub anvil_bodies: [ui.ImageId; 5]
+    // UI icons
+    pub sidebar_collapse: ui.ImageId
+    pub sidebar_expand: ui.ImageId
+    pub sidebar_right: ui.ImageId
+    pub inbox: ui.ImageId
+    pub search: ui.ImageId
+    pub folder_plus: ui.ImageId
+    pub plus: ui.ImageId
+    pub settings: ui.ImageId
+    pub board: ui.ImageId
+    pub bolt: ui.ImageId
+    pub terminal: ui.ImageId
+    pub chevron_down: ui.ImageId
+    pub chevron_right: ui.ImageId
+    pub chevron_left: ui.ImageId
+    pub close: ui.ImageId
+    pub arrow_up_muted: ui.ImageId
+    pub arrow_up_on: ui.ImageId
+    pub computer: ui.ImageId
+    pub clock: ui.ImageId
+    pub pull_request: ui.ImageId
+    pub branch: ui.ImageId
+    pub chat: ui.ImageId
+    pub claude: ui.ImageId
+    pub appearance: ui.ImageId
+    pub check_success: ui.ImageId
+    pub more: ui.ImageId
+    pub status_todo: ui.ImageId
+    pub status_half: ui.ImageId
+    pub status_paused: ui.ImageId
+    pub status_needs: ui.ImageId
+    pub status_closed: ui.ImageId
+    pub folder: ui.ImageId
+    pub worktree: ui.ImageId
+    pub stop_on: ui.ImageId
+    pub external: ui.ImageId
+    pub codex: ui.ImageId
+    pub opencode: ui.ImageId
+    pub cursor: ui.ImageId
+    pub antigravity: ui.ImageId
+    pub copilot: ui.ImageId
+    pub home: ui.ImageId
+}
+
+pub fn IconAtlas.empty() -> IconAtlas {
+    let n = ui.ImageId.none()
+    IconAtlas {
+        loaded: false,
+        theme_mode: .Light,
+        anvils: [n, n, n, n, n, n, n, n, n, n, n, n, n, n, n],
+        anvil_bodies: [n, n, n, n, n],
+        sidebar_collapse: n, sidebar_expand: n, sidebar_right: n, inbox: n,
+        search: n, folder_plus: n, plus: n, settings: n, board: n, bolt: n,
+        terminal: n, chevron_down: n, chevron_right: n, chevron_left: n,
+        close: n, arrow_up_muted: n, arrow_up_on: n, computer: n, clock: n,
+        pull_request: n, branch: n, chat: n, claude: n, appearance: n,
+        check_success: n, more: n, status_todo: n, status_half: n,
+        status_paused: n, status_needs: n, status_closed: n, folder: n,
+        worktree: n, stop_on: n, external: n,
+        codex: n, opencode: n, cursor: n, antigravity: n, copilot: n, home: n,
+    }
+}
+
+pub fn IconAtlas.anvil_id(atlas: IconAtlas, pose: AnvilPose, color: AnvilColor) -> ui.ImageId {
+    atlas.anvils[anvil_slot_index(pose, color)]
+}
+
+pub fn IconAtlas.anvil_body_id(atlas: IconAtlas, color: AnvilColor) -> ui.ImageId {
+    atlas.anvil_bodies[anvil_color_slot_index(color)]
+}
+
+pub fn IconAtlas.upload(mut win: ui.Window, mode: ThemeMode) -> IconAtlas needs { ui.WindowHost } {
+    let fg = match mode { .Light => "#5d5d66", .Dark => "#b8b0a6" }
+    let fg_muted = match mode { .Light => "#76716a", .Dark => "#9e968d" }
+    let fg_on = match mode { .Light => "#ffffff", .Dark => "#141414" }
+    let fg_surface = match mode { .Light => "#ffffff", .Dark => "#141414" }
+    let fg_success = match mode { .Light => "#2b9a66", .Dark => "#3dd68c" }
+    let fg_todo = match mode { .Light => "#8f8c86", .Dark => "#9b9b9b" }
+    let fg_working = match mode { .Light => "#5d5d66", .Dark => "#c6beb4" }
+    let fg_paused = match mode { .Light => "#706c66", .Dark => "#9e968d" }
+    let fg_needs = match mode { .Light => "#1b130e", .Dark => "#f5f5f5" }
+    let fg_closed = match mode { .Light => "#a8a49e", .Dark => "#6c6c6c" }
+
+    IconAtlas {
+        loaded: true,
+        theme_mode: mode,
+        anvils: [
+            upload_svg(mut win, anvil_svg(.Idle, .Ink, mode), ANVIL_ATLAS_PX),
+            upload_svg(mut win, anvil_svg(.Idle, .Clay, mode), ANVIL_ATLAS_PX),
+            upload_svg(mut win, anvil_svg(.Idle, .Moss, mode), ANVIL_ATLAS_PX),
+            upload_svg(mut win, anvil_svg(.Idle, .Sky, mode), ANVIL_ATLAS_PX),
+            upload_svg(mut win, anvil_svg(.Idle, .Violet, mode), ANVIL_ATLAS_PX),
+            upload_svg(mut win, anvil_svg(.Asking, .Ink, mode), ANVIL_ATLAS_PX),
+            upload_svg(mut win, anvil_svg(.Asking, .Clay, mode), ANVIL_ATLAS_PX),
+            upload_svg(mut win, anvil_svg(.Asking, .Moss, mode), ANVIL_ATLAS_PX),
+            upload_svg(mut win, anvil_svg(.Asking, .Sky, mode), ANVIL_ATLAS_PX),
+            upload_svg(mut win, anvil_svg(.Asking, .Violet, mode), ANVIL_ATLAS_PX),
+            upload_svg(mut win, anvil_svg(.Working, .Ink, mode), ANVIL_ATLAS_PX),
+            upload_svg(mut win, anvil_svg(.Working, .Clay, mode), ANVIL_ATLAS_PX),
+            upload_svg(mut win, anvil_svg(.Working, .Moss, mode), ANVIL_ATLAS_PX),
+            upload_svg(mut win, anvil_svg(.Working, .Sky, mode), ANVIL_ATLAS_PX),
+            upload_svg(mut win, anvil_svg(.Working, .Violet, mode), ANVIL_ATLAS_PX),
+        ],
+        anvil_bodies: [
+            upload_svg(mut win, anvil_body_svg(.Ink, mode), ANVIL_ATLAS_PX),
+            upload_svg(mut win, anvil_body_svg(.Clay, mode), ANVIL_ATLAS_PX),
+            upload_svg(mut win, anvil_body_svg(.Moss, mode), ANVIL_ATLAS_PX),
+            upload_svg(mut win, anvil_body_svg(.Sky, mode), ANVIL_ATLAS_PX),
+            upload_svg(mut win, anvil_body_svg(.Violet, mode), ANVIL_ATLAS_PX),
+        ],
+        sidebar_collapse: upload_svg(mut win, icon_svg(.SidebarCollapse, fg, fg_surface), ICON_ATLAS_PX),
+        sidebar_expand: upload_svg(mut win, icon_svg(.SidebarExpand, fg, fg_surface), ICON_ATLAS_PX),
+        sidebar_right: upload_svg(mut win, icon_svg(.SidebarRight, fg, fg_surface), ICON_ATLAS_PX),
+        inbox: upload_svg(mut win, icon_svg(.Inbox, fg, fg_surface), ICON_ATLAS_PX),
+        search: upload_svg(mut win, icon_svg(.Search, fg, fg_surface), ICON_ATLAS_PX),
+        folder_plus: upload_svg(mut win, icon_svg(.FolderPlus, fg, fg_surface), ICON_ATLAS_PX),
+        plus: upload_svg(mut win, icon_svg(.Plus, fg, fg_surface), ICON_ATLAS_PX),
+        settings: upload_svg(mut win, icon_svg(.Settings, fg, fg_surface), ICON_ATLAS_PX),
+        board: upload_svg(mut win, icon_svg(.Board, fg, fg_surface), ICON_ATLAS_PX),
+        bolt: upload_svg(mut win, icon_svg(.Bolt, fg, fg_surface), ICON_ATLAS_PX),
+        terminal: upload_svg(mut win, icon_svg(.Terminal, fg, fg_surface), ICON_ATLAS_PX),
+        chevron_down: upload_svg(mut win, icon_svg(.ChevronDown, fg_muted, fg_surface), ICON_ATLAS_PX),
+        chevron_right: upload_svg(mut win, icon_svg(.ChevronRight, fg_muted, fg_surface), ICON_ATLAS_PX),
+        chevron_left: upload_svg(mut win, icon_svg(.ChevronLeft, fg_muted, fg_surface), ICON_ATLAS_PX),
+        close: upload_svg(mut win, icon_svg(.Close, fg, fg_surface), ICON_ATLAS_PX),
+        arrow_up_muted: upload_svg(mut win, icon_svg(.ArrowUp, fg_muted, fg_surface), ICON_ATLAS_PX),
+        arrow_up_on: upload_svg(mut win, icon_svg(.ArrowUp, fg_on, fg_surface), ICON_ATLAS_PX),
+        computer: upload_svg(mut win, icon_svg(.Computer, fg_muted, fg_surface), ICON_ATLAS_PX),
+        clock: upload_svg(mut win, icon_svg(.Clock, fg_muted, fg_surface), ICON_ATLAS_PX),
+        pull_request: upload_svg(mut win, icon_svg(.PullRequest, fg_muted, fg_surface), ICON_ATLAS_PX),
+        branch: upload_svg(mut win, icon_svg(.Branch, fg_muted, fg_surface), ICON_ATLAS_PX),
+        chat: upload_svg(mut win, icon_svg(.Chat, fg_muted, fg_surface), ICON_ATLAS_PX),
+        claude: upload_svg(mut win, icon_svg(.Claude, CLAUDE_ACCENT_HEX, fg_surface), ICON_ATLAS_PX),
+        appearance: upload_svg(mut win, icon_svg(.Appearance, fg_muted, fg_surface), ICON_ATLAS_PX),
+        check_success: upload_svg(mut win, icon_svg(.Check, fg_success, fg_surface), ICON_ATLAS_PX),
+        more: upload_svg(mut win, icon_svg(.More, fg_muted, fg_surface), ICON_ATLAS_PX),
+        status_todo: upload_svg(mut win, icon_svg(.StatusTodo, fg_todo, fg_surface), ICON_ATLAS_PX),
+        status_half: upload_svg(mut win, icon_svg(.StatusHalf, fg_working, fg_surface), ICON_ATLAS_PX),
+        status_paused: upload_svg(mut win, icon_svg(.StatusPaused, fg_paused, fg_surface), ICON_ATLAS_PX),
+        status_needs: upload_svg(mut win, icon_svg(.StatusNeeds, fg_needs, fg_surface), ICON_ATLAS_PX),
+        status_closed: upload_svg(mut win, icon_svg(.StatusClosed, fg_closed, fg_surface), ICON_ATLAS_PX),
+        folder: upload_svg(mut win, icon_svg(.Folder, fg_muted, fg_surface), ICON_ATLAS_PX),
+        worktree: upload_svg(mut win, icon_svg(.Worktree, fg_muted, fg_surface), ICON_ATLAS_PX),
+        stop_on: upload_svg(mut win, icon_svg(.Stop, "#ffffff", fg_surface), ICON_ATLAS_PX),
+        external: upload_svg(mut win, icon_svg(.External, fg_muted, fg_surface), ICON_ATLAS_PX),
+        codex: upload_svg(mut win, icon_svg(.Codex, fg, fg_surface), ICON_ATLAS_PX),
+        opencode: upload_svg(mut win, icon_svg(.OpenCode, fg, fg_surface), ICON_ATLAS_PX),
+        cursor: upload_svg(mut win, icon_svg(.Cursor, fg, fg_surface), ICON_ATLAS_PX),
+        antigravity: upload_svg(mut win, icon_svg(.Antigravity, ANTIGRAVITY_ACCENT_HEX, fg_surface), ICON_ATLAS_PX),
+        copilot: upload_svg(mut win, icon_svg(.Copilot, fg, fg_surface), ICON_ATLAS_PX),
+        home: upload_svg(mut win, icon_svg(.Home, fg, fg_surface), ICON_ATLAS_PX),
+    }
+}
+
+pub fn IconAtlas.release(atlas: IconAtlas, mut win: ui.Window) needs { ui.WindowHost } {
+    if !atlas.loaded {
+        return
+    }
+    for id in atlas.anvils {
+        if !id.is_none() {
+            win.release_image(id)
+        }
+    }
+    for id in atlas.anvil_bodies {
+        if !id.is_none() {
+            win.release_image(id)
+        }
+    }
+    let ids: Vec<ui.ImageId> = [
+        atlas.sidebar_collapse, atlas.sidebar_expand, atlas.sidebar_right, atlas.inbox,
+        atlas.search, atlas.folder_plus, atlas.plus, atlas.settings, atlas.board, atlas.bolt,
+        atlas.terminal, atlas.chevron_down, atlas.chevron_right, atlas.chevron_left,
+        atlas.close, atlas.arrow_up_muted, atlas.arrow_up_on, atlas.computer, atlas.clock,
+        atlas.pull_request, atlas.branch, atlas.chat, atlas.claude, atlas.appearance,
+        atlas.check_success, atlas.more, atlas.status_todo, atlas.status_half,
+        atlas.status_paused, atlas.status_needs, atlas.status_closed, atlas.folder,
+        atlas.worktree, atlas.stop_on, atlas.external,
+        atlas.codex, atlas.opencode, atlas.cursor, atlas.antigravity, atlas.copilot, atlas.home,
+    ]
+    for id in ids {
+        if !id.is_none() {
+            win.release_image(id)
+        }
+    }
+}
+
+pub fn draw_icon<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    size: f32,
+    id: ui.ImageId,
+    fallback: str,
+    fallback_st: ui.StyleId,
+) {
+    if !id.is_none() {
+        v.image(key, ui.Size { w: size, h: size }, id)
+    } else {
+        v.text(key, fallback, fallback_st)
+    }
+}

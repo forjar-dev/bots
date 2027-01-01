@@ -1,0 +1,247 @@
+namespace daemon.chats
+
+fn open_test_env(prefix: str) -> (std.r#test.TempDir, daemon.storage.Paths, bsqlite.Database, str) needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, bsqlite.Error, daemon.bots.BotAlreadyExistsError, daemon.bots.InvalidBotInputError } {
+    let tmp = std.r#test.TempDir.with_prefix(prefix)?
+    errdefer { std.r#test.TempDir.close_quiet(move tmp) }
+    let paths = daemon.storage.Paths.at(tmp.path())
+    daemon.storage.prepare(paths)?
+    let db = daemon.storage.open(paths)?
+    errdefer bsqlite.Database.close(move db)
+    let bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+        bot_id: .Some("bot-1"),
+        name: "Forge",
+    }, "2026-12-30T14:00:00Z")?
+    (move tmp, paths, move db, bot.home_chat_id)
+}
+
+test "chat delete rejects Home Chat and reassigns tickets from secondary chat" {
+    provide { std.sys.Host } {
+        let (tmp, _paths, db, home_id) = open_test_env("forjar-chats-del-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-30T14:01:00Z"
+        let home_err = try {
+            let _ = delete_chat(mut db, home_id, now)?
+            false
+        } catch {
+            CannotDeleteHomeChatError { .. } => true
+            _ => ?
+        }
+        assert home_err
+
+        let created = create_chat(mut db, CreateChatParams { chat_id: .Some("chat-2"), bot_id: "bot-1", title: "Side work" }, now)?
+        assert !created.chat.is_home
+        let renamed = rename_chat(mut db, "chat-2", "Renamed work", now)?
+        assert renamed.chat.title == "Renamed work"
+        assert renamed.event.event_type == protocol.EVENT_CHAT_RENAMED
+
+        // Attach a ticket to the secondary chat.
+        let _ = db.exec_params(
+            "INSERT INTO tickets (ticket_id, number, bot_id, chat_id, title, status, priority, created_at, updated_at) VALUES ('t-42', 42, 'bot-1', 'chat-2', 'Keep me safe', 'working', 'high', ?1, ?1)",
+            [daemon.storage.text(now)],
+        )?
+
+        let deleted = delete_chat(mut db, "chat-2", now)?
+        assert deleted.reassigned_to_chat_id == home_id
+        assert deleted.reassigned_tickets == 1
+        assert deleted.event.event_type == protocol.EVENT_CHAT_DELETED
+
+        // Ticket must now point to Home Chat (zero orphans).
+        let t_rows = db.query("SELECT chat_id FROM tickets WHERE ticket_id = 't-42'")?
+        assert t_rows.len() == 1
+        assert daemon.storage.cell_text(t_rows, 0, 0) == home_id
+    }
+}
+
+test "chat send is idempotent by message_id and assigns monotonic block seq" {
+    provide { std.sys.Host } {
+        let (tmp, _paths, db, home_id) = open_test_env("forjar-chats-idem-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-30T14:02:00Z"
+        let (b1, dup1, ev1) = send_user_message(mut db, SendChatParams {
+            chat_id: home_id.clone(),
+            message_id: "msg-100",
+            text: "hello forge",
+        }, now)?
+        assert !dup1
+        assert b1.seq == 1
+        assert b1.kind == "UserText"
+        assert ev1.is_some()
+
+        // Duplicate send with same message_id returns existing block and emits NO new event.
+        let (b1_again, dup2, ev2) = send_user_message(mut db, SendChatParams {
+            chat_id: home_id.clone(),
+            message_id: "msg-100",
+            text: "hello forge retry",
+        }, now)?
+        assert dup2
+        assert b1_again.seq == 1
+        assert b1_again.block_id == "msg-100"
+        assert ev2.is_none()
+
+        // Next block gets seq 2.
+        let b2 = append_block(mut db, NewBlock {
+            chat_id: home_id.clone(),
+            block_id: "blk-2",
+            kind: "AssistantText",
+            payload_json: "{\"text\":\"hi\"}",
+            created_at: now.clone(),
+        })?
+        assert b2.block.seq == 2
+
+        let blocks = list_blocks(mut db, home_id.clone(), 0, 50)?
+        assert blocks.len() == 2
+        assert blocks[0].seq == 1
+        assert blocks[1].seq == 2
+
+        // Ephemeral delta event is never persisted in event_log.
+        let seq_before = daemon.storage.current_seq(mut db)?
+        let delta = make_delta_event(DeltaSpec {
+            chat_id: home_id,
+            block_id: "blk-stream",
+            text: "hel",
+            occurred_on: now.clone(),
+        })
+        assert delta.seq == 0
+        assert protocol.is_ephemeral_event(delta.event_type)
+        assert daemon.storage.current_seq(mut db)? == seq_before
+    }
+}
+
+test "chat create validates chat_id and rejects duplicates cleanly" {
+    provide { std.sys.Host } {
+        let (tmp, _paths, db, _home_id) = open_test_env("forjar-chats-idval-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-30T14:05:00Z"
+        let bad_ids = ["../../../../tmp/fb-fifo-escape", "a/b", "a\\b", "..", ".hidden", "-dash", "bad space"]
+        for cid in bad_ids {
+            let rejected = try {
+                let _ = create_chat(mut db, CreateChatParams { chat_id: .Some(cid.clone()), bot_id: "bot-1", title: "Bad" }, now)?
+                false
+            } catch {
+                InvalidChatInputError { .. } => true
+                _ => ?
+            }
+            assert rejected
+        }
+
+        let _ = create_chat(mut db, CreateChatParams { chat_id: .Some("chat-dup"), bot_id: "bot-1", title: "First" }, now)?
+        let dup_rejected = try {
+            let _ = create_chat(mut db, CreateChatParams { chat_id: .Some("chat-dup"), bot_id: "bot-1", title: "Second" }, now)?
+            false
+        } catch {
+            ChatAlreadyExistsError { chat_id } => chat_id == "chat-dup"
+            _ => ?
+        }
+        assert dup_rejected
+    }
+}
+
+test "list_blocks_page paginates recent tail before_seq and since_seq in ascending order" {
+    provide { std.sys.Host } {
+        let (tmp, _paths, db, home_id) = open_test_env("forjar-chats-page-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-30T14:10:00Z"
+        for i in 1..11 {
+            let _ = append_block(mut db, NewBlock {
+                chat_id: home_id.clone(),
+                block_id: "blk-p-$i",
+                kind: "AssistantText",
+                payload_json: "{\"text\":\"m$i\"}",
+                created_at: now.clone(),
+            })?
+        }
+
+        // Initial tail load returns the most recent `limit` blocks in ascending seq order.
+        let tail = list_blocks(mut db, home_id.clone(), 0, 3)?
+        assert tail.len() == 3
+        assert tail[0].seq == 8
+        assert tail[1].seq == 9
+        assert tail[2].seq == 10
+
+        // Backward scroll using before_seq returns preceding page in ascending seq order.
+        let prev = list_blocks_before(mut db, home_id.clone(), 8, 0, 3)?
+        assert prev.len() == 3
+        assert prev[0].seq == 5
+        assert prev[1].seq == 6
+        assert prev[2].seq == 7
+
+        // Forward pagination using since_seq returns next blocks in ascending seq order.
+        let fwd = list_blocks(mut db, home_id.clone(), 5, 3)?
+        assert fwd.len() == 3
+        assert fwd[0].seq == 6
+        assert fwd[1].seq == 7
+        assert fwd[2].seq == 8
+
+        // Backward compat JSON decode without before_seq defaults to 0.
+        let decoded = std.json.decode<ChatBlocksParams>("{\"chat_id\":\"c1\",\"since_seq\":2,\"limit\":10}")?
+        assert decoded.before_seq == 0
+        assert decoded.since_seq == 2
+        assert decoded.limit == 10
+
+        // Ephemeral thinking delta leaves `text` empty and carries `kind: "thinking"` and `thinking`.
+        let tdelta = make_thinking_delta_event(DeltaSpec {
+            chat_id: home_id,
+            block_id: "blk-t",
+            text: "reasoning step",
+            occurred_on: now,
+        })
+        assert tdelta.seq == 0
+        assert protocol.is_ephemeral_event(tdelta.event_type)
+        assert tdelta.payload_json.contains("\"text\":\"\"")
+        assert tdelta.payload_json.contains("\"kind\":\"thinking\"")
+        assert tdelta.payload_json.contains("\"thinking\":\"reasoning step\"")
+    }
+}
+
+test "deleting a chat migrates un-emitted worker_batches and pending_deliveries to the home chat" {
+    provide { std.sys.Host } {
+        let (tmp, _paths, db, home_id) = open_test_env("forjar-chats-del-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-31T13:05:00Z"
+        let bot_id = "bot-1"
+        let side = create_chat(mut db, CreateChatParams {
+            chat_id: .Some("chat-side-del"),
+            bot_id: bot_id.clone(),
+            title: "Side",
+        }, now)?.chat
+        let _ = db.exec("BEGIN IMMEDIATE;")?
+        let _ = daemon.storage.register_or_join_worker_batch_in_tx(mut db, daemon.storage.WorkerBatch {
+            batch_id: "b-side-del",
+            bot_id: bot_id.clone(),
+            chat_id: side.chat_id.clone(),
+            closed: false,
+            created_at: now.clone(),
+        })?
+        daemon.storage.enqueue_pending_delivery_in_tx(mut db, daemon.storage.PendingDelivery {
+            delivery_id: "dlv-side-del",
+            bot_id: bot_id.clone(),
+            chat_id: side.chat_id.clone(),
+            kind: "worker_batch",
+            payload_json: "{\"message\":\"still here\"}",
+            created_at: now.clone(),
+        })?
+        let _ = db.exec("COMMIT;")?
+
+        let _ = delete_chat(mut db, side.chat_id, now)?
+        let .Some(mb) = daemon.storage.get_worker_batch(mut db, "b-side-del")? else { assert false; return }
+        assert mb.chat_id == home_id
+        let .Some(md) = daemon.storage.get_pending_delivery(mut db, "dlv-side-del")? else { assert false; return }
+        assert md.chat_id == home_id
+        assert md.status == "pending"
+    }
+}

@@ -1,0 +1,402 @@
+/// Worker Detail view & shared 3×3 matrix activity glyph for Sidebar and Ticket `Work` card.
+namespace desktop.views
+
+pub fn worker_status_label(wire: str) -> str {
+    match desktop.state.normalize_worker_status_wire(wire) {
+        "starting" => "Starting"
+        "working" => "Working"
+        "waiting" => "Waiting"
+        "needs_you" => "Needs you"
+        "done" => "Done"
+        "failed" => "Failed"
+        "stopped" => "Stopped"
+        "sleeping" => "Sleeping"
+        "archived" => "Archived"
+        _ => "Working"
+    }
+}
+
+pub fn worker_is_running(wire: str) -> bool {
+    let n = desktop.state.normalize_worker_status_wire(wire)
+    n == "starting" || n == "working" || n == "waiting" || n == "needs_you"
+}
+
+fn worker_glyph_color(wire: str, p: desktop.theme.Palette) -> u32 {
+    match desktop.state.normalize_worker_status_wire(wire) {
+        "working" | "starting" => p.working
+        "needs_you" => p.waiting
+        "failed" => p.failed
+        "done" => p.success
+        "sleeping" => p.text_3
+        "stopped" | "archived" => p.text_4
+        _ => p.text_3
+    }
+}
+
+fn paint_matrix_glyph_static(mut c: ui.canvas.Ctx, status: str, color: ui.Color) {
+    let dot: f32 = 2.75
+    let gap: f32 = 1.375
+    let step = dot + gap
+    for row in 0..3 {
+        for col in 0..3 {
+            let active = match status {
+                "failed" => (row == col) || (row + col == 2)
+                "needs_you" => (col == 1) || (row == 2 && col == 1)
+                _ => ((row + col) % 2 == 0) || (row == 1 && col == 1)
+            }
+            let alpha: f32 = if active { 1.0 } else { 0.25 }
+            let x0 = col.to_f32() * step
+            let y0 = row.to_f32() * step
+            let p00 = ui.canvas.Pt.new(x0, y0)
+            let p10 = ui.canvas.Pt.new(x0 + dot, y0)
+            let p11 = ui.canvas.Pt.new(x0 + dot, y0 + dot)
+            let p01 = ui.canvas.Pt.new(x0, y0 + dot)
+            let ink = color.scale_alpha(alpha)
+            c.tri_solid(p00, p10, p11, ink, 0u32)
+            c.tri_solid(p00, p11, p01, ink, 0u32)
+        }
+    }
+}
+
+/// Paint-only diagonal wave using `ui.canvas.Drift.Breathe` — ZERO `draw` rebuilds per frame.
+fn paint_matrix_glyph_breathe(mut c: ui.canvas.Ctx, status: str, color: ui.Color) {
+    let dot: f32 = 2.75
+    let gap: f32 = 1.375
+    let step = dot + gap
+    for row in 0..3 {
+        for col in 0..3 {
+            let active = match status {
+                "needs_you" => (col == 1) || (row == 2 && col == 1)
+                _ => ((row + col) % 2 == 0) || (row == 1 && col == 1)
+            }
+            let diag: u64 = row + col
+            let period_ns: u64 = 1_100_000_000u64 + diag * 180_000_000u64
+            let base_alpha: f32 = if active { 1.0 } else { 0.35 }
+            let low: f32 = if active { 0.32 } else { 0.12 }
+            let x0 = col.to_f32() * step
+            let yc = row.to_f32() * step + dot * 0.5
+            let st = ui.canvas.StrokeStyle {
+                width: dot,
+                ink: color.scale_alpha(base_alpha),
+                drift: .Breathe { period_ns, low },
+            }
+            c.line(ui.canvas.Pt.new(x0, yc), ui.canvas.Pt.new(x0 + dot, yc), st)
+        }
+    }
+}
+
+/// Renders the 3×3 matrix activity glyph for `working`/`starting`/`needs_you`/`failed` workers,
+/// using paint-only GPU `Drift.Breathe` for active states under `MotionPref.Full`, or crisp static
+/// icons (`✓` done, `■` stopped, `◷` sleeping) for inactive workers.
+pub fn draw_worker_glyph_motion(
+    mut v: ui.View<Msg>,
+    key: str,
+    status: str,
+    p: desktop.theme.Palette,
+    motion_pref: ui.MotionPref,
+) {
+    let norm = desktop.state.normalize_worker_status_wire(status)
+    let color_u32 = worker_glyph_color(norm, p)
+    if norm == "working" || norm == "starting" || norm == "needs_you" {
+        let ink = desktop.theme.color_of(color_u32)
+        if motion_pref == .Full {
+            v.canvas_static(key, ui.Size { w: 11.0, h: 11.0 }) { mut c =>
+                paint_matrix_glyph_breathe(mut c, norm, ink)
+            }
+        } else {
+            v.canvas_static(key, ui.Size { w: 11.0, h: 11.0 }) { mut c =>
+                paint_matrix_glyph_static(mut c, norm, ink)
+            }
+        }
+    } else if norm == "failed" {
+        let ink = desktop.theme.color_of(color_u32)
+        v.canvas_static(key, ui.Size { w: 11.0, h: 11.0 }) { mut c =>
+            paint_matrix_glyph_static(mut c, norm, ink)
+        }
+    } else {
+        let icon = match norm {
+            "done" => "✓"
+            "stopped" => "■"
+            "sleeping" => "◷"
+            "archived" => "·"
+            _ => "·"
+        }
+        let st = v.style(ui.Style {
+            color: .Some(desktop.theme.color_of(color_u32)),
+            font: ui_font(11.0, ui.FACE_MEDIUM, 1.0),
+        })
+        v.text(key, icon, st)
+    }
+}
+
+pub fn draw_worker_detail_view(s: desktop.state.AppState, p: desktop.theme.Palette, mut v: ui.View<Msg>) {
+    let .Some(wid) = s.board.selected_worker_id else {
+        draw_board_view(s, p, mut v)
+        return
+    }
+    let .Some(wix) = s.worker_index(wid) else {
+        draw_board_view(s, p, mut v)
+        return
+    }
+    let w = s.board.workers[wix]
+    let bot_name = ticket_bot_name(s, w.bot_id)
+    let chat_title = match s.chat_index(w.chat_id) {
+        .Some(cix) => s.sidebar.chats[cix].title.clone()
+        .None => "Home Chat"
+    }
+    let running = worker_is_running(w.status)
+
+    let linked_ticket: Option<desktop.state.TicketItem> = match w.ticket_id {
+        .Some(tid) => match s.ticket_index(tid) {
+            .Some(tix) => .Some(s.board.tickets[tix].clone())
+            .None => .None
+        }
+        .None => .None
+    }
+
+    let surface_st = v.style(ui.Style { bg: .Some(desktop.theme.color_of(p.surface)) })
+    let bar_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.surface)),
+        pad: ui.Insets {
+            left: if s.sidebar.collapsed { COLLAPSED_BAR_LEFT_PAD } else { 18.0 },
+            top: 6.0,
+            right: 18.0,
+            bottom: 6.0,
+            specified: true,
+        },
+    })
+    let sep_st = sep_st(mut v, p)
+    let card_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.card)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets.all(14.0),
+    })
+    let title_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text)), font: ui_font(13.5, ui.FACE_SEMIBOLD, 1.3) })
+    let body_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text_body)), font: ui_font(13.0, ui.FACE_REGULAR, 1.45) })
+    let label_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text_3)), font: ui_font(11.5, ui.FACE_MEDIUM, 1.3) })
+    let mono_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text_3)), font: ui_font(12.0, ui.FACE_MONO, 1.4) })
+    let btn_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 6.0,
+        pad: ui.Insets.xy(10.0, 5.0),
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.3),
+    })
+    let danger_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.failed)),
+        radius: 6.0,
+        pad: ui.Insets.xy(10.0, 5.0),
+        color: .Some(desktop.theme.color_of(p.ember_text_on)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.3),
+    })
+    let status_box_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(8.0, 2.0),
+    })
+    let status_lbl_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(worker_glyph_color(w.status, p))),
+        font: ui_font(11.0, ui.FACE_MEDIUM, 1.25),
+    })
+    let composer_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.composer_surface)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        corners: .Capsule,
+        shadow_blur: 20.0,
+        shadow_dy: 5.0,
+        shadow_alpha: if p.mode == .Dark { 0.35 } else { 0.08 },
+        pad: ui.Insets.xy(10.0, 6.0),
+    })
+
+    v.col("worker_detail_root", ui.Box { w: .Fill, h: .Fill, style: surface_st }) { mut v =>
+        // Breadcrumb bar: Bot > Chat > Worker title · status pill · Stop / Archive / Retry
+        v.row("wk_topbar", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, gap: 8.0, align: .Center, style: bar_st }) { mut v =>
+            v.button_styled("wk_bc_bot", bot_name, btn_st, .SelectBot { bot_id: w.bot_id.clone() })
+            v.text("wk_bc_s1", "›", label_st)
+            v.button_styled("wk_bc_chat", chat_title, btn_st, .SelectChatId { chat_id: w.chat_id.clone() })
+            v.text("wk_bc_s2", "›", label_st)
+            draw_worker_glyph_motion(mut v, "wk_hdr_glyph", w.status, p, s.motion_pref)
+            v.text("wk_bc_title", w.title, title_st)
+            v.row("wk_hdr_status_wrap", ui.Box { w: .Hug, h: .Hug, align: .Center, style: status_box_st }) { mut v =>
+                v.text("wk_hdr_status", worker_status_label(w.status), status_lbl_st)
+            }
+            v.spacer("wk_hdr_sp", .Fill, .Fixed { pt: 1.0 })
+            if running {
+                v.button_styled("wk_stop_btn", "Stop worker", danger_st, .StopWorker { worker_id: w.worker_id.clone() })
+            } else {
+                v.button_styled("wk_retry_btn", "Retry", btn_st, .RetryWorker { worker_id: w.worker_id.clone() })
+                if !w.archived {
+                    v.button_styled("wk_arch_btn", "Archive", btn_st, .ArchiveWorker { worker_id: w.worker_id.clone() })
+                }
+            }
+        }
+        v.rect("wk_hdr_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+
+        v.scroll("wk_stream_scroll", ui.Box { w: .Fill, h: .Fill, gap: 14.0, pad: ui.Insets.all(22.0) }) { mut v =>
+            // Collapsible Brief card (brief text, engine, project, branch)
+            v.col("wk_brief_card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+                v.row("wk_brief_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.text("wk_brief_lbl", "Brief", title_st)
+                    v.text("wk_brief_eng", "${desktop.state.cli_display_name(w.engine)} · ${display_model_label(w.model)}", label_st)
+                    if !w.branch.is_empty() {
+                        v.text("wk_brief_br", "· ${w.branch}", mono_st)
+                    }
+                    v.spacer("wk_brief_sp", .Fill, .Fixed { pt: 1.0 })
+                    v.button_styled("wk_brief_toggle", if w.brief_expanded { "Hide" } else { "Show" }, btn_st, .ToggleWorkerBrief { worker_id: w.worker_id.clone() })
+                }
+                if w.brief_expanded {
+                    let btxt = if w.brief.is_empty() { "No brief recorded." } else { w.brief }
+                    v.text("wk_brief_body", btxt, body_st)
+                    let has_profile = !w.profile_id.trim().is_empty() || !w.profile_snapshot_json.trim().is_empty()
+                    let has_perm = !w.effective_permission.trim().is_empty()
+                    let has_rev = !w.base_sha.trim().is_empty() || !w.subject_sha.trim().is_empty()
+                    let is_blind = w.context_mode.trim().lower() == "blind_review"
+                    let has_retry = !w.retry_of_worker_id.trim().is_empty()
+                    let has_stage = !w.stage_id.trim().is_empty()
+                    let has_review_src = !w.review_source_worker_id.trim().is_empty()
+                    if has_profile || has_perm || has_rev || is_blind || has_retry || has_stage || has_review_src {
+                        v.col("wk_brief_meta", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                            if has_profile {
+                                let pname = desktop.state.worker_profile_name_from_snapshot(w.profile_snapshot_json, w.profile_id)
+                                v.text("wk_brief_profile", "Profile: $pname", label_st)
+                            }
+                            if has_stage {
+                                let stage_name = s.ticket_stage_name(w.ticket_id, w.stage_id)
+                                v.text("wk_brief_stage", "Stage: $stage_name", label_st)
+                            }
+                            if has_review_src {
+                                let src_short = desktop.state.short_ref(w.review_source_worker_id, 8u64)
+                                v.text("wk_brief_review_src", "Review of $src_short", label_st)
+                            }
+                            if has_perm {
+                                let perm_lbl = if desktop.state.normalize_permission_wire(w.effective_permission) == "full" { "Full" } else { "Ask" }
+                                v.text("wk_brief_perm", "Permission: $perm_lbl", label_st)
+                            }
+                            if has_rev {
+                                let b7 = desktop.state.short_ref(w.base_sha, 7u64)
+                                let s7 = desktop.state.short_ref(w.subject_sha, 7u64)
+                                let rev_txt = if !b7.is_empty() && !s7.is_empty() {
+                                    "$b7..$s7"
+                                } else if !s7.is_empty() {
+                                    s7
+                                } else {
+                                    b7
+                                }
+                                v.text("wk_brief_rev", "Revision: $rev_txt", mono_st)
+                            }
+                            if is_blind {
+                                v.row("wk_brief_ctx_r", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                    v.text("wk_brief_ctx_l", "Context:", label_st)
+                                    draw_status_pill(mut v, "wk_brief_ctx_badge", "Blind review", p.fill_2, p.merged)
+                                }
+                            }
+                            if has_retry {
+                                let retry_short = desktop.state.short_ref(w.retry_of_worker_id, 8u64)
+                                v.text("wk_brief_retry", "Attempt: Retry of $retry_short", label_st)
+                            }
+                        }
+                    }
+                    if !w.repo_path.is_empty() {
+                        v.text("wk_brief_repo", "Project: ${w.repo_path}", label_st)
+                    }
+                    if !w.worktree_path.is_empty() {
+                        v.text("wk_brief_wt", "Worktree: ${w.worktree_path}", mono_st)
+                    }
+                }
+            }
+
+            // Tool / message stream
+            if !w.stream_lines.is_empty() {
+                v.col("wk_stream_card", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: card_st }) { mut v =>
+                    for i in 0..w.stream_lines.len() {
+                        v.text("wk_line_$i", w.stream_lines[i], mono_st)
+                    }
+                }
+            }
+
+            // Final summary card with Changes diff sheet trigger, linked #PR rows, Open <KEY>, Back to <Bot>
+            v.col("wk_summary_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+                v.text("wk_sum_lbl", "Summary", title_st)
+                let sum_txt = if w.summary.is_empty() {
+                    if running { "Worker is still running…" } else { "No summary recorded." }
+                } else {
+                    w.summary
+                }
+                v.text("wk_sum_body", sum_txt, body_st)
+
+                let changes_lbl = match s.board.worker_changes {
+                    .Some(ch) if ch.worker_id == w.worker_id => "Changes (${ch.files_count} files · +${ch.added} −${ch.deleted})"
+                    _ => "Changes"
+                }
+                v.row("wk_sum_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.button_styled("wk_changes_btn", changes_lbl, btn_st, .OpenWorkerChanges { worker_id: w.worker_id.clone() })
+                    if linked_ticket is .Some(lt) {
+                        v.button_styled("wk_open_ticket", "Open ${lt.key()}", btn_st, .OpenTicket { ticket_id: lt.ticket_id.clone() })
+                    }
+                    v.spacer("wk_sum_sp", .Fill, .Fixed { pt: 1.0 })
+                    v.button_styled("wk_back_bot", "Back to $bot_name", btn_st, .SelectBot { bot_id: w.bot_id.clone() })
+                }
+
+                if linked_ticket is .Some(lt) {
+                    if !lt.prs.is_empty() {
+                        let pr_pill_st = v.style(ui.Style {
+                            bg: .Some(desktop.theme.color_of(p.fill_1)),
+                            hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+                            border: .Some(desktop.theme.color_of(p.hairline)),
+                            border_w: 1.0,
+                            corners: .Capsule,
+                            pad: ui.Insets.xy(10.0, 4.0),
+                        })
+                        let pr_ic_fb = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text_3)), font: ui_font(11.0, ui.FACE_REGULAR, 1.0) })
+                        v.row("wk_prs_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                            for pi in 0..lt.prs.len() {
+                                let pr = lt.prs[pi]
+                                v.row("wk_pr_$pi", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center, style: pr_pill_st }) { mut v =>
+                                    v.on_click(.OpenPrProof { ticket_id: lt.ticket_id.clone(), repo: pr.repo.clone(), number: pr.number })
+                                    desktop.theme.draw_icon(mut v, "wk_pr_ic_$pi", 12.0, s.atlas.pull_request, "⌥", pr_ic_fb)
+                                    v.text("wk_pr_t_$pi", "PR #${pr.number} · ${if pr.title.is_empty() { pr.repo } else { pr.title }}", label_st)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Composer: Reply to worker (transparently resumes sleeping/archived worker)
+        v.col("wk_composer_outer", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 40.0, top: 8.0, right: 40.0, bottom: 18.0, specified: true } }) { mut v =>
+            let draft_st = bare_field_st(
+                mut v,
+                p,
+                s.board.worker_reply_draft.is_empty(),
+                ui.Insets.xy(6.0, 4.0),
+                ui_font(13.5, ui.FACE_REGULAR, 1.4),
+            )
+            let ph = if w.status == "sleeping" || w.archived { "Reply to resume worker" } else { "Reply to worker" }
+            let ic_fb = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text_3)), font: ui_font(12.0, ui.FACE_MEDIUM, 1.0) })
+            let has_reply = !s.board.worker_reply_draft.trim().is_empty()
+            let send_circle_st = v.style(ui.Style {
+                bg: .Some(if has_reply { desktop.theme.color_of(p.text) } else { desktop.theme.color_of(p.fill_2) }),
+                corners: .Circle,
+            })
+            v.row("wk_composer", ui.Box { w: .Fill, h: .Fixed { pt: 46.0 }, gap: 8.0, align: .Center, style: composer_st }) { mut v =>
+                v.field("wk_reply_preview", ph, s.board.worker_reply_draft, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: draft_st }, |move value| Msg.SetWorkerReplyDraft { value })
+                if has_reply {
+                    v.on_key(.Enter, ui.Mods {}, .SendWorkerReply { worker_id: w.worker_id.clone() })
+                }
+                v.row("wk_reply_send", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, style: send_circle_st }) { mut v =>
+                    if has_reply {
+                        v.on_click(.SendWorkerReply { worker_id: w.worker_id.clone() })
+                    }
+                    desktop.theme.draw_icon(mut v, "wk_reply_ic", 15.0, if has_reply { s.atlas.arrow_up_on } else { s.atlas.arrow_up_muted }, "↑", ic_fb)
+                }
+            }
+        }
+    }
+}

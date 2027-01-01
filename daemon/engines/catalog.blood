@@ -1,0 +1,805 @@
+/// Live multi-CLI model and capability discovery (`engine.catalog`).
+/// Each probe is bounded to 4 s, spends zero LLM tokens, and fails cleanly with explicit `auth_status`/`last_error`.
+namespace daemon.engines
+
+pub const CATALOG_PROBE_TIMEOUT_NS: u64 = 4_000_000_000
+pub const KNOWN_ENGINE_IDS: [str; 6] = ["claude", "codex", "opencode", "cursor-agent", "agy", "copilot"]
+
+pub fn engine_display_name(engine_id: str) -> str {
+    match engine_id.trim() {
+        "claude" => "Claude Code"
+        "codex" => "Codex"
+        "opencode" => "OpenCode"
+        "cursor-agent" => "Cursor"
+        "agy" => "Antigravity"
+        "copilot" => "Copilot"
+        other => other.clone()
+    }
+}
+
+pub fn engine_capabilities_for(engine_id: str) -> protocol.EngineCapabilitiesDto {
+    let caps = capabilities_for_engine(engine_id)
+    protocol.EngineCapabilitiesDto {
+        resume: caps.resume,
+        interrupt: caps.interrupt,
+        system_prompt: caps.system_prompt,
+        permissions: caps.permissions,
+        mcp_stdio: caps.mcp_stdio,
+        mcp_http: caps.mcp_http,
+    }
+}
+
+/// Static fallback models used ONLY when a CLI binary is installed but its live probe fails/times out.
+/// Always paired with a descriptive `last_error` so the UI stays honest.
+pub fn fallback_models_for(engine_id: str) -> Vec<protocol.EngineModelDto> {
+    match engine_id.trim() {
+        "claude" => [
+            protocol.EngineModelDto { id: "default", label: "CLI default", efforts: ["default", "low", "medium", "high"], default_effort: "default" },
+            protocol.EngineModelDto { id: "opus", label: "Opus", efforts: ["default", "low", "medium", "high"], default_effort: "default" },
+            protocol.EngineModelDto { id: "sonnet", label: "Sonnet", efforts: ["default", "low", "medium", "high"], default_effort: "default" },
+            protocol.EngineModelDto { id: "haiku", label: "Haiku", efforts: ["default", "low", "medium", "high"], default_effort: "default" },
+        ]
+        _ => [
+            protocol.EngineModelDto { id: "default", label: "Provider default", efforts: [], default_effort: "" },
+        ]
+    }
+}
+
+fn find_in_path_exec(path_value: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    if name.trim().is_empty() || path_value.is_empty() {
+        return .None
+    }
+    let parts = path_value.split(":")
+    for dir in parts {
+        let d = dir.trim()
+        if d.is_empty() {
+            continue
+        }
+        let candidate = if d.ends_with("/") { "$d$name" } else { "$d/$name" }
+        let ok = try {
+            let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(candidate))?
+            st.kind is .File && (st.mode & 0o111u16) != 0u16
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if ok {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+fn run_bounded_probe(
+    program: str,
+    args: [str],
+    stdin_payload: str,
+    effective_path: str,
+) -> (bool, str, str) needs { std.sys.Env, std.sys.Process } {
+    let env = engine_env_from_host([("PATH", effective_path.clone())])
+    let cmd = if stdin_payload.is_empty() {
+        std.sys.Command {
+            program: program.clone(),
+            args: args.to_vec(),
+            cwd: "/tmp",
+            env: .Some(env),
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: CATALOG_PROBE_TIMEOUT_NS,
+            raw_win_args: .None,
+        }
+    } else {
+        // Pipe stdin payload with bounded timeout via /bin/sh so the probe exits cleanly with zero orphans.
+        let sh_args: Vec<str> = ["-c", "p=\"$$1\"; prog=\"$$2\"; shift 2; printf '%s' \"$$p\" | exec \"$$prog\" \"$$@\"", "_", stdin_payload.clone(), program.clone()]
+        for a in args {
+            sh_args.push(a.clone())
+        }
+        std.sys.Command {
+            program: "/bin/sh",
+            args: sh_args,
+            cwd: "/tmp",
+            env: .Some(env),
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: CATALOG_PROBE_TIMEOUT_NS,
+            raw_win_args: .None,
+        }
+    }
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return (false, "", "probe failed or timed out")
+    }
+    (out.status == (std.sys.Exit.Code { code: 0 }), out.stdout, out.stderr)
+}
+
+fn is_jsonrpc_error_for(line: str, id: u64) -> bool {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("{") || !trimmed.contains("\"error\"") {
+        return false
+    }
+    let doc = std.json.decode<std.json.Value>(trimmed) catch {
+        std.json.Bad { .. } => return false
+    }
+    let expected_str = "$id"
+    match json_obj_get(doc, "id") {
+        .Some(v) => match v {
+            .Number { .. } => std.json.encode(v) == expected_str
+            .Str { value } => value == expected_str
+            _ => false
+        }
+        .None => false
+    }
+}
+
+struct AcpProbeSpec {
+    program: str
+    args: Vec<str>
+    req1: str
+    req2: str
+    effective_path: str
+    fifo_path: str
+}
+
+/// Two-step interactive ACP probe reusing `process.blood` (`spawn_child`/`say`/`drain_ready`/`close_child`).
+/// Required because `agy acp` and `opencode acp` exit on stdin EOF before replying to `session/new`.
+fn run_interactive_acp_probe(
+    spec: AcpProbeSpec,
+) -> (str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let poll = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { .. } => return ("", "could not open poll for catalog probe")
+    }
+    defer {
+        let _ = try {
+            std.sys.Poll.close(mut poll)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+    let env = engine_env_from_host([("PATH", spec.effective_path.clone())])
+    let cmd = std.sys.Command {
+        program: spec.program.clone(),
+        args: spec.args.clone(),
+        cwd: "/tmp",
+        env: .Some(env),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: CATALOG_PROBE_TIMEOUT_NS,
+        raw_win_args: .None,
+    }
+    let proc = try {
+        spawn_child(mut poll, "catalog-probe", 1u64, cmd, spec.fifo_path)?
+    } catch {
+        std.sys.IoError { .. } => return ("", "failed to spawn ACP catalog probe")
+        std.sys.Nonzero { .. } => return ("", "failed to prepare ACP catalog probe FIFO")
+    }
+    defer close_child(move proc, mut poll)
+
+    let _ = say(mut proc, spec.req1)
+    let deadline = std.sys.Clock.now() + CATALOG_PROBE_TIMEOUT_NS
+    let sent2 = false
+    let done = false
+    let collected = ""
+    while !done && std.sys.Clock.now() < deadline {
+        let drained = drain_ready(mut proc)
+        for line in drained.lines {
+            collected.push(line)
+            collected.push("\n")
+            if !sent2 && (is_jsonrpc_response_for(line, 1) || line.contains("\"agentCapabilities\"")) {
+                let _ = say(mut proc, spec.req2)
+                sent2 = true
+            } else if sent2 && (is_jsonrpc_response_for(line, 2) || is_jsonrpc_error_for(line, 2) || line.contains("\"availableModels\"") || line.contains("\"configOptions\"")) {
+                done = true
+                break
+            }
+        }
+        if done || (drained.ended && has_exited(mut proc)) {
+            break
+        }
+        let ready: Vec<std.sys.PollEvent> = []
+        let _ = try {
+            std.sys.Poll.wait(mut poll, mut ready, .Some(100_000_000))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+    let stderr_tail = child_stderr_tail(proc)
+    (collected, stderr_tail)
+}
+
+fn parse_version_line(stdout: str) -> str {
+    let lines = stdout.split("\n")
+    for l in lines {
+        let t = l.trim()
+        if !t.is_empty() {
+            return if t.len() > 64 { "${t[0..t.floor_char_boundary(64)]}" } else { t.clone() }
+        }
+    }
+    ""
+}
+
+fn json_str_field(obj: std.json.Value, key: str) -> str {
+    match json_obj_get(obj, key) {
+        .Some(std.json.Value.Str { value }) => value.trim()
+        _ => ""
+    }
+}
+
+fn json_str_array(obj: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(std.json.Value.List { items }) = json_obj_get(obj, key) else { return out }
+    for i in 0..items.len() {
+        let item = items.get(i)
+        match item {
+            std.json.Value.Str { value } => {
+                let t = value.trim()
+                if !t.is_empty() {
+                    out.push(t)
+                }
+            }
+            std.json.Value.Object { .. } => {
+                let slug = json_str_field(item, "effort")
+                let alt = if !slug.is_empty() { slug } else { json_str_field(item, "id") }
+                let alt2 = if !alt.is_empty() { alt } else { json_str_field(item, "value") }
+                if !alt2.is_empty() {
+                    out.push(alt2)
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Parses Claude Code `control_response` JSON line from `--input-format stream-json` init probe.
+pub fn parse_claude_catalog_models(stdout: str) -> Vec<protocol.EngineModelDto> {
+    let out: Vec<protocol.EngineModelDto> = []
+    let lines = stdout.split("\n")
+    for line in lines {
+        let t = line.trim()
+        if !t.contains("\"control_response\"") || !t.contains("\"models\"") {
+            continue
+        }
+        let doc = std.json.decode<std.json.Value>(t) catch {
+            std.json.Bad { .. } => continue
+        }
+        let .Some(resp) = json_obj_get(doc, "response") else { continue }
+        let inner = json_obj_get(resp, "response") ?? resp
+        let .Some(std.json.Value.List { items }) = json_obj_get(inner, "models") else { continue }
+        for i in 0..items.len() {
+            let item = items.get(i)
+            let id = json_str_field(item, "value")
+            let id2 = if !id.is_empty() { id } else { json_str_field(item, "id") }
+            if id2.is_empty() {
+                continue
+            }
+            let lbl = json_str_field(item, "displayName")
+            let lbl2 = if !lbl.is_empty() { lbl } else { json_str_field(item, "name") }
+            let lbl3 = if !lbl2.is_empty() { lbl2 } else { id2.clone() }
+            let efforts = json_str_array(item, "supportedEffortLevels")
+            let def_eff = if !efforts.is_empty() { "default" } else { "" }
+            out.push(protocol.EngineModelDto {
+                id: id2,
+                label: lbl3,
+                efforts,
+                default_effort: def_eff,
+            })
+        }
+        if !out.is_empty() {
+            return out
+        }
+    }
+    out
+}
+
+/// Parses `codex debug models` JSON output into `EngineModelDto` entries.
+pub fn parse_codex_catalog_models(stdout: str) -> Vec<protocol.EngineModelDto> {
+    let out: Vec<protocol.EngineModelDto> = []
+    let trimmed = stdout.trim()
+    if trimmed.is_empty() {
+        return out
+    }
+    let doc = std.json.decode<std.json.Value>(trimmed) catch {
+        std.json.Bad { .. } => return out
+    }
+    let items_list: Vec<std.json.Value> = []
+    match doc {
+        .Object { .. } => match json_obj_get(doc, "models") {
+            .Some(std.json.Value.List { items }) => {
+                for i in 0..items.len() {
+                    items_list.push(items.get(i).clone())
+                }
+            }
+            _ => return out
+        }
+        .List { items } => {
+            for i in 0..items.len() {
+                items_list.push(items.get(i).clone())
+            }
+        }
+        _ => return out
+    }
+    for item in items_list {
+        if json_str_field(item, "visibility").lower() == "hide" {
+            continue
+        }
+        let slug = json_str_field(item, "slug")
+        let id = if !slug.is_empty() { slug } else { json_str_field(item, "id") }
+        if id.is_empty() {
+            continue
+        }
+        let dname = json_str_field(item, "display_name")
+        let label = if !dname.is_empty() { dname } else { id.clone() }
+        let efforts = json_str_array(item, "supported_reasoning_levels")
+        let def_eff = json_str_field(item, "default_reasoning_level")
+        let def_eff2 = if !def_eff.is_empty() { def_eff } else if !efforts.is_empty() { "default" } else { "" }
+        out.push(protocol.EngineModelDto {
+            id,
+            label,
+            efforts,
+            default_effort: def_eff2,
+        })
+    }
+    out
+}
+
+/// Parses ACP `session/new` JSON-RPC response lines (`models.availableModels` and/or `configOptions`).
+/// Prefers `configOptions` entries over `availableModels` and deduplicates by model `id`.
+pub fn parse_acp_catalog_models(stdout: str) -> (Vec<protocol.EngineModelDto>, str) {
+    let config_models: Vec<protocol.EngineModelDto> = []
+    let avail_models: Vec<protocol.EngineModelDto> = []
+    let cursor_models: Vec<protocol.EngineModelDto> = []
+    let efforts: Vec<str> = []
+    let auth_err = ""
+    let lines = stdout.split("\n")
+    for line in lines {
+        let t = line.trim()
+        if t.is_empty() || !t.starts_with("{") {
+            continue
+        }
+        let low_line = t.lower()
+        if low_line.contains("authentication required") || low_line.contains("not authenticated") || low_line.contains("unauthorized") || low_line.contains("403") || low_line.contains("not logged in") {
+            auth_err = "Authentication required"
+        }
+        let doc = std.json.decode<std.json.Value>(t) catch {
+            std.json.Bad { .. } => continue
+        }
+        let .Some(res) = json_obj_get(doc, "result") else { continue }
+        // 1. ACP `models.availableModels[]` (used by Antigravity `agy acp`)
+        if json_obj_get(res, "models") is .Some(mobj) {
+            if json_obj_get(mobj, "availableModels") is .Some(std.json.Value.List { items }) {
+                for i in 0..items.len() {
+                    let item = items.get(i)
+                    let mid = json_str_field(item, "modelId")
+                    let mid2 = if !mid.is_empty() { mid } else { json_str_field(item, "id") }
+                    if mid2.is_empty() {
+                        continue
+                    }
+                    let name = json_str_field(item, "name")
+                    let label = if !name.is_empty() { name } else { mid2.clone() }
+                    avail_models.push(protocol.EngineModelDto { id: mid2, label, efforts: [], default_effort: "" })
+                }
+            }
+        }
+        // 2. ACP `configOptions[]` (used by OpenCode `opencode acp` and Antigravity `agy acp`)
+        if json_obj_get(res, "configOptions") is .Some(std.json.Value.List { items }) {
+            for i in 0..items.len() {
+                let opt = items.get(i)
+                let oid = json_str_field(opt, "id")
+                if oid == "thought_level" || oid == "variant" || oid == "reasoning" {
+                    if json_obj_get(opt, "options") is .Some(std.json.Value.List { items: opts }) {
+                        for j in 0..opts.len() {
+                            let o = opts.get(j)
+                            let val = json_str_field(o, "value")
+                            if !val.is_empty() && !efforts.contains(val) {
+                                efforts.push(val)
+                            }
+                        }
+                    }
+                }
+            }
+            for i in 0..items.len() {
+                let opt = items.get(i)
+                let oid = json_str_field(opt, "id")
+                if oid == "model" {
+                    if json_obj_get(opt, "options") is .Some(std.json.Value.List { items: opts }) {
+                        for j in 0..opts.len() {
+                            let o = opts.get(j)
+                            let val = json_str_field(o, "value")
+                            if val.is_empty() {
+                                continue
+                            }
+                            let name = json_str_field(o, "name")
+                            let label = if !name.is_empty() { name } else { val.clone() }
+                            config_models.push(protocol.EngineModelDto {
+                                id: val,
+                                label,
+                                efforts: efforts.clone(),
+                                default_effort: if !efforts.is_empty() { "default" } else { "" },
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        // 3. Cursor `cursor/list_available_models` response (`result.models[]`)
+        if json_obj_get(res, "models") is .Some(std.json.Value.List { items }) {
+            for i in 0..items.len() {
+                let item = items.get(i)
+                let mid = json_str_field(item, "id")
+                let mid2 = if !mid.is_empty() { mid } else { json_str_field(item, "modelId") }
+                if mid2.is_empty() {
+                    continue
+                }
+                let name = json_str_field(item, "name")
+                let label = if !name.is_empty() { name } else { mid2.clone() }
+                cursor_models.push(protocol.EngineModelDto { id: mid2, label, efforts: [], default_effort: "" })
+            }
+        }
+    }
+    // Prefer configOptions (carries effort options), then merge remaining unique availableModels/cursor models.
+    let models: Vec<protocol.EngineModelDto> = []
+    let seen_ids: Vec<str> = []
+    for m in config_models {
+        if !seen_ids.contains(m.id) {
+            seen_ids.push(m.id.clone())
+            models.push(m.clone())
+        }
+    }
+    for m in avail_models {
+        if !seen_ids.contains(m.id) {
+            seen_ids.push(m.id.clone())
+            models.push(m.clone())
+        }
+    }
+    for m in cursor_models {
+        if !seen_ids.contains(m.id) {
+            seen_ids.push(m.id.clone())
+            models.push(m.clone())
+        }
+    }
+    (models, auth_err)
+}
+
+fn is_auth_error_text(raw: str) -> bool {
+    let low = raw.lower()
+    low.contains("403")
+        || low.contains("unauthorized")
+        || low.contains("forbidden")
+        || low.contains("authentication required")
+        || low.contains("not authenticated")
+        || low.contains("not logged in")
+        || low.contains("sign in")
+}
+
+pub struct CatalogProbeContext {
+    pub effective_path: str
+    pub run_dir: str
+    pub now: str
+}
+
+pub struct CatalogProbeSpec {
+    pub program: str
+    pub args: Vec<str>
+    pub req1: str
+    pub req2: str
+    pub is_acp: bool
+    pub is_claude: bool
+}
+
+/// Finds an executable on `effective_path` following symlinks.
+pub fn find_engine_executable(effective_path: str, engine_id: str) -> Option<str> needs { std.sys.Fs } {
+    find_in_path_exec(effective_path, engine_id.trim())
+}
+
+/// Returns a `not_installed` catalog DTO when a CLI binary is missing from PATH.
+pub fn catalog_not_installed_dto(engine_id: str, now: str) -> protocol.EngineCatalogDto {
+    let eng = engine_id.trim()
+    protocol.EngineCatalogDto {
+        engine_id: eng,
+        display_name: engine_display_name(eng),
+        installed: false,
+        version: "",
+        auth_status: "not_installed",
+        models: [],
+        capabilities: engine_capabilities_for(eng),
+        refreshed_at: now.clone(),
+        last_error: "CLI '$eng' not found on PATH",
+    }
+}
+
+/// Parses the first non-empty line of `--version` output (max 64 bytes, char-boundary safe).
+pub fn catalog_parse_version(stdout: str) -> str {
+    parse_version_line(stdout)
+}
+
+/// Returns the non-blocking probe invocation spec for a single CLI engine.
+pub fn catalog_probe_spec(engine_id: str, exe_path: str) -> CatalogProbeSpec {
+    let eng = engine_id.trim()
+    match eng {
+        "claude" => CatalogProbeSpec {
+            program: exe_path.clone(),
+            args: ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--settings", "{\"disableAllHooks\":true}"],
+            req1: "{\"type\":\"control_request\",\"request_id\":\"models\",\"request\":{\"subtype\":\"initialize\"}}",
+            req2: "",
+            is_acp: false,
+            is_claude: true,
+        }
+        "codex" => CatalogProbeSpec {
+            program: exe_path.clone(),
+            args: ["debug", "models"],
+            req1: "",
+            req2: "",
+            is_acp: false,
+            is_claude: false,
+        }
+        "agy" | "opencode" => CatalogProbeSpec {
+            program: exe_path.clone(),
+            args: ["acp"],
+            req1: acp_initialize_line_for(1, eng),
+            req2: acp_session_new_line(2, "/tmp"),
+            is_acp: true,
+            is_claude: false,
+        }
+        "cursor-agent" => CatalogProbeSpec {
+            program: exe_path.clone(),
+            args: ["acp"],
+            req1: acp_initialize_line_for(1, eng),
+            req2: "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"cursor/list_available_models\",\"params\":{}}",
+            is_acp: true,
+            is_claude: false,
+        }
+        "copilot" => CatalogProbeSpec {
+            program: exe_path.clone(),
+            args: ["--acp"],
+            req1: acp_initialize_line_for(1, eng),
+            req2: acp_session_new_line(2, "/tmp"),
+            is_acp: true,
+            is_claude: false,
+        }
+        _ => CatalogProbeSpec {
+            program: exe_path.clone(),
+            args: [],
+            req1: "",
+            req2: "",
+            is_acp: false,
+            is_claude: false,
+        }
+    }
+}
+
+/// Returns `true` when an ACP probe line indicates `initialize` has succeeded and `req2` should be sent.
+pub fn catalog_should_send_req2(line: str) -> bool {
+    is_jsonrpc_response_for(line, 1) || line.contains("\"agentCapabilities\"")
+}
+
+/// Returns `true` when a probe output line completes model discovery for `engine_id`.
+pub fn catalog_is_done_line(engine_id: str, sent_req2: bool, line: str) -> bool {
+    let eng = engine_id.trim()
+    match eng {
+        "claude" => line.contains("\"control_response\"") && line.contains("\"models\"")
+        "agy" | "opencode" | "cursor-agent" | "copilot" =>
+            sent_req2 && (is_jsonrpc_response_for(line, 2) || is_jsonrpc_error_for(line, 2) || line.contains("\"availableModels\"") || line.contains("\"configOptions\""))
+        _ => false
+    }
+}
+
+/// Builds an honest `EngineCatalogDto` from raw probe stdout/stderr and exit status.
+pub fn build_catalog_dto(
+    engine_id: str,
+    version: str,
+    probe_ok: bool,
+    out: str,
+    err: str,
+    now: str,
+) -> protocol.EngineCatalogDto {
+    let eng = engine_id.trim()
+    let display_name = engine_display_name(eng)
+    let caps = engine_capabilities_for(eng)
+    match eng {
+        "claude" => {
+            let models = parse_claude_catalog_models(out)
+            let low_err = err.lower()
+            let auth = if low_err.contains("not logged in") || low_err.contains("invalid api key") || low_err.contains("authentication required") {
+                "sign_in_required"
+            } else if !models.is_empty() {
+                "connected"
+            } else if out.lower().contains("not logged in") || out.lower().contains("invalid api key") {
+                "sign_in_required"
+            } else {
+                "unknown"
+            }
+            if models.is_empty() {
+                return protocol.EngineCatalogDto {
+                    engine_id: eng,
+                    display_name,
+                    installed: true,
+                    version: version.clone(),
+                    auth_status: auth,
+                    models: fallback_models_for(eng),
+                    capabilities: caps,
+                    refreshed_at: now.clone(),
+                    last_error: if !err.trim().is_empty() { truncate_engine_detail(err, 160) } else { "Could not read live Claude model catalog" },
+                }
+            }
+            protocol.EngineCatalogDto {
+                engine_id: eng,
+                display_name,
+                installed: true,
+                version: version.clone(),
+                auth_status: auth,
+                models,
+                capabilities: caps,
+                refreshed_at: now.clone(),
+                last_error: "",
+            }
+        }
+        "codex" => {
+            let models = parse_codex_catalog_models(out)
+            let low_err = err.lower()
+            let auth = if low_err.contains("not logged in") || low_err.contains("unauthorized") || low_err.contains("sign in") {
+                "sign_in_required"
+            } else if probe_ok && !models.is_empty() {
+                "connected"
+            } else if out.lower().contains("not logged in") || out.lower().contains("unauthorized") {
+                "sign_in_required"
+            } else {
+                "unknown"
+            }
+            if models.is_empty() {
+                return protocol.EngineCatalogDto {
+                    engine_id: eng,
+                    display_name,
+                    installed: true,
+                    version: version.clone(),
+                    auth_status: auth,
+                    models: fallback_models_for(eng),
+                    capabilities: caps,
+                    refreshed_at: now.clone(),
+                    last_error: if !err.trim().is_empty() { truncate_engine_detail(err, 160) } else { "codex debug models returned no models" },
+                }
+            }
+            protocol.EngineCatalogDto {
+                engine_id: eng,
+                display_name,
+                installed: true,
+                version: version.clone(),
+                auth_status: auth,
+                models,
+                capabilities: caps,
+                refreshed_at: now.clone(),
+                last_error: "",
+            }
+        }
+        "agy" | "opencode" | "cursor-agent" => {
+            let (models, auth_err) = parse_acp_catalog_models(out)
+            let auth = if !auth_err.is_empty() {
+                "sign_in_required"
+            } else if !models.is_empty() {
+                "connected"
+            } else {
+                "unknown"
+            }
+            if models.is_empty() {
+                return protocol.EngineCatalogDto {
+                    engine_id: eng,
+                    display_name,
+                    installed: true,
+                    version: version.clone(),
+                    auth_status: auth,
+                    models: fallback_models_for(eng),
+                    capabilities: caps,
+                    refreshed_at: now.clone(),
+                    last_error: if !auth_err.is_empty() { auth_err } else if !err.trim().is_empty() { truncate_engine_detail(err, 160) } else { "No live model list advertised" },
+                }
+            }
+            protocol.EngineCatalogDto {
+                engine_id: eng,
+                display_name,
+                installed: true,
+                version: version.clone(),
+                auth_status: auth,
+                models,
+                capabilities: caps,
+                refreshed_at: now.clone(),
+                last_error: "",
+            }
+        }
+        "copilot" => {
+            let (models, auth_err) = parse_acp_catalog_models(out)
+            let err_is_auth = !auth_err.is_empty() || is_auth_error_text(err) || is_auth_error_text(out)
+            let auth = if err_is_auth {
+                "sign_in_required"
+            } else if !models.is_empty() {
+                "connected"
+            } else {
+                "unknown"
+            }
+            if models.is_empty() {
+                return protocol.EngineCatalogDto {
+                    engine_id: eng,
+                    display_name,
+                    installed: true,
+                    version: version.clone(),
+                    auth_status: auth,
+                    models: fallback_models_for(eng),
+                    capabilities: caps,
+                    refreshed_at: now.clone(),
+                    last_error: if err_is_auth {
+                        if !auth_err.is_empty() { auth_err } else if !err.trim().is_empty() { truncate_engine_detail(err, 160) } else { "Authentication required" }
+                    } else if !err.trim().is_empty() {
+                        truncate_engine_detail(err, 160)
+                    } else {
+                        "No live model list advertised"
+                    },
+                }
+            }
+            protocol.EngineCatalogDto {
+                engine_id: eng,
+                display_name,
+                installed: true,
+                version: version.clone(),
+                auth_status: auth,
+                models,
+                capabilities: caps,
+                refreshed_at: now.clone(),
+                last_error: "",
+            }
+        }
+        _ => protocol.EngineCatalogDto {
+            engine_id: eng,
+            display_name,
+            installed: true,
+            version: version.clone(),
+            auth_status: "unknown",
+            models: fallback_models_for(eng),
+            capabilities: caps,
+            refreshed_at: now.clone(),
+            last_error: "",
+        }
+    }
+}
+
+/// Probes a single CLI engine live with a 4 s timeout and returns an honest `EngineCatalogDto`.
+pub fn probe_engine_catalog(
+    engine_id: str,
+    ctx: CatalogProbeContext,
+) -> protocol.EngineCatalogDto needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let effective_path = ctx.effective_path.clone()
+    let run_dir = ctx.run_dir.clone()
+    let now = ctx.now.clone()
+    let eng = engine_id.trim()
+    let .Some(exe) = find_in_path_exec(effective_path, eng) else {
+        return catalog_not_installed_dto(eng, now)
+    }
+    let (_, ver_out, _) = run_bounded_probe(exe, ["--version"], "", effective_path)
+    let version = parse_version_line(ver_out)
+    let spec = catalog_probe_spec(eng, exe)
+    if eng == "claude" {
+        let init_req = "${spec.req1}\n"
+        let (ok, out, err) = run_bounded_probe(exe, spec.args.view_of(), init_req, effective_path)
+        return build_catalog_dto(eng, version, ok, out, err, now)
+    }
+    if eng == "codex" {
+        let (ok, out, err) = run_bounded_probe(exe, spec.args.view_of(), "", effective_path)
+        return build_catalog_dto(eng, version, ok, out, err, now)
+    }
+    if spec.is_acp {
+        let fifo_dir = if !run_dir.trim().is_empty() { run_dir.trim() } else { "/tmp" }
+        let tag = if eng == "cursor-agent" { "cursor" } else { eng.clone() }
+        let fifo_path = "$fifo_dir/fb-cat-${std.os.current_pid()}-${std.sys.Clock.now()}-$tag.fifo"
+        let (out, err) = run_interactive_acp_probe(AcpProbeSpec {
+            program: spec.program,
+            args: spec.args,
+            req1: spec.req1,
+            req2: spec.req2,
+            effective_path,
+            fifo_path,
+        })
+        return build_catalog_dto(eng, version, true, out, err, now)
+    }
+    build_catalog_dto(eng, version, false, "", "", now)
+}

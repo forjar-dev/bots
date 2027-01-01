@@ -1,0 +1,250 @@
+/// Durable writes that failed after their in-memory source was consumed. They stay queued, in order,
+/// until storage accepts them, so a busy or failing database delays them instead of losing them.
+namespace daemon.server
+
+enum DeferredWrite {
+    Block { entry: daemon.chats.NewBlock }
+    BlockUpdate { update: daemon.chats.BlockPayloadUpdate }
+    WorkerCompletion { params: daemon.workers.CompleteWorkerParams }
+    TurnBatches { chat_id: str, batch_id: str, turn_id: str }
+}
+
+/// The chat whose transcript order a write belongs to; `""` for writes with no order to keep.
+fn deferred_chat_id(write: DeferredWrite) -> str {
+    match write {
+        .Block { entry } => entry.chat_id.clone()
+        .BlockUpdate { update } => update.chat_id.clone()
+        .TurnBatches { chat_id, .. } => chat_id.clone()
+        .WorkerCompletion { .. } => ""
+    }
+}
+
+fn has_deferred_transcript_write(state: ServerState, chat_id: str) -> bool {
+    for write in state.deferred {
+        if deferred_chat_id(write) == chat_id {
+            return true
+        }
+    }
+    false
+}
+
+fn defer_write(
+    mut state: ServerState,
+    mut db: bsqlite.Database,
+    stage: str,
+    err: bsqlite.Error,
+    move write: DeferredWrite,
+) needs { std.sys.Fs, std.sys.Clock } {
+    isolate_background_failure(mut state, mut db, stage, err)
+    state.deferred.push(move write)
+}
+
+/// Appends a transcript block, behind the chat's earlier blocks when some are still waiting.
+fn record_block(
+    mut state: ServerState,
+    mut db: bsqlite.Database,
+    entry: daemon.chats.NewBlock,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if has_deferred_transcript_write(state, entry.chat_id) {
+        state.deferred.push(DeferredWrite.Block { entry: entry.clone() })
+        return
+    }
+    try {
+        append_and_broadcast(mut state, mut db, entry)?
+    } catch {
+        e => defer_write(mut state, mut db, "block chat=${entry.chat_id}", e, DeferredWrite.Block { entry: entry.clone() })
+    }
+}
+
+fn notice_block(chat_id: str, text: str) -> daemon.chats.NewBlock needs { std.sys.Clock, std.sys.Random } {
+    daemon.chats.NewBlock {
+        chat_id: chat_id.clone(),
+        block_id: daemon.bots.new_id("blk"),
+        kind: "SystemNotice",
+        payload_json: "{\"text\":${std.json.encode(text)}}",
+        created_at: daemon.storage.now_rfc3339(),
+    }
+}
+
+fn record_notice(
+    mut state: ServerState,
+    mut db: bsqlite.Database,
+    chat_id: str,
+    text: str,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    record_block(mut state, mut db, notice_block(chat_id, text))
+}
+
+fn apply_block_update(
+    mut state: ServerState,
+    mut db: bsqlite.Database,
+    update: daemon.chats.BlockPayloadUpdate,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if daemon.chats.update_block_payload(mut db, update)? is .Some(updated) {
+        broadcast_event(mut state, updated.event)
+    }
+}
+
+fn record_block_update(
+    mut state: ServerState,
+    mut db: bsqlite.Database,
+    update: daemon.chats.BlockPayloadUpdate,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if has_deferred_transcript_write(state, update.chat_id) {
+        state.deferred.push(DeferredWrite.BlockUpdate { update: update.clone() })
+        return
+    }
+    try {
+        apply_block_update(mut state, mut db, update)?
+    } catch {
+        e => defer_write(mut state, mut db, "block update chat=${update.chat_id}", e, DeferredWrite.BlockUpdate { update: update.clone() })
+    }
+}
+
+/// Completes the worker row, then announces it and hands its finished batch to the parent bot.
+fn announce_worker_completion(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    params: daemon.workers.CompleteWorkerParams,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+    let completed = try {
+        daemon.workers.complete_worker(mut db, params)?
+    } catch {
+        daemon.workers.WorkerNotFoundError { .. } | daemon.workers.InvalidWorkerInputError { .. } => return
+        err => fail err
+    }
+    for ev in completed.events {
+        broadcast_event(mut state, ev)
+    }
+    if completed.batch_completion is .Some(bc) {
+        // The delivery row committed with the worker, so the delivery sweep retries a failure here.
+        try {
+            deliver_batch_completion_now(mut state, mut children, mut db, mut poll, bc)?
+        } catch {
+            e => isolate_background_failure(mut state, mut db, "batch delivery ${params.worker_id}", e)
+        }
+    }
+}
+
+fn close_turn_batches_or_defer(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    chat_id: str,
+    closing_batch_id: Option<str>,
+    closing_turn_id: Option<str>,
+    now: str,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let batch_id = match closing_batch_id {
+        .Some(id) => id.clone()
+        .None => ""
+    }
+    let turn_id = match closing_turn_id {
+        .Some(id) => id.clone()
+        .None => ""
+    }
+    // The batch summary is a block too: it goes after the chat's text that is still waiting.
+    if (!batch_id.is_empty() || !turn_id.is_empty()) && has_deferred_transcript_write(state, chat_id) {
+        state.deferred.push(DeferredWrite.TurnBatches { chat_id: chat_id.clone(), batch_id: batch_id.clone(), turn_id: turn_id.clone() })
+        return
+    }
+    try {
+        close_turn_batches(mut state, mut children, mut db, mut poll, chat_id, closing_batch_id, closing_turn_id, now)?
+    } catch {
+        e => defer_write(mut state, mut db, "close turn batches chat=$chat_id", e, DeferredWrite.TurnBatches {
+            chat_id: chat_id.clone(),
+            batch_id: batch_id.clone(),
+            turn_id: turn_id.clone(),
+        })
+    }
+}
+
+fn apply_deferred_write(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    write: DeferredWrite,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+    match write {
+        .Block { entry } => {
+            // A block id already stored can never be inserted again: retrying it would hold the chat forever.
+            if daemon.chats.find_block_by_id(mut db, entry.chat_id, entry.block_id)?.is_none() {
+                append_and_broadcast(mut state, mut db, entry)?
+            }
+        }
+        .BlockUpdate { update } => apply_block_update(mut state, mut db, update)?
+        .WorkerCompletion { params } => {
+            // A worker resumed in the meantime has a new run: the old outcome no longer applies.
+            if state.engines.get_view(worker_engine_key(params.worker_id)).is_none() {
+                announce_worker_completion(mut state, mut children, mut db, mut poll, params)?
+            }
+        }
+        .TurnBatches { chat_id, batch_id, turn_id } => {
+            close_turn_batches(mut state, mut children, mut db, mut poll, chat_id, .Some(batch_id.clone()), .Some(turn_id.clone()), daemon.storage.now_rfc3339())?
+        }
+    }
+}
+
+/// Retries the queued writes in order. A chat's later blocks wait behind its first failing one.
+fn retry_deferred_writes(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let blocked_chats: Vec<str> = []
+    let ix: u64 = 0
+    while ix < state.deferred.len() {
+        let write = state.deferred[ix].clone()
+        let chat_id = deferred_chat_id(write)
+        if !chat_id.is_empty() && blocked_chats.contains(chat_id) {
+            ix += 1
+            continue
+        }
+        let written = try {
+            apply_deferred_write(mut state, mut children, mut db, mut poll, write)?
+            true
+        } catch {
+            e => {
+                isolate_background_failure(mut state, mut db, "deferred write", e)
+                false
+            }
+        }
+        if written {
+            let _ = try {
+                let _ = state.deferred.remove(ix)?
+                true
+            } catch {
+                std.NotFound { .. } => false
+            }
+        } else {
+            if !chat_id.is_empty() {
+                blocked_chats.push(chat_id)
+            }
+            ix += 1
+        }
+    }
+}
+
+/// Last attempt at transcript text before the daemon exits. Workers and batches are reconciled on the
+/// next startup, so only blocks would be lost.
+fn flush_deferred_transcript_on_shutdown(mut state: ServerState, mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock } {
+    for write in state.deferred {
+        try {
+            match write {
+                .Block { entry } => { let _ = daemon.chats.append_block(mut db, entry)? }
+                .BlockUpdate { update } => { let _ = daemon.chats.update_block_payload(mut db, update)? }
+                .WorkerCompletion { .. } | .TurnBatches { .. } => {}
+            }
+        } catch {
+            daemon.chats.ChatNotFoundError { chat_id } => daemon.storage.append_log(state.paths, "shutdown transcript flush: chat=$chat_id is gone")
+            daemon.chats.InvalidChatInputError { reason } => daemon.storage.append_log(state.paths, "shutdown transcript flush refused: $reason")
+            e => log_storage_failure(mut db, state.paths, "shutdown transcript flush", e)
+        }
+    }
+    state.deferred.clear()
+}

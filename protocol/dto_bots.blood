@@ -1,0 +1,246 @@
+namespace protocol
+
+// Bots
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BotDto {
+    pub bot_id: str
+    pub name: str
+    pub role: str = ""
+    pub folder: str = ""
+    pub instructions: str = ""
+    pub avatar_color: str = "ink"
+    pub avatar_pose: str = "idle"
+    pub engine: str = "claude"
+    pub model: str = ""
+    pub effort: str = "medium"
+    /// Empty string `""` (unset) inherits `[engine]`; explicit `"[]"` disables all worker CLIs.
+    pub worker_clis_json: str = ""
+    pub permission: str = "full"
+    pub pinned: bool = false
+    pub paused: bool = false
+    pub suggest_next_steps: bool = true
+    pub nightly_memory_review: bool = false
+    pub projects_json: str = "[]"
+    pub folders_json: str = "[]"
+    pub home_dir: str = ""
+    pub created_at: str = ""
+    pub updated_at: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CreateBotParams {
+    pub bot_id: Option<str> = .None
+    pub name: str
+    pub slug: Option<str> = .None
+    pub role: str = ""
+    pub folder: str = ""
+    pub instructions: str = ""
+    pub avatar_color: str = "ink"
+    pub avatar_pose: str = "idle"
+    pub engine: str = "claude"
+    pub model: str = ""
+    pub effort: str = "medium"
+    /// Empty string `""` (unset) inherits `[engine]`; explicit `"[]"` disables all worker CLIs.
+    pub worker_clis_json: str = ""
+    pub permission: str = "full"
+    pub pinned: bool = false
+    pub paused: bool = false
+    pub suggest_next_steps: bool = true
+    pub nightly_memory_review: bool = false
+    pub projects_json: str = "[]"
+    pub folders_json: str = "[]"
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct UpdateBotParams {
+    pub bot_id: str
+    pub name: Option<str> = .None
+    pub role: Option<str> = .None
+    pub folder: Option<str> = .None
+    pub instructions: Option<str> = .None
+    pub avatar_color: Option<str> = .None
+    pub avatar_pose: Option<str> = .None
+    pub engine: Option<str> = .None
+    pub model: Option<str> = .None
+    pub effort: Option<str> = .None
+    pub worker_clis_json: Option<str> = .None
+    pub permission: Option<str> = .None
+    pub pinned: Option<bool> = .None
+    pub paused: Option<bool> = .None
+    pub suggest_next_steps: Option<bool> = .None
+    pub nightly_memory_review: Option<bool> = .None
+    pub projects_json: Option<str> = .None
+    pub folders_json: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BotIdParams {
+    pub bot_id: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct DeleteBotParams {
+    pub bot_id: str
+    pub transfer_to_bot_id: Option<str> = .None
+    pub stop_workers: bool = false
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BotDeleteCheckParams {
+    pub bot_id: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BotDeleteCheckResult {
+    pub bot_id: str
+    pub open_tickets: u64 = 0
+    pub active_workers: u64 = 0
+    pub worktrees: u64 = 0
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct MemoryReadParams {
+    pub bot_id: str
+    pub file: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct MemoryWriteParams {
+    pub bot_id: str
+    pub file: str
+    pub content: str
+    pub actor: str = "owner"
+    /// SHA-256 of the content the owner's editor loaded; the daemon refuses the save if the file moved on.
+    pub expected_base_hash: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct MemoryFileDto {
+    pub bot_id: str
+    pub file: str
+    pub content: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BotMessageParams {
+    pub from_bot_id: str
+    pub to_bot_id: str
+    pub message_type: str
+    pub text: str
+    pub ticket_id: Option<str> = .None
+    pub chat_id: Option<str> = .None
+}
+
+/// A `bot.message` with its sender resolved; also the payload of a `bot_message` approval, so `allow`
+/// delivers exactly what the owner read.
+@derive(std.Json, std.Eq, std.Show)
+pub struct BotMessageApprovalDto {
+    pub message_id: str
+    pub from_bot_id: str
+    pub from_bot_name: str
+    pub to_bot_id: str
+    pub to_bot_name: str
+    pub message_type: str
+    pub text: str
+    pub ticket_id: Option<str> = .None
+    pub sender_chat_id: str
+    pub reason: str = ""
+}
+
+// Chats & Blocks
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ChatDto {
+    pub chat_id: str
+    pub bot_id: str
+    pub title: str
+    pub is_home: bool = false
+    pub archived: bool = false
+    pub created_at: str = ""
+    pub updated_at: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BlockDto {
+    pub chat_id: str
+    pub seq: u64
+    pub block_id: str
+    pub kind: str
+    pub payload_json: str = "{}"
+    pub created_at: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CreateChatParams {
+    pub chat_id: Option<str> = .None
+    pub bot_id: str
+    pub title: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RenameChatParams {
+    pub chat_id: str
+    pub title: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ChatIdParams {
+    pub chat_id: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ChatBlocksParams {
+    pub chat_id: str
+    pub since_seq: u64 = 0
+    pub before_seq: u64 = 0
+    pub limit: u64 = 500
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ChatSendParams {
+    pub chat_id: str
+    pub message_id: str
+    pub text: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ChatInterruptParams {
+    pub chat_id: str
+}
+
+// Approvals
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ApprovalDto {
+    pub approval_id: str
+    pub bot_id: str
+    pub chat_id: str
+    pub ticket_id: Option<str> = .None
+    pub worker_id: Option<str> = .None
+    pub kind: str
+    pub payload_json: str = "{}"
+    pub status: str = "pending"
+    pub decision_json: str = "{}"
+    pub created_at: str = ""
+    pub resolved_at: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ApprovalResolveParams {
+    pub approval_id: str
+    pub decision_json: str
+}
+
+/// Payload carried inside `HelperReply` (and inter-bot `SystemNotice`) chat blocks.
+@derive(std.Json, std.Eq, std.Show)
+pub struct HelperReplyPayload {
+    pub message_id: str = ""
+    pub from_bot_id: str = ""
+    pub from_bot_name: str = ""
+    pub to_bot_id: str = ""
+    pub to_bot_name: str = ""
+    pub message_type: str = ""
+    pub text: str = ""
+    pub ticket_id: Option<str> = .None
+}

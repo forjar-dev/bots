@@ -1,0 +1,149 @@
+namespace protocol
+
+pub const HEADER_LEN: u64 = 5
+pub const MAX_FRAME_LEN: u64 = 16 * 1024 * 1024
+pub const TERMINAL_ID_LEN: u64 = 16
+
+pub const FRAME_KIND_CONTROL_JSON: u8 = 1
+pub const FRAME_KIND_TERMINAL_BYTES: u8 = 2
+pub const FRAME_KIND_RESERVED_BROWSER: u8 = 3
+
+@derive(Copy, std.Eq, std.Show)
+pub enum FrameKind {
+    ControlJson
+    TerminalBytes
+    ReservedBrowser
+}
+
+pub fn FrameKind.to_u8(kind: FrameKind) -> u8 {
+    match kind {
+        .ControlJson => FRAME_KIND_CONTROL_JSON
+        .TerminalBytes => FRAME_KIND_TERMINAL_BYTES
+        .ReservedBrowser => FRAME_KIND_RESERVED_BROWSER
+    }
+}
+
+pub fn FrameKind.from_u8(raw: u8) -> FrameKind fails { InvalidFrameError } {
+    match raw {
+        1 => .ControlJson
+        2 => .TerminalBytes
+        3 => .ReservedBrowser
+        _ => fail InvalidFrameError { reason: "unknown frame kind" }
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct InvalidFrameError {
+    pub reason: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct Frame {
+    pub kind: FrameKind
+    pub payload: Vec<u8>
+}
+
+@derive(std.Eq, std.Show)
+pub struct TerminalChunk {
+    pub terminal_id: [u8; 16]
+    pub data: Vec<u8>
+}
+
+pub fn encode_frame_into(
+    kind: FrameKind,
+    payload: [u8],
+    mut out: std.bytes.Bytes,
+) fails { InvalidFrameError } {
+    let payload_len = payload.len()
+    if payload_len > MAX_FRAME_LEN {
+        fail InvalidFrameError { reason: "frame payload exceeds 16 MiB limit" }
+    }
+    out.push_byte(kind.to_u8())
+    out.push_u32_le(payload_len.to_u32())
+    out.push_bytes(payload)
+}
+
+pub fn encode_frame(kind: FrameKind, payload: [u8]) -> Vec<u8> fails { InvalidFrameError } {
+    if payload.len() > MAX_FRAME_LEN {
+        fail InvalidFrameError { reason: "frame payload exceeds 16 MiB limit" }
+    }
+    let out = std.bytes.Bytes.with_capacity(HEADER_LEN + payload.len())
+    encode_frame_into(kind, payload, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_control_json(json: str) -> Vec<u8> fails { InvalidFrameError } {
+    encode_frame(.ControlJson, json)?
+}
+
+pub fn encode_terminal_bytes(terminal_id: [u8; 16], data: [u8]) -> Vec<u8> fails { InvalidFrameError } {
+    let total = TERMINAL_ID_LEN + data.len()
+    if total > MAX_FRAME_LEN {
+        fail InvalidFrameError { reason: "terminal frame payload exceeds 16 MiB limit" }
+    }
+    let out = std.bytes.Bytes.with_capacity(HEADER_LEN + total)
+    out.push_byte(FRAME_KIND_TERMINAL_BYTES)
+    out.push_u32_le(total.to_u32())
+    out.push_bytes(terminal_id)
+    out.push_bytes(data)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_terminal_bytes(payload: [u8]) -> TerminalChunk fails { InvalidFrameError } {
+    if payload.len() < TERMINAL_ID_LEN {
+        fail InvalidFrameError { reason: "terminal frame shorter than 16-byte terminal_id" }
+    }
+    let terminal_id: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..TERMINAL_ID_LEN {
+        terminal_id[i] = payload[i]
+    }
+    let data = payload[TERMINAL_ID_LEN..payload.len()].to_vec()
+    TerminalChunk { terminal_id, data }
+}
+
+pub struct FrameDecoder {
+    priv buf: std.bytes.Bytes
+}
+
+pub fn FrameDecoder.new() -> FrameDecoder {
+    FrameDecoder { buf: std.bytes.Bytes.new() }
+}
+
+pub fn FrameDecoder.push(mut d: FrameDecoder, chunk: [u8]) {
+    d.buf.push_bytes(chunk)
+}
+
+pub fn FrameDecoder.buffered_len(d: FrameDecoder) -> u64 {
+    d.buf.len()
+}
+
+pub fn FrameDecoder.clear(mut d: FrameDecoder) {
+    d.buf.clear()
+}
+
+pub fn FrameDecoder.next(mut d: FrameDecoder) -> Option<Frame> fails { InvalidFrameError } {
+    if d.buf.len() < HEADER_LEN {
+        return .None
+    }
+    let reader = std.bytes.Reader.new(d.buf.view_of())
+    let .Some(kind_byte) = reader.u8() else {
+        return .None
+    }
+    let .Some(payload_len_u32) = reader.u32_le() else {
+        return .None
+    }
+    // Validate header before waiting for body bytes so bad frames fail closed immediately.
+    let kind = FrameKind.from_u8(kind_byte)?
+    let payload_len = payload_len_u32.to_u64()
+    if payload_len > MAX_FRAME_LEN {
+        fail InvalidFrameError { reason: "frame payload exceeds 16 MiB limit" }
+    }
+    let total_len = HEADER_LEN + payload_len
+    if d.buf.len() < total_len {
+        return .None
+    }
+    let view = d.buf.view_range(HEADER_LEN, total_len)
+    let payload = view.to_vec()
+    d.buf.consume(total_len)
+    .Some(Frame { kind, payload })
+}

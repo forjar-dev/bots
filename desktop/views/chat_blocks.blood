@@ -1,0 +1,1393 @@
+namespace desktop.views
+
+fn passage_has_rich_marks(ps: desktop.text.Passage) -> bool {
+    for m in ps.marks {
+        if m.strong || m.emphasis || m.code || m.strike || !m.link.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+pub fn truncate_utf8_preview(text: str, max_bytes: u64) -> str {
+    if text.len() > max_bytes {
+        let end = text.floor_char_boundary(max_bytes)
+        "${text[0..end]}…"
+    } else {
+        text.clone()
+    }
+}
+
+fn path_basename(path: str) -> str {
+    let bytes = std.bytes.of_str(path)
+    let last_slash: Option<u64> = .None
+    for i in 0u64..bytes.len() {
+        if bytes[i] == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    match last_slash {
+        .Some(at) if at + 1u64 < path.len() => "${path[at + 1u64..path.len()]}"
+        _ => path.clone()
+    }
+}
+
+fn heading_font_size(level: u64) -> f32 {
+    if level <= 1u64 {
+        19.0
+    } else if level == 2u64 {
+        16.0
+    } else if level == 3u64 {
+        15.0
+    } else {
+        14.0
+    }
+}
+
+fn draw_rich_run(
+    mut v: ui.View<Msg>,
+    key: str,
+    run: desktop.text.Run,
+    heading_level: u64,
+    p: desktop.theme.Palette,
+) {
+    if run.text.is_empty() {
+        return
+    }
+    let is_heading = heading_level > 0u64
+    let size = if is_heading { heading_font_size(heading_level) } else { 14.0 }
+    if run.code {
+        let pill_box_st = v.style(ui.Style {
+            bg: .Some(desktop.theme.color_of(p.markdown_code_bg)),
+            border: .Some(desktop.theme.color_of(p.hairline)),
+            border_w: 1.0,
+            radius: 4.5,
+            pad: ui.Insets.xy(desktop.text.CODE_PILL_PAD_X, 0.5),
+        })
+        let pill_txt_st = v.style(ui.Style {
+            color: .Some(desktop.theme.color_of(p.text)),
+            font: ui_font(12.5, ui.FACE_MONO, 1.32),
+        })
+        v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: pill_box_st }) { mut v =>
+            v.text("${key}_t", run.text, pill_txt_st)
+        }
+        return
+    }
+    if !run.link.is_empty() {
+        let link_st = v.style(ui.Style {
+            color: .Some(desktop.theme.color_of(p.markdown_link)),
+            font: ui_font(size, if is_heading || run.strong { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, 1.48),
+        })
+        let ul_st = v.style(ui.Style {
+            bg: .Some(desktop.theme.color_of(p.separator_strong)),
+        })
+        let url = run.link.clone()
+        v.col(key, ui.Box { w: .Hug, h: .Hug }) { mut v =>
+            v.on_click(.OpenExternalUrl { url })
+            v.text("${key}_t", run.text, link_st)
+            v.rect("${key}_u", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: ul_st })
+        }
+        return
+    }
+    if run.strike {
+        let strike_st = v.style(ui.Style {
+            color: .Some(desktop.theme.color_of(p.text_3)),
+            font: ui_font(size, ui.FACE_REGULAR, 1.48),
+        })
+        let bar_st = v.style(ui.Style {
+            bg: .Some(desktop.theme.color_of(p.text_3)),
+        })
+        let mid_pad = ui.Insets { left: 0.0, top: size * 0.74, right: 0.0, bottom: 0.0, specified: true }
+        v.stack(key, ui.Box { w: .Hug, h: .Hug, align: .Start }) { mut v =>
+            v.text("${key}_t", run.text, strike_st)
+            v.col("${key}_sw", ui.Box { w: .Fill, h: .Hug, pad: mid_pad }) { mut v =>
+                v.rect("${key}_s", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: bar_st })
+            }
+        }
+        return
+    }
+    let face = if is_heading || run.strong {
+        ui.FACE_SEMIBOLD
+    } else if run.emphasis {
+        ui.FACE_MEDIUM
+    } else {
+        ui.FACE_REGULAR
+    }
+    let color = if run.emphasis && !run.strong {
+        desktop.theme.color_of(p.text_2)
+    } else {
+        desktop.theme.color_of(p.text)
+    }
+    let st = v.style(ui.Style {
+        color: .Some(color),
+        font: ui_font(size, face, if is_heading { 1.35 } else { 1.52 }),
+    })
+    v.text(key, run.text, st)
+}
+
+fn is_compact_marker(marker: str) -> bool {
+    marker.len() <= 3u64 || marker.starts_with("•") || marker.starts_with("☑") || marker.starts_with("☐")
+}
+
+fn chat_prose_width(s: desktop.state.AppState, viewport_w: f32) -> f32 {
+    let base_w = if viewport_w > 120.0 { viewport_w } else { 1280.0 }
+    let side_w: f32 = if s.sidebar.collapsed { FRAME_INSET } else { 280.0 }
+    let right_w: f32 = if s.right_panel.open && !s.sidebar.bots.is_empty() { 288.0 } else { 0.0 }
+    let pad_w: f32 = FRAME_INSET + 96.0
+    std.num.max(base_w - side_w - right_w - pad_w - 16.0, 220.0)
+}
+
+fn draw_inline_lines(
+    mut v: ui.View<Msg>,
+    key: str,
+    plain: str,
+    marks: Vec<desktop.text.Mark>,
+    wrap_w: f32,
+    heading_level: u64,
+    p: desktop.theme.Palette,
+) {
+    let lines = provide { desktop.text.ApproxLetters } {
+        desktop.text.layout_passage_lines(plain, marks, wrap_w, heading_level > 0u64)
+    }
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+        for ri in 0..lines.len() {
+            let line = lines[ri]
+            v.row("${key}_l_$ri", ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Center }) { mut v =>
+                for mi in 0..line.runs.len() {
+                    draw_rich_run(mut v, "${key}_r_${ri}_${mi}", line.runs[mi], heading_level, p)
+                }
+            }
+        }
+    }
+}
+
+fn draw_passage_frame(
+    mut v: ui.View<Msg>,
+    key: str,
+    ps: desktop.text.Passage,
+    marker: str,
+    top_gap: f32,
+    prose_w: f32,
+    p: desktop.theme.Palette,
+    body: |mut ui.View<Msg>, f32| -> (),
+) {
+    let quote_w: f32 = if ps.quoted { 23.0 } else { 0.0 }
+    let raw_indent: f32 = if ps.depth > 1u64 { (ps.depth - 1u64).to_f32() * 18.0 } else { 0.0 }
+    let indent_w = std.num.min(raw_indent, prose_w * 0.4)
+    let marker_w: f32 = if marker.is_empty() {
+        0.0
+    } else if is_compact_marker(marker) {
+        22.0
+    } else {
+        32.0
+    }
+    let inner_w = std.num.max(prose_w - quote_w - indent_w - marker_w, 120.0)
+    let outer_pad = ui.Insets { left: indent_w, top: top_gap, right: 0.0, bottom: 0.0, specified: true }
+    let quote_bar_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.separator_strong)),
+        radius: 1.5,
+    })
+    let marker_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(14.0, ui.FACE_REGULAR, 1.52),
+    })
+
+    if ps.quoted {
+        let q_inner_pad = ui.Insets { left: 13.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true }
+        let q_shell_st = v.style(ui.Style {
+            bg: .Some(desktop.theme.color_of(p.fill_1)),
+            radius: 6.0,
+            clip_children: true,
+        })
+        v.col("${key}_qpad", ui.Box { w: .Fill, h: .Hug, pad: outer_pad }) { mut v =>
+            v.stack(key, ui.Box { w: .Fill, h: .Hug, style: q_shell_st }) { mut v =>
+                v.rect("${key}_qb", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fill, style: quote_bar_st })
+                v.row("${key}_qrow", ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Start, pad: q_inner_pad }) { mut v =>
+                    if !marker.is_empty() {
+                        let m_sizing: ui.Sizing = if is_compact_marker(marker) { .Fixed { pt: 22.0 } } else { .Hug }
+                        let m_pad = ui.Insets { left: 0.0, top: 0.0, right: if is_compact_marker(marker) { 0.0 } else { 4.0 }, bottom: 0.0, specified: true }
+                        v.row("${key}_mkw", ui.Box { w: m_sizing, h: .Hug, align: .Center, pad: m_pad }) { mut v =>
+                            v.text("${key}_mk", marker.trim_end(), marker_st)
+                        }
+                    }
+                    v.col("${key}_body", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        body(mut v, inner_w)
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Start, pad: outer_pad }) { mut v =>
+        if !marker.is_empty() {
+            let m_sizing: ui.Sizing = if is_compact_marker(marker) { .Fixed { pt: 22.0 } } else { .Hug }
+            let m_pad = ui.Insets { left: 0.0, top: 0.0, right: if is_compact_marker(marker) { 0.0 } else { 4.0 }, bottom: 0.0, specified: true }
+            v.row("${key}_mkw", ui.Box { w: m_sizing, h: .Hug, align: .Center, pad: m_pad }) { mut v =>
+                v.text("${key}_mk", marker.trim_end(), marker_st)
+            }
+        }
+        v.col("${key}_body", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            body(mut v, inner_w)
+        }
+    }
+}
+
+fn draw_gfm_table(
+    mut v: ui.View<Msg>,
+    key: str,
+    plain: str,
+    ps: desktop.text.Passage,
+    columns: u64,
+    p: desktop.theme.Palette,
+) {
+    if columns == 0u64 || ps.cells.is_empty() {
+        return
+    }
+    let table_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.card)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 8.0,
+        clip_children: true,
+    })
+    let hdr_row_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        pad: ui.Insets.xy(10.0, 6.0),
+    })
+    let body_row_st = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 6.0),
+    })
+    let sep_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.hairline)),
+    })
+    let hdr_txt_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(12.5, ui.FACE_SEMIBOLD, 1.35),
+    })
+    let cell_txt_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_body)),
+        font: ui_font(12.5, ui.FACE_REGULAR, 1.35),
+    })
+
+    let rows = ps.cells.len() / columns
+    v.col(key, ui.Box { w: .Fill, h: .Hug, style: table_st }) { mut v =>
+        for r in 0u64..rows {
+            if r > 0u64 {
+                v.rect("${key}_sep_$r", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+            }
+            let rst = if r == 0u64 { hdr_row_st } else { body_row_st }
+            v.row("${key}_r_$r", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: rst }) { mut v =>
+                for c in 0u64..columns {
+                    let cell = ps.cells[r * columns + c]
+                    let cell_text = if !cell.marks.is_empty() {
+                        let cf = std.num.min(cell.marks[0].from, plain.len())
+                        let ct = std.num.min(cell.marks[cell.marks.len() - 1u64].to, plain.len())
+                        "${plain[cf..ct]}"
+                    } else {
+                        ""
+                    }
+                    v.col("${key}_c_${r}_${c}", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        v.text("${key}_ct_${r}_${c}", cell_text, if r == 0u64 { hdr_txt_st } else { cell_txt_st })
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_markdown_doc(
+    mut v: ui.View<Msg>,
+    key: str,
+    doc: desktop.text.Document,
+    fallback_raw: str,
+    prose_w: f32,
+    p: desktop.theme.Palette,
+) {
+    let body_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(14.0, ui.FACE_REGULAR, 1.52),
+    })
+    let code_shell_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.markdown_code_bg)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 10.0,
+        clip_children: true,
+    })
+    let code_hdr_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        pad: ui.Insets.xy(10.0, 5.0),
+    })
+    let code_lbl_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(11.0, ui.FACE_MEDIUM, 1.2),
+    })
+    let copy_btn_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_2)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_3)),
+        radius: 5.0,
+        pad: ui.Insets.xy(8.0, 2.0),
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(11.0, ui.FACE_MEDIUM, 1.2),
+    })
+    let code_body_box_st = v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 10.0),
+    })
+    let code_body_txt_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(12.5, ui.FACE_MONO, 1.45),
+    })
+    let rule_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.separator)),
+    })
+
+    if doc.passages.is_empty() {
+        v.text("${key}_raw", fallback_raw, body_st)
+        return
+    }
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+        for i in 0..doc.passages.len() {
+            let ps = doc.passages[i]
+            let marker = desktop.text.passage_marker(doc, ps)
+            let pf = std.num.min(ps.from + marker.len(), doc.plain.len())
+            let pt = std.num.min(ps.to, doc.plain.len())
+            let body_slice = if pf < pt { "${doc.plain[pf..pt]}" } else { "" }
+            let top_gap: f32 = if i == 0u64 {
+                0.0
+            } else if ps.shape is .Heading { .. } {
+                14.0
+            } else if ps.tight {
+                5.0
+            } else {
+                10.0
+            }
+            match ps.shape {
+                .Rule => {
+                    let rule_pad = ui.Insets { left: 0.0, top: top_gap + 2.0, right: 0.0, bottom: 2.0, specified: true }
+                    v.col("${key}_rw_$i", ui.Box { w: .Fill, h: .Hug, pad: rule_pad }) { mut v =>
+                        v.rect("${key}_rule_$i", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
+                    }
+                }
+                .Code => {
+                    draw_passage_frame(mut v, "${key}_codew_$i", ps, "", top_gap, prose_w, p) { mut v, _inner_w =>
+                        let code_copy = body_slice.clone()
+                        let code_label = if ps.lang.is_empty() { "Code" } else { ps.lang.clone() }
+                        v.col("${key}_code_$i", ui.Box { w: .Fill, h: .Hug, style: code_shell_st }) { mut v =>
+                            v.row("${key}_chdr_$i", ui.Box { w: .Fill, h: .Hug, align: .Center, style: code_hdr_st }) { mut v =>
+                                v.text("${key}_clbl_$i", code_label, code_lbl_st)
+                                v.spacer("${key}_csp_$i", .Fill, .Fixed { pt: 1.0 })
+                                v.button_styled("${key}_ccopy_$i", "Copy", copy_btn_st, .CopyText { text: code_copy, toast: "Copied code" })
+                            }
+                            v.rect("${key}_csep_$i", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
+                            v.col("${key}_cbw_$i", ui.Box { w: .Fill, h: .Hug, style: code_body_box_st }) { mut v =>
+                                v.text("${key}_code_t_$i", body_slice, code_body_txt_st)
+                            }
+                        }
+                    }
+                }
+                .Table { columns } => {
+                    draw_passage_frame(mut v, "${key}_tblw_$i", ps, "", top_gap, prose_w, p) { mut v, _inner_w =>
+                        draw_gfm_table(mut v, "${key}_tbl_$i", doc.plain, ps, columns, p)
+                    }
+                }
+                .Heading { level } => {
+                    let h_st = v.style(ui.Style {
+                        color: .Some(desktop.theme.color_of(p.text)),
+                        font: ui_font(heading_font_size(level), ui.FACE_SEMIBOLD, 1.35),
+                    })
+                    draw_passage_frame(mut v, "${key}_hw_$i", ps, marker, top_gap, prose_w, p) { mut v, inner_w =>
+                        if !passage_has_rich_marks(ps) {
+                            v.text("${key}_h_$i", body_slice, h_st)
+                        } else {
+                            draw_inline_lines(mut v, "${key}_hl_$i", doc.plain, ps.marks, inner_w, level, p)
+                        }
+                    }
+                }
+                .Paragraph => {
+                    draw_passage_frame(mut v, "${key}_pw_$i", ps, marker, top_gap, prose_w, p) { mut v, inner_w =>
+                        if !passage_has_rich_marks(ps) {
+                            if !body_slice.is_empty() {
+                                v.text("${key}_p_$i", body_slice, body_st)
+                            }
+                        } else {
+                            draw_inline_lines(mut v, "${key}_pr_$i", doc.plain, ps.marks, inner_w, 0u64, p)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_markdown_block(
+    s: desktop.state.AppState,
+    block_id: str,
+    text_rev: u64,
+    mut v: ui.View<Msg>,
+    key: str,
+    markdown: str,
+    streaming: bool,
+    prose_w: f32,
+    p: desktop.theme.Palette,
+) {
+    if s.chat.md_cache.get_view_str(block_id) is .Some(entry) {
+        if entry.text_rev == text_rev && entry.text_len == markdown.len() && entry.streaming == streaming {
+            draw_markdown_doc(mut v, key, entry.doc, markdown, prose_w, p)
+            return
+        }
+    }
+    let source = if streaming { desktop.text.without_loose_mark(markdown) } else { markdown.clone() }
+    let doc = desktop.text.parse(source)
+    draw_markdown_doc(mut v, key, doc, source, prose_w, p)
+}
+
+fn compact_single_line(raw: str) -> str {
+    let trimmed = raw.trim()
+    let bytes = std.bytes.of_str(trimmed)
+    let out = ""
+    let run_start: u64 = 0u64
+    let last_space = false
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '\r' || b == '\n' || b == '\t' || b == ' ' {
+            if i > run_start {
+                out.push(trimmed[run_start..i])
+                last_space = false
+            }
+            if !last_space && !out.is_empty() {
+                out.push(" ")
+                last_space = true
+            }
+            run_start = i + 1u64
+        }
+    }
+    if run_start < bytes.len() {
+        out.push(trimmed[run_start..bytes.len()])
+    }
+    out.trim().clone()
+}
+
+fn shorten_path_display(raw: str) -> str {
+    let clean = raw.trim().clone()
+    if clean.starts_with("File ") {
+        clean = clean[5..clean.len()].trim().clone()
+    }
+    while clean.starts_with("../") {
+        clean = clean[3..clean.len()].clone()
+    }
+    if clean.starts_with("./") {
+        clean = clean[2..clean.len()].clone()
+    }
+    if clean.starts_with("/Users/") {
+        let rest = clean[7..clean.len()].clone()
+        let slash_opt: Option<u64> = try {
+            .Some(rest.find("/")?)
+        } catch {
+            std.NotFound => .None
+        }
+        if slash_opt is .Some(sl) {
+            clean = rest[sl + 1u64..rest.len()].clone()
+        }
+    }
+    let parts: Vec<str> = []
+    for seg in clean.split("/") {
+        let t = seg.trim()
+        if !t.is_empty() {
+            parts.push(t.clone())
+        }
+    }
+    if parts.len() >= 2u64 {
+        "${parts[parts.len() - 2u64]}/${parts[parts.len() - 1u64]}"
+    } else if parts.len() == 1u64 {
+        parts[0].clone()
+    } else {
+        clean
+    }
+}
+
+fn looks_like_shell_command(text: str) -> bool {
+    let t = text.trim()
+    if t.is_empty() {
+        return false
+    }
+    if t.contains("\n") || t.contains("&&") || t.contains(" | ") || t.contains(";") {
+        return true
+    }
+    let low = t.lower()
+    low.starts_with("ls ") || low == "ls"
+        || low.starts_with("cd ")
+        || low.starts_with("git ")
+        || low.starts_with("for ")
+        || low.starts_with("echo ")
+        || low.starts_with("cat ")
+        || low.starts_with("grep ")
+        || low.starts_with("rg ")
+        || low.starts_with("find ")
+        || low.starts_with("blood ")
+        || low.starts_with("cargo ")
+        || low.starts_with("npm ")
+        || low.starts_with("pnpm ")
+        || low.starts_with("python")
+        || low.starts_with("sqlite3 ")
+        || low.starts_with("curl ")
+        || low.starts_with("mkdir ")
+        || low.starts_with("rm ")
+        || low.starts_with("cp ")
+        || low.starts_with("mv ")
+}
+
+/// Humanizes raw tool call metadata into `(category, verb, short_target, full_detail)`.
+/// Categories: `"read"`, `"edit"`, `"cmd"`, `"search"`, `"tool"`.
+/// Strictly single-line `short_target`, zero `../../../` prefixes, zero duplicated paths.
+pub fn humanize_tool_call(block: desktop.state.StreamBlock) -> (str, str, str, str) {
+    let name_raw = block.tool_name.trim()
+    let detail_raw = block.tool_detail.trim()
+    let name = if !name_raw.is_empty() { name_raw.clone() } else { block.text.trim().clone() }
+    let full = if !detail_raw.is_empty() && detail_raw.lower() != name.lower() {
+        detail_raw.clone()
+    } else {
+        name.clone()
+    }
+    let low = name.lower()
+
+    if name.starts_with("File ") {
+        let target_src = if !detail_raw.is_empty() && detail_raw.starts_with("/") { detail_raw } else { name }
+        return ("read", "Read", shorten_path_display(target_src), if !detail_raw.is_empty() { detail_raw } else { name })
+    }
+    if low == "read_file" || low == "view_file" || low == "list_dir" || low == "read" || low == "view" {
+        let target = if !detail_raw.is_empty() { shorten_path_display(detail_raw) } else { "" }
+        let verb = if low == "list_dir" { "Listed" } else { "Read" }
+        return ("read", verb, target, if detail_raw.is_empty() { "" } else { full })
+    }
+    if low == "edit_file" || low == "write_file" || low == "edit" || low == "write" || low == "multiedit" || low == "patch" {
+        let target = if !detail_raw.is_empty() { shorten_path_display(detail_raw) } else { "" }
+        let verb = if low.contains("write") { "Wrote" } else { "Edited" }
+        return ("edit", verb, target, if detail_raw.is_empty() { "" } else { full })
+    }
+    if low == "grep" || low == "grep_search" || low == "find_by_name" || low == "search" || low == "search_web" || low == "glob" {
+        let q = truncate_utf8_preview(compact_single_line(detail_raw), 52u64)
+        return ("search", "Searched", q, if detail_raw.is_empty() { "" } else { full })
+    }
+    if low == "run_command" || low == "bash" || low == "shell" || low == "exec" || looks_like_shell_command(name) {
+        let cmd_src = if !detail_raw.is_empty() && (low == "run_command" || low == "bash" || low == "shell" || low == "exec") {
+            detail_raw
+        } else {
+            name
+        }
+        let one_line = compact_single_line(cmd_src)
+        let short_cmd = truncate_utf8_preview(one_line, 58u64)
+        return ("cmd", "Ran", short_cmd, cmd_src)
+    }
+    if low.contains("bot_memory_write") {
+        return ("edit", "Wrote memory", truncate_utf8_preview(compact_single_line(detail_raw), 52u64), if detail_raw.is_empty() { "" } else { full })
+    }
+    if low.contains("bot_memory_read") {
+        return ("read", "Read memory", truncate_utf8_preview(compact_single_line(detail_raw), 52u64), if detail_raw.is_empty() { "" } else { full })
+    }
+    if low.contains("ticket_create") {
+        return ("tool", "Created ticket", truncate_utf8_preview(compact_single_line(detail_raw), 52u64), if detail_raw.is_empty() { "" } else { full })
+    }
+    if low.contains("worker_launch") {
+        return ("tool", "Launched worker", truncate_utf8_preview(compact_single_line(detail_raw), 52u64), if detail_raw.is_empty() { "" } else { full })
+    }
+    let clean_name = truncate_utf8_preview(compact_single_line(name), 48u64)
+    let clean_arg = if !detail_raw.is_empty() && detail_raw.lower() != name.lower() {
+        truncate_utf8_preview(compact_single_line(detail_raw), 52u64)
+    } else {
+        ""
+    }
+    ("tool", clean_name, clean_arg, if clean_arg.is_empty() { "" } else { full })
+}
+
+fn parse_two_digits(s: str, pos: u64) -> Option<i64> {
+    if pos + 2u64 > s.len() {
+        return .None
+    }
+    let a = s.byte(pos)
+    let b = s.byte(pos + 1u64)
+    if a < '0' || a > '9' || b < '0' || b > '9' {
+        return .None
+    }
+    .Some((a - '0').to_i64() * 10i64 + (b - '0').to_i64())
+}
+
+fn parse_rfc3339_day_seconds(ts: str) -> Option<i64> {
+    if ts.len() < 19u64 {
+        return .None
+    }
+    let h = parse_two_digits(ts, 11u64)?
+    let m = parse_two_digits(ts, 14u64)?
+    let s = parse_two_digits(ts, 17u64)?
+    let day = parse_two_digits(ts, 8u64)?
+    .Some(day * 86400i64 + h * 3600i64 + m * 60i64 + s)
+}
+
+fn format_cluster_duration(first_ts: str, last_ts: str) -> str {
+    let .Some(t0) = parse_rfc3339_day_seconds(first_ts) else { return "" }
+    let .Some(t1) = parse_rfc3339_day_seconds(last_ts) else { return "" }
+    let dt = t1 - t0
+    if dt < 1i64 || dt > 86400i64 {
+        return ""
+    }
+    if dt >= 60i64 {
+        let mins = dt / 60i64
+        let secs = dt % 60i64
+        if secs == 0i64 {
+            "${mins}m"
+        } else {
+            "${mins}m ${secs}s"
+        }
+    } else {
+        "${dt}s"
+    }
+}
+
+fn format_tool_group_summary(blocks: [desktop.state.StreamBlock], start: u64, end: u64) -> str {
+    let n_read: u64 = 0u64
+    let n_edit: u64 = 0u64
+    let n_cmd: u64 = 0u64
+    let n_search: u64 = 0u64
+    let n_other: u64 = 0u64
+    for i in start..end {
+        if i < blocks.len() && blocks[i].kind == .ToolCall {
+            let (cat, _, _, _) = humanize_tool_call(blocks[i])
+            if cat == "read" {
+                n_read += 1u64
+            } else if cat == "edit" {
+                n_edit += 1u64
+            } else if cat == "cmd" {
+                n_cmd += 1u64
+            } else if cat == "search" {
+                n_search += 1u64
+            } else {
+                n_other += 1u64
+            }
+        }
+    }
+    let parts: Vec<str> = []
+    if n_search > 0u64 {
+        parts.push("searched files")
+    }
+    if n_read > 0u64 {
+        if parts.is_empty() && n_edit == 0u64 && n_cmd == 0u64 && n_other == 0u64 {
+            return if n_read == 1u64 { "Read 1 file" } else { "Read $n_read files" }
+        }
+        parts.push("explored files")
+    }
+    if n_edit > 0u64 {
+        if parts.is_empty() && n_cmd == 0u64 && n_other == 0u64 {
+            return if n_edit == 1u64 { "Edited 1 file" } else { "Edited $n_edit files" }
+        }
+        parts.push(if n_edit == 1u64 { "edited 1 file" } else { "edited $n_edit files" })
+    }
+    if n_cmd > 0u64 {
+        if parts.is_empty() && n_other == 0u64 {
+            return if n_cmd == 1u64 { "Ran 1 command" } else { "Ran $n_cmd commands" }
+        }
+        parts.push(if n_cmd == 1u64 { "ran 1 command" } else { "ran commands" })
+    }
+    if n_other > 0u64 {
+        if parts.is_empty() {
+            return if n_other == 1u64 { "Used 1 tool" } else { "Used $n_other tools" }
+        }
+        parts.push("used tools")
+    }
+    if parts.is_empty() {
+        return "Activity"
+    }
+    let joined = std.text.join(parts, ", ")
+    if joined.is_empty() {
+        return "Activity"
+    }
+    let first = joined.byte(0u64)
+    if first >= 'a' && first <= 'z' {
+        let up = ""
+        up.push_byte((first - 32u8) & 127u8)
+        "$up${joined[1..joined.len()]}"
+    } else {
+        joined
+    }
+}
+
+fn draw_single_tool_row(
+    key: str,
+    block: desktop.state.StreamBlock,
+    p: desktop.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let (_cat, verb, short_target, full_detail) = humanize_tool_call(block)
+    let has_target = !short_target.is_empty()
+    let has_detail = !full_detail.is_empty() && (full_detail != short_target || full_detail.len() > 56u64 || full_detail.contains("\n"))
+    let tr = desktop.theme.color_of(p.transparent)
+    let glyph = if block.failed { "✗" } else if block.finished { "✓" } else { "·" }
+    let row_st = v.style(ui.Style {
+        bg: .Some(tr),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+        radius: 6.0,
+        pad: ui.Insets.xy(6.0, 2.0),
+    })
+    let glyph_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(if block.failed { p.failed_text } else if block.finished { p.success_text } else { p.text_3 })),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.3),
+    })
+    let verb_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(if block.failed { p.failed_text } else { p.text_2 })),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.3),
+    })
+    let arg_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(if block.failed { p.failed_text } else { p.text_3 })),
+        font: ui_font(11.5, ui.FACE_MONO, 1.3),
+    })
+    let exp_box_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        radius: 7.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+    })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+        v.row("${key}_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, style: row_st }) { mut v =>
+            if has_detail {
+                v.on_click(.ToggleBlockExpanded { block_id: block.block_id.clone() })
+            }
+            v.text("${key}_g", glyph, glyph_st)
+            v.text("${key}_v", verb, verb_st)
+            if has_target {
+                v.text("${key}_a", short_target, arg_st)
+            }
+            if has_detail {
+                v.spacer("${key}_sp", .Fill, .Fixed { pt: 1.0 })
+                v.text("${key}_chev", if block.expanded { "▾" } else { "▸" }, arg_st)
+            }
+        }
+        if has_detail && block.expanded {
+            let shown_detail = truncate_utf8_preview(full_detail, 1600u64)
+            v.col("${key}_exp", ui.Box { w: .Fill, h: .Hug, style: exp_box_st }) { mut v =>
+                v.text("${key}_exp_t", shown_detail, arg_st)
+            }
+        }
+    }
+}
+
+fn draw_thinking_row(
+    key: str,
+    block: desktop.state.StreamBlock,
+    p: desktop.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let tr = desktop.theme.color_of(p.transparent)
+    let toggle_st = v.style(ui.Style {
+        bg: .Some(tr),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+        radius: 6.0,
+        pad: ui.Insets.xy(6.0, 3.0),
+    })
+    let think_lbl_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.3),
+    })
+    let think_body_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        radius: 8.0,
+        pad: ui.Insets.xy(12.0, 8.0),
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(12.0, ui.FACE_REGULAR, 1.45),
+    })
+    let chev = if block.expanded { "▾" } else { "▸" }
+    let label = if block.streaming { "Thinking $chev" } else { "Thought $chev" }
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        v.row("${key}_hdr", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center, style: toggle_st }) { mut v =>
+            v.on_click(.ToggleBlockExpanded { block_id: block.block_id.clone() })
+            v.text("${key}_lbl", label, think_lbl_st)
+        }
+        if block.expanded && !block.text.trim().is_empty() {
+            let shown = truncate_utf8_preview(block.text, 1600u64)
+            v.col("${key}_body", ui.Box { w: .Fill, h: .Hug, max_h: 280.0, style: think_body_st }) { mut v =>
+                v.text("${key}_txt", shown, think_body_st)
+            }
+        }
+    }
+}
+
+/// Renders a 3-level progressive-disclosure WorkCluster (Level 0: "Worked for … ▸",
+/// Level 1: thoughts & activity summaries, Level 2: clean single-line tool rows).
+fn draw_work_cluster_row(
+    s: desktop.state.AppState,
+    blocks: [desktop.state.StreamBlock],
+    cluster_id: str,
+    first_ix: u64,
+    end_ix: u64,
+    row_ix: u64,
+    is_last_row: bool,
+    p: desktop.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let clamped_end = std.num.min(end_ix, blocks.len())
+    if first_ix >= clamped_end {
+        return
+    }
+    let tool_count: u64 = 0u64
+    let fail_count: u64 = 0u64
+    let any_active = false
+    let first_ts = blocks[first_ix].created_at
+    let last_ts = blocks[clamped_end - 1u64].created_at
+    for bi in first_ix..clamped_end {
+        let b = blocks[bi]
+        if b.streaming {
+            any_active = true
+        }
+        if b.kind == .ToolCall {
+            tool_count += 1u64
+            if b.failed {
+                fail_count += 1u64
+            } else if !b.finished {
+                any_active = true
+            }
+        }
+    }
+    let is_live = any_active || (is_last_row && s.chat.is_streaming)
+    let expanded = s.chat.expanded_work_clusters.contains(cluster_id)
+    let dur = format_cluster_duration(first_ts, last_ts)
+    let step_lbl = if tool_count == 1u64 { "1 step" } else { "$tool_count steps" }
+    let header_txt = if is_live {
+        if tool_count > 0u64 { "Working · $step_lbl" } else { "Thinking…" }
+    } else if tool_count == 0u64 {
+        if !dur.is_empty() { "Thought for $dur" } else { "Thought" }
+    } else if !dur.is_empty() {
+        "Worked for $dur"
+    } else {
+        "Worked · $step_lbl"
+    }
+    let chev = if expanded { "▾" } else { "▸" }
+    let tr = desktop.theme.color_of(p.transparent)
+    let hdr_st = v.style(ui.Style {
+        bg: .Some(tr),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+        radius: 6.0,
+        pad: ui.Insets.xy(6.0, 3.0),
+    })
+    let hdr_lbl_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(12.5, ui.FACE_MEDIUM, 1.3),
+    })
+    let fail_lbl_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.failed_text)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.3),
+    })
+    let sub_hdr_st = v.style(ui.Style {
+        bg: .Some(tr),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+        radius: 6.0,
+        pad: ui.Insets.xy(6.0, 2.0),
+    })
+    let sub_lbl_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.3),
+    })
+    let row_pad = ui.Insets {
+        left: 0.0,
+        top: if row_ix == 0u64 { 20.0 } else { 0.0 },
+        right: 0.0,
+        bottom: 14.0,
+        specified: true,
+    }
+    v.col("wc_${cluster_id}_row_pad", ui.Box { w: .Fill, h: .Hug, pad: row_pad }) { mut v =>
+        v.col("wc_${cluster_id}_body", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            v.row("wc_${cluster_id}_hdr", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: hdr_st }) { mut v =>
+                v.on_click(.ToggleWorkCluster { cluster_id: cluster_id.clone() })
+                v.text("wc_${cluster_id}_lbl", header_txt, hdr_lbl_st)
+                if fail_count > 0u64 {
+                    v.text("wc_${cluster_id}_fail", "· $fail_count failed", fail_lbl_st)
+                }
+                v.text("wc_${cluster_id}_chev", chev, hdr_lbl_st)
+            }
+            if expanded {
+                v.col("wc_${cluster_id}_items", ui.Box {
+                    w: .Fill,
+                    h: .Hug,
+                    gap: 4.0,
+                    pad: ui.Insets { left: 16.0, top: 2.0, right: 0.0, bottom: 2.0, specified: true },
+                }) { mut v =>
+                    let bi = first_ix
+                    while bi < clamped_end {
+                        if blocks[bi].kind == .Thinking {
+                            let tb = blocks[bi]
+                            draw_thinking_row("wcth_${tb.block_id}", tb, p, mut v)
+                            bi += 1u64
+                        } else if blocks[bi].kind == .ToolCall {
+                            let run_start = bi
+                            while bi < clamped_end && blocks[bi].kind == .ToolCall {
+                                bi += 1u64
+                            }
+                            let run_len = bi - run_start
+                            if run_len == 1u64 {
+                                let sb = blocks[run_start]
+                                draw_single_tool_row("wctl_${sb.block_id}", sb, p, mut v)
+                            } else {
+                                let gid = "${cluster_id}_tg_$run_start"
+                                let g_exp = s.chat.expanded_tool_groups.contains(gid)
+                                let g_summary = format_tool_group_summary(blocks, run_start, bi)
+                                let g_chev = if g_exp { "▾" } else { "▸" }
+                                v.col("tg_${gid}_wrap", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                                    v.row("tg_${gid}_hdr", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: sub_hdr_st }) { mut v =>
+                                        v.on_click(.ToggleToolGroup { group_id: gid.clone() })
+                                        v.text("tg_${gid}_lbl", g_summary, sub_lbl_st)
+                                        v.text("tg_${gid}_chev", g_chev, hdr_lbl_st)
+                                    }
+                                    if g_exp {
+                                        v.col("tg_${gid}_list", ui.Box {
+                                            w: .Fill,
+                                            h: .Hug,
+                                            gap: 3.0,
+                                            pad: ui.Insets { left: 16.0, top: 2.0, right: 0.0, bottom: 2.0, specified: true },
+                                        }) { mut v =>
+                                            for ti in run_start..bi {
+                                                let tb = blocks[ti]
+                                                draw_single_tool_row("wctl_${tb.block_id}", tb, p, mut v)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            bi += 1u64
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_stream_block(
+    s: desktop.state.AppState,
+    guards: desktop.state.CardGuards,
+    now_ns: u64,
+    block: desktop.state.StreamBlock,
+    block_ix: u64,
+    prose_w: f32,
+    p: desktop.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let key = "blk_${block.block_id}"
+    let has_sel_range = s.chat.selection.has_range()
+    let selected = has_sel_range && s.chat.selection.covers_index(block_ix)
+    let is_user_text = block.kind == .UserText
+    let sel_row_active = selected && !is_user_text
+    let tr = desktop.theme.color_of(p.transparent)
+    let sel_wrap_st = v.style(ui.Style {
+        bg: .Some(if sel_row_active { desktop.theme.color_of(p.selection) } else { tr }),
+        radius: 6.0,
+        pad: if sel_row_active { ui.Insets.xy(6.0, 2.0) } else { ui.Insets.all(0.0) },
+    })
+    let ic_fb = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text_3)), font: ui_font(11.0, ui.FACE_REGULAR, 1.0) })
+    let sel_bid = block.block_id.clone()
+    let sel_len = block.text.len()
+
+    let row_pad = ui.Insets {
+        left: 0.0,
+        top: if block_ix == 0u64 { 20.0 } else { 0.0 },
+        right: 0.0,
+        bottom: 18.0,
+        specified: true,
+    }
+    v.col("${key}_row_pad", ui.Box { w: .Fill, h: .Hug, pad: row_pad }) { mut v =>
+        v.col("${key}_sel", ui.Box { w: .Fill, h: .Hug, style: sel_wrap_st }) { mut v =>
+        match block.kind {
+            // Bubble-less chat: user messages right-aligned, weight 500, NO bubble/bg/border, max_w min(85%, 60ch).
+            .UserText => {
+                let user_max_w = std.num.min<f32>(prose_w * 0.85, 420.0)
+                let user_sel_st = v.style(ui.Style {
+                    bg: .Some(if selected { desktop.theme.color_of(p.selection) } else { tr }),
+                    radius: 8.0,
+                    pad: if selected { ui.Insets.xy(8.0, 3.0) } else { ui.Insets.all(0.0) },
+                })
+                let user_st = v.style(ui.Style {
+                    color: .Some(desktop.theme.color_of(if block.delivery == .Failed { p.text_2 } else { p.text })),
+                    font: ui_font(14.0, ui.FACE_MEDIUM, 1.55),
+                })
+                v.row(key, ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
+                    v.col("${key}_inner", ui.Box { w: .Hug, max_w: user_max_w, h: .Hug, gap: 2.0, align: .End, style: user_sel_st }) { mut v =>
+                        v.text("${key}_txt", block.text, user_st)
+                        if block.delivery == .Sending {
+                            let sending_st = v.style(ui.Style {
+                                color: .Some(desktop.theme.color_of(p.text_3)),
+                                font: ui_font(11.0, ui.FACE_REGULAR, 1.2),
+                            })
+                            v.text("${key}_delivery", "Sending…", sending_st)
+                        } else if block.delivery == .Failed {
+                            let failed_st = v.style(ui.Style {
+                                color: .Some(desktop.theme.color_of(p.failed_text)),
+                                font: ui_font(11.0, ui.FACE_MEDIUM, 1.2),
+                            })
+                            v.text("${key}_delivery", "Failed to send — draft restored", failed_st)
+                        }
+                    }
+                }
+            }
+            // Bubble-less chat: bot messages left-aligned, NO bubble.
+            .AssistantText => {
+                v.row(key, ui.Box { w: .Fill, h: .Hug, justify: .Start }) { mut v =>
+                    draw_markdown_block(s, block.block_id, block.text_rev, mut v, "${key}_md", block.text, block.streaming, prose_w, p)
+                }
+            }
+            .Thinking => {
+                draw_thinking_row(key, block, p, mut v)
+            }
+            .ToolCall => {
+                draw_single_tool_row(key, block, p, mut v)
+            }
+            .Diff => {
+                let diff_st = v.style(ui.Style {
+                    bg: .Some(desktop.theme.color_of(p.fill_2)),
+                    border: .Some(desktop.theme.color_of(p.hairline)),
+                    border_w: 1.0,
+                    radius: 8.0,
+                    pad: ui.Insets.all(12.0),
+                    color: .Some(desktop.theme.color_of(p.text)),
+                    font: ui_font(12.0, ui.FACE_MONO, 1.45),
+                })
+                v.col(key, ui.Box { w: .Fill, h: .Hug, style: diff_st }) { mut v =>
+                    v.text("${key}_diff", block.text, diff_st)
+                }
+            }
+            .WorkerSummary => {
+                let row_st = v.style(ui.Style {
+                    bg: .Some(desktop.theme.color_of(p.card)),
+                    hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+                    border: .Some(desktop.theme.color_of(p.hairline)),
+                    border_w: 1.0,
+                    radius: 10.0,
+                    pad: ui.Insets.xy(12.0, 9.0),
+                })
+                let w_status = match block.worker_id {
+                    .Some(wid) => match s.worker_index(wid) {
+                        .Some(wix) => s.board.workers[wix].status.clone()
+                        .None => "done"
+                    }
+                    .None => "done"
+                }
+                let title_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text)), font: ui_font(13.0, ui.FACE_MEDIUM, 1.35) })
+                let meta_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text_3)), font: ui_font(12.0, ui.FACE_REGULAR, 1.3) })
+                v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: row_st }) { mut v =>
+                    if block.worker_id is .Some(wid) {
+                        v.on_click(.OpenWorker { worker_id: wid.clone() })
+                    }
+                    draw_worker_glyph_motion(mut v, "${key}_glyph", w_status, p, s.motion_pref)
+                    v.text("${key}_txt", block.text, title_st)
+                    v.spacer("${key}_sp", .Fill, .Fixed { pt: 1.0 })
+                    v.text("${key}_st", worker_status_label(w_status), meta_st)
+                }
+            }
+            .TicketCard => {
+                // Boxless 30px inline Ticket Line (Forjar tokens)
+                let linked: Option<desktop.state.TicketItem> = match block.ticket_id {
+                    .Some(tid) => match s.ticket_index(tid) {
+                        .Some(tix) => .Some(s.board.tickets[tix].clone())
+                        .None => .None
+                    }
+                    .None => .None
+                }
+                let line_st = v.style(ui.Style {
+                    bg: .Some(tr),
+                    hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+                    radius: 8.0,
+                    pad: ui.Insets.xy(6.0, 4.0),
+                })
+                let sub_line_st = v.style(ui.Style {
+                    bg: .Some(tr),
+                    hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+                    radius: 7.0,
+                    pad: ui.Insets { left: 26.0, top: 4.0, right: 6.0, bottom: 4.0, specified: true },
+                })
+                let key_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text_3)), font: ui_font(12.0, ui.FACE_MONO, 1.25) })
+                let title_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text)), font: ui_font(13.0, ui.FACE_MEDIUM, 1.3) })
+                let title_btn_st = v.style(ui.Style {
+                    bg: .Some(tr),
+                    hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+                    radius: 5.0,
+                    pad: ui.Insets.xy(4.0, 1.0),
+                })
+                let meta_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text_3)), font: ui_font(12.0, ui.FACE_REGULAR, 1.25) })
+                let pr_pill_st = v.style(ui.Style {
+                    bg: .Some(desktop.theme.color_of(p.fill_2)),
+                    hover_bg: .Some(desktop.theme.color_of(p.fill_3)),
+                    corners: .Capsule,
+                    pad: ui.Insets.xy(8.0, 2.0),
+                })
+                let pr_lbl_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text_2)), font: ui_font(11.0, ui.FACE_MEDIUM, 1.2) })
+
+                v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                    if linked is .Some(t) {
+                        let t_workers = s.workers_for_ticket(t.ticket_id)
+                        let pending_aprs = s.pending_approvals_for_ticket(t.ticket_id)
+                        let is_needs = t.status == "needs_you" || !pending_aprs.is_empty()
+                        let is_expanded = is_needs || s.chat.expanded_chat_tickets.contains(t.ticket_id)
+                        let done_count: u64 = 0u64
+                        let current_count: u64 = 0u64
+                        for tw in t_workers {
+                            if tw.archived {
+                                continue
+                            }
+                            current_count += 1u64
+                            if tw.status == "done" {
+                                done_count += 1u64
+                            }
+                        }
+                        let right_summary = if t.status == "closed" {
+                            if t_workers.is_empty() { "Closed" } else { "Closed · ${t_workers.len()} workers" }
+                        } else if is_needs {
+                            "Needs your approval"
+                        } else if t.status == "waiting" {
+                            let wait_reason = s.ticket_waiting_reason(t)
+                            if current_count > 0u64 && done_count == current_count && !wait_reason.contains("workers done") && !wait_reason.contains("worker done") {
+                                if done_count == 1u64 {
+                                    "1 worker done · $wait_reason"
+                                } else {
+                                    "$done_count workers done · $wait_reason"
+                                }
+                            } else {
+                                wait_reason
+                            }
+                        } else if current_count > 0u64 {
+                            "$done_count of $current_count done"
+                        } else {
+                            ticket_status_label(t.status)
+                        }
+                        let right_st = v.style(ui.Style {
+                            color: .Some(desktop.theme.color_of(if is_needs { p.ember } else { p.text_3 })),
+                            font: ui_font(12.0, if is_needs { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, 1.25),
+                        })
+                        v.row("${key}_line", ui.Box { w: .Fill, min_h: 30.0, h: .Hug, gap: 7.0, align: .Center, style: line_st }) { mut v =>
+                            v.on_click(.ToggleChatTicketExpanded { ticket_id: t.ticket_id.clone() })
+                            draw_ticket_status_icon(mut v, "${key}_sic", t.status, s.atlas, ic_fb)
+                            v.row("${key}_title_hit", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: title_btn_st }) { mut v =>
+                                v.on_click(.OpenTicket { ticket_id: t.ticket_id.clone() })
+                                v.text("${key}_key", t.key(), key_st)
+                                v.text("${key}_title", t.title, title_st)
+                            }
+                            v.spacer("${key}_sp", .Fill, .Fixed { pt: 1.0 })
+                            v.text("${key}_right", right_summary, right_st)
+                            v.text("${key}_chev", if is_expanded { "▾" } else { "▸" }, meta_st)
+                        }
+
+                        let stage_summary = desktop.state.ticket_stage_summary(t.stages)
+                        if !stage_summary.is_empty() {
+                            v.row("${key}_stages_line", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 26.0, top: 0.0, right: 4.0, bottom: 2.0, specified: true } }) { mut v =>
+                                v.text("${key}_stages_txt", stage_summary, meta_st)
+                            }
+                        }
+
+                        if is_expanded {
+                            for wi in 0..t_workers.len() {
+                                let w = t_workers[wi]
+                                v.row("${key}_wk_$wi", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: sub_line_st }) { mut v =>
+                                    v.on_click(.OpenWorker { worker_id: w.worker_id.clone() })
+                                    draw_worker_glyph_motion(mut v, "${key}_wg_$wi", w.status, p, s.motion_pref)
+                                    v.text("${key}_wt_$wi", w.title, title_st)
+                                    if wi == 0u64 && !t.prs.is_empty() {
+                                        for pi in 0..t.prs.len() {
+                                            let pr = t.prs[pi]
+                                            v.row("${key}_pr_$pi", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center, style: pr_pill_st }) { mut v =>
+                                                v.on_click(.OpenPrProof { ticket_id: t.ticket_id.clone(), repo: pr.repo.clone(), number: pr.number })
+                                                desktop.theme.draw_icon(mut v, "${key}_pr_ic_$pi", 11.0, s.atlas.pull_request, "⌥", ic_fb)
+                                                v.text("${key}_pr_t_$pi", "#${pr.number}", pr_lbl_st)
+                                            }
+                                        }
+                                    }
+                                    v.spacer("${key}_wsp_$wi", .Fill, .Fixed { pt: 1.0 })
+                                    v.text("${key}_ws_$wi", worker_status_label(w.status), meta_st)
+                                }
+                            }
+                            if t_workers.is_empty() && !t.prs.is_empty() {
+                                v.row("${key}_prs_only", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, style: sub_line_st }) { mut v =>
+                                    for pi in 0..t.prs.len() {
+                                        let pr = t.prs[pi]
+                                        v.row("${key}_pr_$pi", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center, style: pr_pill_st }) { mut v =>
+                                            v.on_click(.OpenPrProof { ticket_id: t.ticket_id.clone(), repo: pr.repo.clone(), number: pr.number })
+                                            desktop.theme.draw_icon(mut v, "${key}_pr_ic_$pi", 11.0, s.atlas.pull_request, "⌥", ic_fb)
+                                            v.text("${key}_pr_t_$pi", "#${pr.number}", pr_lbl_st)
+                                        }
+                                    }
+                                }
+                            }
+                            if is_needs {
+                                if s.pending_approval_for_ticket(t.ticket_id) is .Some(apr) {
+                                    v.col("${key}_apr_wrap", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 26.0, top: 4.0, right: 0.0, bottom: 2.0, specified: true } }) { mut v =>
+                                        let card_key = if apr.kind == "question" { "${key}_q_${apr.approval_id}" } else { "${key}_p_${apr.approval_id}" }
+                                        draw_approval_card_for_item(s, guards, now_ns, card_key, apr, p, mut v)
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        v.text("${key}_txt", block.text, meta_st)
+                    }
+                }
+            }
+            .HelperReply => {
+                let helper_st = v.style(ui.Style {
+                    bg: .Some(desktop.theme.color_of(p.transparent)),
+                    hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+                    radius: 8.0,
+                    pad: ui.Insets.xy(8.0, 6.0),
+                })
+                let name_st = v.style(ui.Style {
+                    color: .Some(desktop.theme.color_of(p.text)),
+                    font: ui_font(12.5, ui.FACE_SEMIBOLD, 1.3),
+                })
+                let ans_st = v.style(ui.Style {
+                    color: .Some(desktop.theme.color_of(p.text_3)),
+                    font: ui_font(12.5, ui.FACE_REGULAR, 1.35),
+                })
+                let h_color = if !block.helper_bot_id.is_empty() {
+                    match s.bot_index(block.helper_bot_id) {
+                        .Some(bix) => s.sidebar.bots[bix].avatar_color
+                        .None => block.helper_color
+                    }
+                } else {
+                    block.helper_color
+                }
+                let h_name = if !block.helper_name.is_empty() {
+                    block.helper_name.clone()
+                } else if !block.helper_bot_id.is_empty() {
+                    ticket_bot_name(s, block.helper_bot_id)
+                } else {
+                    "Helper bot"
+                }
+                let h_summary = if !block.summary.is_empty() {
+                    block.summary.clone()
+                } else {
+                    block.text.clone()
+                }
+                let dest_chat = if !block.target_chat_id.is_empty() {
+                    block.target_chat_id.clone()
+                } else if !block.helper_bot_id.is_empty() {
+                    match s.home_chat_for_bot(block.helper_bot_id) {
+                        .Some(c) => c.chat_id.clone()
+                        .None => ""
+                    }
+                } else {
+                    ""
+                }
+                v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: helper_st }) { mut v =>
+                    if !dest_chat.is_empty() {
+                        v.on_click(.SelectChatId { chat_id: dest_chat.clone() })
+                    }
+                    desktop.theme.draw_anvil_img(mut v, "${key}_av", 20.0, .Idle, h_color, p.mode, s.atlas)
+                    v.col("${key}_col", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                        v.text("${key}_name", h_name, name_st)
+                        v.text("${key}_ans", h_summary, ans_st)
+                    }
+                    if !dest_chat.is_empty() {
+                        desktop.theme.draw_icon(mut v, "${key}_chev", 12.0, s.atlas.chevron_right, "›", ic_fb)
+                    }
+                }
+            }
+            .TicketEvent => {
+                let card_st = v.style(ui.Style {
+                    bg: .Some(desktop.theme.color_of(p.card)),
+                    border: .Some(desktop.theme.color_of(p.hairline)),
+                    border_w: 1.0,
+                    radius: 10.0,
+                    pad: ui.Insets.all(12.0),
+                    color: .Some(desktop.theme.color_of(p.text_body)),
+                    font: ui_font(12.5, ui.FACE_REGULAR, 1.4),
+                })
+                v.col(key, ui.Box { w: .Fill, h: .Hug, style: card_st }) { mut v =>
+                    v.text("${key}_txt", block.text, card_st)
+                }
+            }
+            .SystemNotice => {
+                let notice_st = v.style(ui.Style {
+                    color: .Some(desktop.theme.color_of(p.text_3)),
+                    font: ui_font(12.0, ui.FACE_REGULAR, 1.35),
+                })
+                v.row(key, ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v =>
+                    v.text("${key}_txt", block.text, notice_st)
+                }
+            }
+            .Permission => {
+                let approval_id = match block.approval_id {
+                    .Some(id) => id.clone()
+                    .None => block.block_id.clone()
+                }
+                let card_title = if !block.approval_title.is_empty() { block.approval_title.clone() } else { "Command permission" }
+                let est_h = desktop.state.estimate_payload_height(block.text)
+                let overflows = est_h > desktop.state.COMPACT_PREVIEW_H
+                let expanded = !guards.needs_scroll_guard(approval_id)
+                let allow_ok = guards.can_allow(approval_id, block.answered, now_ns)
+                let settled = guards.is_settled(approval_id, now_ns)
+                draw_permission_card(
+                    mut v,
+                    PermissionCardProps {
+                        key,
+                        approval_id,
+                        title: card_title,
+                        command: block.text.clone(),
+                        details: block.details.clone(),
+                        knowledge: block.knowledge.clone(),
+                        knowledge_status: match block.knowledge {
+                            .Some(info) => knowledge_approval_status(s, info, block.answered, block.decision_label)
+                            .None => "proposed"
+                        },
+                        risk: .Standard,
+                        answered: block.answered,
+                        decision_label: block.decision_label.clone(),
+                        expanded: expanded && overflows,
+                        allow_enabled: allow_ok,
+                        overflows,
+                        settled,
+                        motion_pref: s.motion_pref,
+                        approve_label: desktop.state.approve_label(block.approval_kind, block.knowledge.clone()),
+                    },
+                    p,
+                )
+            }
+            .Question => {
+                let approval_id = match block.approval_id {
+                    .Some(id) => id.clone()
+                    .None => block.block_id.clone()
+                }
+                let settled = guards.is_settled(approval_id, now_ns)
+                let selected_option = guards.selected_option(approval_id)
+                let entries = question_entries_for_approval(s, guards, approval_id, block.questions)
+                draw_question_card(
+                    mut v,
+                    QuestionCardProps {
+                        key,
+                        approval_id: approval_id.clone(),
+                        prompt: block.text.clone(),
+                        options: block.options.clone(),
+                        selected_option,
+                        text_draft: s.question_text_draft(approval_id),
+                        entries,
+                        settled,
+                        answered: block.answered,
+                        decision_label: block.decision_label.clone(),
+                        motion_pref: s.motion_pref,
+                    },
+                    p,
+                )
+            }
+        }
+    }
+    if block.kind == .UserText || block.kind == .AssistantText || block.kind == .ToolCall || block.kind == .Diff {
+        let sel_down_mask = ui.InputMask.of(.Down)
+        v.on_input_masked(sel_down_mask, |move ev| {
+            match ev.kind {
+                .Down { button: .Left, clicks } => {
+                    if ev.mods.shift {
+                        ui.Reply.Send(Msg.ShiftExtendSelection { block_id: sel_bid.clone(), block_ix, offset: sel_len })
+                    } else if clicks >= 2u32 {
+                        ui.Reply.Send(Msg.SelectBlockRange { block_id: sel_bid.clone(), block_ix, from_offset: 0u64, to_offset: sel_len })
+                    } else {
+                        ui.Reply.Send(Msg.ClearChatSelection)
+                    }
+                }
+                _ => ui.Reply.Pass
+            }
+        })
+        }
+    }
+}
+

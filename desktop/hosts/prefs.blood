@@ -1,0 +1,81 @@
+/// Persistent UI preferences stored at `$FORJAR_HOME/ui-prefs.json` or `~/.forjar-bots/ui-prefs.json`.
+namespace desktop.hosts
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct UiPrefs {
+    pub theme_mode: str = "light"
+    pub notifications_enabled: bool = true
+    pub sounds_enabled: bool = false
+    pub default_shell: str = "/bin/zsh"
+    pub show_unread_count: bool = true
+    pub reduce_motion: bool = false
+    pub projects: Vec<str> = []
+    pub enabled_clis: Vec<str> = ["claude", "codex", "opencode", "cursor-agent", "agy", "copilot"]
+}
+
+const MAX_PREFS_BYTES: u64 = 65536u64
+
+pub fn default_home_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("FORJAR_HOME") is .Some(explicit) {
+        if !explicit.is_empty() {
+            return explicit
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            return "$home/.forjar-bots"
+        }
+    }
+    ".forjar-bots"
+}
+
+pub fn default_prefs_path() -> str needs { std.sys.Env } {
+    let home = default_home_dir()
+    "$home/ui-prefs.json"
+}
+
+pub fn theme_mode_to_pref(mode: desktop.theme.ThemeMode) -> str {
+    match mode {
+        .Light => "light"
+        .Dark => "dark"
+    }
+}
+
+pub fn theme_mode_from_pref(raw: str) -> desktop.theme.ThemeMode {
+    if raw.lower().trim() == "dark" {
+        .Dark
+    } else {
+        .Light
+    }
+}
+
+/// Loads full `UiPrefs` from `path`, rejecting symlinks (`_nofollow`) and falling back to
+/// backward-compatible defaults when missing or malformed.
+pub fn load_ui_prefs(path: str) -> UiPrefs needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_PREFS_BYTES) catch {
+        std.sys.IoError { .. } => return UiPrefs {}
+    }
+    let decoded = std.json.decode_bytes<UiPrefs>(raw.view_of()) catch {
+        std.json.Bad { .. } => return UiPrefs {}
+    }
+    let shell = if decoded.default_shell.trim().is_empty() { "/bin/zsh" } else { decoded.default_shell.clone() }
+    UiPrefs {
+        theme_mode: theme_mode_to_pref(theme_mode_from_pref(decoded.theme_mode)),
+        notifications_enabled: decoded.notifications_enabled,
+        sounds_enabled: decoded.sounds_enabled,
+        default_shell: shell,
+        show_unread_count: decoded.show_unread_count,
+        reduce_motion: decoded.reduce_motion,
+        projects: decoded.projects.clone(),
+        enabled_clis: decoded.enabled_clis.clone(),
+    }
+}
+
+/// Atomically writes `UiPrefs` with private mode `0600` (matching `machines.json`).
+pub fn save_ui_prefs(path: str, prefs: UiPrefs) -> bool needs { std.sys.Fs } {
+    let encoded = std.json.encode<UiPrefs>(prefs)
+    write_private_atomic(path, encoded) catch {
+        std.sys.IoError { .. } => return false
+    }
+    true
+}

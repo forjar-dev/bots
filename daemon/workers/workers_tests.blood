@@ -1,0 +1,1793 @@
+namespace daemon.workers
+
+priv fn stop_worker(
+    mut db: bsqlite.Database,
+    worker_id: str,
+    now: str,
+) -> WorkerStopResult needs { std.sys.Fs, std.sys.Process } fails { WorkerNotFoundError, InvalidWorkerInputError, bsqlite.Error } {
+    let (res, _pending) = stop_worker_nonblocking(mut db, worker_id, now)?
+    res
+}
+
+/// Persists worker intent in SQLite (enforcing 6/chat and 12/machine caps), creates Git worktree
+/// if `repo_path` is a Git repository, transitions to `'working'`, and emits `forjar.workers.worker.started`.
+pub fn launch_worker(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    params: LaunchWorkerParams,
+    now: str,
+) -> WorkerMutated needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { WorkerAlreadyExistsError, WorkerLimitReachedError, InvalidWorkerInputError, WorkerProfileNotFoundError, WorkerProfileIncompatibleError, daemon.bots.BotNotFoundError, daemon.chats.ChatNotFoundError, bsqlite.Error } {
+    launch_worker_in_turn(mut db, paths, params, "", false, now)?
+}
+
+fn open_test_env(prefix: str) -> (std.r#test.TempDir, daemon.storage.Paths, bsqlite.Database, str) needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, bsqlite.Error, daemon.bots.BotAlreadyExistsError, daemon.bots.InvalidBotInputError } {
+    let tmp = std.r#test.TempDir.with_prefix(prefix)?
+    errdefer { std.r#test.TempDir.close_quiet(move tmp) }
+    let paths = daemon.storage.Paths.at(tmp.path())
+    daemon.storage.prepare(paths)?
+    let db = daemon.storage.open(paths)?
+    errdefer bsqlite.Database.close(move db)
+    let bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+        bot_id: .Some("bot-w"),
+        name: "WorkerBot",
+        worker_clis_json: "",
+    }, "2026-12-30T15:00:00Z")?
+    (move tmp, paths, move db, bot.home_chat_id)
+}
+
+fn init_temp_git_repo(dir: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    daemon.storage.make_private_dir(dir)?
+    let c1 = std.sys.command("git")
+    std.sys.arg(mut c1, "-C"); std.sys.arg(mut c1, dir); std.sys.arg(mut c1, "init"); std.sys.arg(mut c1, "-q")
+    let _ = std.sys.Process.run(c1)?
+    let c2 = std.sys.command("git")
+    std.sys.arg(mut c2, "-C"); std.sys.arg(mut c2, dir); std.sys.arg(mut c2, "config"); std.sys.arg(mut c2, "user.email"); std.sys.arg(mut c2, "test@forjar.local")
+    let _ = std.sys.Process.run(c2)?
+    let c3 = std.sys.command("git")
+    std.sys.arg(mut c3, "-C"); std.sys.arg(mut c3, dir); std.sys.arg(mut c3, "config"); std.sys.arg(mut c3, "user.name"); std.sys.arg(mut c3, "Forjar Test")
+    let _ = std.sys.Process.run(c3)?
+    daemon.storage.write_private_atomic("$dir/README.md", "hello\n")?
+    let c4 = std.sys.command("git")
+    std.sys.arg(mut c4, "-C"); std.sys.arg(mut c4, dir); std.sys.arg(mut c4, "add"); std.sys.arg(mut c4, "README.md")
+    let _ = std.sys.Process.run(c4)?
+    let c5 = std.sys.command("git")
+    std.sys.arg(mut c5, "-C"); std.sys.arg(mut c5, dir); std.sys.arg(mut c5, "commit"); std.sys.arg(mut c5, "-q"); std.sys.arg(mut c5, "-m"); std.sys.arg(mut c5, "init")
+    let _ = std.sys.Process.run(c5)?
+}
+
+test "3-worker batch emits exactly one batch completed event and one WorkerSummary block" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-wrk-batch-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-30T15:00:00Z"
+        let batch = "batch-abc"
+        for i in 1..4 {
+            let l = launch_worker(mut db, paths, LaunchWorkerParams {
+                worker_id: .Some("w-$i"),
+                bot_id: "bot-w",
+                chat_id: chat_id.clone(),
+                batch_id: batch.clone(),
+                title: "Task $i",
+            }, now)?
+            assert l.worker.status == "working"
+            assert l.events.len() == 1
+            assert l.events[0].event_type == protocol.EVENT_WORKER_STARTED
+        }
+        assert close_batch(mut db, batch, "2026-12-30T15:00:30Z")?.is_none()
+
+        // Completing worker 1 and 2 updates silently — no batch wakeup yet.
+        let c1 = complete_worker(mut db, CompleteWorkerParams { worker_id: "w-1", status: "done", summary: "ok 1", now: "2026-12-30T15:01:00Z" })?
+        assert !c1.batch_completed
+        assert c1.worker.archived
+        assert c1.events.len() == 1
+        assert c1.events[0].event_type == protocol.EVENT_WORKER_COMPLETED
+
+        let c2 = complete_worker(mut db, CompleteWorkerParams { worker_id: "w-2", status: "failed", summary: "boom 2", now: "2026-12-30T15:02:00Z" })?
+        assert !c2.batch_completed
+        assert c2.events.len() == 1
+        assert c2.events[0].event_type == protocol.EVENT_WORKER_FAILED
+
+        // Completing worker 3 triggers EXACTLY ONE batch.completed event and ONE WorkerSummary block.
+        let c3 = complete_worker(mut db, CompleteWorkerParams { worker_id: "w-3", status: "done", summary: "ok 3", now: "2026-12-30T15:03:00Z" })?
+        assert c3.batch_completed
+        assert c3.summary_block.is_some()
+        let batch_ev_count: u64 = 0
+        for ev in c3.events {
+            if ev.event_type == protocol.EVENT_WORKER_BATCH_COMPLETED {
+                batch_ev_count += 1
+            }
+        }
+        assert batch_ev_count == 1
+
+        // Repeat completion of w-3 is strictly idempotent (zero extra events or blocks).
+        let repeat = complete_worker(mut db, CompleteWorkerParams { worker_id: "w-3", status: "done", summary: "dup", now: "2026-12-30T15:04:00Z" })?
+        assert !repeat.batch_completed
+        assert repeat.events.is_empty()
+        assert repeat.summary_block.is_none()
+
+        let ev_rows = db.query_params(
+            "SELECT COUNT(*) FROM event_log WHERE event_type = ?1 AND entity_id = ?2",
+            [daemon.storage.text(protocol.EVENT_WORKER_BATCH_COMPLETED), daemon.storage.text(batch)],
+        )?
+        assert daemon.storage.cell_u64(ev_rows, 0, 0) == 1
+
+        let blk_rows = db.query_params(
+            "SELECT COUNT(*) FROM blocks WHERE chat_id = ?1 AND kind = 'WorkerSummary'",
+            [daemon.storage.text(chat_id)],
+        )?
+        assert daemon.storage.cell_u64(blk_rows, 0, 0) == 1
+    }
+}
+
+test "worker concurrency caps block 7th per chat and 13th per machine" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat1) = open_test_env("forjar-wrk-caps-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-30T15:00:00Z"
+        let chat2 = daemon.chats.create_chat(mut db, daemon.chats.CreateChatParams {
+            chat_id: .Some("chat-2"),
+            bot_id: "bot-w",
+            title: "Second",
+        }, now)?.chat.chat_id
+        let chat3 = daemon.chats.create_chat(mut db, daemon.chats.CreateChatParams {
+            chat_id: .Some("chat-3"),
+            bot_id: "bot-w",
+            title: "Third",
+        }, now)?.chat.chat_id
+
+        // Launch 6 workers in chat1.
+        for i in 1..7 {
+            let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+                worker_id: .Some("c1-w$i"),
+                bot_id: "bot-w",
+                chat_id: chat1.clone(),
+                title: "C1 $i",
+            }, now)?
+        }
+
+        // 7th worker in chat1 fails with WorkerLimitReachedError (scope = "chat").
+        let seventh_chat = try {
+            let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+                worker_id: .Some("c1-w7"),
+                bot_id: "bot-w",
+                chat_id: chat1.clone(),
+                title: "C1 7",
+            }, now)?
+            false
+        } catch {
+            WorkerLimitReachedError { scope, active, limit } =>
+                scope == "chat" && active == 6 && limit == 6
+            _ => ?
+        }
+        assert seventh_chat
+
+        // Launch 6 more workers in chat2 (total 12 on machine).
+        for i in 1..7 {
+            let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+                worker_id: .Some("c2-w$i"),
+                bot_id: "bot-w",
+                chat_id: chat2.clone(),
+                title: "C2 $i",
+            }, now)?
+        }
+
+        // 13th worker on machine (even in a fresh chat3) fails with WorkerLimitReachedError (scope = "machine").
+        let thirteenth_machine = try {
+            let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+                worker_id: .Some("c3-w1"),
+                bot_id: "bot-w",
+                chat_id: chat3,
+                title: "C3 1",
+            }, now)?
+            false
+        } catch {
+            WorkerLimitReachedError { scope, active, limit } =>
+                scope == "machine" && active == 12 && limit == 12
+            _ => ?
+        }
+        assert thirteenth_machine
+    }
+}
+
+test "10-minute idle auto-sleep sleeps only done workers and never kills working workers" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-wrk-sleep-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let t0 = "2026-12-30T15:00:00Z"
+        let t0_epoch = std.time.parse_rfc3339(t0)?.ns / 1_000_000_000
+        let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("w-working"),
+            bot_id: "bot-w",
+            chat_id: chat_id.clone(),
+            title: "Active Working Worker",
+        }, t0)?
+        let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("w-done-1"),
+            bot_id: "bot-w",
+            chat_id: chat_id.clone(),
+            title: "Done Worker 1",
+        }, t0)?
+        let _ = complete_worker(mut db, CompleteWorkerParams {
+            worker_id: "w-done-1",
+            status: "done",
+            summary: "ok",
+            now: t0.clone(),
+        })?
+
+        // At 599 s idle: neither worker sleeps yet.
+        let s599 = sweep_idle_workers(mut db, t0_epoch + 599, "2026-12-30T15:09:59Z")?
+        assert s599.is_empty()
+        assert get_worker(mut db, "w-done-1")?.status == "done"
+        assert get_worker(mut db, "w-working")?.status == "working"
+
+        // next_worker_sleep_timeout_ns reflects the exact remaining 1 s deadline.
+        assert next_worker_sleep_timeout_ns(mut db, t0_epoch + 599)? == .Some(1_000_000_000)
+
+        // At 600 s idle: ONLY 'done' workers transition to 'sleeping'; 'working' stays active!
+        let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("w-done-2"),
+            bot_id: "bot-w",
+            chat_id,
+            title: "Done Worker 2",
+        }, t0)?
+        let _ = complete_worker(mut db, CompleteWorkerParams {
+            worker_id: "w-done-2",
+            status: "done",
+            summary: "ok",
+            now: t0,
+        })?
+        let s600 = sweep_idle_workers(mut db, t0_epoch + 600, "2026-12-30T15:10:00Z")?
+        assert s600.len() == 2
+        assert s600[0].0.status == "sleeping"
+        assert s600[1].0.status == "sleeping"
+        assert s600[0].1.event_type == protocol.EVENT_WORKER_SLEPT
+        assert s600[1].1.event_type == protocol.EVENT_WORKER_SLEPT
+        assert s600[0].1.seq < s600[1].1.seq
+        assert s600[1].1.seq == daemon.storage.current_seq(mut db)?
+        assert get_worker(mut db, "w-working")?.status == "working"
+        assert get_worker(mut db, "w-done-1")?.status == "sleeping"
+        assert get_worker(mut db, "w-done-2")?.status == "sleeping"
+        assert next_worker_sleep_timeout_ns(mut db, t0_epoch + 600)?.is_none()
+
+        // Transparent resume on worker.send.
+        let sent = send_to_worker(mut db, SendWorkerParams {
+            worker_id: "w-done-1",
+            message: "Continue please",
+        }, "2026-12-30T15:11:00Z")?
+        assert sent.resumed
+        assert sent.worker.status == "working"
+        assert !sent.worker.archived
+        assert sent.worker.last_active_at == "2026-12-30T15:11:00Z"
+    }
+}
+
+test "PID reuse safety refuses to kill live canary when proc_started_at or cmdline mismatches" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-wrk-pid-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        // Start a harmless canary `sleep 30` child.
+        let cmd = std.sys.command("sleep")
+        std.sys.arg(mut cmd, "30")
+        let canary = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            own_group: false,
+            reset_sigpipe: true,
+            detached: false,
+        })?
+        let cpid = canary.pid().to_u64()
+        let live_id = read_proc_identity(cpid)
+        defer std.sys.IoChild.abort(move canary)
+        assert live_id.is_some()
+        let .Some(actual) = live_id else {
+            assert false
+            return
+        }
+
+        // Case 1: mismatched proc_started_at -> MUST refuse to kill canary!
+        let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("w-reuse-start"),
+            bot_id: "bot-w",
+            chat_id: chat_id.clone(),
+            title: "Stale Start",
+        }, "2026-12-30T15:00:00Z")?
+        let _ = attach_worker_process(mut db, "w-reuse-start", ProcIdentity {
+            pid: cpid,
+            proc_started_at: "Mon Jan  1 00:00:00 2020",
+            cmdline: actual.cmdline.clone(),
+        }, "2026-12-30T15:00:00Z")?
+        let stop1 = stop_worker(mut db, "w-reuse-start", "2026-12-30T15:01:00Z")?
+        assert !stop1.signal_sent
+        assert stop1.pid_mismatch_skipped
+        assert stop1.worker.status == "stopped"
+        // Verify canary is STILL ALIVE.
+        assert read_proc_identity(cpid).is_some()
+
+        // Case 2: mismatched cmdline -> MUST refuse to kill canary!
+        let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("w-reuse-cmd"),
+            bot_id: "bot-w",
+            chat_id,
+            title: "Stale Cmd",
+        }, "2026-12-30T15:02:00Z")?
+        let _ = attach_worker_process(mut db, "w-reuse-cmd", ProcIdentity {
+            pid: cpid,
+            proc_started_at: actual.proc_started_at.clone(),
+            cmdline: "some-other-binary --arg",
+        }, "2026-12-30T15:02:00Z")?
+        let stop2 = stop_worker(mut db, "w-reuse-cmd", "2026-12-30T15:03:00Z")?
+        assert !stop2.signal_sent
+        assert stop2.pid_mismatch_skipped
+        assert read_proc_identity(cpid).is_some()
+    }
+}
+
+test "worker creates git worktree, computes changes, rejects traversal, archives and retries" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-wrk-git-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let repo = "${tmp.path()}/repo"
+        init_temp_git_repo(repo)?
+
+        // Reject invalid worker_id traversal.
+        let bad_id = try {
+            let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+                worker_id: .Some("../escape"),
+                bot_id: "bot-w",
+                chat_id: chat_id.clone(),
+                title: "Escape",
+                repo_path: repo.clone(),
+            }, "2026-12-30T15:00:00Z")?
+            false
+        } catch {
+            InvalidWorkerInputError { .. } => true
+            _ => ?
+        }
+        assert bad_id
+
+        let launched = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("w-git-1"),
+            bot_id: "bot-w",
+            chat_id: chat_id.clone(),
+            title: "Git Worker",
+            repo_path: repo.clone(),
+        }, "2026-12-30T15:00:00Z")?
+        let wt = launched.worker.worktree_path.clone()
+        assert !wt.is_empty()
+        assert launched.worker.branch == "forjar/w-git-1"
+        assert std.sys.Fs.exists(wt)?
+
+        // Modify README.md inside worktree and verify worker_changes.
+        daemon.storage.write_private_atomic("$wt/README.md", "hello\nline2\nline3\n")?
+        let changes = worker_changes(mut db, paths, "w-git-1")?
+        assert changes.files_changed == 1
+        assert changes.additions == 2
+        assert changes.deletions == 0
+        assert changes.diff_preview.contains("+line2")
+
+        // Complete, archive, and retry.
+        let _ = complete_worker(mut db, CompleteWorkerParams { worker_id: "w-git-1", status: "done", summary: "finished", now: "2026-12-30T15:01:00Z" })?
+        let arch = archive_worker(mut db, "w-git-1", "2026-12-30T15:02:00Z")?
+        assert arch.worker.status == "archived"
+        assert arch.worker.archived
+
+        let retried = retry_worker(mut db, paths, RetryWorkerParams {
+            worker_id: "w-git-1",
+            new_worker_id: .Some("w-git-2"),
+        }, "2026-12-30T15:03:00Z")?
+        assert retried.worker.worker_id == "w-git-2"
+        assert retried.worker.status == "working"
+    }
+}
+
+test "symlinked worktrees directory is refused by launch_worker and containment helpers" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-wrk-symdir-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let repo = "${tmp.path()}/repo"
+        init_temp_git_repo(repo)?
+        let outside = "${tmp.path()}/outside-wt"
+        daemon.storage.make_private_dir(outside)?
+        let wt_root = worktrees_dir(paths)
+        if std.sys.Fs.exists(wt_root)? {
+            std.sys.Fs.remove_tree(wt_root)?
+        }
+        std.sys.Fs.symlink(outside, wt_root)?
+
+        assert has_symlink_from_root(paths.root, wt_root)
+        assert !is_path_strictly_inside(wt_root, "$wt_root/w-sym")
+        assert !is_new_worktree_path_safe(wt_root, "$wt_root/w-sym")
+
+        let refused = try {
+            let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+                worker_id: .Some("w-sym"),
+                bot_id: "bot-w",
+                chat_id,
+                title: "Symlink Dir Launch",
+                repo_path: repo,
+            }, "2026-12-30T15:00:00Z")?
+            false
+        } catch {
+            InvalidWorkerInputError { .. } => true
+            _ => ?
+        }
+        assert refused
+        assert std.sys.Fs.exists(outside)?
+        assert !std.sys.Fs.exists("$outside/w-sym")?
+    }
+}
+
+test "worker.send resume enforces 6 per chat active worker cap inside transaction" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-wrk-resume-cap-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let t0 = "2026-12-30T15:00:00Z"
+        let t0_epoch = std.time.parse_rfc3339(t0)?.ns / 1_000_000_000
+        let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("w-sleepy"),
+            bot_id: "bot-w",
+            chat_id: chat_id.clone(),
+            title: "Sleepy",
+        }, t0)?
+        let _ = complete_worker(mut db, CompleteWorkerParams {
+            worker_id: "w-sleepy",
+            status: "done",
+            summary: "ready",
+            now: t0,
+        })?
+        let swept = sweep_idle_workers(mut db, t0_epoch + 600, "2026-12-30T15:10:00Z")?
+        assert swept.len() == 1
+        assert get_worker(mut db, "w-sleepy")?.status == "sleeping"
+
+        for i in 1..7 {
+            let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+                worker_id: .Some("w-act-$i"),
+                bot_id: "bot-w",
+                chat_id: chat_id.clone(),
+                title: "Active $i",
+            }, "2026-12-30T15:11:00Z")?
+        }
+
+        let blocked = try {
+            let _ = send_to_worker(mut db, SendWorkerParams {
+                worker_id: "w-sleepy",
+                message: "Wake up",
+            }, "2026-12-30T15:12:00Z")?
+            false
+        } catch {
+            WorkerLimitReachedError { scope, active, limit } =>
+                scope == "chat" && active == 6 && limit == 6
+            _ => ?
+        }
+        assert blocked
+        assert get_worker(mut db, "w-sleepy")?.status == "sleeping"
+    }
+}
+
+test "truncate_diff_preview cuts cleanly before multi-byte utf8 straddling DIFF_PREVIEW_MAX_BYTES" {
+    let raw = ""
+    // 16383 ASCII bytes + 3-byte '€' straddles byte 16384 (indices 16383..16386).
+    for _ in 0..(DIFF_PREVIEW_MAX_BYTES - 1) {
+        raw.push("a")
+    }
+    raw.push("€tail")
+    assert raw.len() == DIFF_PREVIEW_MAX_BYTES + 6
+    let preview = truncate_diff_preview(raw)
+    assert preview.len() == DIFF_PREVIEW_MAX_BYTES - 1
+    assert !preview.contains("€")
+
+    // Multi-byte char ending cleanly at DIFF_PREVIEW_MAX_BYTES is preserved.
+    let exact = ""
+    for _ in 0..(DIFF_PREVIEW_MAX_BYTES - 3) {
+        exact.push("b")
+    }
+    exact.push("€after")
+    let exact_preview = truncate_diff_preview(exact)
+    assert exact_preview.len() == DIFF_PREVIEW_MAX_BYTES
+    assert exact_preview.ends_with("€")
+}
+
+test "launch_worker validates worker_clis_json before creating row, send resumes failed/stopped, needs_you toggles, and transfer moves all workers" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-wrk-hardening-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-30T16:00:00Z"
+        let bot_agy = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-agy"),
+            name: "AgyBot",
+            engine: "agy",
+            worker_clis_json: "[\"agy\"]",
+        }, now)?
+        // Empty engine resolves to allowed CLI ("agy"), not hardcoded "claude".
+        let l_agy = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("w-agy-1"),
+            bot_id: "bot-agy",
+            chat_id: bot_agy.home_chat_id.clone(),
+            title: "Auto agy",
+        }, now)?
+        assert l_agy.worker.engine == "agy"
+
+        // Disallowed explicit engine fails BEFORE inserting any DB row.
+        let rejected = try {
+            let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+                worker_id: .Some("w-bad-eng"),
+                bot_id: "bot-agy",
+                chat_id: bot_agy.home_chat_id.clone(),
+                title: "Disallowed",
+                engine: "claude",
+            }, now)?
+            false
+        } catch {
+            InvalidWorkerInputError { .. } => true
+            _ => ?
+        }
+        assert rejected
+        assert list_workers(mut db, ListWorkersParams { bot_id: .Some("bot-agy") })?.len() == 1
+
+        // set_worker_needs_you transitions working <-> needs_you and no-ops otherwise.
+        let .Some(ny1) = set_worker_needs_you(mut db, "w-agy-1", true, now)? else {
+            assert false
+            return
+        }
+        assert ny1.worker.status == "needs_you"
+        assert set_worker_needs_you(mut db, "w-agy-1", true, now)?.is_none()
+        let .Some(ny2) = set_worker_needs_you(mut db, "w-agy-1", false, now)? else {
+            assert false
+            return
+        }
+        assert ny2.worker.status == "working"
+
+        // Query helpers.
+        assert count_active_workers_for_bot(mut db, "bot-agy")? == 1
+        assert list_active_workers_for_bot(mut db, "bot-agy")?.len() == 1
+
+        // send_to_worker on failed/stopped transitions to 'working' with resumed = true so complete_worker succeeds.
+        let _ = complete_worker(mut db, CompleteWorkerParams {
+            worker_id: "w-agy-1",
+            status: "failed",
+            summary: "boom",
+            now: now.clone(),
+        })?
+        let s_fail = send_to_worker(mut db, SendWorkerParams {
+            worker_id: "w-agy-1",
+            message: "Try again",
+        }, "2026-12-30T16:01:00Z")?
+        assert s_fail.resumed
+        assert s_fail.worker.status == "working"
+        let done_after = complete_worker(mut db, CompleteWorkerParams {
+            worker_id: "w-agy-1",
+            status: "done",
+            summary: "recovered",
+            now: "2026-12-30T16:02:00Z",
+        })?
+        assert done_after.worker.status == "done"
+        assert done_after.worker.summary == "recovered"
+
+        // reassign_for_ticket_in_tx moves ALL workers including terminal ones ('done').
+        let _ = db.exec_params(
+            "INSERT INTO tickets (ticket_id, bot_id, chat_id, key_prefix, number, title, status, created_at, updated_at) VALUES ('tkt-move', 'bot-agy', ?1, 'AGY', 1, 'Move', 'todo', ?2, ?2)",
+            [daemon.storage.text(bot_agy.home_chat_id), daemon.storage.text(now)],
+        )?
+        let _ = db.exec_params("UPDATE workers SET ticket_id = 'tkt-move' WHERE worker_id = 'w-agy-1'", [])?
+        let moved = reassign_for_ticket_in_tx(mut db, "tkt-move", "bot-w", chat_id.clone())?
+        assert moved == 1
+        let moved_w = get_worker(mut db, "w-agy-1")?
+        assert moved_w.bot_id == "bot-w"
+        assert moved_w.chat_id == chat_id
+    }
+}
+
+test "an empty worker_clis_json rejects before insert or worktree, and unset inherits the bot engine" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, _chat_id) = open_test_env("forjar-wrk-nocli-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-31T10:00:00Z"
+        let bot_empty = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-empty-clis"),
+            name: "NoWorkerClis",
+            engine: "codex",
+            worker_clis_json: "[]",
+        }, now)?
+        let repo = "${tmp.path()}/repo-a1"
+        init_temp_git_repo(repo)?
+        let rejected = try {
+            let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+                worker_id: .Some("w-blocked-empty"),
+                bot_id: "bot-empty-clis",
+                chat_id: bot_empty.home_chat_id.clone(),
+                title: "Blocked",
+                repo_path: repo,
+            }, now)?
+            false
+        } catch {
+            InvalidWorkerInputError { reason } => reason.contains("no worker CLIs are enabled")
+            _ => ?
+        }
+        assert rejected
+        assert list_workers(mut db, ListWorkersParams { bot_id: .Some("bot-empty-clis") })?.is_empty()
+        assert !std.sys.Fs.exists("${worktrees_dir(paths)}/w-blocked-empty")?
+
+        let bot_unset = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-unset-clis"),
+            name: "UnsetWorkerClis",
+            engine: "codex",
+            worker_clis_json: "",
+        }, now)?
+        let inherited = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("w-inherit"),
+            bot_id: "bot-unset-clis",
+            chat_id: bot_unset.home_chat_id,
+            title: "Inherit codex",
+        }, now)?
+        assert inherited.worker.engine == "codex"
+    }
+}
+
+test "worker cmdlines are stored only as a hash and redacted from events, and verification handles hashed and raw" {
+    provide { std.sys.Host } {
+        assert cmdline_fingerprint("") == ""
+        assert cmdline_fingerprint("   ") == ""
+        let raw = "codex app-server -c mcp_servers.secret_token=SENTINEL_SECRET_999"
+        let fp = cmdline_fingerprint(raw)
+        assert fp.starts_with("sha256:")
+        assert fp.len() == 71
+        assert !fp.contains("SENTINEL_SECRET_999")
+        assert cmdline_fingerprint(fp) == fp
+
+        // Hashed vs hashed matches.
+        let exp_hash = ProcIdentity { pid: 42, proc_started_at: "Wed Dec 30 15:00:00 2026", cmdline: fp.clone() }
+        assert verify_proc_identity(exp_hash, .Some(exp_hash.clone()))
+        // Hashed vs raw matches (normalized).
+        let act_raw = ProcIdentity { pid: 42, proc_started_at: "Wed Dec 30 15:00:00 2026", cmdline: raw.clone() }
+        assert verify_proc_identity(exp_hash, .Some(act_raw.clone()))
+        // Hashed vs different raw fails.
+        let act_diff = ProcIdentity { pid: 42, proc_started_at: "Wed Dec 30 15:00:00 2026", cmdline: "other-proc" }
+        assert !verify_proc_identity(exp_hash, .Some(act_diff))
+        // Legacy exact raw vs raw still matches.
+        let exp_legacy = ProcIdentity { pid: 42, proc_started_at: "Wed Dec 30 15:00:00 2026", cmdline: raw.clone() }
+        assert verify_proc_identity(exp_legacy, .Some(act_raw))
+        // Legacy raw expected vs hashed actual fails closed.
+        assert !verify_proc_identity(exp_legacy, .Some(exp_hash.clone()))
+
+        // attach_worker_process stores SHA-256 fingerprint only; terminal event redacts cmdline to "".
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-wrk-cmdline-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-31T10:00:00Z"
+        let started = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("w-h1"),
+            bot_id: "bot-w",
+            chat_id,
+            title: "Redact Test",
+        }, now)?
+        assert !started.events[0].payload_json.contains("SENTINEL_SECRET_999")
+        let attached = attach_worker_process(mut db, "w-h1", ProcIdentity {
+            pid: 42,
+            proc_started_at: "Wed Dec 30 15:00:00 2026",
+            cmdline: raw,
+        }, now)?
+        assert attached.cmdline == fp
+        assert !attached.cmdline.contains("SENTINEL_SECRET_999")
+        let ev_rows = db.query_params(
+            "SELECT payload_json FROM event_log WHERE entity_id = 'w-h1'",
+            [],
+        )?
+        for i in 0..ev_rows.len() {
+            let p = daemon.storage.cell_text(ev_rows, i, 0)
+            assert !p.contains("SENTINEL_SECRET_999")
+            assert !p.contains("sha256:")
+        }
+        let redacted = redact_worker_for_public(attached)
+        assert redacted.cmdline.is_empty()
+    }
+}
+
+test "a non-git repo_path fails closed and the isolated scratch dir is private 0700" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-wrk-nongit-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let non_git = "${tmp.path()}/not-a-repo"
+        daemon.storage.make_private_dir(non_git)?
+        assert !is_git_repo_dir(non_git)
+
+        let git_repo = "${tmp.path()}/real-repo"
+        init_temp_git_repo(git_repo)?
+        assert is_git_repo_dir(git_repo)
+
+        let failed = try {
+            let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+                worker_id: .Some("w-nongit"),
+                bot_id: "bot-w",
+                chat_id: chat_id.clone(),
+                title: "Non-git worker",
+                repo_path: non_git,
+            }, "2026-12-31T10:00:00Z")?
+            false
+        } catch {
+            InvalidWorkerInputError { reason } => reason.contains("not a git repository")
+            _ => ?
+        }
+        assert failed
+        assert get_worker(mut db, "w-nongit")?.status == "failed"
+        let fail_evs = daemon.storage.list_events_for_entity(mut db, "w-nongit")?
+        assert fail_evs.len() == 1
+        assert fail_evs[0].event_type == protocol.EVENT_WORKER_FAILED
+        assert fail_evs[0].payload_json.contains("\"cmdline\":\"\"")
+
+        // Empty repo_path leaves repo_path and worktree_path empty for server scratch dir assignment.
+        let scratch_w = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("w-scratch"),
+            bot_id: "bot-w",
+            chat_id,
+            title: "Scratch worker",
+        }, "2026-12-31T10:00:00Z")?
+        assert scratch_w.worker.repo_path.is_empty()
+        assert scratch_w.worker.worktree_path.is_empty()
+
+        let scratch_dir = ensure_isolated_worker_scratch_dir(paths, "w-scratch")?
+        assert scratch_dir == "${paths.run_dir()}/worker-cwd/w-scratch"
+        assert (std.sys.Fs.lstat(scratch_dir)?.mode & 0o777) == 0o700
+
+        // Invalid worker_id rejected.
+        let bad_id = try {
+            let _ = ensure_isolated_worker_scratch_dir(paths, "../escape")?
+            false
+        } catch {
+            InvalidWorkerInputError { .. } => true
+        }
+        assert bad_id
+
+        // Symlinked scratch root rejected.
+        let outside = "${tmp.path()}/outside-cwd"
+        daemon.storage.make_private_dir(outside)?
+        let sym_root = "${paths.run_dir()}/worker-cwd"
+        std.sys.Fs.remove_tree(sym_root)?
+        std.sys.Fs.symlink(outside, sym_root)?
+        let sym_rejected = try {
+            let _ = ensure_isolated_worker_scratch_dir(paths, "w-sym-cwd")?
+            false
+        } catch {
+            InvalidWorkerInputError { .. } => true
+        }
+        assert sym_rejected
+    }
+}
+
+test "verify_proc_identity fails closed on malformed sha256 fingerprints and whitespace proc_started_at" {
+    let valid_fp = cmdline_fingerprint("codex app-server --model gpt-5")
+    assert valid_fp.starts_with("sha256:")
+    assert valid_fp.len() == 71
+
+    // Whitespace-only proc_started_at rejected on either side.
+    assert !verify_proc_identity(
+        ProcIdentity { pid: 123, proc_started_at: "   ", cmdline: valid_fp.clone() },
+        .Some(ProcIdentity { pid: 123, proc_started_at: "   ", cmdline: valid_fp.clone() }),
+    )
+    assert !verify_proc_identity(
+        ProcIdentity { pid: 123, proc_started_at: "Wed Dec 31 12:00:00 2026", cmdline: valid_fp.clone() },
+        .Some(ProcIdentity { pid: 123, proc_started_at: "\t ", cmdline: valid_fp.clone() }),
+    )
+
+    // Malformed sha256: prefix (too short, non-hex, uppercase) MUST fail closed even if equal.
+    let short_fp = "sha256:deadbeef"
+    assert !verify_proc_identity(
+        ProcIdentity { pid: 123, proc_started_at: "Wed Dec 31 12:00:00 2026", cmdline: short_fp.clone() },
+        .Some(ProcIdentity { pid: 123, proc_started_at: "Wed Dec 31 12:00:00 2026", cmdline: short_fp }),
+    )
+    let nonhex_fp = "sha256:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+    assert !verify_proc_identity(
+        ProcIdentity { pid: 123, proc_started_at: "Wed Dec 31 12:00:00 2026", cmdline: nonhex_fp.clone() },
+        .Some(ProcIdentity { pid: 123, proc_started_at: "Wed Dec 31 12:00:00 2026", cmdline: nonhex_fp }),
+    )
+    let upper_fp = "sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    assert !verify_proc_identity(
+        ProcIdentity { pid: 123, proc_started_at: "Wed Dec 31 12:00:00 2026", cmdline: upper_fp.clone() },
+        .Some(ProcIdentity { pid: 123, proc_started_at: "Wed Dec 31 12:00:00 2026", cmdline: upper_fp }),
+    )
+
+    // Valid fingerprint matches both itself and its raw command line.
+    assert verify_proc_identity(
+        ProcIdentity { pid: 123, proc_started_at: "Wed Dec 31 12:00:00 2026", cmdline: valid_fp.clone() },
+        .Some(ProcIdentity { pid: 123, proc_started_at: "Wed Dec 31 12:00:00 2026", cmdline: "codex app-server --model gpt-5" }),
+    )
+    assert verify_proc_identity(
+        ProcIdentity { pid: 123, proc_started_at: "Wed Dec 31 12:00:00 2026", cmdline: valid_fp.clone() },
+        .Some(ProcIdentity { pid: 123, proc_started_at: "Wed Dec 31 12:00:00 2026", cmdline: valid_fp }),
+    )
+}
+
+test "batch completion emits one summary and one durable delivery in either order, never to a stale destination" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-wrk-order-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-31T11:00:00Z"
+
+        // Order 1: A then B (batch closed before completions).
+        let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("wa-1"), bot_id: "bot-w", chat_id: chat_id.clone(), batch_id: "batch-ab", title: "A",
+        }, now)?
+        let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("wa-2"), bot_id: "bot-w", chat_id: chat_id.clone(), batch_id: "batch-ab", title: "B",
+        }, now)?
+        assert close_batch(mut db, "batch-ab", now)?.is_none()
+        let ca1 = complete_worker(mut db, CompleteWorkerParams { worker_id: "wa-1", status: "done", summary: "a ok", now: now.clone() })?
+        assert !ca1.batch_completed
+        assert ca1.delivery_id.is_empty()
+        let ca2 = complete_worker(mut db, CompleteWorkerParams { worker_id: "wa-2", status: "done", summary: "b ok", now: now.clone() })?
+        assert ca2.batch_completed
+        assert ca2.delivery_id == "dlv-batch-batch-ab"
+        assert ca2.batch_completion.is_some()
+        let r_ab = db.query("SELECT bot_id, chat_id, payload_json, status FROM pending_deliveries WHERE batch_id = 'batch-ab'")?
+        assert r_ab.len() == 1
+        assert daemon.storage.cell_text(r_ab, 0, 0) == "bot-w"
+        assert daemon.storage.cell_text(r_ab, 0, 1) == chat_id
+        let p_ab = daemon.storage.cell_text(r_ab, 0, 2)
+        assert p_ab.contains("\"message_id\":\"dlv-batch-batch-ab\"")
+        assert !p_ab.contains("\"bot_id\"")
+        assert !p_ab.contains("\"chat_id\"")
+        assert daemon.storage.cell_text(r_ab, 0, 3) == "pending"
+
+        // Order 2: B then A (same result: 1 summary block + 1 delivery).
+        let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("wb-1"), bot_id: "bot-w", chat_id: chat_id.clone(), batch_id: "batch-ba", title: "A",
+        }, now)?
+        let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("wb-2"), bot_id: "bot-w", chat_id: chat_id.clone(), batch_id: "batch-ba", title: "B",
+        }, now)?
+        assert close_batch(mut db, "batch-ba", now)?.is_none()
+        let cb2 = complete_worker(mut db, CompleteWorkerParams { worker_id: "wb-2", status: "failed", summary: "b err", now: now.clone() })?
+        assert !cb2.batch_completed
+        let cb1 = complete_worker(mut db, CompleteWorkerParams { worker_id: "wb-1", status: "done", summary: "a ok", now })?
+        assert cb1.batch_completed
+        assert cb1.delivery_id == "dlv-batch-batch-ba"
+        assert daemon.storage.cell_u64(db.query("SELECT COUNT(*) FROM blocks WHERE block_id = 'wsum-batch-ba'")?, 0, 0) == 1
+        assert daemon.storage.cell_u64(db.query("SELECT COUNT(*) FROM pending_deliveries WHERE batch_id = 'batch-ba'")?, 0, 0) == 1
+    }
+}
+
+test "an open batch holds its summary until close_batch, which emits it at once when workers already finished" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-wrk-hold-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-31T11:00:00Z"
+        let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("wh-1"), bot_id: "bot-w", chat_id: chat_id.clone(), batch_id: "batch-hold", title: "Hold 1",
+        }, now)?
+        let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("wh-2"), bot_id: "bot-w", chat_id: chat_id.clone(), batch_id: "batch-hold", title: "Hold 2",
+        }, now)?
+        let ch1 = complete_worker(mut db, CompleteWorkerParams { worker_id: "wh-1", status: "done", summary: "ok", now: now.clone() })?
+        let ch2 = complete_worker(mut db, CompleteWorkerParams { worker_id: "wh-2", status: "done", summary: "ok", now: now.clone() })?
+        assert !ch1.batch_completed
+        assert !ch2.batch_completed
+        assert daemon.storage.cell_u64(db.query("SELECT COUNT(*) FROM blocks WHERE block_id = 'wsum-batch-hold'")?, 0, 0) == 0
+        assert daemon.storage.cell_u64(db.query("SELECT COUNT(*) FROM pending_deliveries WHERE batch_id = 'batch-hold'")?, 0, 0) == 0
+
+        let .Some(bc) = close_batch(mut db, "batch-hold", now)? else {
+            assert false
+            return
+        }
+        assert bc.batch_id == "batch-hold"
+        assert bc.delivery_id == "dlv-batch-batch-hold"
+        assert bc.chat_id == chat_id
+        assert bc.events.len() == 2
+        assert daemon.storage.cell_u64(db.query("SELECT COUNT(*) FROM blocks WHERE block_id = 'wsum-batch-hold'")?, 0, 0) == 1
+        assert daemon.storage.cell_u64(db.query("SELECT COUNT(*) FROM pending_deliveries WHERE batch_id = 'batch-hold'")?, 0, 0) == 1
+
+        // Calling close_batch again is a strict no-op.
+        assert close_batch(mut db, "batch-hold", now)?.is_none()
+    }
+}
+
+test "a single worker with an empty batch_id gets an auto-assigned closed batch and produces one delivery" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-wrk-single-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-31T11:00:00Z"
+        let launched = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("ws-1"), bot_id: "bot-w", chat_id: chat_id.clone(), title: "Single",
+        }, now)?
+        assert launched.worker.batch_id == "batch-ws-1"
+        let .Some(batch) = daemon.storage.get_worker_batch(mut db, "batch-ws-1")? else {
+            assert false
+            return
+        }
+        assert batch.closed
+        assert !batch.summary_emitted
+
+        let done = complete_worker(mut db, CompleteWorkerParams { worker_id: "ws-1", status: "done", summary: "solo done", now })?
+        assert done.batch_completed
+        assert done.delivery_id == "dlv-batch-batch-ws-1"
+        assert daemon.storage.cell_u64(db.query("SELECT COUNT(*) FROM pending_deliveries WHERE batch_id = 'batch-ws-1'")?, 0, 0) == 1
+        assert list_active_workers(mut db)?.is_empty()
+    }
+}
+
+test "ticket transfer migrates worker_batches so the batch summary delivers only to the new owner" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat1) = open_test_env("forjar-wrk-transfer-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-31T11:00:00Z"
+        let bot2 = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-new"),
+            name: "NewOwner",
+        }, now)?
+        let chat2 = bot2.home_chat_id.clone()
+        let _ = db.exec_params(
+            "INSERT INTO tickets (ticket_id, number, key_prefix, bot_id, chat_id, title, status, created_at, updated_at) VALUES ('tkt-xfer', 1, 'FB', 'bot-w', ?1, 'Xfer', 'working', ?2, ?2)",
+            [daemon.storage.text(chat1), daemon.storage.text(now)],
+        )?
+        let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("wx-1"), bot_id: "bot-w", chat_id: chat1.clone(), ticket_id: .Some("tkt-xfer"), title: "Ticket Worker",
+        }, now)?
+        assert list_active_workers(mut db)?.len() == 1
+
+        let _ = reassign_for_ticket_in_tx(mut db, "tkt-xfer", "bot-new", chat2)?
+        let done = complete_worker(mut db, CompleteWorkerParams { worker_id: "wx-1", status: "done", summary: "done after xfer", now })?
+        assert done.batch_completed
+        let .Some(bc) = done.batch_completion else {
+            assert false
+            return
+        }
+        assert bc.bot_id == "bot-new"
+        assert bc.chat_id == chat2
+
+        let d_row = db.query("SELECT bot_id, chat_id FROM pending_deliveries WHERE batch_id = 'batch-wx-1'")?
+        assert daemon.storage.cell_text(d_row, 0, 0) == "bot-new"
+        assert daemon.storage.cell_text(d_row, 0, 1) == chat2
+        assert daemon.storage.cell_u64(db.query_params("SELECT COUNT(*) FROM blocks WHERE chat_id = ?1 AND kind = 'WorkerSummary'", [daemon.storage.text(chat1)])?, 0, 0) == 0
+        assert daemon.storage.cell_u64(db.query_params("SELECT COUNT(*) FROM blocks WHERE chat_id = ?1 AND kind = 'WorkerSummary'", [daemon.storage.text(chat2)])?, 0, 0) == 1
+    }
+}
+
+test "retrying a worker on a closed or emitted multi-worker batch starts a fresh batch" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-wrk-retry-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-31T13:07:00Z"
+        let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("wr-1"), bot_id: "bot-w", chat_id: chat_id.clone(), batch_id: "batch-multi", title: "W1",
+        }, now)?
+        let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("wr-2"), bot_id: "bot-w", chat_id: chat_id.clone(), batch_id: "batch-multi", title: "W2",
+        }, now)?
+        let _ = complete_worker(mut db, CompleteWorkerParams { worker_id: "wr-1", status: "done", summary: "ok", now: now.clone() })?
+        let _ = complete_worker(mut db, CompleteWorkerParams { worker_id: "wr-2", status: "failed", summary: "boom", now: now.clone() })?
+        let bc_opt = close_batch(mut db, "batch-multi", now)?
+        assert bc_opt.is_some()
+
+        let retried = retry_worker(mut db, paths, RetryWorkerParams {
+            worker_id: "wr-2",
+            new_worker_id: .Some("wr-3"),
+        }, now)?
+        assert retried.worker.batch_id == "batch-wr-3"
+        let done = complete_worker(mut db, CompleteWorkerParams { worker_id: "wr-3", status: "done", summary: "fixed", now })?
+        assert done.batch_completed
+        assert done.batch_completion.is_some()
+        assert daemon.storage.count_events_for_entity(mut db, protocol.EVENT_WORKER_BATCH_COMPLETED, "batch-wr-3")? == 1
+    }
+}
+
+test "a launch that fails to isolate its worktree finalizes the batch, and orphaned open batches are closed" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-wrk-wtfail-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-31T13:08:00Z"
+        let non_git = "${tmp.path()}/not-a-git-repo"
+        daemon.storage.make_private_dir(non_git)?
+        let failed = try {
+            let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+                worker_id: .Some("w-bad-repo"),
+                bot_id: "bot-w",
+                chat_id: chat_id.clone(),
+                title: "Bad repo",
+                repo_path: non_git,
+            }, now)?
+            false
+        } catch {
+            InvalidWorkerInputError { .. } => true
+            _ => ?
+        }
+        assert failed
+        let .Some(wb) = daemon.storage.get_worker_batch(mut db, "batch-w-bad-repo")? else { assert false; return }
+        assert wb.closed
+        assert wb.summary_emitted
+        assert daemon.storage.count_events_for_entity(mut db, protocol.EVENT_WORKER_BATCH_COMPLETED, "batch-w-bad-repo")? == 1
+
+        // Orphaned open batch with all-terminal worker is closed by close_all_open_terminal_batches,
+        // while an open batch with an active worker remains open.
+        let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("w-orph-1"), bot_id: "bot-w", chat_id: chat_id.clone(), batch_id: "batch-orph", title: "Orph",
+        }, now)?
+        let _ = complete_worker(mut db, CompleteWorkerParams { worker_id: "w-orph-1", status: "stopped", summary: "crash", now: now.clone() })?
+        let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("w-live-1"), bot_id: "bot-w", chat_id: chat_id.clone(), batch_id: "batch-live", title: "Live",
+        }, now)?
+        let closed_list = close_all_open_terminal_batches(mut db, now)?
+        assert closed_list.len() == 1
+        assert closed_list[0].batch_id == "batch-orph"
+        let .Some(live_b) = daemon.storage.get_worker_batch(mut db, "batch-live")? else { assert false; return }
+        assert !live_b.closed
+    }
+}
+
+test "a batch with a sleeping worker completes, counts sleeping as done and emits one summary and one delivery" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-wrk-sleep-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-31T14:00:00Z"
+
+        // Case 1: closed batch with w-slp1 already sleeping + w-slp2 completing -> finalizes and counts sleeping as done.
+        let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("w-slp1"), bot_id: "bot-w", chat_id: chat_id.clone(), batch_id: "batch-sleep-4a", title: "Sleeper",
+        }, now)?
+        let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("w-slp2"), bot_id: "bot-w", chat_id: chat_id.clone(), batch_id: "batch-sleep-4a", title: "Active",
+        }, now)?
+        assert close_batch(mut db, "batch-sleep-4a", now)?.is_none()
+        let _ = db.exec("UPDATE workers SET status = 'sleeping', summary = 'slept cleanly' WHERE worker_id = 'w-slp1'")?
+
+        let done2 = complete_worker(mut db, CompleteWorkerParams {
+            worker_id: "w-slp2",
+            status: "done",
+            summary: "finished cleanly",
+            now: now.clone(),
+        })?
+        assert done2.batch_completed
+        assert done2.delivery_id == "dlv-batch-batch-sleep-4a"
+        let .Some(sblk) = done2.summary_block else { assert false; return }
+        let payload = std.json.decode<BatchSummaryPayload>(sblk.payload_json)?
+        assert payload.total == 2
+        assert payload.done == 2
+        assert payload.failed == 0
+        assert payload.stopped == 0
+        assert daemon.storage.cell_u64(db.query("SELECT COUNT(*) FROM blocks WHERE block_id = 'wsum-batch-sleep-4a' AND kind = 'WorkerSummary'")?, 0, 0) == 1
+        assert daemon.storage.cell_u64(db.query("SELECT COUNT(*) FROM pending_deliveries WHERE batch_id = 'batch-sleep-4a'")?, 0, 0) == 1
+
+        // Case 2: open batch whose only worker is 'sleeping' is closed by close_all_open_terminal_batches.
+        let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("w-slp-open"), bot_id: "bot-w", chat_id: chat_id.clone(), batch_id: "batch-sleep-open", title: "OpenSleeper",
+        }, now)?
+        let _ = db.exec("UPDATE workers SET status = 'sleeping' WHERE worker_id = 'w-slp-open'")?
+        let closed_list = close_all_open_terminal_batches(mut db, now)?
+        assert closed_list.len() == 1
+        assert closed_list[0].batch_id == "batch-sleep-open"
+        assert daemon.storage.cell_u64(db.query("SELECT COUNT(*) FROM blocks WHERE block_id = 'wsum-batch-sleep-open' AND kind = 'WorkerSummary'")?, 0, 0) == 1
+        assert daemon.storage.cell_u64(db.query("SELECT COUNT(*) FROM pending_deliveries WHERE batch_id = 'batch-sleep-open'")?, 0, 0) == 1
+    }
+}
+
+test "completing a sleeping or archived worker is a no-op, and a batch with archived workers finalizes" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-wrk-arch-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-31T14:30:00Z"
+
+        // complete_worker on 'sleeping' and 'archived' must be a no-op.
+        let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("w-slp-noop"), bot_id: "bot-w", chat_id: chat_id.clone(), title: "SleepNoop",
+        }, now)?
+        let _ = db.exec("UPDATE workers SET status = 'sleeping', summary = 'slept' WHERE worker_id = 'w-slp-noop'")?
+        let noop_sleep = complete_worker(mut db, CompleteWorkerParams {
+            worker_id: "w-slp-noop", status: "stopped", summary: "should not overwrite", now: now.clone(),
+        })?
+        assert noop_sleep.worker.status == "sleeping"
+        assert noop_sleep.worker.summary == "slept"
+        assert noop_sleep.events.is_empty()
+
+        let _ = archive_worker(mut db, "w-slp-noop", now)?
+        let noop_arch = complete_worker(mut db, CompleteWorkerParams {
+            worker_id: "w-slp-noop", status: "failed", summary: "should not overwrite", now: now.clone(),
+        })?
+        assert noop_arch.worker.status == "archived"
+        assert noop_arch.worker.summary == "slept"
+        assert noop_arch.events.is_empty()
+
+        // Closed batch with w1 archived + w2 completing finalizes and counts archived as done.
+        let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("w-arch-1"), bot_id: "bot-w", chat_id: chat_id.clone(), batch_id: "batch-arch-4a", title: "Arch1",
+        }, now)?
+        let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("w-arch-2"), bot_id: "bot-w", chat_id: chat_id.clone(), batch_id: "batch-arch-4a", title: "Arch2",
+        }, now)?
+        assert close_batch(mut db, "batch-arch-4a", now)?.is_none()
+        let _ = complete_worker(mut db, CompleteWorkerParams { worker_id: "w-arch-1", status: "done", summary: "d1", now: now.clone() })?
+        let _ = archive_worker(mut db, "w-arch-1", now)?
+        let fin = complete_worker(mut db, CompleteWorkerParams { worker_id: "w-arch-2", status: "done", summary: "d2", now: now.clone() })?
+        assert fin.batch_completed
+        let .Some(sblk) = fin.summary_block else { assert false; return }
+        let payload = std.json.decode<BatchSummaryPayload>(sblk.payload_json)?
+        assert payload.total == 2
+        assert payload.done == 2
+        assert payload.failed == 0
+        assert payload.stopped == 0
+
+        // Open batch whose only worker is 'archived' is closed by close_all_open_terminal_batches.
+        let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("w-arch-open"), bot_id: "bot-w", chat_id: chat_id.clone(), batch_id: "batch-arch-open", title: "OpenArch",
+        }, now)?
+        let _ = db.exec("UPDATE workers SET status = 'archived', archived = 1 WHERE worker_id = 'w-arch-open'")?
+        let closed_list = close_all_open_terminal_batches(mut db, now)?
+        assert closed_list.len() == 1
+        assert closed_list[0].batch_id == "batch-arch-open"
+    }
+}
+
+test "worker profile CRUD enforces duplicates, revision conflicts and the cumulative Ask clamp" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-wrk-prof-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-31T15:00:00Z"
+
+        // Cumulative permission matrix: profile can never escalate above bot.
+        assert effective_worker_permission("ask", .Some("full")) == "ask"
+        assert effective_worker_permission("full", .Some("ask")) == "ask"
+        assert effective_worker_permission("ask", .Some("ask")) == "ask"
+        assert effective_worker_permission("full", .Some("full")) == "full"
+        assert effective_worker_permission("ask", .None) == "ask"
+        assert effective_worker_permission("full", .None) == "full"
+        assert effective_worker_permission("bogus", .Some("full")) == "ask"
+
+        // Invalid skill_refs_json fails closed.
+        let bad_skills = try {
+            let _ = create_worker_profile(mut db, protocol.CreateWorkerProfileParams {
+                bot_id: "bot-w",
+                name: "BadSkills",
+                engine: "claude",
+                skill_refs_json: "[\"../evil\"]",
+            }, now)?
+            false
+        } catch {
+            InvalidWorkerInputError { .. } => true
+            _ => ?
+        }
+        assert bad_skills
+
+        // Create profile rev 1.
+        let created = create_worker_profile(mut db, protocol.CreateWorkerProfileParams {
+            profile_id: .Some("prf-rev"),
+            bot_id: "bot-w",
+            name: "Reviewer",
+            role_prompt: "Audit strictly",
+            engine: "claude",
+            model: "sonnet",
+            effort: "high",
+            permission: "full",
+            skill_refs_json: "[\"audit-check\"]",
+        }, now)?
+        assert created.profile.revision == 1
+        assert created.event.event_type == protocol.EVENT_WORKER_PROFILE_CREATED
+
+        // Duplicate profile_id never overwrites.
+        let dup_id = try {
+            let _ = create_worker_profile(mut db, protocol.CreateWorkerProfileParams {
+                profile_id: .Some("prf-rev"),
+                bot_id: "bot-w",
+                name: "Other",
+                engine: "claude",
+            }, now)?
+            false
+        } catch {
+            WorkerProfileAlreadyExistsError { profile_id, .. } => profile_id == "prf-rev"
+            _ => ?
+        }
+        assert dup_id
+
+        // Duplicate (bot_id, name) never overwrites.
+        let dup_name = try {
+            let _ = create_worker_profile(mut db, protocol.CreateWorkerProfileParams {
+                profile_id: .Some("prf-rev-2"),
+                bot_id: "bot-w",
+                name: "Reviewer",
+                engine: "claude",
+            }, now)?
+            false
+        } catch {
+            WorkerProfileAlreadyExistsError { profile_id, .. } => profile_id == "prf-rev"
+            _ => ?
+        }
+        assert dup_name
+
+        // Update with stale revision fails with conflict.
+        let stale_upd = try {
+            let _ = update_worker_profile(mut db, protocol.UpdateWorkerProfileParams {
+                profile_id: "prf-rev",
+                expected_revision: 99,
+                role_prompt: .Some("stale"),
+            }, now)?
+            false
+        } catch {
+            WorkerProfileConflictError { expected_revision, actual_revision, .. } =>
+                expected_revision == 99 && actual_revision == 1
+            _ => ?
+        }
+        assert stale_upd
+
+        // Update rev 1 -> 2.
+        let updated = update_worker_profile(mut db, protocol.UpdateWorkerProfileParams {
+            profile_id: "prf-rev",
+            expected_revision: 1,
+            role_prompt: .Some("Audit very strictly"),
+        }, now)?
+        assert updated.profile.revision == 2
+        assert updated.profile.role_prompt == "Audit very strictly"
+        assert updated.event.event_type == protocol.EVENT_WORKER_PROFILE_UPDATED
+        assert list_worker_profiles(mut db, "bot-w")?.len() == 1
+
+        // Bot in 'ask' clamps profile 'full' -> effective_permission 'ask'.
+        let _ = daemon.bots.update_bot(mut db, daemon.bots.UpdateBotParams {
+            bot_id: "bot-w",
+            permission: .Some("ask"),
+        }, now)?
+        let launched = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("w-prf-1"),
+            bot_id: "bot-w",
+            chat_id: chat_id.clone(),
+            title: "Profiled Worker",
+            profile_id: .Some("prf-rev"),
+        }, now)?
+        assert launched.worker.profile_id == "prf-rev"
+        assert launched.worker.engine == "claude"
+        assert launched.worker.model == "sonnet"
+        assert launched.worker.effort == "high"
+        assert launched.worker.effective_permission == "ask"
+        assert launched.worker.profile_snapshot_json.contains("\"revision\":2")
+        assert launched.worker.context_mode == "standard"
+
+        // Incompatible explicit override is rejected with WorkerProfileIncompatibleError.
+        let incompat_eng = try {
+            let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+                worker_id: .Some("w-prf-bad"),
+                bot_id: "bot-w",
+                chat_id: chat_id.clone(),
+                title: "Bad Engine Override",
+                engine: "codex",
+                profile_id: .Some("prf-rev"),
+            }, now)?
+            false
+        } catch {
+            WorkerProfileIncompatibleError { profile_id, .. } => profile_id == "prf-rev"
+            _ => ?
+        }
+        assert incompat_eng
+
+        let incompat_effort = try {
+            let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+                worker_id: .Some("w-prf-bad-eff"),
+                bot_id: "bot-w",
+                chat_id: chat_id.clone(),
+                title: "Bad Effort Override",
+                effort: "low",
+                profile_id: .Some("prf-rev"),
+            }, now)?
+            false
+        } catch {
+            WorkerProfileIncompatibleError { profile_id, .. } => profile_id == "prf-rev"
+            _ => ?
+        }
+        assert incompat_effort
+
+        // Cross-bot profile is rejected as incompatible.
+        let bot2 = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-other"),
+            name: "OtherBot",
+        }, now)?
+        let cross_bot = try {
+            let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+                worker_id: .Some("w-prf-cross"),
+                bot_id: "bot-other",
+                chat_id: bot2.home_chat_id,
+                title: "Cross Bot",
+                profile_id: .Some("prf-rev"),
+            }, now)?
+            false
+        } catch {
+            WorkerProfileIncompatibleError { profile_id, .. } => profile_id == "prf-rev"
+            _ => ?
+        }
+        assert cross_bot
+
+        // Missing profile fails with WorkerProfileNotFoundError.
+        let missing_prf = try {
+            let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+                worker_id: .Some("w-prf-miss"),
+                bot_id: "bot-w",
+                chat_id: chat_id,
+                title: "Missing Profile",
+                profile_id: .Some("prf-does-not-exist"),
+            }, now)?
+            false
+        } catch {
+            WorkerProfileNotFoundError { profile_id } => profile_id == "prf-does-not-exist"
+            _ => ?
+        }
+        assert missing_prf
+
+        // Delete with wrong revision fails; right revision deletes and emits event.
+        let stale_del = try {
+            let _ = delete_worker_profile(mut db, protocol.DeleteWorkerProfileParams {
+                profile_id: "prf-rev",
+                expected_revision: 1,
+            }, now)?
+            false
+        } catch {
+            WorkerProfileConflictError { .. } => true
+            _ => ?
+        }
+        assert stale_del
+        let deleted = delete_worker_profile(mut db, protocol.DeleteWorkerProfileParams {
+            profile_id: "prf-rev",
+            expected_revision: 2,
+        }, now)?
+        assert deleted.event.event_type == protocol.EVENT_WORKER_PROFILE_DELETED
+        assert list_worker_profiles(mut db, "bot-w")?.is_empty()
+    }
+}
+
+test "blind review verifies commits, checks out subject_sha, diffs base..subject and keeps retry_of_worker_id" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-wrk-rev-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let repo = "${tmp.path()}/repo"
+        init_temp_git_repo(repo)?
+        let now = "2026-12-31T15:05:00Z"
+
+        let base_sha = verify_git_commit(repo, "HEAD")?
+        assert base_sha.len() == 40
+
+        // Commit subject change, then add a 3rd commit ahead so worktree MUST checkout subject_sha (not HEAD).
+        daemon.storage.write_private_atomic("$repo/README.md", "hello\nsubject-line\n")?
+        let g1 = std.sys.command("git")
+        std.sys.arg(mut g1, "-C"); std.sys.arg(mut g1, repo); std.sys.arg(mut g1, "add"); std.sys.arg(mut g1, "README.md")
+        let _ = std.sys.Process.run(g1)?
+        let g2 = std.sys.command("git")
+        std.sys.arg(mut g2, "-C"); std.sys.arg(mut g2, repo); std.sys.arg(mut g2, "commit"); std.sys.arg(mut g2, "-q"); std.sys.arg(mut g2, "-m"); std.sys.arg(mut g2, "subject")
+        let _ = std.sys.Process.run(g2)?
+        let subject_sha = verify_git_commit(repo, "HEAD")?
+        assert subject_sha != base_sha
+
+        // The implementer worked up to `subject`; its branch is what the reviewed commit must belong to.
+        let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("w-impl-1"),
+            bot_id: "bot-w",
+            chat_id: chat_id.clone(),
+            title: "Implementer",
+            repo_path: repo.clone(),
+        }, now)?
+
+        daemon.storage.write_private_atomic("$repo/README.md", "hello\nsubject-line\nlater-head-line\n")?
+        let g3 = std.sys.command("git")
+        std.sys.arg(mut g3, "-C"); std.sys.arg(mut g3, repo); std.sys.arg(mut g3, "add"); std.sys.arg(mut g3, "README.md")
+        let _ = std.sys.Process.run(g3)?
+        let g4 = std.sys.command("git")
+        std.sys.arg(mut g4, "-C"); std.sys.arg(mut g4, repo); std.sys.arg(mut g4, "commit"); std.sys.arg(mut g4, "-q"); std.sys.arg(mut g4, "-m"); std.sys.arg(mut g4, "later")
+        let _ = std.sys.Process.run(g4)?
+
+        // Reject option injection and nonexistent commit.
+        let bad_flag = try {
+            let _ = verify_git_commit(repo, "--all")?
+            false
+        } catch {
+            InvalidWorkerInputError { .. } => true
+        }
+        assert bad_flag
+        let bad_sha = try {
+            let _ = verify_git_commit(repo, "0000000000000000000000000000000000000000")?
+            false
+        } catch {
+            InvalidWorkerInputError { .. } => true
+        }
+        assert bad_sha
+
+        // Launch blind review worker using short SHAs -> canonical full SHAs persisted and subject_sha checked out!
+        let short_base = base_sha[0..7].clone()
+        let short_subject = subject_sha[0..7].clone()
+        let launched = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("w-blind-1"),
+            bot_id: "bot-w",
+            chat_id: chat_id.clone(),
+            title: "Blind Review",
+            repo_path: repo.clone(),
+            review_target: .Some(protocol.ReviewTargetDto {
+                source_worker_id: "w-impl-1",
+                base_sha: short_base,
+                subject_sha: short_subject,
+            }),
+        }, now)?
+        assert launched.worker.context_mode == "blind_review"
+        assert launched.worker.base_sha == base_sha
+        assert launched.worker.subject_sha == subject_sha
+
+        let wt_head = verify_git_commit(launched.worker.worktree_path, "HEAD")?
+        assert wt_head == subject_sha
+        let wt_readme = std.sys.Fs.read_text("${launched.worker.worktree_path}/README.md")?
+        assert wt_readme == "hello\nsubject-line\n"
+        assert !wt_readme.contains("later-head-line")
+
+        let changes = worker_changes(mut db, paths, "w-blind-1")?
+        assert changes.files_changed == 1
+        assert changes.additions == 1
+        assert changes.deletions == 0
+        assert changes.diff_preview.contains("+subject-line")
+        assert !changes.diff_preview.contains("later-head-line")
+
+        // Retry preserves review target + context_mode and records retry_of_worker_id.
+        let _ = complete_worker(mut db, CompleteWorkerParams { worker_id: "w-blind-1", status: "failed", summary: "retry me", now: now.clone() })?
+        let retried = retry_worker(mut db, paths, RetryWorkerParams {
+            worker_id: "w-blind-1",
+            new_worker_id: .Some("w-blind-2"),
+        }, now)?
+        assert retried.worker.retry_of_worker_id == "w-blind-1"
+        assert retried.worker.base_sha == base_sha
+        assert retried.worker.subject_sha == subject_sha
+        assert retried.worker.context_mode == "blind_review"
+    }
+}
+
+fn commit_file(repo: str, content: str, message: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, InvalidWorkerInputError } {
+    daemon.storage.write_private_atomic("$repo/README.md", content)?
+    let add = std.sys.command("git")
+    std.sys.arg(mut add, "-C"); std.sys.arg(mut add, repo); std.sys.arg(mut add, "add"); std.sys.arg(mut add, "README.md")
+    let _ = std.sys.Process.run(add)?
+    let commit = std.sys.command("git")
+    std.sys.arg(mut commit, "-C"); std.sys.arg(mut commit, repo); std.sys.arg(mut commit, "commit"); std.sys.arg(mut commit, "-q"); std.sys.arg(mut commit, "-m"); std.sys.arg(mut commit, message)
+    let _ = std.sys.Process.run(commit)?
+    verify_git_commit(repo, "HEAD")?
+}
+
+fn review_launch_rejected(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    chat_id: str,
+    ticket_id: Option<str>,
+    repo: str,
+    target: protocol.ReviewTargetDto,
+) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { WorkerAlreadyExistsError, WorkerLimitReachedError, WorkerProfileNotFoundError, WorkerProfileIncompatibleError, daemon.bots.BotNotFoundError, daemon.chats.ChatNotFoundError, bsqlite.Error } {
+    try {
+        let _ = launch_worker_in_turn(mut db, paths, LaunchWorkerParams {
+            bot_id: "bot-w",
+            chat_id: chat_id.clone(),
+            ticket_id: ticket_id.clone(),
+            title: "Blind Review",
+            repo_path: repo.clone(),
+            review_target: .Some(target.clone()),
+        }, "", false, "2026-12-31T15:05:00Z")?
+        false
+    } catch {
+        InvalidWorkerInputError { .. } => true
+        _ => ?
+    }
+}
+
+test "a review_target source worker must exist, match bot, ticket and repo, and own the reviewed commits" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-wrk-src-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-31T15:05:00Z"
+        let repo = "${tmp.path()}/repo"
+        init_temp_git_repo(repo)?
+        let base_sha = verify_git_commit(repo, "HEAD")?
+        let subject_sha = commit_file(repo, "hello\nsubject\n", "subject")?
+        let other = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-x"),
+            name: "Other Bot",
+        }, now)?
+        let _ = daemon.tickets.create_ticket(mut db, daemon.tickets.CreateTicketParams {
+            ticket_id: .Some("tkt-a"), bot_id: "bot-w", title: "A",
+        }, now)?
+        let _ = daemon.tickets.create_ticket(mut db, daemon.tickets.CreateTicketParams {
+            ticket_id: .Some("tkt-b"), bot_id: "bot-w", title: "B",
+        }, now)?
+
+        // Implementer for ticket A works up to `subject`; foreign-bot implementer exists too.
+        let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("w-impl"), bot_id: "bot-w", chat_id: chat_id.clone(), ticket_id: .Some("tkt-a"),
+            title: "Impl", repo_path: repo.clone(),
+        }, now)?
+        let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("w-foreign"), bot_id: "bot-x", chat_id: other.home_chat_id.clone(),
+            title: "Foreign impl",
+        }, now)?
+        let later_sha = commit_file(repo, "hello\nsubject\nlater\n", "later")?
+
+        let good = protocol.ReviewTargetDto { source_worker_id: "w-impl", base_sha: base_sha.clone(), subject_sha: subject_sha.clone() }
+        // (a) required and existing.
+        assert review_launch_rejected(mut db, paths, chat_id, .Some("tkt-a"), repo, protocol.ReviewTargetDto { base_sha: base_sha.clone(), subject_sha: subject_sha.clone() })?
+        assert review_launch_rejected(mut db, paths, chat_id, .Some("tkt-a"), repo, protocol.ReviewTargetDto { source_worker_id: "w-ghost", base_sha: base_sha.clone(), subject_sha: subject_sha.clone() })?
+        // (b) same bot, same ticket.
+        assert review_launch_rejected(mut db, paths, chat_id, .Some("tkt-a"), repo, protocol.ReviewTargetDto { source_worker_id: "w-foreign", base_sha: base_sha.clone(), subject_sha: subject_sha.clone() })?
+        assert review_launch_rejected(mut db, paths, chat_id, .Some("tkt-b"), repo, good)?
+        // (c) base must be an ancestor of subject.
+        assert review_launch_rejected(mut db, paths, chat_id, .Some("tkt-a"), repo, protocol.ReviewTargetDto { source_worker_id: "w-impl", base_sha: subject_sha.clone(), subject_sha: base_sha.clone() })?
+        // (d) subject must be reachable from the source worker's branch (the later commit never was).
+        assert review_launch_rejected(mut db, paths, chat_id, .Some("tkt-a"), repo, protocol.ReviewTargetDto { source_worker_id: "w-impl", base_sha: base_sha.clone(), subject_sha: later_sha.clone() })?
+        let rows = db.query("SELECT COUNT(*) FROM workers WHERE context_mode = 'blind_review'")?
+        assert daemon.storage.cell_u64(rows, 0, 0) == 0
+
+        // Valid target: launched through the same direct path, source recorded, and retry keeps it.
+        let ok = launch_worker_in_turn(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("w-rev"), bot_id: "bot-w", chat_id: chat_id.clone(), ticket_id: .Some("tkt-a"),
+            title: "Blind Review", repo_path: repo.clone(), review_target: .Some(good),
+        }, "", false, now)?
+        assert ok.worker.review_source_worker_id == "w-impl"
+        assert get_worker(mut db, "w-rev")?.review_source_worker_id == "w-impl"
+        assert redact_worker_for_public(ok.worker).review_source_worker_id == "w-impl"
+        let _ = complete_worker(mut db, CompleteWorkerParams { worker_id: "w-rev", status: "failed", summary: "retry", now: now.clone() })?
+        let retried = retry_worker(mut db, paths, RetryWorkerParams { worker_id: "w-rev", new_worker_id: .Some("w-rev-2") }, now)?
+        assert retried.worker.review_source_worker_id == "w-impl"
+        assert retried.worker.retry_of_worker_id == "w-rev"
+    }
+}
+
+fn run_git(dir: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, dir)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+test "a review source proves its commits by branch or worktree and never by omission" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-wrk-revsrc-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-31T15:05:00Z"
+        let repo = "${tmp.path()}/repo"
+        init_temp_git_repo(repo)?
+        let base_sha = verify_git_commit(repo, "HEAD")?
+        let subject_sha = commit_file(repo, "hello\nsubject\n", "subject")?
+        let _ = daemon.tickets.create_ticket(mut db, daemon.tickets.CreateTicketParams {
+            ticket_id: .Some("tkt-a"), bot_id: "bot-w", title: "A",
+        }, now)?
+        let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("w-norepo"), bot_id: "bot-w", chat_id: chat_id.clone(), ticket_id: .Some("tkt-a"), title: "No repo",
+        }, now)?
+        let impl_worker = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("w-impl"), bot_id: "bot-w", chat_id: chat_id.clone(), ticket_id: .Some("tkt-a"),
+            title: "Impl", repo_path: repo.clone(),
+        }, now)?.worker
+
+        // A worker that never had a repository cannot vouch for any commit.
+        assert review_launch_rejected(mut db, paths, chat_id, .Some("tkt-a"), repo, protocol.ReviewTargetDto { source_worker_id: "w-norepo", base_sha: base_sha.clone(), subject_sha: subject_sha.clone() })?
+        // Nothing to review.
+        assert review_launch_rejected(mut db, paths, chat_id, .Some("tkt-a"), repo, protocol.ReviewTargetDto { source_worker_id: "w-impl", base_sha: subject_sha.clone(), subject_sha: subject_sha.clone() })?
+        // Leaving ticket_id empty does not drop the source worker's ticket.
+        assert review_launch_rejected(mut db, paths, chat_id, .None, repo, protocol.ReviewTargetDto { source_worker_id: "w-impl", base_sha: base_sha.clone(), subject_sha: subject_sha.clone() })?
+
+        // The implementer switched to its own branch inside its worktree: that HEAD is still its work.
+        run_git(impl_worker.worktree_path, ["checkout", "-q", "-b", "feature/inside-worktree"])?
+        let feature_sha = commit_file(impl_worker.worktree_path, "hello\nsubject\nfeature\n", "feature")?
+        let feature = protocol.ReviewTargetDto { source_worker_id: "w-impl", base_sha: base_sha.clone(), subject_sha: feature_sha.clone() }
+        let ok = launch_worker_in_turn(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("w-rev"), bot_id: "bot-w", chat_id: chat_id.clone(), ticket_id: .Some("tkt-a"),
+            title: "Blind Review", repo_path: repo.clone(), review_target: .Some(feature),
+        }, "", false, now)?
+        assert ok.worker.review_source_worker_id == "w-impl"
+        assert ok.worker.subject_sha == feature_sha
+
+        // With neither the worktree nor the branch left, there is no proof and so no review.
+        run_git(repo, ["worktree", "remove", "--force", impl_worker.worktree_path])?
+        run_git(repo, ["branch", "-q", "-D", impl_worker.branch])?
+        assert review_launch_rejected(mut db, paths, chat_id, .Some("tkt-a"), repo, protocol.ReviewTargetDto { source_worker_id: "w-impl", base_sha: base_sha.clone(), subject_sha: subject_sha.clone() })?
+    }
+}
+
+test "a public launch never stores a caller-supplied retry_of_worker_id" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-wrk-retryof-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-31T15:05:00Z"
+        let direct = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("w-spoof-1"), bot_id: "bot-w", chat_id: chat_id.clone(), title: "Spoof", retry_of_worker_id: "w-victim",
+        }, now)?
+        assert direct.worker.retry_of_worker_id == ""
+        let in_turn = launch_worker_in_turn(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("w-spoof-2"), bot_id: "bot-w", chat_id: chat_id.clone(), title: "Spoof", retry_of_worker_id: "w-victim",
+        }, "", false, now)?
+        assert in_turn.worker.retry_of_worker_id == ""
+        assert get_worker(mut db, "w-spoof-2")?.retry_of_worker_id == ""
+        let _ = complete_worker(mut db, CompleteWorkerParams { worker_id: "w-spoof-1", status: "failed", summary: "x", now: now.clone() })?
+        let real = retry_worker(mut db, paths, RetryWorkerParams { worker_id: "w-spoof-1", new_worker_id: .Some("w-real-retry") }, now)?
+        assert real.worker.retry_of_worker_id == "w-spoof-1"
+    }
+}
+
+test "retrying a profile worker uses the current profile and survives compatible edits" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-wrk-retryprf-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-31T15:05:00Z"
+        let _ = create_worker_profile(mut db, protocol.CreateWorkerProfileParams {
+            profile_id: .Some("prf-edit"), bot_id: "bot-w", name: "Editable", engine: "claude", model: "model-one", effort: "low",
+        }, now)?
+        let first = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("w-prf-1"), bot_id: "bot-w", chat_id: chat_id.clone(), title: "Profiled", profile_id: .Some("prf-edit"),
+        }, now)?
+        assert first.worker.model == "model-one"
+        let _ = complete_worker(mut db, CompleteWorkerParams { worker_id: "w-prf-1", status: "failed", summary: "retry", now: now.clone() })?
+        let _ = update_worker_profile(mut db, protocol.UpdateWorkerProfileParams {
+            profile_id: "prf-edit", expected_revision: 1, model: .Some("model-two"), effort: .Some("high"),
+        }, now)?
+        let retried = retry_worker(mut db, paths, RetryWorkerParams { worker_id: "w-prf-1", new_worker_id: .Some("w-prf-2") }, now)?
+        assert retried.worker.model == "model-two"
+        assert retried.worker.effort == "high"
+        assert retried.worker.retry_of_worker_id == "w-prf-1"
+
+        // A deleted profile fails clearly instead of silently launching without it.
+        let _ = complete_worker(mut db, CompleteWorkerParams { worker_id: "w-prf-2", status: "failed", summary: "retry", now: now.clone() })?
+        let _ = delete_worker_profile(mut db, protocol.DeleteWorkerProfileParams { profile_id: "prf-edit", expected_revision: 2 }, now)?
+        let gone = try {
+            let _ = retry_worker(mut db, paths, RetryWorkerParams { worker_id: "w-prf-2", new_worker_id: .Some("w-prf-3") }, now)?
+            false
+        } catch {
+            WorkerProfileNotFoundError { .. } => true
+            _ => ?
+        }
+        assert gone
+    }
+}
+
+test "stage_id launches verify stage ownership and an open ticket and persist workers.stage_id" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-wrk-stage-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-31T15:05:00Z"
+        for tid in ["tkt-1", "tkt-2", "tkt-3"] {
+            let _ = daemon.tickets.create_ticket(mut db, daemon.tickets.CreateTicketParams {
+                ticket_id: .Some(tid.clone()), bot_id: "bot-w", title: "Staged",
+            }, now)?
+        }
+        let _ = daemon.tickets.set_ticket_stages(mut db, protocol.SetTicketStagesParams {
+            ticket_id: "tkt-1", stages: [protocol.TicketStageInput { stage_id: "st-1", name: "Build" }],
+        }, now)?
+        let _ = daemon.tickets.set_ticket_stages(mut db, protocol.SetTicketStagesParams {
+            ticket_id: "tkt-3", stages: [protocol.TicketStageInput { stage_id: "st-3", name: "Build" }],
+        }, now)?
+
+        let ok = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("w-stage-1"), bot_id: "bot-w", chat_id: chat_id.clone(), ticket_id: .Some("tkt-1"), title: "Stage", stage_id: "st-1",
+        }, now)?
+        assert ok.worker.stage_id == "st-1"
+        assert get_worker(mut db, "w-stage-1")?.stage_id == "st-1"
+        assert redact_worker_for_public(ok.worker).stage_id == "st-1"
+        assert std.json.encode(ok.events[0].payload_json).contains("st-1")
+
+        // Retry keeps the stage.
+        let _ = complete_worker(mut db, CompleteWorkerParams { worker_id: "w-stage-1", status: "failed", summary: "retry", now: now.clone() })?
+        let retried = retry_worker(mut db, paths, RetryWorkerParams { worker_id: "w-stage-1", new_worker_id: .Some("w-stage-2") }, now)?
+        assert retried.worker.stage_id == "st-1"
+
+        // Stage of another ticket, unknown stage, and stage without a ticket are rejected before any row exists.
+        let foreign = try {
+            let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+                worker_id: .Some("w-stage-bad-1"), bot_id: "bot-w", chat_id: chat_id.clone(), ticket_id: .Some("tkt-2"), title: "Stage", stage_id: "st-1",
+            }, now)?
+            false
+        } catch {
+            InvalidWorkerInputError { .. } => true
+            _ => ?
+        }
+        assert foreign
+        let unknown = try {
+            let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+                worker_id: .Some("w-stage-bad-2"), bot_id: "bot-w", chat_id: chat_id.clone(), ticket_id: .Some("tkt-1"), title: "Stage", stage_id: "st-nope",
+            }, now)?
+            false
+        } catch {
+            InvalidWorkerInputError { .. } => true
+            _ => ?
+        }
+        assert unknown
+        let no_ticket = try {
+            let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+                worker_id: .Some("w-stage-bad-3"), bot_id: "bot-w", chat_id: chat_id.clone(), title: "Stage", stage_id: "st-1",
+            }, now)?
+            false
+        } catch {
+            InvalidWorkerInputError { .. } => true
+            _ => ?
+        }
+        assert no_ticket
+
+        // Closed ticket: launching for a stage is rejected.
+        let _ = daemon.tickets.close_ticket_nonblocking(mut db, paths, daemon.tickets.CloseTicketParams { ticket_id: "tkt-3", close_note: "done" }, now)?
+        let closed = try {
+            let _ = launch_worker(mut db, paths, LaunchWorkerParams {
+                worker_id: .Some("w-stage-bad-4"), bot_id: "bot-w", chat_id: chat_id.clone(), ticket_id: .Some("tkt-3"), title: "Stage", stage_id: "st-3",
+            }, now)?
+            false
+        } catch {
+            InvalidWorkerInputError { .. } => true
+            _ => ?
+        }
+        assert closed
+        let rows = db.query("SELECT COUNT(*) FROM workers WHERE worker_id LIKE 'w-stage-bad-%'")?
+        assert daemon.storage.cell_u64(rows, 0, 0) == 0
+
+        // Legacy launches (no stage) are untouched.
+        let legacy = launch_worker(mut db, paths, LaunchWorkerParams {
+            worker_id: .Some("w-legacy"), bot_id: "bot-w", chat_id: chat_id.clone(), ticket_id: .Some("tkt-2"), title: "Legacy",
+        }, now)?
+        assert legacy.worker.stage_id == ""
+    }
+}

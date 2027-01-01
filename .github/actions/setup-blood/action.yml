@@ -1,0 +1,21 @@
+name: Set up Blood
+description: Restore and install the Blood toolchain pinned in workspace.blood (plus clang and sqlite3 on Linux).
+
+runs:
+  using: composite
+  steps:
+    # clang links the binaries; daemon tests drive a fake `gh` that calls `sqlite3`.
+    - name: Install Linux dependencies
+      if: runner.os == 'Linux'
+      shell: bash
+      run: sudo apt-get update && sudo apt-get install -y clang sqlite3
+
+    - name: Cache Blood toolchain
+      uses: actions/cache@v4
+      with:
+        path: ~/.blood
+        key: blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('workspace.blood') }}
+
+    - name: Install Blood
+      shell: bash
+      run: ./scripts/install-blood.sh

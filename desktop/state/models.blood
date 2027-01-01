@@ -1,0 +1,957 @@
+namespace desktop.state
+
+/// Shared async loading lifecycle state across desktop slices (`forjar-frontend`).
+@derive(std.Eq, std.Show)
+pub enum LoadState {
+    Initial
+    Loading
+    Ready
+    Error { message: str }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ActiveView {
+    Home
+    Chat
+    Board
+    Ticket
+    Worker
+    Automations
+    Terminals
+    Settings
+    Storybook
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum BoardFilterTab {
+    All
+    Active
+    ToDo
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum BoardDisplayMode {
+    Board
+    List
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum TicketHistoryFilter {
+    All
+    Comments
+    BotsAndWorkers
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum InboxTab {
+    NeedsYou
+    Updates
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum BotSettingsTab {
+    Profile
+    HowItWorks
+    ProjectsAndGitHub
+    SkillsAndConnectors
+    Memory
+    Automations
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum AppSettingsSection {
+    Appearance
+    Notifications
+    Keyboard
+    Clis
+    Accounts
+    Automations
+    Machines
+    Projects
+    Terminal
+    SidebarAndInbox
+}
+
+/// Ordered MVP App Settings sections. Strictly omits legacy IDE tabs (`Files & Editor`, `Diff & Graph`, `Browser`).
+pub fn app_settings_sections() -> Vec<AppSettingsSection> {
+    [
+        .Appearance,
+        .Notifications,
+        .Keyboard,
+        .Clis,
+        .Accounts,
+        .Automations,
+        .Machines,
+        .Projects,
+        .Terminal,
+        .SidebarAndInbox,
+    ]
+}
+
+pub fn AppSettingsSection.label(section: AppSettingsSection) -> str {
+    match section {
+        .Appearance => "Appearance"
+        .Notifications => "Notifications & Sounds"
+        .Keyboard => "Keyboard"
+        .Clis => "CLIs"
+        .Accounts => "Accounts"
+        .Automations => "Automations"
+        .Machines => "Machines"
+        .Projects => "Projects"
+        .Terminal => "Terminal"
+        .SidebarAndInbox => "Sidebar & Inbox"
+    }
+}
+
+pub fn AppSettingsSection.group(section: AppSettingsSection) -> str {
+    match section {
+        .Appearance | .Notifications | .Keyboard => "App"
+        .Clis | .Accounts | .Automations => "CLIs"
+        .Machines => "Machines"
+        .Projects | .Terminal | .SidebarAndInbox => "Projects"
+    }
+}
+
+/// Supported CLI identifiers matching daemon/engines.
+pub fn known_cli_ids() -> Vec<str> {
+    ["claude", "codex", "opencode", "cursor-agent", "agy", "copilot"]
+}
+
+/// Filters `known_cli_ids()` by `enabled_clis` when non-empty while always preserving `always_keep`.
+pub fn visible_cli_ids(enabled_clis: Vec<str>, always_keep: Vec<str>) -> Vec<str> {
+    let all = known_cli_ids()
+    if enabled_clis.is_empty() {
+        return all
+    }
+    let out: Vec<str> = []
+    for cid in all {
+        if enabled_clis.contains(cid) || always_keep.contains(cid) {
+            out.push(cid.clone())
+        }
+    }
+    out
+}
+
+pub fn cli_display_name(cli_id: str) -> str {
+    match cli_id.trim().lower() {
+        "claude" | "claude code" => "Claude Code"
+        "codex" => "Codex"
+        "opencode" => "OpenCode"
+        "cursor-agent" | "cursor" => "Cursor"
+        "agy" | "antigravity" => "Antigravity"
+        "copilot" => "Copilot"
+        _ => cli_id.clone()
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub enum ActiveModal {
+    None
+    CreateBot
+    EditAvatar { bot_id: str }
+    BotSettings { bot_id: str, tab: BotSettingsTab }
+    DeleteBot { bot_id: str }
+    RenameChat { chat_id: str }
+    DeleteChat { chat_id: str }
+    DeleteWake { wake_id: str }
+    NewTicket
+    CloseTicket { ticket_id: str }
+    ReopenTicket { ticket_id: str }
+    WorkerChanges { worker_id: str }
+    WakeEditor
+    PrProof
+    CommandPalette
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum BlockKind {
+    UserText
+    AssistantText
+    Thinking
+    ToolCall
+    Diff
+    Permission
+    Question
+    WorkerSummary
+    TicketCard
+    HelperReply
+    TicketEvent
+    SystemNotice
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum DeliveryStatus {
+    Sending
+    Sent
+    Failed
+}
+
+pub struct MachineEntry {
+    pub machine_id: str
+    pub name: str
+    pub kind: str = "ssh"
+    pub ssh_target: str = ""
+    pub remote_sock: str = ""
+    pub local_sock: str = ""
+    pub remote_bin: str = "~/.forjar-bots/bin/forjar-botsd"
+    pub status: desktop.hosts.MachineStatus = .Connecting
+    pub offline_since: Option<str> = .None
+    pub daemon_version: str = ""
+    pub detected_clis: Vec<str> = []
+    pub counts: protocol.MachineCounts = protocol.MachineCounts {}
+    pub daemon_pid: u32 = 0
+    pub socket_path: str = ""
+    pub home_dir: str = ""
+    pub last_seq: u64 = 0u64
+    pub announced_seq: u64 = 0u64
+    pub live_fd: Option<i32> = .None
+    pub next_connect_at_ns: u64 = 0u64
+    pub connect_attempts: u32 = 0u32
+    pub last_connect_error: Option<str> = .None
+    pub ssh_connect_in_flight: bool = false
+}
+
+pub fn default_local_machine_entry() -> MachineEntry {
+    MachineEntry {
+        machine_id: desktop.hosts.LOCAL_MACHINE_ID,
+        name: desktop.hosts.LOCAL_MACHINE_NAME,
+        kind: "local",
+        ssh_target: "",
+        remote_sock: "",
+        local_sock: "",
+        remote_bin: "",
+        status: .Connecting,
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct SkillItem {
+    pub skill_id: str
+    pub bot_id: str = ""
+    pub name: str
+    pub description: str = ""
+    pub source: str = "mac"
+    pub proposed: bool = false
+    /// SHA-256 of the `SKILL.md` behind `preview`; empty when the daemon could not read it, so no approval.
+    pub content_hash: str = ""
+    pub preview: str = ""
+    pub size_bytes: u64 = 0u64
+    pub over_budget: bool = false
+}
+
+@derive(std.Eq, std.Show)
+pub struct ConnectorItem {
+    pub connector_id: str
+    pub bot_id: str = ""
+    pub name: str
+    pub transport: str = "url"
+    pub target: str = ""
+    /// Must be empty or strictly a Keychain reference `{{secret:KEY}}`. Never plaintext secrets.
+    pub secret_ref: str = ""
+    pub enabled: bool = true
+    pub missing_keys: Vec<str> = []
+}
+
+@derive(std.Eq, std.Show)
+pub struct TerminalTabItem {
+    pub tab_id: str
+    pub machine_id: str = "local"
+    pub title: str = ""
+    pub cwd: str = "~"
+    pub command: str = ""
+    pub pending_initial_command: str = ""
+    pub rows: u16 = 28u16
+    pub cols: u16 = 108u16
+    pub connected: bool = false
+}
+
+pub struct TerminalPaneEntry {
+    pub tab_id: str
+    pub fed_bytes: u64 = 0u64
+    pub last_view_w: f32 = 0.0
+    pub last_view_h: f32 = 0.0
+    pub pane: ui.terminal.PaneState
+}
+
+@derive(std.Eq, std.Show)
+pub struct PendingTerminalWrite {
+    pub machine_id: str
+    pub terminal_id: [u8; 16]
+    pub bytes: Vec<u8>
+}
+
+pub struct BotItem {
+    pub bot_id: str
+    pub machine_id: str = "local"
+    pub name: str
+    pub role: str = ""
+    pub folder: str = "Personal"
+    pub instructions: str = ""
+    pub avatar_color: desktop.theme.AnvilColor = .Ink
+    pub pinned_pose: Option<desktop.theme.AnvilPose> = .None
+    pub live_status: desktop.theme.BotLiveStatus = .Available
+    pub done_started_ns: u64 = 0u64
+    pub done_until_ns: u64 = 0u64
+    pub engine: str = "claude"
+    pub model: str = ""
+    pub effort: str = "default"
+    pub permission: str = "full"
+    pub pinned: bool = false
+    pub paused: bool = false
+    pub unread: bool = false
+    pub suggest_next_steps: bool = true
+    pub nightly_memory_review: bool = false
+    pub memory_md: str = ""
+    /// Hash of `MEMORY.md` as last read from (or saved to) disk; `""` until it has been read.
+    pub memory_disk_hash: str = ""
+    pub expanded: bool = true
+    pub worker_clis: Vec<str> = []
+    pub worker_clis_explicit: bool = false
+    pub projects: Vec<str> = []
+    pub folders: Vec<str> = []
+    pub skills: Vec<SkillItem> = []
+    pub connectors: Vec<ConnectorItem> = []
+}
+
+pub struct ChatItem {
+    pub chat_id: str
+    pub bot_id: str
+    pub title: str
+    pub is_home: bool = false
+    pub age_label: str = ""
+}
+
+pub struct AutomationPreview {
+    pub automation_id: str
+    pub bot_id: str = ""
+    pub title: str
+    pub subtitle: str
+    pub enabled: bool = true
+}
+
+@derive(std.Eq, std.Show)
+pub struct QuestionPromptItem {
+    pub question: str = ""
+    pub options: Vec<str> = []
+}
+
+/// Canonical answer-map key for a specific question index inside a multi-question approval.
+pub fn question_answer_key(approval_id: str, q_ix: u64) -> str {
+    "${approval_id}#${q_ix}"
+}
+
+/// Encodes `BotItem.worker_clis` matching `protocol/dto_bots.blood`:
+/// unset (`!worker_clis_explicit && worker_clis.is_empty()`) -> `""` (inherit primary engine);
+/// explicit empty (`worker_clis_explicit && worker_clis.is_empty()`) -> `"[]"`;
+/// non-empty list -> JSON array string.
+pub fn encode_bot_worker_clis_json(bot: BotItem) -> str {
+    if !bot.worker_clis_explicit && bot.worker_clis.is_empty() {
+        return ""
+    }
+    std.json.encode(bot.worker_clis)
+}
+
+pub struct StreamBlock {
+    pub block_id: str
+    pub chat_id: str
+    pub kind: BlockKind
+    pub text: str
+    pub text_rev: u64 = 0u64
+    pub streaming: bool = false
+    pub approval_id: Option<str> = .None
+    pub approval_kind: str = ""
+    pub approval_title: str = ""
+    pub answered: bool = false
+    pub decision_label: str = ""
+    pub options: Vec<str> = []
+    pub questions: Vec<QuestionPromptItem> = []
+    pub details: Vec<(str, str)> = []
+    pub knowledge: Option<KnowledgeDiffInfo> = .None
+    pub ticket_id: Option<str> = .None
+    pub worker_id: Option<str> = .None
+    pub summary: str = ""
+    pub helper_bot_id: str = ""
+    pub helper_name: str = ""
+    pub helper_color: desktop.theme.AnvilColor = .Ink
+    pub target_chat_id: str = ""
+    pub tool_name: str = ""
+    pub tool_detail: str = ""
+    pub failed: bool = false
+    pub finished: bool = false
+    pub expanded: bool = false
+    pub delivery: DeliveryStatus = .Sent
+    pub created_at: str = ""
+}
+
+/// Display row projection for `ui.VList`: contiguous `.Thinking` and `.ToolCall` runs collapse
+/// into a single `WorkCluster` row so long tool traces stay compact and scannable.
+@derive(std.Eq, std.Show)
+pub enum ChatDisplayRow {
+    Single { block_ix: u64 }
+    WorkCluster { cluster_id: str, first_ix: u64, end_ix: u64 }
+}
+
+pub fn is_work_cluster_kind(kind: BlockKind) -> bool {
+    kind == .Thinking || kind == .ToolCall
+}
+
+/// Cached parsed Markdown AST keyed by `(block_id, text_rev, text_len, streaming)`.
+pub struct CachedMarkdown {
+    pub text_rev: u64 = 0u64
+    pub text_len: u64 = 0u64
+    pub streaming: bool = false
+    pub doc: desktop.text.Document = desktop.text.Document {}
+}
+
+/// Per-chat paginated block storage with O(1) id lookup, display-row projection, and persistent `ui.VList` scroll state.
+pub struct ChatBlockWindow {
+    pub blocks: Vec<StreamBlock> = []
+    pub block_index: Map<str, u64> = Map.new()
+    pub display_rows: Vec<ChatDisplayRow> = []
+    pub measured_heights: Map<str, f32> = Map.new()
+    pub has_more_before: bool = false
+    pub vlist: ui.VList = ui.VList.from(64u64, 0u64, [], [], 600.0, 144.0)
+    pub view_height: f32 = 600.0
+    pub sticky_bottom: bool = true
+    pub vlist_ready: bool = false
+}
+
+pub fn ChatBlockWindow.new() -> ChatBlockWindow {
+    ChatBlockWindow {}
+}
+
+/// Fast O(lines) height estimate for `ui.VList` so cold-open never parses 10k Markdown ASTs.
+pub fn estimate_block_height(block: StreamBlock) -> f32 {
+    match block.kind {
+        .TicketCard => 144.0
+        .TicketEvent => 48.0
+        .Permission | .Question => {
+            if block.questions.len() > 1u64 {
+                block.questions.len().to_f32() * 96.0 + 92.0
+            } else {
+                let detail_h = if !block.details.is_empty() {
+                    block.details.len().to_f32() * 24.0 + 16.0
+                } else {
+                    0.0
+                }
+                let payload_h = std.num.min(estimate_payload_height(block.text), COMPACT_PREVIEW_H)
+                payload_h + detail_h + 96.0
+            }
+        }
+        .WorkerSummary | .HelperReply => 48.0
+        .SystemNotice | .Thinking | .ToolCall => 32.0
+        .Diff => {
+            let lines: u64 = 1u64
+            for b in std.bytes.of_str(block.text) {
+                if b == '\n' { lines += 1u64 }
+            }
+            std.num.max(52.0, lines.to_f32() * 18.0 + 28.0)
+        }
+        .UserText | .AssistantText => {
+            let lines: u64 = 1u64
+            let col: u64 = 0u64
+            for b in std.bytes.of_str(block.text) {
+                if b == '\n' {
+                    lines += 1u64
+                    col = 0u64
+                } else {
+                    col += 1u64
+                    if col >= 72u64 {
+                        lines += 1u64
+                        col = 0u64
+                    }
+                }
+            }
+            std.num.max(40.0, lines.to_f32() * 22.0 + 18.0)
+        }
+    }
+}
+
+/// Computes the greatest valid scroll offset of `l` using public `VList` methods.
+pub fn vlist_max_offset(mut l: ui.VList) -> i64 {
+    let saved = l.offset()
+    let _ = l.scroll_to(std.i64.MAX)
+    let max_off = l.offset()
+    if max_off != saved {
+        let _ = l.scroll_to(saved)
+    }
+    max_off
+}
+
+/// Returns the stable cache/key string for a display row.
+pub fn display_row_key(w: ChatBlockWindow, row: ChatDisplayRow) -> str {
+    match row {
+        .Single { block_ix } => {
+            if block_ix < w.blocks.len() {
+                w.blocks[block_ix].block_id.clone()
+            } else {
+                "blk_missing_$block_ix"
+            }
+        }
+        .WorkCluster { cluster_id, .. } => cluster_id.clone()
+    }
+}
+
+/// Returns the child `ui.Id` key segment used inside `chat_stream_vlist` for a display row.
+pub fn display_row_node_key(w: ChatBlockWindow, row: ChatDisplayRow) -> str {
+    match row {
+        .Single { block_ix } => {
+            if block_ix < w.blocks.len() {
+                "blk_${w.blocks[block_ix].block_id}_row_pad"
+            } else {
+                "blk_missing_${block_ix}_row_pad"
+            }
+        }
+        .WorkCluster { cluster_id, .. } => "wc_${cluster_id}_row_pad"
+    }
+}
+
+/// Finds the display-row index containing `block_ix`.
+pub fn ChatBlockWindow.display_row_for_block(w: ChatBlockWindow, block_ix: u64) -> Option<u64> {
+    for rix in 0..w.display_rows.len() {
+        match w.display_rows[rix] {
+            .Single { block_ix: bx } if bx == block_ix => return .Some(rix)
+            .WorkCluster { first_ix, end_ix, .. } if block_ix >= first_ix && block_ix < end_ix => return .Some(rix)
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// Estimates height for a projected display row (including bottom inter-row padding).
+pub fn estimate_display_row_height(w: ChatBlockWindow, row: ChatDisplayRow) -> f32 {
+    match row {
+        .Single { block_ix } => {
+            if block_ix < w.blocks.len() {
+                estimate_block_height(w.blocks[block_ix]) + 18.0
+            } else {
+                40.0
+            }
+        }
+        .WorkCluster { .. } => 42.0
+    }
+}
+
+/// Rebuilds `display_rows` by grouping contiguous `.Thinking` / `.ToolCall` blocks.
+pub fn ChatBlockWindow.rebuild_display_rows(mut w: ChatBlockWindow) {
+    let rows: Vec<ChatDisplayRow> = []
+    let n = w.blocks.len()
+    let i: u64 = 0u64
+    while i < n {
+        if is_work_cluster_kind(w.blocks[i].kind) {
+            let first = i
+            while i < n && is_work_cluster_kind(w.blocks[i].kind) {
+                i += 1u64
+            }
+            let cid = if !w.blocks[first].block_id.is_empty() {
+                "wc_${w.blocks[first].block_id}"
+            } else {
+                "wc_ix_$first"
+            }
+            rows.push(.WorkCluster { cluster_id: cid, first_ix: first, end_ix: i })
+        } else {
+            rows.push(.Single { block_ix: i })
+            i += 1u64
+        }
+    }
+    w.display_rows = move rows
+}
+
+pub fn ChatBlockWindow.rebuild_vlist(mut w: ChatBlockWindow) {
+    let count = w.display_rows.len()
+    let cap = count + 256u64
+    let heights: Vec<i64> = Vec.with_capacity(count)
+    let heads: Vec<bool> = Vec.with_capacity(count)
+    for row in w.display_rows {
+        let rk = display_row_key(w, row)
+        let h = match w.measured_heights.get_view_str(rk) {
+            .Some(mh) if mh > 1.0 => mh
+            _ => estimate_display_row_height(w, row)
+        }
+        heights.push(ui.engine.height_units(h))
+        heads.push(false)
+    }
+    let prev_off = if w.vlist_ready { w.vlist.offset() } else { 0i64 }
+    let view_h = std.num.max(w.view_height, 120.0)
+    let next = ui.VList.from(cap, 0u64, heights, heads, view_h, 160.0)
+    if w.sticky_bottom {
+        let _ = next.scroll_to(std.i64.MAX)
+    } else {
+        let _ = next.scroll_to(prev_off)
+    }
+    w.vlist = move next
+    w.vlist_ready = true
+}
+
+pub fn ChatBlockWindow.ensure_vlist(mut w: ChatBlockWindow) {
+    if !w.blocks.is_empty() && w.display_rows.is_empty() {
+        w.rebuild_display_rows()
+    }
+    if !w.vlist_ready || w.vlist.len() != w.display_rows.len() {
+        w.rebuild_vlist()
+    }
+}
+
+pub fn ChatBlockWindow.push_block(mut w: ChatBlockWindow, move block: StreamBlock) {
+    let bid = block.block_id.clone()
+    let kind = block.kind
+    let prev_len = w.blocks.len()
+    let is_wc = is_work_cluster_kind(kind)
+    let est_single_h = estimate_block_height(block) + 18.0
+    if !bid.is_empty() {
+        w.block_index.insert(bid.clone(), prev_len)
+    }
+    w.blocks.push(move block)
+    let new_len = prev_len + 1u64
+    let extended_cluster = false
+    if is_wc && !w.display_rows.is_empty() {
+        let last_ix = w.display_rows.len() - 1u64
+        if w.display_rows[last_ix] is .WorkCluster { cluster_id, first_ix, end_ix } && end_ix == prev_len {
+            let cid = cluster_id.clone()
+            w.display_rows[last_ix] = .WorkCluster { cluster_id: cid.clone(), first_ix, end_ix: new_len }
+            let _ = w.measured_heights.remove(cid)
+            extended_cluster = true
+        }
+    }
+    if !extended_cluster {
+        let est_h: f32 = if is_wc {
+            let cid = if !bid.is_empty() { "wc_$bid" } else { "wc_ix_$prev_len" }
+            w.display_rows.push(.WorkCluster { cluster_id: cid, first_ix: prev_len, end_ix: new_len })
+            42.0
+        } else {
+            w.display_rows.push(.Single { block_ix: prev_len })
+            est_single_h
+        }
+        if w.vlist_ready {
+            if !w.vlist.push(est_h, false) {
+                w.rebuild_vlist()
+            } else if w.sticky_bottom {
+                let _ = w.vlist.scroll_to(std.i64.MAX)
+            }
+        }
+    } else if w.vlist_ready && w.sticky_bottom {
+        let _ = w.vlist.scroll_to(std.i64.MAX)
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct HelperReplyItem {
+    pub helper_bot_id: str = ""
+    pub helper_name: str = ""
+    pub helper_color: desktop.theme.AnvilColor = .Ink
+    pub summary: str = ""
+    pub target_chat_id: str = ""
+}
+
+@derive(std.Eq, std.Show)
+pub struct PrProofSheet {
+    pub ticket_id: str = ""
+    pub repo: str = ""
+    pub number: u64 = 0u64
+    pub title: str = ""
+    pub author: str = "You (gh)"
+    pub branch: str = ""
+    pub state: str = "open"
+    pub merged: bool = false
+    pub checks_passed: u64 = 0u64
+    pub checks_total: u64 = 0u64
+    pub head_sha: str = ""
+    pub summary: str = ""
+    pub method: str = "squash"
+    pub loading: bool = false
+    pub merging: bool = false
+}
+
+@derive(std.Eq, std.Show)
+pub struct DeleteBotState {
+    pub bot_id: str = ""
+    pub transfer_to_bot_id: Option<str> = .None
+    pub error: Option<str> = .None
+    pub active_workers: u64 = 0u64
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum AutomationsFilter {
+    All
+    Active
+    Paused
+    Failed
+    NeedsYou
+}
+
+@derive(std.Eq, std.Show)
+pub struct WakeItem {
+    pub wake_id: str
+    pub machine_id: str = "local"
+    pub bot_id: str = ""
+    pub chat_id: Option<str> = .None
+    pub ticket_id: Option<str> = .None
+    pub name: str = ""
+    pub created_by: str = "You"
+    pub kind: str = "cron"
+    pub config_json: str = "{}"
+    pub trigger_label: str = ""
+    pub prompt: str = ""
+    pub enabled: bool = true
+    pub status: str = "active"
+    pub last_event: str = ""
+    pub last_note: str = ""
+    pub next_run_at: str = ""
+    pub created_at: str = ""
+    pub failed_7d_count: i64 = 0
+    pub last_success_at: str = ""
+}
+
+pub struct WakeDraft {
+    pub editing_wake_id: Option<str> = .None
+    pub bot_id: str = ""
+    pub chat_id: str = ""
+    pub ticket_id: str = ""
+    pub name: str = ""
+    pub kind: str = "cron"
+    pub config_json: str = ""
+    pub prompt: str = ""
+    pub prompt_draft: desktop.text.Draft = desktop.text.Draft.new()
+    pub error: str = ""
+}
+
+@derive(std.Eq, std.Show)
+pub struct WakeEventItem {
+    pub event_id: str
+    pub wake_id: str
+    pub title: str
+    pub detail: str = ""
+    pub status: str = "ok"
+    pub occurred_at: str = ""
+}
+
+pub struct AutomationsSlice {
+    pub rev: u64 = 0u64
+    pub load_state: LoadState = .Ready
+    pub wakes: Vec<WakeItem> = []
+    pub selected_wake_id: Option<str> = .None
+    pub draft: WakeDraft = WakeDraft {}
+    pub filter: AutomationsFilter = .All
+    pub events: Vec<WakeEventItem> = []
+    pub error_banner: str = ""
+    pub runs: Vec<WakeRunItem> = []
+    pub expanded_run_wake_ids: Vec<str> = []
+}
+
+@derive(std.Eq, std.Show)
+pub struct TicketPrItem {
+    pub repo: str = ""
+    pub number: u64 = 0u64
+    pub title: str = ""
+    pub worker_id: Option<str> = .None
+    pub merged: bool = false
+    pub created_at: str = ""
+}
+
+@derive(std.Eq, std.Show)
+pub struct TicketCommentItem {
+    pub comment_id: str
+    pub ticket_id: str
+    pub author_kind: str = "owner"
+    pub author_name: str = ""
+    pub body: str = ""
+    pub created_at: str = ""
+}
+
+pub struct TicketItem {
+    pub ticket_id: str
+    pub machine_id: str = "local"
+    pub number: u64 = 0u64
+    pub key_prefix: str = "FB"
+    pub bot_id: str = ""
+    pub chat_id: str = ""
+    pub title: str = ""
+    pub brief: str = ""
+    pub report: str = ""
+    pub close_note: str = ""
+    pub status: str = "todo"
+    pub priority: str = "none"
+    pub project: str = ""
+    pub created_by_kind: str = "owner"
+    pub created_by_name: str = ""
+    pub created_at: str = ""
+    pub updated_at: str = ""
+    pub prs: Vec<TicketPrItem> = []
+    pub comments: Vec<TicketCommentItem> = []
+    pub helper_replies: Vec<HelperReplyItem> = []
+    pub stages: Vec<TicketStageItem> = []
+    /// Stages only travel in `ticket.get`; until it answers, an empty list does not mean "no stages".
+    pub stages_loaded: bool = false
+}
+
+pub fn TicketItem.key(t: TicketItem) -> str {
+    if t.number == 0u64 {
+        t.ticket_id.clone()
+    } else {
+        "${t.key_prefix}-${t.number}"
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct WorkerItem {
+    pub worker_id: str
+    pub machine_id: str = "local"
+    pub bot_id: str = ""
+    pub chat_id: str = ""
+    pub ticket_id: Option<str> = .None
+    pub batch_id: str = ""
+    pub title: str = ""
+    pub repo_path: str = ""
+    pub worktree_path: str = ""
+    pub branch: str = ""
+    pub engine: str = "claude"
+    pub model: str = ""
+    pub effort: str = "default"
+    pub brief: str = ""
+    pub summary: str = ""
+    pub status: str = "starting"
+    pub last_active_at: str = ""
+    pub archived: bool = false
+    pub created_at: str = ""
+    pub brief_expanded: bool = false
+    pub age_label: str = "now"
+    pub stream_lines: Vec<str> = []
+    pub profile_id: str = ""
+    pub profile_snapshot_json: str = ""
+    pub retry_of_worker_id: str = ""
+    pub base_sha: str = ""
+    pub subject_sha: str = ""
+    pub effective_permission: str = ""
+    pub context_mode: str = "standard"
+    pub review_source_worker_id: str = ""
+    pub stage_id: str = ""
+}
+
+@derive(std.Eq, std.Show)
+pub struct WorkerChangeFile {
+    pub path: str
+    pub added: u64 = 0u64
+    pub deleted: u64 = 0u64
+    pub lines: Vec<str> = []
+}
+
+@derive(std.Eq, std.Show)
+pub struct WorkerChangesInfo {
+    pub worker_id: str
+    pub files_count: u64 = 0u64
+    pub added: u64 = 0u64
+    pub deleted: u64 = 0u64
+    pub files: Vec<WorkerChangeFile> = []
+}
+
+@derive(std.Eq, std.Show)
+pub struct PendingWorktreeInfo {
+    pub worker_id: str
+    pub branch: str = ""
+    pub worktree_path: str = ""
+    pub dirty_files: Vec<str> = []
+    pub untracked_files: Vec<str> = []
+    pub unpushed_commits: u64 = 0u64
+    pub seen: str = ""
+    pub unreadable: bool = false
+    pub error: str = ""
+}
+
+@derive(std.Eq, std.Show)
+pub struct PendingCloseInfo {
+    pub ticket_id: str
+    pub active_worker_count: u64 = 0u64
+    pub worktrees: Vec<PendingWorktreeInfo> = []
+    pub note: str = ""
+    pub stop_workers: bool = false
+    pub delete_worktrees: bool = false
+    pub error: Option<str> = .None
+}
+
+pub fn PendingCloseInfo.has_dirty_or_unpushed(info: PendingCloseInfo) -> bool {
+    for wt in info.worktrees {
+        if wt.unreadable || !wt.dirty_files.is_empty() || !wt.untracked_files.is_empty() || wt.unpushed_commits > 0u64 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn PendingCloseInfo.has_unreadable(info: PendingCloseInfo) -> bool {
+    for wt in info.worktrees {
+        if wt.unreadable {
+            return true
+        }
+    }
+    false
+}
+
+pub fn PendingCloseInfo.can_delete_worktrees(info: PendingCloseInfo) -> bool {
+    if info.has_unreadable() {
+        return false
+    }
+    if info.active_worker_count > 0u64 && !info.stop_workers {
+        return false
+    }
+    true
+}
+
+pub struct InboxApprovalItem {
+    pub approval_id: str
+    pub machine_id: str = "local"
+    pub bot_id: str = ""
+    pub chat_id: str = ""
+    pub ticket_id: Option<str> = .None
+    pub worker_id: Option<str> = .None
+    pub kind: str = "permission"
+    pub title: str = "Command permission"
+    pub summary: str = ""
+    pub command: str = ""
+    pub options: Vec<str> = []
+    pub questions: Vec<QuestionPromptItem> = []
+    pub details: Vec<(str, str)> = []
+    pub knowledge: Option<KnowledgeDiffInfo> = .None
+    pub created_at: str = ""
+}
+
+pub struct InboxUpdateItem {
+    pub update_id: str
+    pub machine_id: str = "local"
+    pub bot_id: str = ""
+    pub chat_id: str = ""
+    pub ticket_id: Option<str> = .None
+    pub worker_id: Option<str> = .None
+    pub kind: str = "info"
+    pub title: str = ""
+    pub body: str = ""
+    pub age_label: str = "now"
+    pub created_at: str = ""
+}
+
+pub struct NewTicketDraft {
+    pub bot_id: str = ""
+    pub chat_id: str = ""
+    pub title: str = ""
+    pub brief: str = ""
+    pub project: str = ""
+    pub priority: str = "none"
+}
+
+pub struct ReopenTicketDraft {
+    pub ticket_id: str = ""
+    pub note: str = ""
+}
+
+pub struct AvatarDraft {
+    pub name: str = ""
+    pub role: str = ""
+    pub folder: str = "Personal"
+    pub instructions: str = ""
+    pub color: desktop.theme.AnvilColor = .Ink
+    pub pose_auto: bool = true
+    pub pose: desktop.theme.AnvilPose = .Idle
+    pub engine: str = "claude"
+    pub permission: str = "full"
+    pub pinned: bool = false
+}
+

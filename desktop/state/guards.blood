@@ -1,0 +1,366 @@
+/// Persistent permission & question card security guard state.
+/// 1. `SETTLE_NS = 500_000_000`: ignores Allow/Deny/Answer until 500 ms after the card became
+///    visible or switched to a new approval id.
+/// 2. Scroll-before-allow: FAILS CLOSED (`needs_scroll_guard` returns `true` when no read state
+///    exists or when an overflowing payload has not been scrolled to the bottom or explicitly expanded).
+namespace desktop.state
+
+/// Minimum visibility dwell time before a card accepts Allow/Deny/Answer input (500 ms).
+pub const SETTLE_NS: u64 = 500_000_000u64
+
+/// Default compact preview viewport height for permission commands (in points).
+pub const COMPACT_PREVIEW_H: f32 = 120.0
+
+@derive(Copy, std.Eq, std.Show)
+pub enum CardAction {
+    Allow
+    Deny
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum CardAnswerState {
+    Pending
+    Answered
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct ViewedSpan {
+    pub from: f32
+    pub to: f32
+}
+
+pub struct CardReadState {
+    pub content_height: f32 = 0.0
+    pub viewport_height: f32 = COMPACT_PREVIEW_H
+    pub expanded: bool = false
+    pub spans: Vec<ViewedSpan> = []
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ResolveOutcome {
+    Accepted
+    IgnoredUnsettled
+    IgnoredUnreadOverflow
+    IgnoredAlreadyAnswered
+}
+
+pub struct CardGuards {
+    priv visible_since_ns: Map<str, u64> = Map.new()
+    priv read_states: Map<str, CardReadState> = Map.new()
+    priv selected_options: Map<str, str> = Map.new()
+    priv active_approval_id: Option<str> = .None
+    priv pending_ids: Vec<str> = []
+    priv previews: Set<str> = Set.new()
+}
+
+/// The card shows only part of what `Allow` would accept: no scroll or expand can open it.
+pub fn guard_lock_preview(mut g: CardGuards, approval_id: str) {
+    let _ = g.previews.insert(approval_id.clone())
+}
+
+pub fn guard_unlock_preview(mut g: CardGuards, approval_id: str) {
+    let _ = g.previews.remove(approval_id)
+}
+
+pub fn CardGuards.new() -> CardGuards {
+    CardGuards {}
+}
+
+pub fn estimate_payload_height(payload: str) -> f32 {
+    let lines: u64 = 1
+    for b in std.bytes.of_str(payload) {
+        if b == '\n' {
+            lines += 1
+        }
+    }
+    lines.to_f32() * 18.0 + 16.0
+}
+
+/// Records when an approval or question card became visible. Switching to a different approval id
+/// resets the 500 ms settle timer so a click aimed at the previous card can never approve the next one.
+pub fn guard_observe_visible(mut g: CardGuards, approval_id: str, now_ns: u64) {
+    if !g.pending_ids.contains(approval_id) {
+        g.pending_ids.push(approval_id.clone())
+    }
+    let switched = match g.active_approval_id {
+        .Some(prev) => prev != approval_id
+        .None => true
+    }
+    if switched {
+        g.active_approval_id = .Some(approval_id.clone())
+        g.visible_since_ns.insert(approval_id.clone(), now_ns)
+        return
+    }
+    if g.visible_since_ns.get_view(approval_id) is .None {
+        g.visible_since_ns.insert(approval_id.clone(), now_ns)
+    }
+}
+
+/// Removes a resolved approval from settle-deadline scheduling so idle wakeups stay zero.
+pub fn guard_mark_resolved(mut g: CardGuards, approval_id: str) {
+    g.pending_ids.retain(|id| id != approval_id)
+}
+
+/// Returns the earliest upcoming `visible_since + SETTLE_NS` strictly `> now_ns` across pending
+/// un-settled approvals so `ui.app.Shell.at` wakes once at the exact 500 ms unlock instant.
+pub fn CardGuards.next_settle_deadline_ns(g: CardGuards, now_ns: u64) -> Option<u64> {
+    let earliest: Option<u64> = .None
+    for id in g.pending_ids {
+        let .Some(since_ns) = g.visible_since_ns.get_view(id) else {
+            continue
+        }
+        let due = since_ns + SETTLE_NS
+        if due > now_ns {
+            earliest = match earliest {
+                .Some(prev) => if due < prev { .Some(due) } else { .Some(prev) }
+                .None => .Some(due)
+            }
+        }
+    }
+    earliest
+}
+
+/// Initializes a card's payload height metadata without marking an overflowing card as read.
+pub fn guard_init_payload(mut g: CardGuards, approval_id: str, content_height: f32, viewport_height: f32) {
+    if g.read_states.get_view(approval_id) is .Some(_) {
+        return
+    }
+    let spans: Vec<ViewedSpan> = if content_height > viewport_height {
+        [ViewedSpan { from: 0.0, to: viewport_height }]
+    } else {
+        []
+    }
+    g.read_states.insert(approval_id.clone(), CardReadState {
+        content_height,
+        viewport_height,
+        expanded: false,
+        spans,
+    })
+}
+
+/// A card about to show content it does not have yet keeps no read state, so `Allow` fails closed.
+pub fn guard_forget_payload(mut g: CardGuards, approval_id: str) {
+    let _ = g.read_states.remove(approval_id)
+}
+
+/// Restarts the dwell when content appears under the pointer, so a click already on its way cannot approve it.
+pub fn guard_restart_settle(mut g: CardGuards, approval_id: str, now_ns: u64) {
+    if g.visible_since_ns.get_view(approval_id) is .Some(_) {
+        g.visible_since_ns.insert(approval_id.clone(), now_ns)
+    }
+}
+
+pub fn CardGuards.is_settled(g: CardGuards, approval_id: str, now_ns: u64) -> bool {
+    let .Some(since_ns) = g.visible_since_ns.get_view(approval_id) else {
+        return false
+    }
+    if now_ns < since_ns {
+        return false
+    }
+    (now_ns - since_ns) >= SETTLE_NS
+}
+
+/// Notes that `from..to` of a card's payload (`content_height` tall) is currently visible.
+pub fn guard_observe_scroll(
+    mut g: CardGuards,
+    approval_id: str,
+    content_height: f32,
+    viewport_height: f32,
+    from: f32,
+    to: f32,
+) {
+    let state = g.read_states.remove(approval_id) ?? CardReadState {
+        content_height,
+        viewport_height,
+    }
+    if state.content_height != content_height || state.viewport_height != viewport_height {
+        state = CardReadState { content_height, viewport_height, expanded: state.expanded }
+    }
+    let joined = ViewedSpan { from, to }
+    let apart: Vec<ViewedSpan> = []
+    for old in state.spans {
+        if old.to + 1.0 < joined.from || joined.to + 1.0 < old.from {
+            apart.push(old)
+        } else {
+            joined = ViewedSpan {
+                from: std.num.min(old.from, joined.from),
+                to: std.num.max(old.to, joined.to),
+            }
+        }
+    }
+    apart.push(joined)
+    state.spans = apart
+    g.read_states.insert(approval_id.clone(), move state)
+}
+
+/// Records that the user actually scrolled to the bottom of a card whose read state is tracked.
+/// Fails closed (no-op) when the card has no tracked read state.
+pub fn guard_mark_scrolled_bottom(mut g: CardGuards, approval_id: str) {
+    let .Some(state) = g.read_states.get_view(approval_id) else {
+        return
+    }
+    let ch = state.content_height
+    let vh = state.viewport_height
+    let from = std.num.max(0.0, ch - vh)
+    guard_observe_scroll(mut g, approval_id, ch, vh, from, ch)
+}
+
+/// Explicitly expands a long command preview, satisfying the scroll-before-allow guard.
+pub fn guard_expand(mut g: CardGuards, approval_id: str) {
+    let state = g.read_states.remove(approval_id) ?? CardReadState {}
+    state.expanded = true
+    g.read_states.insert(approval_id.clone(), move state)
+}
+
+pub fn guard_select_option(mut g: CardGuards, approval_id: str, option: str) {
+    g.selected_options.insert(approval_id.clone(), option.clone())
+}
+
+pub fn CardGuards.selected_option(g: CardGuards, approval_id: str) -> Option<str> {
+    match g.selected_options.get_view(approval_id) {
+        .Some(opt) => .Some(opt.to_owned())
+        .None => .None
+    }
+}
+
+pub fn CardGuards.selected_question_option(g: CardGuards, approval_id: str, q_ix: u64) -> Option<str> {
+    match g.selected_options.get_view(question_answer_key(approval_id, q_ix)) {
+        .Some(opt) => .Some(opt.to_owned())
+        .None => .None
+    }
+}
+
+/// Resolves ordered answers across all questions for an approval.
+/// Returns `.Some([a0, a1, ...])` ONLY when EVERY question has a non-empty answer.
+pub fn question_answers_for(
+    g: CardGuards,
+    s: AppState,
+    approval_id: str,
+    questions: Vec<QuestionPromptItem>,
+) -> Option<Vec<str>> {
+    if questions.is_empty() {
+        let draft = s.question_text_draft(approval_id).trim()
+        let chosen = if !draft.is_empty() {
+            draft
+        } else {
+            match g.selected_option(approval_id) {
+                .Some(opt) if !opt.trim().is_empty() => opt.trim()
+                _ => ""
+            }
+        }
+        if chosen.is_empty() {
+            return .None
+        }
+        return .Some([chosen])
+    }
+    let out: Vec<str> = []
+    let multi = questions.len() > 1u64
+    for qi in 0..questions.len() {
+        let qkey = question_answer_key(approval_id, qi)
+        let q_draft = s.question_text_draft(qkey).trim()
+        let q_sel = g.selected_question_option(approval_id, qi)
+        let draft = if !multi && q_draft.is_empty() {
+            s.question_text_draft(approval_id).trim()
+        } else {
+            q_draft
+        }
+        let sel = if !multi && q_sel is .None {
+            g.selected_option(approval_id)
+        } else {
+            q_sel
+        }
+        let ans = if !draft.is_empty() {
+            draft
+        } else {
+            match sel {
+                .Some(opt) if !opt.trim().is_empty() => opt.trim()
+                _ => ""
+            }
+        }
+        if ans.is_empty() {
+            return .None
+        }
+        out.push(ans)
+    }
+    .Some(out)
+}
+
+pub fn CardGuards.has_seen_bottom(g: CardGuards, approval_id: str) -> bool {
+    let .Some(state) = g.read_states.get_view(approval_id) else {
+        return false
+    }
+    if state.content_height <= state.viewport_height {
+        return true
+    }
+    if state.expanded {
+        return true
+    }
+    for span in state.spans {
+        if span.to >= state.content_height - 0.5 {
+            return true
+        }
+    }
+    false
+}
+
+/// Fails CLOSED: returns `true` when an approval has no tracked `read_states` entry.
+pub fn CardGuards.needs_scroll_guard(g: CardGuards, approval_id: str) -> bool {
+    if g.previews.contains(approval_id) {
+        return true
+    }
+    let .Some(state) = g.read_states.get_view(approval_id) else {
+        return true
+    }
+    if state.content_height <= state.viewport_height || state.expanded {
+        return false
+    }
+    !g.has_seen_bottom(approval_id)
+}
+
+pub fn CardGuards.can_allow(g: CardGuards, approval_id: str, answered: bool, now_ns: u64) -> bool {
+    if answered {
+        return false
+    }
+    if !g.is_settled(approval_id, now_ns) {
+        return false
+    }
+    !g.needs_scroll_guard(approval_id)
+}
+
+/// Enforces both security guards for Allow/Deny permission card interactions.
+/// - Deny enforces the 500 ms settle guard.
+/// - Allow enforces BOTH the 500 ms settle guard AND the scroll-before-allow / expand guard.
+pub fn guard_try_resolve(
+    g: CardGuards,
+    approval_id: str,
+    action: CardAction,
+    answer_state: CardAnswerState,
+    now_ns: u64,
+) -> ResolveOutcome {
+    if answer_state == .Answered {
+        return .IgnoredAlreadyAnswered
+    }
+    if !g.is_settled(approval_id, now_ns) {
+        return .IgnoredUnsettled
+    }
+    if action == .Allow && g.needs_scroll_guard(approval_id) {
+        return .IgnoredUnreadOverflow
+    }
+    .Accepted
+}
+
+/// Enforces the 500 ms settle guard for AskUserQuestion card answers.
+pub fn guard_try_answer_question(
+    g: CardGuards,
+    approval_id: str,
+    answer_state: CardAnswerState,
+    now_ns: u64,
+) -> ResolveOutcome {
+    if answer_state == .Answered {
+        return .IgnoredAlreadyAnswered
+    }
+    if !g.is_settled(approval_id, now_ns) {
+        return .IgnoredUnsettled
+    }
+    .Accepted
+}

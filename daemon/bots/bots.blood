@@ -1,0 +1,793 @@
+/// Bot CRUD, editable home directory (`SOUL.md`, `MEMORY.md`, `memory/`, `skills/`), base prompt, and delete guard.
+namespace daemon.bots
+
+pub const DEFAULT_ENGINE: str = "claude"
+pub const DEFAULT_EFFORT: str = "medium"
+pub const HOME_CHAT_TITLE: str = "Home Chat"
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Bot {
+    pub bot_id: str
+    pub name: str
+    pub role: str = ""
+    pub folder: str = ""
+    pub instructions: str = ""
+    pub avatar_color: str = "ink"
+    pub avatar_pose: str = "idle"
+    pub engine: str = "claude"
+    pub model: str = ""
+    pub effort: str = "medium"
+    pub worker_clis_json: str = ""
+    pub permission: str = "full"
+    pub pinned: bool = false
+    pub paused: bool = false
+    pub suggest_next_steps: bool = true
+    pub nightly_memory_review: bool = false
+    pub projects_json: str = "[]"
+    pub folders_json: str = "[]"
+    pub home_dir: str = ""
+    pub created_at: str = ""
+    pub updated_at: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CreateBotParams {
+    pub bot_id: Option<str> = .None
+    pub name: str
+    pub slug: Option<str> = .None
+    pub role: str = ""
+    pub folder: str = ""
+    pub instructions: str = ""
+    pub avatar_color: str = "ink"
+    pub avatar_pose: str = "idle"
+    pub engine: str = "claude"
+    pub model: str = ""
+    pub effort: str = "medium"
+    pub worker_clis_json: str = ""
+    pub permission: str = "full"
+    pub pinned: bool = false
+    pub paused: bool = false
+    pub suggest_next_steps: bool = true
+    pub nightly_memory_review: bool = false
+    pub projects_json: str = "[]"
+    pub folders_json: str = "[]"
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct UpdateBotParams {
+    pub bot_id: str
+    pub name: Option<str> = .None
+    pub role: Option<str> = .None
+    pub folder: Option<str> = .None
+    pub instructions: Option<str> = .None
+    pub avatar_color: Option<str> = .None
+    pub avatar_pose: Option<str> = .None
+    pub engine: Option<str> = .None
+    pub model: Option<str> = .None
+    pub effort: Option<str> = .None
+    pub worker_clis_json: Option<str> = .None
+    pub permission: Option<str> = .None
+    pub pinned: Option<bool> = .None
+    pub paused: Option<bool> = .None
+    pub suggest_next_steps: Option<bool> = .None
+    pub nightly_memory_review: Option<bool> = .None
+    pub projects_json: Option<str> = .None
+    pub folders_json: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BotIdParams {
+    pub bot_id: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct DeleteBotParams {
+    pub bot_id: str
+    pub transfer_to_bot_id: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct MemoryReadParams {
+    pub bot_id: str
+    pub file: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct MemoryWriteParams {
+    pub bot_id: str
+    pub file: str
+    pub content: str
+    pub actor: str = "owner"
+    /// SHA-256 of the content the owner's editor loaded (a missing file reads as `""`). `.None` comes from
+    /// callers that predate the guard and saves unconditionally.
+    pub expected_base_hash: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct MemoryFile {
+    pub bot_id: str
+    pub file: str
+    pub content: str
+}
+
+/// Inter-bot message request (`bot.message`).
+@derive(std.Json, std.Eq, std.Show)
+pub struct BotMessageParams {
+    pub from_bot_id: str
+    pub to_bot_id: str
+    pub message_type: str
+    pub text: str
+    pub ticket_id: Option<str> = .None
+    pub chat_id: Option<str> = .None
+}
+
+/// Validates inter-bot message type (`"question" | "handoff" | "status"`).
+pub fn validate_bot_message_type(message_type: str) fails { InvalidBotInputError } {
+    match message_type {
+        "question" | "handoff" | "status" => {}
+        _ => fail InvalidBotInputError { reason: "invalid message_type '$message_type' (expected question|handoff|status)" }
+    }
+}
+
+/// Returns `true` when an inter-bot message must wake the target Bot (`question` or `handoff`).
+/// `"status"` messages NEVER wake the target Bot.
+pub fn bot_message_wakes_target(message_type: str) -> bool {
+    message_type == "question" || message_type == "handoff"
+}
+
+@derive(std.Eq, std.Show)
+pub struct BotAlreadyExistsError {
+    pub bot_id: str
+    pub name: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct BotNotFoundError {
+    pub bot_id: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct BotHasOpenWorkError {
+    pub bot_id: str
+    pub open_tickets: u64
+}
+
+@derive(std.Eq, std.Show)
+pub struct CannotDeleteLastBotWithOpenTicketsError {
+    pub bot_id: str
+    pub open_tickets: u64
+}
+
+@derive(std.Eq, std.Show)
+pub struct InvalidBotInputError {
+    pub reason: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct InvalidMemoryPathError {
+    pub path: str
+    pub reason: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct BotCreated {
+    pub bot: Bot
+    pub home_chat_id: str
+    pub events: Vec<protocol.EventEnvelope>
+}
+
+@derive(std.Eq, std.Show)
+pub struct BotUpdated {
+    pub bot: Bot
+    pub event: protocol.EventEnvelope
+}
+
+@derive(std.Eq, std.Show)
+pub struct BotDeleted {
+    pub bot_id: str
+    pub transferred_to_bot_id: Option<str>
+    pub transferred_tickets: u64
+    pub event: protocol.EventEnvelope
+    /// `approval.resolved` of the proposals withdrawn with the bot.
+    pub withdrawn_events: Vec<protocol.EventEnvelope> = []
+}
+
+const BOT_COLUMNS: str = "bot_id, name, role, folder, instructions, avatar_color, avatar_pose, engine, model, effort, worker_clis_json, permission, pinned, paused, suggest_next_steps, nightly_memory_review, projects_json, folders_json, home_dir, created_at, updated_at"
+
+pub fn validate_avatar_color(color: str) fails { InvalidBotInputError } {
+    match color {
+        "ink" | "clay" | "moss" | "sky" | "violet" => {}
+        _ => fail InvalidBotInputError { reason: "invalid avatar_color '$color' (expected ink|clay|moss|sky|violet)" }
+    }
+}
+
+pub fn validate_avatar_pose(pose: str) fails { InvalidBotInputError } {
+    match pose {
+        "auto" | "idle" | "asking" | "working" => {}
+        _ => fail InvalidBotInputError { reason: "invalid avatar_pose '$pose' (expected auto|idle|asking|working)" }
+    }
+}
+
+pub fn validate_permission(permission: str) fails { InvalidBotInputError } {
+    match permission {
+        "ask" | "full" => {}
+        _ => fail InvalidBotInputError { reason: "invalid permission '$permission' (expected ask|full)" }
+    }
+}
+
+/// Validates a client-supplied identifier (`bot_id`, `chat_id`, etc.) against path separators, traversal, and control chars.
+pub fn validate_identifier(raw: str, label: str) -> str fails { InvalidBotInputError } {
+    if raw.is_empty() {
+        fail InvalidBotInputError { reason: "$label must not be empty" }
+    }
+    if raw.len() > 128 {
+        fail InvalidBotInputError { reason: "$label exceeds maximum length of 128 bytes" }
+    }
+    if raw.starts_with(".") || raw.starts_with("-") {
+        fail InvalidBotInputError { reason: "$label must start with an alphanumeric character or '_'" }
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let is_lower = b >= 'a' && b <= 'z'
+        let is_upper = b >= 'A' && b <= 'Z'
+        let is_digit = b >= '0' && b <= '9'
+        let is_sep = b == '-' || b == '_'
+        if !is_lower && !is_upper && !is_digit && !is_sep {
+            fail InvalidBotInputError { reason: "$label may contain only ASCII letters, digits, '-' and '_'" }
+        }
+    }
+    raw.clone()
+}
+
+pub fn new_id(prefix: str) -> str needs { std.sys.Random } {
+    let hi: u64 = std.rand.below(std.u64.MAX) catch { std.os.Errno { .. } => 0 }
+    let lo: u64 = std.rand.below(std.u64.MAX) catch { std.os.Errno { .. } => 0 }
+    let bytes = std.bytes.Bytes.with_capacity(16)
+    bytes.push_u64_be(hi)
+    bytes.push_u64_be(lo)
+    "$prefix-${std.enc.hex_str(bytes.view_of())}"
+}
+
+fn bot_from_row(rows: bsqlite.RowSet, i: u64) -> Bot {
+    Bot {
+        bot_id: daemon.storage.cell_text(rows, i, 0),
+        name: daemon.storage.cell_text(rows, i, 1),
+        role: daemon.storage.cell_text(rows, i, 2),
+        folder: daemon.storage.cell_text(rows, i, 3),
+        instructions: daemon.storage.cell_text(rows, i, 4),
+        avatar_color: daemon.storage.cell_text(rows, i, 5),
+        avatar_pose: daemon.storage.cell_text(rows, i, 6),
+        engine: daemon.storage.cell_text(rows, i, 7),
+        model: daemon.storage.cell_text(rows, i, 8),
+        effort: daemon.storage.cell_text(rows, i, 9),
+        worker_clis_json: daemon.storage.cell_text(rows, i, 10),
+        permission: daemon.storage.cell_text(rows, i, 11),
+        pinned: daemon.storage.cell_u64(rows, i, 12) != 0,
+        paused: daemon.storage.cell_u64(rows, i, 13) != 0,
+        suggest_next_steps: daemon.storage.cell_u64(rows, i, 14) != 0,
+        nightly_memory_review: daemon.storage.cell_u64(rows, i, 15) != 0,
+        projects_json: daemon.storage.cell_text(rows, i, 16),
+        folders_json: daemon.storage.cell_text(rows, i, 17),
+        home_dir: daemon.storage.cell_text(rows, i, 18),
+        created_at: daemon.storage.cell_text(rows, i, 19),
+        updated_at: daemon.storage.cell_text(rows, i, 20),
+    }
+}
+
+fn bool_int(value: bool) -> bsqlite.OwnedVal {
+    daemon.storage.int(if value { 1 } else { 0 })
+}
+
+fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Wire payload of the `chat.created` event of a bot's home chat.
+fn home_chat_payload(chat: daemon.chats.Chat) -> str {
+    "{\"chat_id\":${std.json.encode(chat.chat_id)},\"bot_id\":${std.json.encode(chat.bot_id)},\"title\":${std.json.encode(chat.title)},\"is_home\":true,\"archived\":false,\"created_at\":${std.json.encode(chat.created_at)},\"updated_at\":${std.json.encode(chat.updated_at)}}"
+}
+
+/// Creates a Bot, initializes its private home folder, and auto-creates its `Home Chat` in one transaction.
+pub fn create_bot(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    params: CreateBotParams,
+    now: str,
+) -> BotCreated needs { std.sys.Fs, std.sys.Random } fails { BotAlreadyExistsError, InvalidBotInputError, bsqlite.Error, std.sys.IoError } {
+    let name = params.name.trim()
+    if name.is_empty() {
+        fail InvalidBotInputError { reason: "bot name must not be empty" }
+    }
+    let slug = derive_slug(name, params.slug)?
+    validate_avatar_color(params.avatar_color)?
+    validate_avatar_pose(params.avatar_pose)?
+    validate_permission(params.permission)?
+
+    let bot_id = match params.bot_id {
+        .Some(id) if !id.trim().is_empty() => validate_identifier(id.trim(), "bot_id")?
+        _ => new_id("bot")
+    }
+    let home_dir = "${paths.bots_dir()}/$slug"
+    if lstat_if_present(home_dir)? is .Some(st) && st.kind == .Symlink {
+        fail InvalidBotInputError { reason: "bot home directory must not be a symlink" }
+    }
+
+    let bot = Bot {
+        bot_id: bot_id.clone(),
+        name: name.clone(),
+        role: params.role.clone(),
+        folder: params.folder.clone(),
+        instructions: params.instructions.clone(),
+        avatar_color: params.avatar_color.clone(),
+        avatar_pose: params.avatar_pose.clone(),
+        engine: if params.engine.trim().is_empty() { DEFAULT_ENGINE } else { params.engine.trim() },
+        model: params.model.clone(),
+        effort: if params.effort.trim().is_empty() { DEFAULT_EFFORT } else { params.effort.trim() },
+        worker_clis_json: params.worker_clis_json.clone(),
+        permission: params.permission.clone(),
+        pinned: params.pinned,
+        paused: params.paused,
+        suggest_next_steps: params.suggest_next_steps,
+        nightly_memory_review: params.nightly_memory_review,
+        projects_json: params.projects_json.clone(),
+        folders_json: params.folders_json.clone(),
+        home_dir: home_dir.clone(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    }
+    let home_chat_id = new_id("chat")
+
+    let bot_payload = std.json.encode(bot)
+    let chat_payload = home_chat_payload(daemon.chats.Chat {
+        chat_id: home_chat_id.clone(),
+        bot_id: bot.bot_id.clone(),
+        title: HOME_CHAT_TITLE,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    })
+
+    let created_home = false
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let dup = try {
+        db.query_params(
+            "SELECT bot_id, name FROM bots WHERE bot_id = ?1 OR lower(name) = lower(?2) LIMIT 1",
+            [daemon.storage.text(bot_id), daemon.storage.text(name)],
+        )?
+    } catch {
+        e => {
+            daemon.storage.rollback_quiet(mut db)
+            fail e
+        }
+    }
+    if dup.len() > 0 {
+        let dup_id = daemon.storage.cell_text(dup, 0, 0)
+        let dup_name = daemon.storage.cell_text(dup, 0, 1)
+        daemon.storage.rollback_quiet(mut db)
+        fail BotAlreadyExistsError { bot_id: dup_id, name: dup_name }
+    }
+    let existing_home = try {
+        db.query_params(
+            "SELECT bot_id FROM bots WHERE home_dir = ?1 LIMIT 1",
+            [daemon.storage.text(home_dir)],
+        )?
+    } catch {
+        e => {
+            daemon.storage.rollback_quiet(mut db)
+            fail e
+        }
+    }
+    if existing_home.len() > 0 {
+        let dup_id = daemon.storage.cell_text(existing_home, 0, 0)
+        daemon.storage.rollback_quiet(mut db)
+        fail BotAlreadyExistsError { bot_id: dup_id, name: name.clone() }
+    }
+    let home_stat = try {
+        lstat_if_present(home_dir)?
+    } catch {
+        e => {
+            daemon.storage.rollback_quiet(mut db)
+            fail e
+        }
+    }
+    if home_stat is .Some(st) && st.kind == .Symlink {
+        daemon.storage.rollback_quiet(mut db)
+        fail InvalidBotInputError { reason: "bot home directory must not be a symlink" }
+    }
+    created_home = home_stat.is_none()
+    let init_err: Option<std.sys.IoError> = try {
+        init_home_dir(home_dir, name, params.role)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if init_err is .Some(e) {
+        daemon.storage.rollback_quiet(mut db)
+        if created_home {
+            remove_tree_quiet(home_dir)
+        }
+        fail e
+    }
+    let tx_err: Option<bsqlite.Error> = try {
+        let _ = db.exec_params(
+            "INSERT INTO bots ($BOT_COLUMNS) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+            [
+                daemon.storage.text(bot.bot_id),
+                daemon.storage.text(bot.name),
+                daemon.storage.text(bot.role),
+                daemon.storage.text(bot.folder),
+                daemon.storage.text(bot.instructions),
+                daemon.storage.text(bot.avatar_color),
+                daemon.storage.text(bot.avatar_pose),
+                daemon.storage.text(bot.engine),
+                daemon.storage.text(bot.model),
+                daemon.storage.text(bot.effort),
+                daemon.storage.text(bot.worker_clis_json),
+                daemon.storage.text(bot.permission),
+                bool_int(bot.pinned),
+                bool_int(bot.paused),
+                bool_int(bot.suggest_next_steps),
+                bool_int(bot.nightly_memory_review),
+                daemon.storage.text(bot.projects_json),
+                daemon.storage.text(bot.folders_json),
+                daemon.storage.text(bot.home_dir),
+                daemon.storage.text(bot.created_at),
+                daemon.storage.text(bot.updated_at),
+            ],
+        )?
+        daemon.chats.create_home_chat_in_tx(mut db, daemon.chats.NewHomeChat {
+            chat_id: home_chat_id.clone(),
+            bot_id: bot.bot_id.clone(),
+            title: HOME_CHAT_TITLE,
+            now: now.clone(),
+        })?
+        let bot_seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_BOT_CREATED,
+            entity_id: bot.bot_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: bot_payload.clone(),
+        })?
+        let chat_seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_CHAT_CREATED,
+            entity_id: home_chat_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: chat_payload.clone(),
+        })?
+        let _ = db.exec("COMMIT;")?
+        let events: Vec<protocol.EventEnvelope> = [
+            protocol.EventEnvelope {
+                seq: bot_seq,
+                event_type: protocol.EVENT_BOT_CREATED,
+                entity_id: bot.bot_id.clone(),
+                occurred_on: now.clone(),
+                payload_json: bot_payload,
+            },
+            protocol.EventEnvelope {
+                seq: chat_seq,
+                event_type: protocol.EVENT_CHAT_CREATED,
+                entity_id: home_chat_id.clone(),
+                occurred_on: now.clone(),
+                payload_json: chat_payload,
+            },
+        ]
+        return BotCreated { bot, home_chat_id, events }
+    } catch {
+        e => .Some(e)
+    }
+    daemon.storage.rollback_quiet(mut db)
+    if created_home {
+        remove_tree_quiet(home_dir)
+    }
+    let .Some(err) = tx_err else {
+        fail bsqlite.Error.Transaction
+    }
+    fail err
+}
+
+pub fn list_bots(mut db: bsqlite.Database) -> Vec<Bot> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT $BOT_COLUMNS FROM bots ORDER BY pinned DESC, created_at ASC, bot_id ASC")?
+    let out: Vec<Bot> = []
+    for i in 0..rows.len() {
+        out.push(bot_from_row(rows, i))
+    }
+    out
+}
+
+pub fn get_bot(mut db: bsqlite.Database, bot_id: str) -> Bot needs { std.sys.Fs } fails { BotNotFoundError, bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT $BOT_COLUMNS FROM bots WHERE bot_id = ?1 LIMIT 1",
+        [daemon.storage.text(bot_id)],
+    )?
+    if rows.len() == 0 {
+        fail BotNotFoundError { bot_id: bot_id.clone() }
+    }
+    bot_from_row(rows, 0)
+}
+
+/// Resolves either an exact `bot_id` or a case-insensitive bot `name`.
+pub fn resolve_bot(mut db: bsqlite.Database, id_or_name: str) -> Bot needs { std.sys.Fs } fails { BotNotFoundError, bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT $BOT_COLUMNS FROM bots WHERE bot_id = ?1 OR lower(name) = lower(?1) LIMIT 1",
+        [daemon.storage.text(id_or_name.trim())],
+    )?
+    if rows.len() == 0 {
+        fail BotNotFoundError { bot_id: id_or_name.clone() }
+    }
+    bot_from_row(rows, 0)
+}
+
+/// Returns the bot's `Home Chat` id.
+pub fn home_chat_id(mut db: bsqlite.Database, bot_id: str) -> str needs { std.sys.Fs } fails { BotNotFoundError, bsqlite.Error } {
+    let .Some(cid) = daemon.chats.home_chat_id_for_bot(mut db, bot_id)? else {
+        fail BotNotFoundError { bot_id: bot_id.clone() }
+    }
+    cid
+}
+
+pub fn update_bot(
+    mut db: bsqlite.Database,
+    params: UpdateBotParams,
+    now: str,
+) -> BotUpdated needs { std.sys.Fs } fails { BotNotFoundError, BotAlreadyExistsError, InvalidBotInputError, bsqlite.Error } {
+    let current = get_bot(mut db, params.bot_id)?
+    let next_name = match params.name {
+        .Some(n) => {
+            let trimmed = n.trim()
+            if trimmed.is_empty() {
+                fail InvalidBotInputError { reason: "bot name must not be empty" }
+            }
+            if trimmed.contains("..") || trimmed.contains("/") || trimmed.contains("\\") || trimmed.contains("\0") {
+                fail InvalidBotInputError { reason: "bot name contains forbidden path characters" }
+            }
+            let dup = db.query_params(
+                "SELECT bot_id, name FROM bots WHERE bot_id != ?1 AND lower(name) = lower(?2) LIMIT 1",
+                [daemon.storage.text(current.bot_id), daemon.storage.text(trimmed)],
+            )?
+            if dup.len() > 0 {
+                fail BotAlreadyExistsError {
+                    bot_id: daemon.storage.cell_text(dup, 0, 0),
+                    name: daemon.storage.cell_text(dup, 0, 1),
+                }
+            }
+            trimmed
+        }
+        .None => current.name.clone()
+    }
+    let next_color = match params.avatar_color { .Some(v) => v.clone(), .None => current.avatar_color.clone() }
+    let next_pose = match params.avatar_pose { .Some(v) => v.clone(), .None => current.avatar_pose.clone() }
+    let next_perm = match params.permission { .Some(v) => v.clone(), .None => current.permission.clone() }
+    validate_avatar_color(next_color)?
+    validate_avatar_pose(next_pose)?
+    validate_permission(next_perm)?
+
+    let updated = Bot {
+        bot_id: current.bot_id.clone(),
+        name: next_name,
+        role: match params.role { .Some(v) => v.clone(), .None => current.role.clone() },
+        folder: match params.folder { .Some(v) => v.clone(), .None => current.folder.clone() },
+        instructions: match params.instructions { .Some(v) => v.clone(), .None => current.instructions.clone() },
+        avatar_color: next_color,
+        avatar_pose: next_pose,
+        engine: match params.engine { .Some(v) => v.clone(), .None => current.engine.clone() },
+        model: match params.model { .Some(v) => v.clone(), .None => current.model.clone() },
+        effort: match params.effort { .Some(v) => v.clone(), .None => current.effort.clone() },
+        worker_clis_json: match params.worker_clis_json { .Some(v) => v.clone(), .None => current.worker_clis_json.clone() },
+        permission: next_perm,
+        pinned: params.pinned ?? current.pinned,
+        paused: params.paused ?? current.paused,
+        suggest_next_steps: params.suggest_next_steps ?? current.suggest_next_steps,
+        nightly_memory_review: params.nightly_memory_review ?? current.nightly_memory_review,
+        projects_json: match params.projects_json { .Some(v) => v.clone(), .None => current.projects_json.clone() },
+        folders_json: match params.folders_json { .Some(v) => v.clone(), .None => current.folders_json.clone() },
+        home_dir: current.home_dir.clone(),
+        created_at: current.created_at.clone(),
+        updated_at: now.clone(),
+    }
+
+    let payload = std.json.encode(updated)
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let tx_err: Option<bsqlite.Error> = try {
+        let _ = db.exec_params(
+            "UPDATE bots SET name = ?1, role = ?2, folder = ?3, instructions = ?4, avatar_color = ?5, avatar_pose = ?6, engine = ?7, model = ?8, effort = ?9, worker_clis_json = ?10, permission = ?11, pinned = ?12, paused = ?13, suggest_next_steps = ?14, nightly_memory_review = ?15, projects_json = ?16, folders_json = ?17, updated_at = ?18 WHERE bot_id = ?19",
+            [
+                daemon.storage.text(updated.name),
+                daemon.storage.text(updated.role),
+                daemon.storage.text(updated.folder),
+                daemon.storage.text(updated.instructions),
+                daemon.storage.text(updated.avatar_color),
+                daemon.storage.text(updated.avatar_pose),
+                daemon.storage.text(updated.engine),
+                daemon.storage.text(updated.model),
+                daemon.storage.text(updated.effort),
+                daemon.storage.text(updated.worker_clis_json),
+                daemon.storage.text(updated.permission),
+                bool_int(updated.pinned),
+                bool_int(updated.paused),
+                bool_int(updated.suggest_next_steps),
+                bool_int(updated.nightly_memory_review),
+                daemon.storage.text(updated.projects_json),
+                daemon.storage.text(updated.folders_json),
+                daemon.storage.text(updated.updated_at),
+                daemon.storage.text(updated.bot_id),
+            ],
+        )?
+        if updated.engine != current.engine {
+            daemon.chats.clear_engine_sessions_for_bot_in_tx(mut db, updated.bot_id, now)?
+        }
+        let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_BOT_UPDATED,
+            entity_id: updated.bot_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload.clone(),
+        })?
+        let _ = db.exec("COMMIT;")?
+        let event = protocol.EventEnvelope {
+            seq,
+            event_type: protocol.EVENT_BOT_UPDATED,
+            entity_id: updated.bot_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload,
+        }
+        return BotUpdated { bot: updated, event }
+    } catch {
+        e => .Some(e)
+    }
+    daemon.storage.rollback_quiet(mut db)
+    let .Some(err) = tx_err else {
+        fail bsqlite.Error.Transaction
+    }
+    fail err
+}
+
+pub fn set_paused(
+    mut db: bsqlite.Database,
+    bot_id: str,
+    paused: bool,
+    now: str,
+) -> BotUpdated needs { std.sys.Fs } fails { BotNotFoundError, BotAlreadyExistsError, InvalidBotInputError, bsqlite.Error } {
+    update_bot(mut db, UpdateBotParams { bot_id: bot_id.clone(), paused: .Some(paused) }, now)?
+}
+
+/// Deletes a bot, enforcing open-ticket transfer guards inside one transaction.
+pub fn delete_bot(
+    mut db: bsqlite.Database,
+    params: DeleteBotParams,
+    now: str,
+) -> BotDeleted needs { std.sys.Fs } fails { BotNotFoundError, BotHasOpenWorkError, CannotDeleteLastBotWithOpenTicketsError, InvalidBotInputError, bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let target = try {
+        get_bot(mut db, params.bot_id)?
+    } catch {
+        e => {
+            daemon.storage.rollback_quiet(mut db)
+            fail e
+        }
+    }
+    let open_tickets = try {
+        daemon.tickets.open_count_for_bot_in_tx(mut db, target.bot_id)?
+    } catch {
+        e => {
+            daemon.storage.rollback_quiet(mut db)
+            fail e
+        }
+    }
+
+    let total_rows = try {
+        db.query("SELECT COUNT(*) FROM bots")?
+    } catch {
+        e => {
+            daemon.storage.rollback_quiet(mut db)
+            fail e
+        }
+    }
+    let total_bots = daemon.storage.cell_u64(total_rows, 0, 0)
+
+    let transfer_id_opt: Option<str> = match params.transfer_to_bot_id {
+        .Some(tid) if !tid.trim().is_empty() => .Some(tid.trim())
+        _ => .None
+    }
+
+    if open_tickets > 0 && transfer_id_opt is .None {
+        daemon.storage.rollback_quiet(mut db)
+        if total_bots <= 1 {
+            fail CannotDeleteLastBotWithOpenTicketsError { bot_id: target.bot_id.clone(), open_tickets }
+        }
+        fail BotHasOpenWorkError { bot_id: target.bot_id.clone(), open_tickets }
+    }
+
+    let transfer_chat_id = ""
+    if transfer_id_opt is .Some(tid) {
+        if tid == target.bot_id {
+            daemon.storage.rollback_quiet(mut db)
+            if open_tickets > 0 && total_bots <= 1 {
+                fail CannotDeleteLastBotWithOpenTicketsError { bot_id: target.bot_id.clone(), open_tickets }
+            }
+            fail InvalidBotInputError { reason: "cannot transfer work to the bot being deleted" }
+        }
+        let _ = try {
+            get_bot(mut db, tid)?
+        } catch {
+            e => {
+                daemon.storage.rollback_quiet(mut db)
+                fail e
+            }
+        }
+        transfer_chat_id = try {
+            home_chat_id(mut db, tid)?
+        } catch {
+            e => {
+                daemon.storage.rollback_quiet(mut db)
+                fail e
+            }
+        }
+    }
+    let tx_err: Option<bsqlite.Error> = try {
+        let transferred: u64 = 0
+        let withdrawn_events: Vec<protocol.EventEnvelope> = []
+        if transfer_id_opt is .Some(tid) {
+            // Before reassigning: what moves afterwards is only inert history (foreign keys need a live owner).
+            withdrawn_events = daemon.approvals.withdraw_pending_knowledge_approvals_in_tx(mut db, target.bot_id, now)?
+            transferred = daemon.tickets.reassign_for_bot_in_tx(mut db, daemon.tickets.ReassignBotTickets {
+                from_bot_id: target.bot_id.clone(),
+                to_bot_id: tid.clone(),
+                to_chat_id: transfer_chat_id.clone(),
+                now: now.clone(),
+            })?
+            daemon.workers.reassign_for_bot_in_tx(mut db, target.bot_id, tid, transfer_chat_id)?
+            daemon.approvals.reassign_for_bot_in_tx(mut db, target.bot_id, tid, transfer_chat_id)?
+            daemon.wakes.reassign_for_bot_in_tx(mut db, target.bot_id, tid, transfer_chat_id)?
+            daemon.storage.migrate_bot_batches_in_tx(mut db, target.bot_id, tid, transfer_chat_id)?
+            daemon.storage.migrate_bot_deliveries_in_tx(mut db, target.bot_id, tid, transfer_chat_id)?
+        } else {
+            let chat_ids = daemon.chats.list_ids_for_bot_in_tx(mut db, target.bot_id)?
+            let ticket_ids = daemon.tickets.list_ids_for_bot_in_tx(mut db, target.bot_id, chat_ids.view_of())?
+            let worker_ids = daemon.workers.list_ids_for_bot_in_tx(mut db, target.bot_id, ticket_ids.view_of(), chat_ids.view_of())?
+            daemon.approvals.delete_for_bot_in_tx(mut db, target.bot_id, ticket_ids.view_of(), worker_ids.view_of(), chat_ids.view_of())?
+            daemon.wakes.delete_for_bot_in_tx(mut db, target.bot_id, ticket_ids.view_of(), chat_ids.view_of())?
+            daemon.workers.delete_for_bot_in_tx(mut db, target.bot_id, ticket_ids.view_of(), chat_ids.view_of())?
+            daemon.tickets.delete_for_bot_in_tx(mut db, target.bot_id, ticket_ids.view_of(), chat_ids.view_of())?
+            daemon.chats.delete_for_bot_in_tx(mut db, target.bot_id, chat_ids.view_of())?
+        }
+        let _ = db.exec_params(
+            "DELETE FROM bots WHERE bot_id = ?1",
+            [daemon.storage.text(target.bot_id)],
+        )?
+        let transfer_json = match transfer_id_opt {
+            .Some(tid) => std.json.encode(tid)
+            .None => "null"
+        }
+        let payload = "{\"bot_id\":${std.json.encode(target.bot_id)},\"transfer_to_bot_id\":$transfer_json,\"transferred_tickets\":$transferred}"
+        let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_BOT_DELETED,
+            entity_id: target.bot_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload.clone(),
+        })?
+        let _ = db.exec("COMMIT;")?
+        let event = protocol.EventEnvelope {
+            seq,
+            event_type: protocol.EVENT_BOT_DELETED,
+            entity_id: target.bot_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload,
+        }
+        return BotDeleted {
+            bot_id: target.bot_id.clone(),
+            transferred_to_bot_id: transfer_id_opt,
+            transferred_tickets: transferred,
+            event,
+            withdrawn_events,
+        }
+    } catch {
+        e => .Some(e)
+    }
+    daemon.storage.rollback_quiet(mut db)
+    let .Some(err) = tx_err else {
+        fail bsqlite.Error.Transaction
+    }
+    fail err
+}

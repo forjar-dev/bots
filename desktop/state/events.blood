@@ -1,0 +1,1897 @@
+namespace desktop.state
+
+// Typed daemon event DTOs (matching daemon/bots, daemon/chats, daemon/approvals JSON shapes).
+
+@derive(std.Json, std.Eq, std.Show)
+struct DeltaEventDto {
+    pub chat_id: str = ""
+    pub block_id: str = ""
+    pub text: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct TextPayloadDto {
+    pub text: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct ToolCallPayloadDto {
+    pub tool_use_id: str = ""
+    pub name: str = ""
+    pub detail: str = ""
+    pub failed: bool = false
+    pub finished: bool = false
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct SheetFieldDto {
+    pub key: str = ""
+    pub value: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct PermissionInnerDto {
+    pub tool: str = ""
+    pub tool_use_id: str = ""
+    pub input_json: str = "{}"
+    pub fields: Vec<SheetFieldDto> = []
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct QuestionOptionDto {
+    pub label: str = ""
+    pub description: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct QuestionItemDto {
+    pub question: str = ""
+    pub header: str = ""
+    pub options: Vec<QuestionOptionDto> = []
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct QuestionInnerDto {
+    pub tool: str = ""
+    pub tool_use_id: str = ""
+    pub questions: Vec<QuestionItemDto> = []
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct PrMergePayloadDto {
+    pub ticket_id: str = ""
+    pub repo: str = ""
+    pub number: u64 = 0u64
+    pub method: str = "squash"
+    pub expected_head_sha: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct WakeActivationPayloadDto {
+    pub wake_id: str = ""
+    pub name: str = ""
+    pub wake_kind: str = ""
+    pub config_json: str = "{}"
+    pub prompt: str = ""
+    pub config_revision: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct KnowledgeDiffPayloadDto {
+    pub change_id: str = ""
+    pub bot_id: str = ""
+    pub review_kind: str = ""
+    pub content: str = ""
+    pub target: str = ""
+    pub reason: str = ""
+    pub diff: str = ""
+    pub base_hash: str = ""
+    pub proposed_hash: str = ""
+    pub evidence_ticket_ids: Vec<str> = []
+    pub truncated: bool = false
+    pub total_lines: u64 = 0u64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct WorkerLaunchPayloadDto {
+    pub worker_id: str = ""
+    pub bot_id: str = ""
+    pub chat_id: str = ""
+    pub ticket_id: Option<str> = .None
+    pub batch_id: str = ""
+    pub title: str = ""
+    pub repo_path: str = ""
+    pub engine: str = ""
+    pub model: str = ""
+    pub effort: str = ""
+    pub brief: str = ""
+    pub profile_id: Option<str> = .None
+    pub effective_permission: str = ""
+    pub stage_id: str = ""
+    pub review_target: Option<protocol.ReviewTargetDto> = .None
+}
+
+/// The affirmative button says what it authorizes; `Allow once` is only for a single tool or command.
+pub fn approve_label(kind: str, knowledge: Option<KnowledgeDiffInfo>) -> str {
+    match kind {
+        "pr_merge" => "Approve merge"
+        "wake_activation" => "Approve automation"
+        "knowledge_diff" => if knowledge is .Some(info) && info.target.starts_with("skills/") {
+            "Apply skill change"
+        } else {
+            "Apply memory change"
+        }
+        "worker_launch" => "Approve launch"
+        "bot_message" => "Approve message"
+        _ => "Allow once"
+    }
+}
+
+pub struct DecodedApproval {
+    pub kind: str = "permission"
+    pub title: str = "Command permission"
+    pub summary: str = ""
+    pub body: str = ""
+    pub options: Vec<str> = []
+    pub questions: Vec<QuestionPromptItem> = []
+    pub details: Vec<(str, str)> = []
+    pub knowledge: Option<KnowledgeDiffInfo> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct DecisionEventDto {
+    pub decision: str = ""
+    pub answers: Vec<str> = []
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct TicketTransferredEventDto {
+    pub ticket_id: str = ""
+    pub from_bot_id: str = ""
+    pub from_chat_id: str = ""
+    pub to_bot_id: str = ""
+    pub to_chat_id: str = ""
+    pub moved_workers: u64 = 0u64
+    pub moved_wakes: u64 = 0u64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct BotDeletedEventDto {
+    pub bot_id: str = ""
+}
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+struct BotKnowledgeWriteFlagDto {
+    pub knowledge_write: bool = false
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct ChatDeletedEventDto {
+    pub chat_id: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct WakeFiredEventDto {
+    pub wake_id: str = ""
+    pub bot_id: str = ""
+    pub chat_id: Option<str> = .None
+    pub ticket_id: Option<str> = .None
+    pub kind: str = ""
+    pub last_event: str = ""
+    pub last_note: str = ""
+    pub status: str = ""
+    pub enabled: Option<bool> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct WakeDeletedEventDto {
+    pub wake_id: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct WorkerProfileDeletedEventDto {
+    pub profile_id: str = ""
+    pub bot_id: str = ""
+}
+
+fn map_block_kind(raw: str) -> Option<(BlockKind, bool)> {
+    match raw.trim().lower() {
+        "user_text" | "usertext" => .Some((.UserText, false))
+        "assistant_text" | "assistanttext" => .Some((.AssistantText, false))
+        "thinking" => .Some((.Thinking, false))
+        "tool_call" | "toolcall" => .Some((.ToolCall, false))
+        "diff" => .Some((.Diff, false))
+        "approval" | "permission" => .Some((.Permission, false))
+        "question" => .Some((.Question, false))
+        "worker_summary" | "workersummary" => .Some((.WorkerSummary, false))
+        "ticket_card" | "ticketcard" => .Some((.TicketCard, false))
+        "helper_reply" | "helperreply" => .Some((.HelperReply, false))
+        "ticket_event" | "ticketevent" => .Some((.TicketEvent, false))
+        "system_notice" | "systemnotice" | "interrupted" => .Some((.SystemNotice, false))
+        "streaming" => .Some((.AssistantText, true))
+        _ => .None
+    }
+}
+
+fn decode_text_payload(raw: str) -> str {
+    let dto = std.json.decode<TextPayloadDto>(raw) catch {
+        std.json.Bad { .. } => return ""
+    }
+    dto.text
+}
+
+fn decode_tool_call_payload(raw: str) -> (str, str, str, bool, bool) {
+    let dto = std.json.decode<ToolCallPayloadDto>(raw) catch {
+        std.json.Bad { .. } => return ("", "", "", false, false)
+    }
+    let prefix = if dto.failed {
+        "✗"
+    } else if dto.finished {
+        "✓"
+    } else {
+        "…"
+    }
+    let name_clean = dto.name.trim()
+    let detail_clean = dto.detail.trim()
+    let omit_detail = detail_clean.is_empty() || detail_clean == name_clean
+    let text = if omit_detail {
+        "$prefix ${dto.name}"
+    } else {
+        "$prefix ${dto.name}: $detail_clean"
+    }
+    let kept_detail = if omit_detail { "" } else { detail_clean }
+    (text, name_clean, kept_detail, dto.failed, dto.finished)
+}
+
+fn decode_decision_label(status: str, decision_json: str) -> str {
+    if status == "withdrawn" || status == "cancelled" {
+        return "Withdrawn"
+    }
+    let dto = std.json.decode<DecisionEventDto>(decision_json) catch {
+        std.json.Bad { .. } => return "Answered"
+    }
+    if dto.answers.len() > 0 {
+        return "Answered"
+    }
+    match dto.decision.lower() {
+        "allow" | "approve" => "Allowed"
+        "deny" | "reject" => "Denied"
+        _ => "Answered"
+    }
+}
+
+fn decode_permission_text(inner_json: str) -> str {
+    let inner = std.json.decode<PermissionInnerDto>(inner_json) catch {
+        std.json.Bad { .. } => return decode_text_payload(inner_json)
+    }
+    let out = ""
+    for f in inner.fields {
+        if !out.is_empty() {
+            out.push("\n")
+        }
+        if f.key == "command" || inner.fields.len() == 1 {
+            out.push(f.value)
+        } else {
+            out.push("${f.key}: ${f.value}")
+        }
+    }
+    if !out.is_empty() {
+        return out
+    }
+    if !inner.tool.is_empty() {
+        return "${inner.tool}: ${inner.input_json}"
+    }
+    ""
+}
+
+fn short_sha_prefix(raw: str, max_len: u64) -> str {
+    let trimmed = raw.trim()
+    if trimmed.len() <= max_len {
+        return trimmed
+    }
+    let end = trimmed.floor_char_boundary(max_len)
+    "${trimmed[0..end]}"
+}
+
+fn push_non_empty_detail(mut details: Vec<(str, str)>, label: str, value: str) {
+    let clean = value.trim()
+    if !clean.is_empty() {
+        details.push((label.clone(), clean))
+    }
+}
+
+fn append_non_empty_line(mut out: str, line: str) {
+    if !line.trim().is_empty() {
+        if !out.is_empty() {
+            out.push("\n")
+        }
+        out.push(line)
+    }
+}
+
+fn decode_questions_list(inner_json: str) -> (str, Vec<str>, Vec<QuestionPromptItem>) {
+    let inner = std.json.decode<QuestionInnerDto>(inner_json) catch {
+        std.json.Bad { .. } => return (decode_text_payload(inner_json), [], [])
+    }
+    let qs: Vec<QuestionPromptItem> = []
+    for q in inner.questions {
+        let q_opts: Vec<str> = []
+        for o in q.options {
+            if !o.label.is_empty() {
+                q_opts.push(o.label.clone())
+            }
+        }
+        qs.push(QuestionPromptItem {
+            question: q.question.clone(),
+            options: q_opts,
+        })
+    }
+    if qs.is_empty() {
+        return (decode_text_payload(inner_json), [], qs)
+    }
+    (qs[0].question.clone(), qs[0].options.clone(), qs)
+}
+
+pub fn decode_approval_content(raw_kind: str, payload_json: str) -> DecodedApproval {
+    let kind_norm = raw_kind.trim().lower()
+    if kind_norm == "question" {
+        let (q_text, q_opts, qs) = decode_questions_list(payload_json)
+        let title = if qs.len() > 1u64 { "Questions from bot" } else { "Question from bot" }
+        let summary = if qs.len() > 1u64 { "${qs.len()} questions waiting" } else { q_text.clone() }
+        return DecodedApproval {
+            kind: "question",
+            title,
+            summary,
+            body: q_text,
+            options: q_opts,
+            questions: qs,
+        }
+    }
+    if kind_norm == "pr_merge" {
+        let dto = std.json.decode<PrMergePayloadDto>(payload_json) catch {
+            std.json.Bad { .. } => {
+                let fallback = decode_permission_text(payload_json)
+                return DecodedApproval {
+                    kind: "pr_merge",
+                    title: "Merge pull request",
+                    summary: "Merge pull request",
+                    body: fallback,
+                }
+            }
+        }
+        let repo = dto.repo.trim()
+        let method = if dto.method.trim().is_empty() { "squash" } else { dto.method.trim().lower() }
+        let full_sha = dto.expected_head_sha.trim()
+        let short_sha = short_sha_prefix(full_sha, 7u64)
+        let tid = dto.ticket_id.trim()
+        let details: Vec<(str, str)> = []
+        push_non_empty_detail(mut details, "Repo", repo)
+        if dto.number > 0u64 {
+            push_non_empty_detail(mut details, "Pull request", "#${dto.number}")
+        }
+        push_non_empty_detail(mut details, "Method", method)
+        if !short_sha.is_empty() {
+            push_non_empty_detail(mut details, "Head SHA", short_sha)
+        }
+        if full_sha.len() > 7u64 {
+            push_non_empty_detail(mut details, "Full SHA", full_sha)
+        }
+        push_non_empty_detail(mut details, "Ticket", tid)
+        let summary = if !repo.is_empty() && dto.number > 0u64 {
+            "$repo #${dto.number} ($method)"
+        } else if !repo.is_empty() {
+            "$repo ($method)"
+        } else if dto.number > 0u64 {
+            "PR #${dto.number} ($method)"
+        } else {
+            "Merge pull request ($method)"
+        }
+        let body = ""
+        if !repo.is_empty() { append_non_empty_line(mut body, "Repo: $repo") }
+        if dto.number > 0u64 { append_non_empty_line(mut body, "PR: #${dto.number}") }
+        append_non_empty_line(mut body, "Method: $method")
+        if !full_sha.is_empty() { append_non_empty_line(mut body, "Head SHA: $full_sha") }
+        if !tid.is_empty() { append_non_empty_line(mut body, "Ticket: $tid") }
+        return DecodedApproval {
+            kind: "pr_merge",
+            title: "Merge pull request",
+            summary,
+            body,
+            details,
+        }
+    }
+    if kind_norm == "wake_activation" {
+        let dto = std.json.decode<WakeActivationPayloadDto>(payload_json) catch {
+            std.json.Bad { .. } => {
+                let fallback = decode_permission_text(payload_json)
+                return DecodedApproval {
+                    kind: "wake_activation",
+                    title: "Activate automation",
+                    summary: "Activate automation",
+                    body: fallback,
+                }
+            }
+        }
+        let name = dto.name.trim()
+        let wkind = dto.wake_kind.trim().lower()
+        let cfg_summary = {
+            let formatted = format_wake_trigger(wkind, dto.config_json)
+            if !formatted.trim().is_empty() { formatted.trim() } else { dto.config_json.trim() }
+        }
+        let rev_short = short_sha_prefix(dto.config_revision, 8u64)
+        let details: Vec<(str, str)> = []
+        push_non_empty_detail(mut details, "Name", name)
+        push_non_empty_detail(mut details, "Kind", wkind)
+        push_non_empty_detail(mut details, "Trigger", cfg_summary)
+        push_non_empty_detail(mut details, "Revision", rev_short)
+        let summary = if !name.is_empty() && !wkind.is_empty() {
+            "$name ($wkind)"
+        } else if !name.is_empty() {
+            name.clone()
+        } else if !wkind.is_empty() {
+            "Automation ($wkind)"
+        } else {
+            "Activate automation"
+        }
+        let prompt = dto.prompt.trim()
+        let body = if !prompt.is_empty() { prompt } else { summary.clone() }
+        return DecodedApproval {
+            kind: "wake_activation",
+            title: "Activate automation",
+            summary,
+            body,
+            details,
+        }
+    }
+    if kind_norm == "knowledge_diff" {
+        let dto = std.json.decode<KnowledgeDiffPayloadDto>(payload_json) catch {
+            std.json.Bad { .. } => {
+                let fallback = decode_permission_text(payload_json)
+                return DecodedApproval {
+                    kind: "knowledge_diff",
+                    title: "Update memory",
+                    summary: "Update memory",
+                    body: fallback,
+                }
+            }
+        }
+        let target = dto.target.trim()
+        let reason = dto.reason.trim()
+        let title = if !target.is_empty() { "Update $target" } else { "Update memory" }
+        let evidence = ""
+        for tid in dto.evidence_ticket_ids {
+            let clean_tid = tid.trim()
+            if !clean_tid.is_empty() {
+                if !evidence.is_empty() {
+                    evidence.push(", ")
+                }
+                evidence.push(clean_tid)
+            }
+        }
+        let base_short = short_sha_prefix(dto.base_hash, 8u64)
+        let details: Vec<(str, str)> = []
+        push_non_empty_detail(mut details, "Target", target)
+        push_non_empty_detail(mut details, "Reason", reason)
+        push_non_empty_detail(mut details, "Evidence", evidence)
+        push_non_empty_detail(mut details, "Base", base_short)
+        let summary = if !reason.is_empty() { reason } else { title.clone() }
+        // The owner must see what they approve: without a diff, show the proposed content.
+        let body = if !dto.diff.is_empty() { dto.diff.clone() } else { dto.content.clone() }
+        return DecodedApproval {
+            kind: "knowledge_diff",
+            title,
+            summary,
+            body: body.clone(),
+            details,
+            knowledge: .Some(KnowledgeDiffInfo {
+                change_id: dto.change_id.clone(),
+                target,
+                review_kind: dto.review_kind.clone(),
+                reason,
+                diff: body,
+                base_hash: dto.base_hash.clone(),
+                proposed_hash: dto.proposed_hash.clone(),
+                evidence_ticket_ids: dto.evidence_ticket_ids.clone(),
+                bot_id: dto.bot_id.clone(),
+                truncated: dto.truncated,
+                total_lines: dto.total_lines,
+            }),
+        }
+    }
+    if kind_norm == "worker_launch" {
+        let dto = std.json.decode<WorkerLaunchPayloadDto>(payload_json) catch {
+            std.json.Bad { .. } => {
+                let fallback = decode_permission_text(payload_json)
+                return DecodedApproval {
+                    kind: "worker_launch",
+                    title: "Launch worker",
+                    summary: "Launch worker",
+                    body: fallback,
+                }
+            }
+        }
+        let title = dto.title.trim()
+        let engine_label = dto.engine.trim()
+        if !dto.model.trim().is_empty() {
+            engine_label = if engine_label.is_empty() { dto.model.trim() } else { "$engine_label · ${dto.model.trim()}" }
+        }
+        if !dto.effort.trim().is_empty() {
+            engine_label = if engine_label.is_empty() { dto.effort.trim() } else { "$engine_label · ${dto.effort.trim()}" }
+        }
+        let repo_label = if dto.repo_path.trim().is_empty() { "Isolated scratch dir" } else { dto.repo_path.trim() }
+        let tid = match dto.ticket_id {
+            .Some(v) => v.trim()
+            .None => ""
+        }
+        let details: Vec<(str, str)> = []
+        push_non_empty_detail(mut details, "Title", title)
+        push_non_empty_detail(mut details, "Engine", engine_label)
+        push_non_empty_detail(mut details, "Workspace", repo_label)
+        push_non_empty_detail(mut details, "Ticket", tid)
+        push_non_empty_detail(mut details, "Profile", (dto.profile_id ?? "").trim())
+        let permission_wire = dto.effective_permission.trim()
+        let permission = if permission_wire.is_empty() {
+            ""
+        } else if permission_wire.lower() == "full" {
+            "Full"
+        } else {
+            "Ask"
+        }
+        push_non_empty_detail(mut details, "Permission", permission)
+        push_non_empty_detail(mut details, "Stage", dto.stage_id.trim())
+        if dto.review_target is .Some(target) {
+            let range = "${short_sha_prefix(target.base_sha, 7u64)}..${short_sha_prefix(target.subject_sha, 7u64)}"
+            push_non_empty_detail(mut details, "Review", range)
+        }
+        let summary = if !title.is_empty() { title.clone() } else { "Launch worker" }
+        let brief = dto.brief.trim()
+        let body = if !brief.is_empty() { brief } else { summary.clone() }
+        return DecodedApproval {
+            kind: "worker_launch",
+            title: "Launch worker",
+            summary,
+            body,
+            details,
+        }
+    }
+    if kind_norm == protocol.APPROVAL_KIND_BOT_MESSAGE {
+        let dto = std.json.decode<protocol.BotMessageApprovalDto>(payload_json) catch {
+            std.json.Bad { .. } => {
+                return DecodedApproval {
+                    kind: protocol.APPROVAL_KIND_BOT_MESSAGE,
+                    title: "Message to a Full bot",
+                    summary: "Message to a Full bot",
+                    body: decode_permission_text(payload_json),
+                }
+            }
+        }
+        let details: Vec<(str, str)> = []
+        push_non_empty_detail(mut details, "From", dto.from_bot_name.trim())
+        push_non_empty_detail(mut details, "To", dto.to_bot_name.trim())
+        push_non_empty_detail(mut details, "Type", dto.message_type.trim())
+        push_non_empty_detail(mut details, "Reason", dto.reason.trim())
+        return DecodedApproval {
+            kind: protocol.APPROVAL_KIND_BOT_MESSAGE,
+            title: "Message to a Full bot",
+            summary: "${dto.from_bot_name} → ${dto.to_bot_name} (Full)",
+            body: dto.text.clone(),
+            details,
+        }
+    }
+    let normalized_kind = if kind_norm.is_empty() || kind_norm == "command" || kind_norm == "permission" {
+        "permission"
+    } else {
+        kind_norm
+    }
+    let body = decode_permission_text(payload_json)
+    DecodedApproval {
+        kind: normalized_kind,
+        title: "Command permission",
+        summary: body.clone(),
+        body,
+    }
+}
+
+priv fn decode_str_list_json(raw: str, move fallback: Vec<str>) -> Vec<str> {
+    if raw.trim().is_empty() {
+        return move fallback
+    }
+    std.json.decode<Vec<str>>(raw) catch {
+        std.json.Bad { .. } => move fallback
+    }
+}
+
+fn upsert_bot_from_dto_for_machine(mut s: AppState, dto: protocol.BotDto, machine_id: str) {
+    if dto.bot_id.is_empty() {
+        return
+    }
+    let folder = if dto.folder.trim().is_empty() { "Personal" } else { dto.folder.clone() }
+    let bot = BotItem {
+        bot_id: dto.bot_id.clone(),
+        machine_id: machine_id.clone(),
+        name: dto.name.clone(),
+        role: dto.role.clone(),
+        folder,
+        instructions: dto.instructions.clone(),
+        avatar_color: parse_anvil_color(dto.avatar_color),
+        pinned_pose: parse_anvil_pose(dto.avatar_pose),
+        live_status: if dto.paused { .Paused } else { .Available },
+        engine: normalize_engine_wire(dto.engine),
+        model: dto.model.clone(),
+        effort: dto.effort.clone(),
+        permission: normalize_permission_wire(dto.permission),
+        pinned: dto.pinned,
+        paused: dto.paused,
+        suggest_next_steps: dto.suggest_next_steps,
+        nightly_memory_review: dto.nightly_memory_review,
+        worker_clis: if !dto.worker_clis_json.trim().is_empty() { decode_str_list_json(dto.worker_clis_json, []) } else { [] },
+        worker_clis_explicit: !dto.worker_clis_json.trim().is_empty(),
+        projects: decode_str_list_json(dto.projects_json, []),
+        folders: decode_str_list_json(dto.folders_json, []),
+    }
+    if s.bot_index_for_machine(machine_id, bot.bot_id) is .Some(ix) {
+        bot.expanded = s.sidebar.bots[ix].expanded
+        bot.unread = s.sidebar.bots[ix].unread
+        bot.memory_md = s.sidebar.bots[ix].memory_md.clone()
+        bot.memory_disk_hash = s.sidebar.bots[ix].memory_disk_hash.clone()
+        bot.skills = s.sidebar.bots[ix].skills.clone()
+        bot.connectors = s.sidebar.bots[ix].connectors.clone()
+        bot.live_status = s.sidebar.bots[ix].live_status
+        s.sidebar.bots[ix] = move bot
+        s.recompute_bot_live_status(dto.bot_id)
+    } else {
+        let bid = bot.bot_id.clone()
+        s.sidebar.bots.push(move bot)
+        s.recompute_bot_live_status(bid)
+    }
+    s.sidebar.bot_count = s.sidebar.bots.len()
+    s.sidebar.rev += 1
+    s.sync_right_panel_from_selected()
+}
+
+fn append_block_dto_for_machine_at(
+    mut s: AppState,
+    machine_id: str,
+    fallback_chat_id: str,
+    blk: protocol.BlockDto,
+    now_ns: u64,
+) {
+    let raw_kind = blk.kind.trim().lower()
+    if raw_kind == "turn_done" {
+        let done_cid = if blk.chat_id.is_empty() { fallback_chat_id.clone() } else { blk.chat_id.clone() }
+        if !done_cid.is_empty() {
+            s.finish_chat_streaming(done_cid)
+        }
+        return
+    }
+    let .Some((kind, is_streaming)) = map_block_kind(blk.kind) else {
+        return
+    }
+    let chat_id = if blk.chat_id.is_empty() { fallback_chat_id.clone() } else { blk.chat_id.clone() }
+    let block_id = if blk.block_id.is_empty() { s.next_id("blk") } else { blk.block_id.clone() }
+    let text = ""
+    let approval_id: Option<str> = .None
+    let approval_kind = ""
+    let approval_title = ""
+    let answered = false
+    let decision_label = ""
+    let options: Vec<str> = []
+    let questions: Vec<QuestionPromptItem> = []
+    let details: Vec<(str, str)> = []
+    let knowledge: Option<KnowledgeDiffInfo> = .None
+    let summary = ""
+    let helper_bot_id = ""
+    let helper_name = ""
+    let helper_color: desktop.theme.AnvilColor = .Ink
+    let target_chat_id = ""
+    let tool_name = ""
+    let tool_detail = ""
+    let failed = false
+    let finished = false
+
+    match kind {
+        .ToolCall => {
+            let (t_text, t_name, t_detail, t_failed, t_finished) = decode_tool_call_payload(blk.payload_json)
+            text = t_text
+            tool_name = t_name
+            tool_detail = t_detail
+            failed = t_failed
+            finished = t_finished
+        }
+        .Permission => {
+            let apr = std.json.decode<protocol.ApprovalDto>(blk.payload_json) catch {
+                std.json.Bad { .. } => return
+            }
+            approval_id = if apr.approval_id.is_empty() { .None } else { .Some(apr.approval_id.clone()) }
+            let decoded = decode_approval_content(apr.kind, apr.payload_json)
+            approval_kind = decoded.kind.clone()
+            approval_title = decoded.title.clone()
+            summary = decoded.summary.clone()
+            text = decoded.body
+            options = decoded.options
+            questions = decoded.questions
+            details = decoded.details
+            if decoded.knowledge is .Some(info) {
+                let card = s.approval_knowledge_card(machine_id, apr, info.clone())
+                text = card.diff.clone()
+                knowledge = .Some(card)
+            }
+            if decoded.kind == "question" {
+                kind = .Question
+            }
+            if !apr.status.is_empty() && apr.status != "pending" {
+                answered = true
+                decision_label = decode_decision_label(apr.status, apr.decision_json)
+            }
+        }
+        .Question => {
+            let apr = std.json.decode<protocol.ApprovalDto>(blk.payload_json) catch {
+                std.json.Bad { .. } => return
+            }
+            approval_id = if apr.approval_id.is_empty() { .None } else { .Some(apr.approval_id.clone()) }
+            let decoded = decode_approval_content("question", apr.payload_json)
+            approval_kind = decoded.kind.clone()
+            approval_title = decoded.title.clone()
+            summary = decoded.summary.clone()
+            text = decoded.body
+            options = decoded.options
+            questions = decoded.questions
+            details = decoded.details
+            if !apr.status.is_empty() && apr.status != "pending" {
+                answered = true
+                decision_label = decode_decision_label(apr.status, apr.decision_json)
+            }
+        }
+        .HelperReply => {
+            let hr = std.json.decode<protocol.HelperReplyPayload>(blk.payload_json) catch {
+                std.json.Bad { .. } => protocol.HelperReplyPayload {}
+            }
+            text = hr.text.clone()
+            summary = hr.text.clone()
+            helper_bot_id = hr.from_bot_id.clone()
+            helper_name = hr.from_bot_name.clone()
+            helper_color = match s.bot_index_for_machine(machine_id, helper_bot_id) {
+                .Some(bix) => s.sidebar.bots[bix].avatar_color
+                .None => .Ink
+            }
+            target_chat_id = if !helper_bot_id.is_empty() {
+                match s.home_chat_for_bot(helper_bot_id) {
+                    .Some(c) => c.chat_id.clone()
+                    .None => ""
+                }
+            } else {
+                ""
+            }
+        }
+        _ => {
+            text = decode_text_payload(blk.payload_json)
+        }
+    }
+    s.append_block_at(StreamBlock {
+        block_id,
+        chat_id,
+        kind,
+        text,
+        streaming: is_streaming,
+        approval_id,
+        approval_kind,
+        approval_title,
+        answered,
+        decision_label,
+        options,
+        questions,
+        details,
+        knowledge,
+        summary,
+        helper_bot_id,
+        helper_name,
+        helper_color,
+        target_chat_id,
+        tool_name,
+        tool_detail,
+        failed,
+        finished,
+        created_at: blk.created_at.clone(),
+    }, now_ns)
+}
+
+fn AppState.approval_knowledge_card(
+    mut s: AppState,
+    machine_id: str,
+    apr: protocol.ApprovalDto,
+    move info: KnowledgeDiffInfo,
+) -> KnowledgeDiffInfo {
+    if info.bot_id.is_empty() {
+        info.bot_id = apr.bot_id.clone()
+    }
+    info.approval_id = apr.approval_id.clone()
+    let hydrated = s.hydrated_knowledge_info(machine_id, move info)
+    s.with_loaded_full_diff(move hydrated)
+}
+
+fn apply_approval_dto_for_machine_at(
+    mut s: AppState,
+    machine_id: str,
+    apr: protocol.ApprovalDto,
+    fallback_id: str,
+    now_ns: u64,
+) {
+    let aid = if apr.approval_id.is_empty() { fallback_id.clone() } else { apr.approval_id.clone() }
+    if aid.is_empty() {
+        s.inbox.needs_you_count += 1
+        s.inbox.rev += 1
+        return
+    }
+    let decoded = decode_approval_content(apr.kind, apr.payload_json)
+    let command = decoded.body.clone()
+    let knowledge: Option<KnowledgeDiffInfo> = .None
+    if decoded.knowledge is .Some(info) {
+        let identified = apr.clone()
+        identified.approval_id = aid.clone()
+        let card = s.approval_knowledge_card(machine_id, identified, info.clone())
+        command = card.diff.clone()
+        knowledge = .Some(card)
+    }
+    s.push_inbox_approval_at(InboxApprovalItem {
+        approval_id: aid,
+        machine_id: machine_id.clone(),
+        bot_id: apr.bot_id.clone(),
+        chat_id: apr.chat_id.clone(),
+        ticket_id: apr.ticket_id.clone(),
+        worker_id: apr.worker_id.clone(),
+        kind: decoded.kind,
+        title: decoded.title,
+        summary: decoded.summary,
+        command,
+        options: decoded.options,
+        questions: decoded.questions,
+        details: decoded.details,
+        knowledge,
+        created_at: apr.created_at.clone(),
+    }, now_ns)
+}
+
+fn upsert_ticket_from_dto_for_machine(
+    mut s: AppState,
+    machine_id: str,
+    dto: protocol.TicketDto,
+    fallback_id: str,
+    is_reopened: bool,
+) {
+    let tid = if dto.ticket_id.is_empty() { fallback_id.clone() } else { dto.ticket_id.clone() }
+    if tid.is_empty() {
+        return
+    }
+    let existing_prs: Vec<TicketPrItem> = []
+    let existing_comments: Vec<TicketCommentItem> = []
+    let existing_helpers: Vec<HelperReplyItem> = []
+    let existing_stages: Vec<TicketStageItem> = []
+    let existing_stages_loaded = false
+    let keep_title = dto.title.clone()
+    let keep_brief = dto.brief.clone()
+    let keep_report = dto.report.clone()
+    let keep_close_note = dto.close_note.clone()
+    let keep_number = dto.number
+    let keep_prefix = if dto.key_prefix.is_empty() { "FB" } else { dto.key_prefix.clone() }
+    let keep_bot_id = dto.bot_id.clone()
+    let keep_chat_id = dto.chat_id.clone()
+    let keep_project = dto.project.clone()
+    let keep_priority = dto.priority.clone()
+    let keep_by_kind = dto.created_by_kind.clone()
+    let keep_by_name = dto.created_by_name.clone()
+    let keep_created = dto.created_at.clone()
+    let keep_updated = dto.updated_at.clone()
+    let prev_status: str = ""
+    if s.ticket_index_for_machine(machine_id, tid) is .Some(ix) {
+        let prev = s.board.tickets[ix]
+        prev_status = prev.status.clone()
+        existing_prs = prev.prs.clone()
+        existing_comments = prev.comments.clone()
+        existing_helpers = prev.helper_replies.clone()
+        existing_stages = prev.stages.clone()
+        existing_stages_loaded = prev.stages_loaded
+        if keep_title.is_empty() { keep_title = prev.title.clone() }
+        if keep_brief.is_empty() { keep_brief = prev.brief.clone() }
+        if keep_report.is_empty() { keep_report = prev.report.clone() }
+        if keep_close_note.is_empty() && !is_reopened { keep_close_note = prev.close_note.clone() }
+        if keep_number == 0u64 { keep_number = prev.number }
+        if dto.key_prefix.is_empty() { keep_prefix = prev.key_prefix.clone() }
+        if keep_bot_id.is_empty() { keep_bot_id = prev.bot_id.clone() }
+        if keep_chat_id.is_empty() { keep_chat_id = prev.chat_id.clone() }
+        if keep_project.is_empty() { keep_project = prev.project.clone() }
+        if dto.priority.is_empty() { keep_priority = prev.priority.clone() }
+        if !prev.created_at.is_empty() && dto.created_at.is_empty() { keep_created = prev.created_at.clone() }
+        if dto.created_by_name.is_empty() { keep_by_name = prev.created_by_name.clone() }
+    }
+    let next_status = normalize_ticket_status_wire(dto.status)
+    let bot_for_done = keep_bot_id.clone()
+    s.upsert_ticket(TicketItem {
+        ticket_id: tid,
+        machine_id: machine_id.clone(),
+        number: keep_number,
+        key_prefix: keep_prefix,
+        bot_id: keep_bot_id,
+        chat_id: keep_chat_id,
+        title: keep_title,
+        brief: keep_brief,
+        report: keep_report,
+        close_note: keep_close_note,
+        status: next_status.clone(),
+        priority: normalize_ticket_priority_wire(keep_priority),
+        project: keep_project,
+        created_by_kind: keep_by_kind,
+        created_by_name: keep_by_name,
+        created_at: keep_created,
+        updated_at: keep_updated,
+        prs: existing_prs,
+        comments: existing_comments,
+        helper_replies: existing_helpers,
+        stages: existing_stages,
+        stages_loaded: existing_stages_loaded,
+    })
+    if next_status == "closed" && !prev_status.is_empty() && prev_status != "closed" && !bot_for_done.is_empty() {
+        s.mark_bot_done(bot_for_done, std.perf.now_ns())
+    }
+}
+
+fn upsert_worker_from_dto_for_machine(
+    mut s: AppState,
+    machine_id: str,
+    dto: protocol.WorkerDto,
+    status_override: str,
+    archived_override: bool,
+    fallback_id: str,
+    occurred_on: str,
+) {
+    let wid = if dto.worker_id.is_empty() { fallback_id.clone() } else { dto.worker_id.clone() }
+    if wid.is_empty() {
+        return
+    }
+    let keep_bot_id = dto.bot_id.clone()
+    let keep_chat_id = dto.chat_id.clone()
+    let keep_ticket_id = dto.ticket_id.clone()
+    let keep_batch_id = dto.batch_id.clone()
+    let keep_title = dto.title.clone()
+    let keep_repo = dto.repo_path.clone()
+    let keep_wt = dto.worktree_path.clone()
+    let keep_branch = dto.branch.clone()
+    let keep_brief = dto.brief.clone()
+    let keep_summary = dto.summary.clone()
+    let keep_lines: Vec<str> = []
+    let keep_expanded = false
+    let keep_created = if dto.created_at.is_empty() { occurred_on.clone() } else { dto.created_at.clone() }
+    let keep_profile_id = dto.profile_id.clone()
+    let keep_profile_snapshot = dto.profile_snapshot_json.clone()
+    let keep_retry_of = dto.retry_of_worker_id.clone()
+    let keep_base_sha = dto.base_sha.clone()
+    let keep_subject_sha = dto.subject_sha.clone()
+    let keep_eff_perm = dto.effective_permission.clone()
+    let keep_context_mode = if dto.context_mode.trim().is_empty() { "standard" } else { dto.context_mode.trim().lower() }
+    let keep_review_source = dto.review_source_worker_id.clone()
+    let keep_stage_id = dto.stage_id.clone()
+    if s.worker_index_for_machine(machine_id, wid) is .Some(ix) {
+        let prev = s.board.workers[ix]
+        if keep_bot_id.is_empty() { keep_bot_id = prev.bot_id.clone() }
+        if keep_chat_id.is_empty() { keep_chat_id = prev.chat_id.clone() }
+        if keep_ticket_id is .None { keep_ticket_id = prev.ticket_id.clone() }
+        if keep_batch_id.is_empty() { keep_batch_id = prev.batch_id.clone() }
+        if keep_title.is_empty() { keep_title = prev.title.clone() }
+        if keep_repo.is_empty() { keep_repo = prev.repo_path.clone() }
+        if keep_wt.is_empty() { keep_wt = prev.worktree_path.clone() }
+        if keep_branch.is_empty() { keep_branch = prev.branch.clone() }
+        if keep_brief.is_empty() { keep_brief = prev.brief.clone() }
+        if keep_summary.is_empty() { keep_summary = prev.summary.clone() }
+        keep_lines = prev.stream_lines.clone()
+        keep_expanded = prev.brief_expanded
+        if dto.created_at.is_empty() && !prev.created_at.is_empty() { keep_created = prev.created_at.clone() }
+        if keep_profile_id.is_empty() { keep_profile_id = prev.profile_id.clone() }
+        if keep_profile_snapshot.is_empty() { keep_profile_snapshot = prev.profile_snapshot_json.clone() }
+        if keep_retry_of.is_empty() { keep_retry_of = prev.retry_of_worker_id.clone() }
+        if keep_base_sha.is_empty() { keep_base_sha = prev.base_sha.clone() }
+        if keep_subject_sha.is_empty() { keep_subject_sha = prev.subject_sha.clone() }
+        if keep_eff_perm.is_empty() { keep_eff_perm = prev.effective_permission.clone() }
+        if (dto.context_mode.trim().is_empty() || dto.context_mode.trim().lower() == "standard") && !prev.context_mode.is_empty() && prev.context_mode != "standard" {
+            keep_context_mode = prev.context_mode.clone()
+        }
+        if keep_review_source.is_empty() { keep_review_source = prev.review_source_worker_id.clone() }
+        if keep_stage_id.is_empty() { keep_stage_id = prev.stage_id.clone() }
+    }
+    s.upsert_worker(WorkerItem {
+        worker_id: wid,
+        machine_id: machine_id.clone(),
+        bot_id: keep_bot_id,
+        chat_id: keep_chat_id,
+        ticket_id: keep_ticket_id,
+        batch_id: keep_batch_id,
+        title: keep_title,
+        repo_path: keep_repo,
+        worktree_path: keep_wt,
+        branch: keep_branch,
+        engine: normalize_engine_wire(dto.engine),
+        model: dto.model.clone(),
+        effort: dto.effort.clone(),
+        brief: keep_brief,
+        summary: keep_summary,
+        status: normalize_worker_status_wire(status_override),
+        last_active_at: if dto.last_active_at.is_empty() { occurred_on.clone() } else { dto.last_active_at.clone() },
+        archived: archived_override,
+        created_at: keep_created,
+        brief_expanded: keep_expanded,
+        age_label: "now",
+        stream_lines: keep_lines,
+        profile_id: keep_profile_id,
+        profile_snapshot_json: keep_profile_snapshot,
+        retry_of_worker_id: keep_retry_of,
+        base_sha: keep_base_sha,
+        subject_sha: keep_subject_sha,
+        effective_permission: keep_eff_perm,
+        context_mode: keep_context_mode,
+        review_source_worker_id: keep_review_source,
+        stage_id: keep_stage_id,
+    })
+}
+
+/// The fields a partial worker event (`needs_you`, resume, stop notice) carries.
+@derive(std.Json)
+struct WorkerPatchDto {
+    pub worker_id: str
+    pub status: Option<str> = .None
+    pub resumed: bool = false
+}
+
+fn AppState.apply_worker_patch(mut s: AppState, machine_id: str, env: protocol.EventEnvelope) -> bool {
+    let patch = std.json.decode<WorkerPatchDto>(env.payload_json) catch {
+        std.json.Bad { .. } => return false
+    }
+    let .Some(ix) = s.worker_index_for_machine(machine_id, patch.worker_id) else { return true }
+    let worker = s.board.workers[ix].clone()
+    if patch.status is .Some(status) {
+        worker.status = status.clone()
+    }
+    if patch.resumed {
+        worker.archived = false
+    }
+    if !env.occurred_on.is_empty() {
+        worker.last_active_at = env.occurred_on.clone()
+    }
+    s.upsert_worker(worker)
+    s.right_panel.rev += 1u64
+    true
+}
+
+/// Run stats as they came on the wire: an absent key keeps what is known, an explicit `0` / `""` replaces it.
+@derive(std.Json)
+struct WakeRunStatsDto {
+    pub failed_7d_count: Option<i64> = .None
+    pub last_success_at: Option<str> = .None
+    /// Only on `wake.fired`; `""` when nothing is scheduled any more.
+    pub next_run_at: Option<str> = .None
+}
+
+fn wake_run_stats_of(payload_json: str) -> WakeRunStatsDto {
+    std.json.decode<WakeRunStatsDto>(payload_json) catch {
+        std.json.Bad { .. } => WakeRunStatsDto {}
+    }
+}
+
+fn upsert_wake_from_dto_for_machine(
+    mut s: AppState,
+    machine_id: str,
+    dto: protocol.WakeDto,
+    fallback_id: str,
+    stats: WakeRunStatsDto,
+) {
+    let wid = if dto.wake_id.is_empty() { fallback_id.clone() } else { dto.wake_id.clone() }
+    if wid.is_empty() {
+        return
+    }
+    let keep_bot_id = dto.bot_id.clone()
+    let keep_chat_id = dto.chat_id.clone()
+    let keep_ticket_id = dto.ticket_id.clone()
+    let keep_name = dto.name.clone()
+    let keep_created_by = if dto.created_by.is_empty() { "You" } else { dto.created_by.clone() }
+    let keep_kind = if dto.kind.is_empty() { "cron" } else { normalize_wake_kind_wire(dto.kind) }
+    let keep_config = dto.config_json.clone()
+    let keep_prompt = dto.prompt.clone()
+    let keep_enabled = dto.enabled
+    let keep_status = if !dto.status.is_empty() {
+        dto.status.trim().lower()
+    } else if keep_enabled {
+        "active"
+    } else {
+        "paused"
+    }
+    let keep_last_event = dto.last_event.clone()
+    let keep_last_note = dto.last_note.clone()
+    let keep_next = match dto.next_run_at {
+        .Some(v) => v.clone()
+        .None => ""
+    }
+    let keep_created = dto.created_at.clone()
+    let failed_7d_count = stats.failed_7d_count ?? 0
+    let last_success_at = (stats.last_success_at ?? "").clone()
+    if s.wake_index_for_machine(machine_id, wid) is .Some(ix) {
+        let prev = s.automations.wakes[ix]
+        if stats.failed_7d_count is .None { failed_7d_count = prev.failed_7d_count }
+        if stats.last_success_at is .None { last_success_at = prev.last_success_at.clone() }
+        if keep_bot_id.is_empty() { keep_bot_id = prev.bot_id.clone() }
+        if keep_chat_id is .None { keep_chat_id = prev.chat_id.clone() }
+        if keep_ticket_id is .None { keep_ticket_id = prev.ticket_id.clone() }
+        if keep_name.is_empty() { keep_name = prev.name.clone() }
+        if dto.created_by.is_empty() && !prev.created_by.is_empty() { keep_created_by = prev.created_by.clone() }
+        if dto.kind.is_empty() { keep_kind = prev.kind.clone() }
+        if dto.config_json.is_empty() || dto.config_json == "{}" { keep_config = prev.config_json.clone() }
+        if keep_prompt.is_empty() { keep_prompt = prev.prompt.clone() }
+        if dto.status.is_empty() && !prev.status.is_empty() { keep_status = prev.status.clone() }
+        if keep_last_event.is_empty() { keep_last_event = prev.last_event.clone() }
+        if keep_last_note.is_empty() { keep_last_note = prev.last_note.clone() }
+        if keep_next.is_empty() { keep_next = prev.next_run_at.clone() }
+        if !prev.created_at.is_empty() && dto.created_at.is_empty() { keep_created = prev.created_at.clone() }
+    }
+    let trigger_label = format_wake_trigger(keep_kind, keep_config)
+    s.upsert_wake(WakeItem {
+        wake_id: wid,
+        machine_id: machine_id.clone(),
+        bot_id: keep_bot_id,
+        chat_id: keep_chat_id,
+        ticket_id: keep_ticket_id,
+        name: keep_name,
+        created_by: keep_created_by,
+        kind: keep_kind,
+        config_json: keep_config,
+        trigger_label,
+        prompt: keep_prompt,
+        enabled: keep_enabled,
+        status: keep_status,
+        last_event: keep_last_event,
+        last_note: keep_last_note,
+        next_run_at: keep_next.clone(),
+        created_at: keep_created,
+        failed_7d_count,
+        last_success_at,
+    })
+}
+
+pub fn AppState.delete_bot_for_machine(mut s: AppState, machine_id: str, bot_id: str) {
+    let .Some(ix) = s.bot_index_for_machine(machine_id, bot_id) else { return }
+    let removed = s.sidebar.bots.remove(ix) catch {
+        std.NotFound { .. } => return
+    }
+    let _ = move removed
+    if s.bot_index(bot_id) is .None {
+        s.sidebar.chats.retain(|c| c.bot_id != bot_id)
+        s.drop_queued_messages_without_chat()
+    }
+    s.sidebar.bot_count = s.sidebar.bots.len()
+    s.sidebar.bot_menu_id = .None
+    if s.sidebar.selected_bot == .Some(bot_id.clone()) && s.bot_index(bot_id) is .None {
+        s.sidebar.selected_bot = .None
+        s.sidebar.selected_chat = .None
+        s.chat.active_chat_id = .None
+        s.chat.rev += 1
+        if !s.sidebar.bots.is_empty() {
+            let first_id = s.sidebar.bots[0].bot_id.clone()
+            s.select_bot(first_id)
+            return
+        }
+    }
+    s.sidebar.rev += 1
+    s.sync_right_panel_from_selected()
+}
+
+pub fn AppState.apply_event(mut s: AppState, env: protocol.EventEnvelope) {
+    s.apply_event_for_machine(desktop.hosts.LOCAL_MACHINE_ID, env)
+}
+
+pub fn AppState.apply_event_for_machine(mut s: AppState, machine_id: str, env: protocol.EventEnvelope) {
+    s.apply_event_for_machine_at(machine_id, env, std.perf.now_ns())
+}
+
+pub fn AppState.apply_event_for_machine_at(mut s: AppState, machine_id: str, env: protocol.EventEnvelope, now_ns: u64) {
+    if s.machine_index(machine_id) is .Some(mix) && env.seq > 0u64 && env.seq <= s.sidebar.machines[mix].last_seq {
+        return
+    }
+    // The cursor only moves past what was applied; an unreadable event is logged, never counted as seen.
+    if !s.reduce_event(machine_id, env, now_ns) {
+        s.event_decode_errors.push("undecodable event machine=$machine_id seq=${env.seq} type=${env.event_type} entity=${env.entity_id}")
+        return
+    }
+    if s.machine_index(machine_id) is .Some(mix) && env.seq > s.sidebar.machines[mix].last_seq {
+        s.sidebar.machines[mix].last_seq = env.seq
+    }
+    if machine_id == desktop.hosts.LOCAL_MACHINE_ID && env.seq > s.current_seq {
+        s.current_seq = env.seq
+    }
+}
+
+/// Applies one event to the slices; `false` when its payload could not be decoded.
+fn AppState.reduce_event(mut s: AppState, machine_id: str, env: protocol.EventEnvelope, now_ns: u64) -> bool {
+    if env.event_type == protocol.EVENT_CHAT_DELTA_EMITTED {
+        let dto = std.json.decode<DeltaEventDto>(env.payload_json) catch {
+            std.json.Bad { .. } => return false
+        }
+        let chat_id = if dto.chat_id.is_empty() { env.entity_id.clone() } else { dto.chat_id.clone() }
+        if !dto.text.is_empty() {
+            s.append_chat_delta_for_block(chat_id, dto.block_id, dto.text)
+        }
+        return true
+    }
+    if env.event_type == protocol.EVENT_CHAT_BLOCK_APPENDED {
+        let blk = std.json.decode<protocol.BlockDto>(env.payload_json) catch {
+            std.json.Bad { .. } => return false
+        }
+        append_block_dto_for_machine_at(mut s, machine_id, env.entity_id, blk, now_ns)
+        return true
+    }
+    if env.event_type == protocol.EVENT_APPROVAL_REQUESTED {
+        let apr = std.json.decode<protocol.ApprovalDto>(env.payload_json) catch {
+            std.json.Bad { .. } => return false
+        }
+        let next_apr = apr.clone()
+        if next_apr.created_at.is_empty() {
+            next_apr.created_at = env.occurred_on.clone()
+        }
+        let n_bot = next_apr.bot_id.clone()
+        let n_chat = next_apr.chat_id.clone()
+        let n_ticket = match next_apr.ticket_id { .Some(t) => t.clone(), .None => "" }
+        let decoded_n = decode_approval_content(next_apr.kind, next_apr.payload_json)
+        let n_body = if !decoded_n.summary.is_empty() { decoded_n.summary.clone() } else { decoded_n.body.clone() }
+        apply_approval_dto_for_machine_at(mut s, machine_id, next_apr, env.entity_id, now_ns)
+        if !n_chat.is_empty() {
+            s.mark_bot_unread_for_chat(n_chat)
+        }
+        let n_sub = match decoded_n.kind {
+            "question" => "Question waiting"
+            "pr_merge" => "Merge approval requested"
+            "wake_activation" => "Automation approval requested"
+            "worker_launch" => "Worker launch approval requested"
+            "knowledge_diff" => "Memory update approval requested"
+            "bot_message" => "Message approval requested"
+            _ => "Permission requested"
+        }
+        s.queue_notification("${notification_bot_label(s, n_bot)} needs you", n_body, .Some(n_sub), n_bot, n_chat, n_ticket)
+        return true
+    }
+    if env.event_type == protocol.EVENT_TICKET_TRANSFERRED {
+        let dto = std.json.decode<TicketTransferredEventDto>(env.payload_json) catch {
+            std.json.Bad { .. } => {
+                s.board.rev += 1
+                return false
+            }
+        }
+        let tid = if dto.ticket_id.is_empty() { env.entity_id.clone() } else { dto.ticket_id.clone() }
+        if tid.is_empty() || dto.to_bot_id.is_empty() {
+            return true
+        }
+        if s.ticket_index_for_machine(machine_id, tid) is .Some(ix) {
+            s.board.tickets[ix].bot_id = dto.to_bot_id.clone()
+            if !dto.to_chat_id.is_empty() {
+                s.board.tickets[ix].chat_id = dto.to_chat_id.clone()
+            }
+            if !env.occurred_on.is_empty() {
+                s.board.tickets[ix].updated_at = env.occurred_on.clone()
+            }
+            s.board.transfer_menu_open = false
+            s.board.rev += 1u64
+            s.sidebar.rev += 1u64
+        }
+        let moved_any_worker = false
+        for wi in 0..s.board.workers.len() {
+            let w = s.board.workers[wi]
+            if w.machine_id == machine_id && w.ticket_id == .Some(tid.clone()) && w.status != "done" && w.status != "failed" && w.status != "stopped" {
+                s.board.workers[wi].bot_id = dto.to_bot_id.clone()
+                if !dto.to_chat_id.is_empty() {
+                    s.board.workers[wi].chat_id = dto.to_chat_id.clone()
+                }
+                moved_any_worker = true
+            }
+        }
+        if moved_any_worker {
+            s.board.rev += 1u64
+            s.right_panel.rev += 1u64
+        }
+        let moved_any_wake = false
+        for ki in 0..s.automations.wakes.len() {
+            let wk = s.automations.wakes[ki]
+            if wk.machine_id == machine_id && wk.ticket_id == .Some(tid.clone()) {
+                s.automations.wakes[ki].bot_id = dto.to_bot_id.clone()
+                if !dto.to_chat_id.is_empty() {
+                    s.automations.wakes[ki].chat_id = .Some(dto.to_chat_id.clone())
+                }
+                moved_any_wake = true
+            }
+        }
+        if moved_any_wake {
+            s.automations.rev += 1u64
+            s.right_panel.rev += 1u64
+        }
+        return true
+    }
+    if env.event_type == protocol.EVENT_TICKET_CREATED || env.event_type == protocol.EVENT_TICKET_UPDATED || env.event_type == protocol.EVENT_TICKET_CLOSED || env.event_type == protocol.EVENT_TICKET_REOPENED {
+        let dto = std.json.decode<protocol.TicketDto>(env.payload_json) catch {
+            std.json.Bad { .. } => {
+                s.board.rev += 1
+                return false
+            }
+        }
+        let tid = if dto.ticket_id.is_empty() { env.entity_id.clone() } else { dto.ticket_id.clone() }
+        if tid.is_empty() {
+            return true
+        }
+        let fallback_status = if env.event_type == protocol.EVENT_TICKET_CLOSED {
+            "closed"
+        } else if env.event_type == protocol.EVENT_TICKET_REOPENED {
+            "working"
+        } else {
+            dto.status.clone()
+        }
+        let existing_prs: Vec<TicketPrItem> = []
+        let existing_comments: Vec<TicketCommentItem> = []
+        let existing_helpers: Vec<HelperReplyItem> = []
+        let existing_stages: Vec<TicketStageItem> = []
+        let existing_stages_loaded = false
+        let keep_title = dto.title.clone()
+        let keep_brief = dto.brief.clone()
+        let keep_report = dto.report.clone()
+        let keep_close_note = dto.close_note.clone()
+        let keep_number = dto.number
+        let keep_prefix = if dto.key_prefix.is_empty() { "FB" } else { dto.key_prefix.clone() }
+        let keep_bot_id = dto.bot_id.clone()
+        let keep_chat_id = dto.chat_id.clone()
+        let keep_project = dto.project.clone()
+        let keep_priority = dto.priority.clone()
+        let keep_by_kind = dto.created_by_kind.clone()
+        let keep_by_name = dto.created_by_name.clone()
+        let keep_created = if dto.created_at.is_empty() { env.occurred_on.clone() } else { dto.created_at.clone() }
+        let keep_updated = if dto.updated_at.is_empty() { env.occurred_on.clone() } else { dto.updated_at.clone() }
+        if s.ticket_index_for_machine(machine_id, tid) is .Some(ix) {
+            let prev = s.board.tickets[ix]
+            existing_prs = prev.prs.clone()
+            existing_comments = prev.comments.clone()
+            existing_helpers = prev.helper_replies.clone()
+            existing_stages = prev.stages.clone()
+            existing_stages_loaded = prev.stages_loaded
+            if keep_title.is_empty() { keep_title = prev.title.clone() }
+            if keep_brief.is_empty() { keep_brief = prev.brief.clone() }
+            if keep_report.is_empty() { keep_report = prev.report.clone() }
+            if keep_close_note.is_empty() && env.event_type != protocol.EVENT_TICKET_REOPENED { keep_close_note = prev.close_note.clone() }
+            if keep_number == 0u64 { keep_number = prev.number }
+            if dto.key_prefix.is_empty() { keep_prefix = prev.key_prefix.clone() }
+            if keep_bot_id.is_empty() { keep_bot_id = prev.bot_id.clone() }
+            if keep_chat_id.is_empty() { keep_chat_id = prev.chat_id.clone() }
+            if keep_project.is_empty() { keep_project = prev.project.clone() }
+            if dto.priority.is_empty() { keep_priority = prev.priority.clone() }
+            if prev.created_at != "" && dto.created_at.is_empty() { keep_created = prev.created_at.clone() }
+            if dto.created_by_name.is_empty() { keep_by_name = prev.created_by_name.clone() }
+        }
+        s.upsert_ticket(TicketItem {
+            ticket_id: tid.clone(),
+            machine_id: machine_id.clone(),
+            number: keep_number,
+            key_prefix: keep_prefix,
+            bot_id: keep_bot_id.clone(),
+            chat_id: keep_chat_id.clone(),
+            title: keep_title.clone(),
+            brief: keep_brief,
+            report: keep_report,
+            close_note: keep_close_note,
+            status: normalize_ticket_status_wire(fallback_status),
+            priority: normalize_ticket_priority_wire(keep_priority),
+            project: keep_project,
+            created_by_kind: keep_by_kind,
+            created_by_name: keep_by_name,
+            created_at: keep_created,
+            updated_at: keep_updated,
+            prs: existing_prs,
+            comments: existing_comments,
+            helper_replies: existing_helpers,
+            stages: existing_stages,
+            stages_loaded: existing_stages_loaded,
+        })
+        if env.event_type == protocol.EVENT_TICKET_CLOSED {
+            s.push_inbox_update(InboxUpdateItem {
+                update_id: "upd-close-$tid",
+                machine_id: machine_id.clone(),
+                bot_id: keep_bot_id,
+                chat_id: keep_chat_id,
+                ticket_id: .Some(tid),
+                kind: "ticket_closed",
+                title: "Ticket closed: $keep_title",
+                body: dto.close_note.clone(),
+                age_label: "now",
+                created_at: env.occurred_on.clone(),
+            })
+        } else if env.event_type == protocol.EVENT_TICKET_REOPENED {
+            s.push_inbox_update(InboxUpdateItem {
+                update_id: "upd-reopen-$tid",
+                machine_id: machine_id.clone(),
+                bot_id: keep_bot_id,
+                chat_id: keep_chat_id,
+                ticket_id: .Some(tid),
+                kind: "ticket_reopened",
+                title: "Ticket reopened: $keep_title",
+                body: dto.report.clone(),
+                age_label: "now",
+                created_at: env.occurred_on.clone(),
+            })
+        }
+        return true
+    }
+    if env.event_type == protocol.EVENT_TICKET_STAGES_CONFIGURED {
+        let dto = std.json.decode<protocol.TicketStagesResult>(env.payload_json) catch {
+            std.json.Bad { .. } => return false
+        }
+        let tid = if dto.ticket_id.is_empty() { env.entity_id.clone() } else { dto.ticket_id.clone() }
+        s.apply_ticket_stages(machine_id, tid, dto.stages)
+        return true
+    }
+    if env.event_type == protocol.EVENT_TICKET_STAGE_UPDATED {
+        let dto = std.json.decode<protocol.TicketStageDto>(env.payload_json) catch {
+            std.json.Bad { .. } => return false
+        }
+        s.apply_ticket_stage_update(machine_id, dto)
+        return true
+    }
+    if env.event_type == protocol.EVENT_TICKET_COMMENTED {
+        let dto = std.json.decode<protocol.TicketCommentDto>(env.payload_json) catch {
+            std.json.Bad { .. } => return false
+        }
+        let tid = if dto.ticket_id.is_empty() { env.entity_id.clone() } else { dto.ticket_id.clone() }
+        if s.ticket_index_for_machine(machine_id, tid) is .Some(ix) {
+            let cid = if dto.comment_id.is_empty() { s.next_id("cmt") } else { dto.comment_id.clone() }
+            let created_at = if dto.created_at.is_empty() { env.occurred_on.clone() } else { dto.created_at.clone() }
+            let replaced = for ci in 0..s.board.tickets[ix].comments.len() {
+                if s.board.tickets[ix].comments[ci].comment_id == cid {
+                    s.board.tickets[ix].comments[ci].body = dto.body.clone()
+                    s.board.tickets[ix].comments[ci].author_kind = dto.author_kind.clone()
+                    s.board.tickets[ix].comments[ci].author_name = dto.author_name.clone()
+                    s.board.tickets[ix].comments[ci].created_at = created_at.clone()
+                    break true
+                }
+            } else {
+                false
+            }
+            if !replaced {
+                s.board.tickets[ix].comments.push(TicketCommentItem {
+                    comment_id: cid,
+                    ticket_id: tid,
+                    author_kind: dto.author_kind.clone(),
+                    author_name: dto.author_name.clone(),
+                    body: dto.body.clone(),
+                    created_at,
+                })
+            }
+            s.board.rev += 1
+        }
+        return true
+    }
+    if env.event_type == protocol.EVENT_TICKET_PR_LINKED {
+        let dto = std.json.decode<protocol.TicketPrDto>(env.payload_json) catch {
+            std.json.Bad { .. } => return false
+        }
+        let tid = if dto.ticket_id.is_empty() { env.entity_id.clone() } else { dto.ticket_id.clone() }
+        if s.ticket_index_for_machine(machine_id, tid) is .Some(ix) {
+            let replaced = for pi in 0..s.board.tickets[ix].prs.len() {
+                if s.board.tickets[ix].prs[pi].repo == dto.repo && s.board.tickets[ix].prs[pi].number == dto.number {
+                    s.board.tickets[ix].prs[pi].title = dto.title.clone()
+                    s.board.tickets[ix].prs[pi].merged = dto.merged
+                    break true
+                }
+            } else {
+                false
+            }
+            if !replaced {
+                s.board.tickets[ix].prs.push(TicketPrItem {
+                    repo: dto.repo.clone(),
+                    number: dto.number,
+                    title: dto.title.clone(),
+                    worker_id: dto.worker_id.clone(),
+                    merged: dto.merged,
+                    created_at: if dto.created_at.is_empty() { env.occurred_on.clone() } else { dto.created_at.clone() },
+                })
+            }
+            if s.pr_proof is .Some(sheet) {
+                if sheet.ticket_id == tid && sheet.repo == dto.repo && sheet.number == dto.number {
+                    let next_sheet = sheet.clone()
+                    next_sheet.merged = dto.merged
+                    if dto.merged {
+                        next_sheet.state = "merged"
+                        next_sheet.merging = false
+                    }
+                    s.pr_proof = .Some(next_sheet)
+                }
+            }
+            s.board.rev += 1
+        }
+        return true
+    }
+    if env.event_type == protocol.EVENT_WORKER_PROGRESSED {
+        let prog = std.json.decode<protocol.WorkerProgressPayload>(env.payload_json) catch {
+            std.json.Bad { .. } => return false
+        }
+        let wid = if prog.worker_id.is_empty() { env.entity_id.clone() } else { prog.worker_id.clone() }
+        if s.worker_index_for_machine(machine_id, wid) is .Some(ix) {
+            let line = if prog.kind == "tool_call" {
+                let mark = if prog.failed {
+                    "✕"
+                } else if prog.finished {
+                    "✓"
+                } else {
+                    "●"
+                }
+                let det_clean = prog.detail.trim()
+                let det = if det_clean.is_empty() || det_clean == prog.name.trim() { "" } else { "  $det_clean" }
+                "$mark ${prog.name}$det"
+            } else {
+                prog.text.trim()
+            }
+            if !line.is_empty() {
+                if s.board.workers[ix].stream_lines.len() >= 200u64 {
+                    let trimmed: Vec<str> = []
+                    for li in 1..s.board.workers[ix].stream_lines.len() {
+                        trimmed.push(s.board.workers[ix].stream_lines[li].clone())
+                    }
+                    s.board.workers[ix].stream_lines = trimmed
+                }
+                s.board.workers[ix].stream_lines.push(line)
+                s.board.rev += 1
+            }
+        }
+        return true
+    }
+    if env.event_type == protocol.EVENT_WORKER_STARTED || env.event_type == protocol.EVENT_WORKER_UPDATED || env.event_type == protocol.EVENT_WORKER_COMPLETED || env.event_type == protocol.EVENT_WORKER_FAILED || env.event_type == protocol.EVENT_WORKER_STOPPED || env.event_type == protocol.EVENT_WORKER_SLEPT || env.event_type == protocol.EVENT_WORKER_ARCHIVED {
+        // The restart summary names no worker; each stopped worker also gets its own event.
+        if env.entity_id == "startup" {
+            s.board.rev += 1
+            s.sidebar.rev += 1
+            return true
+        }
+        let dto = std.json.decode<protocol.WorkerDto>(env.payload_json) catch {
+            std.json.Bad { .. } => return s.apply_worker_patch(machine_id, env)
+        }
+        let wid = if dto.worker_id.is_empty() { env.entity_id.clone() } else { dto.worker_id.clone() }
+        if wid.is_empty() {
+            return true
+        }
+        let ev_status = if env.event_type == protocol.EVENT_WORKER_STARTED {
+            if dto.status.is_empty() { "working" } else { dto.status.clone() }
+        } else if env.event_type == protocol.EVENT_WORKER_COMPLETED {
+            "done"
+        } else if env.event_type == protocol.EVENT_WORKER_FAILED {
+            "failed"
+        } else if env.event_type == protocol.EVENT_WORKER_STOPPED {
+            "stopped"
+        } else if env.event_type == protocol.EVENT_WORKER_SLEPT {
+            "sleeping"
+        } else if env.event_type == protocol.EVENT_WORKER_ARCHIVED {
+            "archived"
+        } else {
+            dto.status.clone()
+        }
+        let ev_archived = dto.archived || env.event_type == protocol.EVENT_WORKER_ARCHIVED
+        upsert_worker_from_dto_for_machine(mut s, machine_id, dto, ev_status, ev_archived, env.entity_id, env.occurred_on)
+        let .Some(wix) = s.worker_index_for_machine(machine_id, wid) else { return true }
+        let keep_bot_id = s.board.workers[wix].bot_id.clone()
+        let keep_chat_id = s.board.workers[wix].chat_id.clone()
+        let keep_ticket_id = s.board.workers[wix].ticket_id.clone()
+        let keep_title = s.board.workers[wix].title.clone()
+        let keep_summary = s.board.workers[wix].summary.clone()
+        if env.event_type == protocol.EVENT_WORKER_COMPLETED || env.event_type == protocol.EVENT_WORKER_FAILED {
+            let is_failed = env.event_type == protocol.EVENT_WORKER_FAILED
+            let label = if is_failed { "Worker failed" } else { "Worker completed" }
+            let n_bot = keep_bot_id.clone()
+            let n_chat = keep_chat_id.clone()
+            let n_ticket = match keep_ticket_id { .Some(t) => t.clone(), .None => "" }
+            s.push_inbox_update(InboxUpdateItem {
+                update_id: "upd-w-$wid-${env.seq}",
+                machine_id: machine_id.clone(),
+                bot_id: keep_bot_id,
+                chat_id: keep_chat_id,
+                ticket_id: keep_ticket_id,
+                worker_id: .Some(wid),
+                kind: if is_failed { "worker_failed" } else { "worker_completed" },
+                title: "$label: $keep_title",
+                body: keep_summary.clone(),
+                age_label: "now",
+                created_at: env.occurred_on.clone(),
+            })
+            if !n_chat.is_empty() {
+                s.mark_bot_unread_for_chat(n_chat)
+            }
+            if is_failed {
+                let fail_body = if keep_summary.is_empty() { "Check worker output for details." } else { keep_summary }
+                s.queue_notification("Worker failed: $keep_title", fail_body, .Some(notification_bot_label(s, n_bot)), n_bot, n_chat, n_ticket)
+            }
+        }
+        return true
+    }
+    if env.event_type == protocol.EVENT_WORKER_BATCH_COMPLETED {
+        let dto = std.json.decode<protocol.BatchSummaryPayload>(env.payload_json) catch {
+            std.json.Bad { .. } => return false
+        }
+        let bid = if dto.batch_id.is_empty() { env.entity_id.clone() } else { dto.batch_id.clone() }
+        let total = if dto.total > 0u64 { dto.total } else { dto.workers.len() }
+        let body = if dto.workers.is_empty() {
+            "${dto.done} done · ${dto.failed} failed · ${dto.stopped} stopped"
+        } else {
+            let parts = ""
+            for wi in 0..dto.workers.len() {
+                if wi > 0u64 {
+                    parts.push(" · ")
+                }
+                let item = dto.workers[wi]
+                parts.push("${item.title}: ${item.status}")
+            }
+            parts
+        }
+        s.push_inbox_update(InboxUpdateItem {
+            update_id: "upd-batch-$bid",
+            machine_id: machine_id.clone(),
+            bot_id: "",
+            chat_id: "",
+            ticket_id: .None,
+            kind: "batch_completed",
+            title: "Batch finished ($total workers)",
+            body,
+            age_label: "now",
+            created_at: env.occurred_on.clone(),
+        })
+        return true
+    }
+    if env.event_type == protocol.EVENT_APPROVAL_RESOLVED {
+        let apr = std.json.decode<protocol.ApprovalDto>(env.payload_json) catch {
+            std.json.Bad { .. } => {
+                s.mark_approval_answered(env.entity_id, "Answered")
+                return false
+            }
+        }
+        let aid = if apr.approval_id.is_empty() { env.entity_id.clone() } else { apr.approval_id.clone() }
+        let label = decode_decision_label(apr.status, apr.decision_json)
+        s.mark_approval_answered(aid, label)
+        return true
+    }
+    if env.event_type == protocol.EVENT_BOT_CREATED || env.event_type == protocol.EVENT_BOT_UPDATED {
+        if env.event_type == protocol.EVENT_BOT_UPDATED {
+            let marker = std.json.decode<BotKnowledgeWriteFlagDto>(env.payload_json) catch {
+                std.json.Bad { .. } => BotKnowledgeWriteFlagDto {}
+            }
+            if marker.knowledge_write {
+                return true
+            }
+        }
+        let dto = std.json.decode<protocol.BotDto>(env.payload_json) catch {
+            std.json.Bad { .. } => {
+                s.sidebar.rev += 1
+                return false
+            }
+        }
+        upsert_bot_from_dto_for_machine(mut s, dto, machine_id)
+        return true
+    }
+    if env.event_type == protocol.EVENT_BOT_DELETED {
+        let dto = std.json.decode<BotDeletedEventDto>(env.payload_json) catch {
+            std.json.Bad { .. } => {
+                s.sidebar.rev += 1
+                return false
+            }
+        }
+        let bid = if dto.bot_id.is_empty() { env.entity_id.clone() } else { dto.bot_id.clone() }
+        s.delete_bot_for_machine(machine_id, bid)
+        return true
+    }
+    if env.event_type == protocol.EVENT_CHAT_CREATED {
+        let dto = std.json.decode<protocol.ChatDto>(env.payload_json) catch {
+            std.json.Bad { .. } => {
+                s.sidebar.rev += 1
+                return false
+            }
+        }
+        if !dto.chat_id.is_empty() && s.chat_index(dto.chat_id) is .None {
+            s.sidebar.chats.push(ChatItem {
+                chat_id: dto.chat_id.clone(),
+                bot_id: dto.bot_id.clone(),
+                title: dto.title.clone(),
+                is_home: dto.is_home,
+            })
+        }
+        if dto.is_home && !dto.bot_id.is_empty() && dto.bot_id == s.templates.awaiting_bot_id {
+            s.templates.awaiting_bot_id = ""
+            s.select_bot(dto.bot_id)
+        }
+        s.sidebar.rev += 1
+        return true
+    }
+    if env.event_type == protocol.EVENT_CHAT_RENAMED {
+        let dto = std.json.decode<protocol.ChatDto>(env.payload_json) catch {
+            std.json.Bad { .. } => {
+                s.sidebar.rev += 1
+                return false
+            }
+        }
+        let cid = if dto.chat_id.is_empty() { env.entity_id.clone() } else { dto.chat_id.clone() }
+        s.rename_chat(cid, dto.title)
+        return true
+    }
+    if env.event_type == protocol.EVENT_TERMINAL_OPENED {
+        if !env.entity_id.is_empty() {
+            s.set_terminal_connected(env.entity_id, true)
+        }
+        return true
+    }
+    if env.event_type == protocol.EVENT_TERMINAL_EXITED || env.event_type == protocol.EVENT_TERMINAL_CLOSED {
+        if !env.entity_id.is_empty() {
+            s.set_terminal_connected(env.entity_id, false)
+        }
+        return true
+    }
+    if env.event_type == protocol.EVENT_CHAT_DELETED {
+        let dto = std.json.decode<ChatDeletedEventDto>(env.payload_json) catch {
+            std.json.Bad { .. } => {
+                s.sidebar.rev += 1
+                return false
+            }
+        }
+        let cid = if dto.chat_id.is_empty() { env.entity_id.clone() } else { dto.chat_id.clone() }
+        let _ = s.delete_chat(cid)
+        return true
+    }
+    if env.event_type == protocol.EVENT_WAKE_RUN_UPDATED {
+        return s.apply_wake_run_event(machine_id, env)
+    }
+    if env.event_type == protocol.EVENT_KNOWLEDGE_DIFF_PROPOSED || env.event_type == protocol.EVENT_KNOWLEDGE_DIFF_APPLIED || env.event_type == protocol.EVENT_KNOWLEDGE_DIFF_REVERTED || env.event_type == protocol.EVENT_KNOWLEDGE_DIFF_REJECTED || env.event_type == protocol.EVENT_KNOWLEDGE_DIFF_CONFLICTED || env.event_type == protocol.EVENT_KNOWLEDGE_DIFF_FAILED {
+        return s.apply_knowledge_event(machine_id, env)
+    }
+    if env.event_type == protocol.EVENT_WAKE_CREATED || env.event_type == protocol.EVENT_WAKE_UPDATED {
+        let dto = std.json.decode<protocol.WakeDto>(env.payload_json) catch {
+            std.json.Bad { .. } => {
+                s.automations.rev += 1u64
+                return false
+            }
+        }
+        let next_dto = dto.clone()
+        if next_dto.created_at.is_empty() {
+            next_dto.created_at = env.occurred_on.clone()
+        }
+        upsert_wake_from_dto_for_machine(mut s, machine_id, next_dto, env.entity_id, wake_run_stats_of(env.payload_json))
+        return true
+    }
+    if env.event_type == protocol.EVENT_WAKE_FIRED {
+        let dto = std.json.decode<WakeFiredEventDto>(env.payload_json) catch {
+            std.json.Bad { .. } => {
+                s.automations.rev += 1u64
+                return false
+            }
+        }
+        let wid = if dto.wake_id.is_empty() { env.entity_id.clone() } else { dto.wake_id.clone() }
+        if wid.is_empty() {
+            return true
+        }
+        let keep_bot_id = dto.bot_id.clone()
+        let keep_chat_id = dto.chat_id.clone()
+        let keep_ticket_id = dto.ticket_id.clone()
+        let keep_name = ""
+        let keep_created_by = "You"
+        let keep_kind = if dto.kind.is_empty() { "cron" } else { normalize_wake_kind_wire(dto.kind) }
+        let keep_config = "{}"
+        let keep_prompt = ""
+        let keep_enabled = match dto.enabled {
+            .Some(b) => b
+            .None => true
+        }
+        let keep_status = if !dto.status.is_empty() {
+            dto.status.trim().lower()
+        } else if keep_enabled {
+            "active"
+        } else {
+            "paused"
+        }
+        let keep_last_event = dto.last_event.clone()
+        let keep_last_note = dto.last_note.clone()
+        let keep_next = ""
+        let keep_created = env.occurred_on.clone()
+        let stats = wake_run_stats_of(env.payload_json)
+        let failed_7d_count = stats.failed_7d_count ?? 0
+        let last_success_at = (stats.last_success_at ?? "").clone()
+        if s.wake_index_for_machine(machine_id, wid) is .Some(ix) {
+            let prev = s.automations.wakes[ix]
+            if stats.failed_7d_count is .None { failed_7d_count = prev.failed_7d_count }
+            if stats.last_success_at is .None { last_success_at = prev.last_success_at.clone() }
+            if keep_bot_id.is_empty() { keep_bot_id = prev.bot_id.clone() }
+            if keep_chat_id is .None { keep_chat_id = prev.chat_id.clone() }
+            if keep_ticket_id is .None { keep_ticket_id = prev.ticket_id.clone() }
+            keep_name = prev.name.clone()
+            keep_created_by = prev.created_by.clone()
+            if dto.kind.is_empty() { keep_kind = prev.kind.clone() }
+            keep_config = prev.config_json.clone()
+            keep_prompt = prev.prompt.clone()
+            if dto.enabled is .None { keep_enabled = prev.enabled }
+            if dto.status.is_empty() && !prev.status.is_empty() { keep_status = prev.status.clone() }
+            if keep_last_event.is_empty() { keep_last_event = prev.last_event.clone() }
+            if keep_last_note.is_empty() { keep_last_note = prev.last_note.clone() }
+            keep_next = prev.next_run_at.clone()
+            if !prev.created_at.is_empty() { keep_created = prev.created_at.clone() }
+        }
+        if stats.next_run_at is .Some(next) {
+            keep_next = next.clone()
+        }
+        let trigger_label = format_wake_trigger(keep_kind, keep_config)
+        let n_bot = keep_bot_id.clone()
+        let n_chat = match keep_chat_id { .Some(c) => c.clone(), .None => "" }
+        let n_ticket = match keep_ticket_id { .Some(t) => t.clone(), .None => "" }
+        s.upsert_wake(WakeItem {
+            wake_id: wid.clone(),
+            machine_id: machine_id.clone(),
+            bot_id: keep_bot_id,
+            chat_id: keep_chat_id,
+            ticket_id: keep_ticket_id,
+            name: keep_name.clone(),
+            created_by: keep_created_by,
+            kind: keep_kind,
+            config_json: keep_config,
+            trigger_label,
+            prompt: keep_prompt,
+            enabled: keep_enabled,
+            status: keep_status.clone(),
+            last_event: keep_last_event.clone(),
+            last_note: keep_last_note.clone(),
+            next_run_at: keep_next.clone(),
+            created_at: keep_created,
+            failed_7d_count,
+            last_success_at,
+        })
+        let ev_title = if !keep_last_event.is_empty() { keep_last_event } else { "Fired: $keep_name" }
+        let ev_detail = if !keep_last_note.is_empty() {
+            "${s.machine_name(machine_id)} · $keep_last_note"
+        } else {
+            "${s.machine_name(machine_id)} · ${env.occurred_on}"
+        }
+        s.automations.events.push(WakeEventItem {
+            event_id: s.next_id("wev"),
+            wake_id: wid,
+            title: ev_title.clone(),
+            detail: ev_detail,
+            status: keep_status,
+            occurred_at: env.occurred_on.clone(),
+        })
+        let wake_title = if keep_name.is_empty() { "Automation fired" } else { "Automation fired: $keep_name" }
+        s.queue_notification(wake_title, ev_title, .Some(notification_bot_label(s, n_bot)), n_bot, n_chat, n_ticket)
+        s.automations.rev += 1u64
+        return true
+    }
+    if env.event_type == protocol.EVENT_WAKE_DELETED {
+        let dto = std.json.decode<WakeDeletedEventDto>(env.payload_json) catch {
+            std.json.Bad { .. } => {
+                s.automations.rev += 1u64
+                return false
+            }
+        }
+        let wid = if dto.wake_id.is_empty() { env.entity_id.clone() } else { dto.wake_id.clone() }
+        s.delete_wake(wid)
+        return true
+    }
+    if env.event_type == protocol.EVENT_WORKER_PROFILE_CREATED || env.event_type == protocol.EVENT_WORKER_PROFILE_UPDATED {
+        let dto = std.json.decode<protocol.WorkerProfileDto>(env.payload_json) catch {
+            std.json.Bad { .. } => {
+                s.settings.rev += 1u64
+                return false
+            }
+        }
+        s.upsert_worker_profile(worker_profile_from_dto(dto, machine_id))
+        return true
+    }
+    if env.event_type == protocol.EVENT_WORKER_PROFILE_DELETED {
+        let dto = std.json.decode<WorkerProfileDeletedEventDto>(env.payload_json) catch {
+            std.json.Bad { .. } => {
+                s.settings.rev += 1u64
+                return false
+            }
+        }
+        let pid = if dto.profile_id.is_empty() { env.entity_id.clone() } else { dto.profile_id.clone() }
+        if !pid.is_empty() {
+            s.remove_worker_profile_for_machine(machine_id, pid)
+        }
+        return true
+    }
+    true
+}
+

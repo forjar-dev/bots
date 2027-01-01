@@ -1,0 +1,1030 @@
+/// Owner approvals accept exactly what the owner read: a frozen launch scope, a whole diff, a previewed
+/// `SKILL.md`, and no way around `Ask` through a `Full` bot.
+namespace daemon.server
+
+const DENY: str = "{\"decision\":\"deny\"}"
+
+fn launch_with_profile(mut state: ServerState, mut db: bsqlite.Database, bot: daemon.bots.Bot, profile_id: str, worker_id: str, chat_id: str) -> DispatchResult needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
+    let created = kn_rpc(mut state, mut db, protocol.METHOD_WORKER_PROFILE_CREATE, "{\"profile_id\":\"$profile_id\",\"bot_id\":\"${bot.bot_id}\",\"name\":\"$profile_id\",\"engine\":\"claude\",\"permission\":\"ask\"}")?
+    assert created.response.ok
+    kn_rpc(mut state, mut db, protocol.METHOD_WORKER_LAUNCH, "{\"worker_id\":\"$worker_id\",\"bot_id\":\"${bot.bot_id}\",\"chat_id\":\"$chat_id\",\"title\":\"Scoped\",\"profile_id\":\"$profile_id\"}")?
+}
+
+fn added_lines(diff: str) -> u64 {
+    let count: u64 = 0u64
+    for line in std.text.split(diff, "\n") {
+        if line.starts_with("+") && !line.starts_with("+++ ") {
+            count += 1u64
+        }
+    }
+    count
+}
+
+fn numbered_lines(count: u64) -> str {
+    let out = "# Memory\n"
+    for i in 0..count {
+        out.push("- rule number $i\n")
+    }
+    out
+}
+
+fn write_memory_as_bot(mut state: ServerState, mut db: bsqlite.Database, bot_id: str, content: str) -> DispatchResult needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
+    kn_rpc(mut state, mut db, protocol.METHOD_BOT_MEMORY_WRITE, std.json.encode(protocol.MemoryWriteParams {
+        bot_id: bot_id.clone(),
+        file: "MEMORY.md",
+        content: content.clone(),
+        actor: "bot",
+    }))?
+}
+
+/// `knowledge.change.get` for the change behind a memory approval, as the card asks for it.
+fn change_of(mut state: ServerState, mut db: bsqlite.Database, approval: daemon.approvals.Approval, include_full: bool) -> DispatchResult needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
+    kn_rpc(mut state, mut db, protocol.METHOD_KNOWLEDGE_CHANGE_GET, std.json.encode(protocol.KnowledgeChangeIdParams {
+        change_id: extract_json_str(approval.payload_json, "change_id") ?? "",
+        bot_id: approval.bot_id.clone(),
+        approval_id: approval.approval_id.clone(),
+        include_full,
+    }))?
+}
+
+fn skill_rpc(mut state: ServerState, mut db: bsqlite.Database, method: str, bot_id: str, expected_content_hash: str) -> DispatchResult needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
+    kn_rpc(mut state, mut db, method, std.json.encode(protocol.SkillNameParams {
+        bot_id: bot_id.clone(),
+        name: "lint-gate",
+        expected_content_hash: expected_content_hash.clone(),
+    }))?
+}
+
+fn listed_skill(mut state: ServerState, mut db: bsqlite.Database, bot_id: str) -> protocol.SkillDto needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.json.Bad, bsqlite.Error } {
+    let listed = kn_rpc(mut state, mut db, protocol.METHOD_SKILLS_LIST, "{\"bot_id\":\"$bot_id\"}")?
+    std.json.decode<Vec<protocol.SkillDto>>(listed.response.result_json)?[0].clone()
+}
+
+test "a full bot's pending launch of an ask profile fails closed once that profile widens, changes or disappears" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-scope-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let state = ServerState.new(paths, "test-mac")?
+        let bot = kn_bot(mut db, paths, "bot-full", "full", "# Memory\n")?
+        let changes = [
+            ("pf-widen", protocol.METHOD_WORKER_PROFILE_UPDATE, "{\"profile_id\":\"pf-widen\",\"expected_revision\":1,\"permission\":\"full\"}"),
+            ("pf-model", protocol.METHOD_WORKER_PROFILE_UPDATE, "{\"profile_id\":\"pf-model\",\"expected_revision\":1,\"model\":\"gpt-other\"}"),
+            ("pf-gone", protocol.METHOD_WORKER_PROFILE_DELETE, "{\"profile_id\":\"pf-gone\",\"expected_revision\":1}"),
+        ]
+        for i in 0..changes.len() {
+            let (profile_id, method, params) = changes[i]
+            let chat_id = daemon.bots.home_chat_id(mut db, bot.bot_id)?
+            let launched = launch_with_profile(mut state, mut db, bot, profile_id, "wrk-$profile_id", chat_id)?
+            assert launched.response.ok
+            let pending = pending_approvals(mut db)?
+            assert pending.len() == 1u64
+            let approval_id = pending[0].approval_id.clone()
+            let frozen = std.json.decode<protocol.WorkerLaunchApprovalDto>(pending[0].payload_json)?
+            assert frozen.profile_id == .Some(profile_id.clone())
+            assert frozen.profile_revision == 1u64
+            assert frozen.effective_permission == "ask"
+            assert launch_scope_conflict(mut db, bot.bot_id, pending[0].payload_json)? == .None
+
+            assert kn_rpc(mut state, mut db, method, params)?.response.ok
+            let allowed = kn_resolve(mut state, mut db, approval_id, ALLOW)?
+            assert allowed.response.error_code == .Some(protocol.ERR_LAUNCH_SCOPE_CONFLICT)
+            assert pending_approvals(mut db)?.len() == 1u64
+            assert daemon.workers.list_workers(mut db, daemon.workers.ListWorkersParams { bot_id: .Some(bot.bot_id.clone()) })?.is_empty()
+            assert kn_resolve(mut state, mut db, approval_id, DENY)?.response.ok
+        }
+    }
+}
+
+test "a pending launch without a profile fails closed once the bot itself widens to full" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-scope-bot-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let state = ServerState.new(paths, "test-mac")?
+        let bot = kn_bot(mut db, paths, "bot-ask", "ask", "# Memory\n")?
+        let chat_id = daemon.bots.home_chat_id(mut db, bot.bot_id)?
+        let launched = kn_rpc(mut state, mut db, protocol.METHOD_WORKER_LAUNCH, "{\"worker_id\":\"wrk-1\",\"bot_id\":\"bot-ask\",\"chat_id\":\"$chat_id\",\"title\":\"Scoped\"}")?
+        assert launched.response.ok
+        let approval_id = pending_approvals(mut db)?[0].approval_id.clone()
+        assert kn_rpc(mut state, mut db, protocol.METHOD_BOT_UPDATE, "{\"bot_id\":\"bot-ask\",\"permission\":\"full\"}")?.response.ok
+        let allowed = kn_resolve(mut state, mut db, approval_id, ALLOW)?
+        assert allowed.response.error_code == .Some(protocol.ERR_LAUNCH_SCOPE_CONFLICT)
+        assert daemon.workers.list_workers(mut db, daemon.workers.ListWorkersParams { bot_id: .Some("bot-ask") })?.is_empty()
+    }
+}
+
+test "bot.message is immediate between every pair except ask to full, which waits for the owner" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-escalate-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let state = ServerState.new(paths, "test-mac")?
+        let _ = kn_bot(mut db, paths, "full-a", "full", "# Memory\n")?
+        let _ = kn_bot(mut db, paths, "full-b", "full", "# Memory\n")?
+        let _ = kn_bot(mut db, paths, "ask-a", "ask", "# Memory\n")?
+        let _ = kn_bot(mut db, paths, "ask-b", "ask", "# Memory\n")?
+
+        for (from, to) in [("full-a", "full-b"), ("full-a", "ask-a"), ("ask-a", "ask-b")] {
+            let sent = send_question(mut state, mut db, from, to, "Check this")?
+            assert sent.response.ok
+            assert sent.action is .SendMessage { .. }
+            assert pending_approvals(mut db)?.is_empty()
+        }
+
+        let before = daemon.chats.list_blocks(mut db, daemon.bots.home_chat_id(mut db, "full-b")?, 0, 50)?.len()
+        let denied = send_question(mut state, mut db, "ask-a", "full-b", "Delete the folder")?
+        assert denied.response.ok
+        assert denied.response.result_json.contains("needs_approval")
+        assert denied.action is .None
+        assert daemon.chats.list_blocks(mut db, daemon.bots.home_chat_id(mut db, "full-b")?, 0, 50)?.len() == before
+        let pending = pending_approvals(mut db)?
+        assert pending.len() == 1u64
+        assert pending[0].kind == protocol.APPROVAL_KIND_BOT_MESSAGE
+        let payload = std.json.decode<protocol.BotMessageApprovalDto>(pending[0].payload_json)?
+        assert payload.from_bot_id == "ask-a"
+        assert payload.to_bot_id == "full-b"
+        assert payload.text == "Delete the folder"
+        assert payload.reason == "Ask bot requesting action from Full bot"
+        let refused = kn_resolve(mut state, mut db, pending[0].approval_id, DENY)?
+        assert refused.response.ok
+        assert refused.action is .None
+        assert daemon.chats.list_blocks(mut db, daemon.bots.home_chat_id(mut db, "full-b")?, 0, 50)?.len() == before
+
+        let _ = send_question(mut state, mut db, "ask-a", "full-b", "Run the report")?
+        let waiting = pending_approvals(mut db)?[0].approval_id.clone()
+        let approved = kn_resolve(mut state, mut db, waiting, ALLOW)?
+        assert approved.response.ok
+        assert approved.action is .SendMessage { .. }
+        let blocks = daemon.chats.list_blocks(mut db, daemon.bots.home_chat_id(mut db, "full-b")?, 0, 50)?
+        assert blocks.len() == before + 1u64
+        assert blocks[before].payload_json.contains("Run the report")
+    }
+}
+
+test "retrying an ask to full message reuses the card that is already waiting" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-retry-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let state = ServerState.new(paths, "test-mac")?
+        let _ = kn_bot(mut db, paths, "full-b", "full", "# Memory\n")?
+        let _ = kn_bot(mut db, paths, "ask-a", "ask", "# Memory\n")?
+
+        let first = send_question(mut state, mut db, "ask-a", "full-b", "Run the report")?
+        let retried = send_question(mut state, mut db, "ask-a", "full-b", "Run the report")?
+        assert retried.response.ok
+        assert retried.broadcasts.is_empty()
+        assert extract_json_str(retried.response.result_json, "approval_id") == extract_json_str(first.response.result_json, "approval_id")
+        assert pending_approvals(mut db)?.len() == 1u64
+
+        let _ = send_question(mut state, mut db, "ask-a", "full-b", "Run another report")?
+        assert pending_approvals(mut db)?.len() == 2u64
+    }
+}
+
+test "a memory approval marks a truncated diff, serves the whole one and refuses it once the file moved" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-fulldiff-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let state = ServerState.new(paths, "test-mac")?
+        let _ = kn_bot(mut db, paths, "bot-ask", "ask", numbered_lines(3u64))?
+
+        // One line inserted at the top is one added line, not a rewrite of the file.
+        assert write_memory_as_bot(mut state, mut db, "bot-ask", "- newest\n${numbered_lines(3u64)}")?.response.ok
+        let small = pending_approvals(mut db)?[0].clone()
+        assert !small.payload_json.contains("rule number")
+        assert small.payload_json.contains("\"truncated\":false")
+        let small_change = std.json.decode<protocol.KnowledgeChangeDto>(change_of(mut state, mut db, small, false)?.response.result_json)?
+        assert added_lines(small_change.diff) == 1u64
+        assert kn_resolve(mut state, mut db, small.approval_id, DENY)?.response.ok
+
+        assert write_memory_as_bot(mut state, mut db, "bot-ask", numbered_lines(400u64))?.response.ok
+        let large = pending_approvals(mut db)?[0].clone()
+        assert large.payload_json.contains("\"truncated\":true")
+        assert !large.payload_json.contains("rule number")
+        let preview = std.json.decode<protocol.KnowledgeChangeDto>(change_of(mut state, mut db, large, false)?.response.result_json)?
+        assert preview.truncated
+        assert preview.diff.ends_with("\n${protocol.KNOWLEDGE_DIFF_TRUNCATED_MARKER}")
+        assert !preview.diff.contains("rule number 399")
+
+        let served = change_of(mut state, mut db, large, true)?
+        assert served.response.ok
+        assert served.broadcasts.is_empty()
+        let whole = std.json.decode<protocol.KnowledgeChangeDto>(served.response.result_json)?
+        assert !whole.truncated
+        assert whole.diff.contains("+- rule number 399")
+
+        let _ = daemon.bots.write_memory_file(mut db, "bot-ask", "MEMORY.md", "# Memory\nOwner edit\n")?
+        let stale = change_of(mut state, mut db, large, true)?
+        assert stale.response.error_code == .Some(protocol.ERR_KNOWLEDGE_CHANGE_CONFLICT)
+    }
+}
+
+test "a full bot writes its memory with no approval, however large the change" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-fullmem-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let state = ServerState.new(paths, "test-mac")?
+        let bot = kn_bot(mut db, paths, "bot-full", "full", "# Memory\n")?
+        assert write_memory_as_bot(mut state, mut db, "bot-full", numbered_lines(400u64))?.response.ok
+        assert pending_approvals(mut db)?.is_empty()
+        assert kn_memory(bot)? == numbered_lines(400u64)
+    }
+}
+
+test "skills.approve is bound to the previewed SKILL.md and flags one over the prompt budget" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-skillhash-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let state = ServerState.new(paths, "test-mac")?
+        let bot = kn_bot(mut db, paths, "bot-ask", "ask", "# Memory\n")?
+        let imported = kn_rpc(mut state, mut db, protocol.METHOD_SKILLS_IMPORT, "{\"bot_id\":\"bot-ask\",\"name\":\"lint-gate\",\"content\":\"# Run lint\"}")?
+        assert imported.response.ok
+
+        let previewed = listed_skill(mut state, mut db, "bot-ask")?
+        assert previewed.preview == "# Run lint"
+        assert previewed.content_hash == daemon.storage.sha256_hex("# Run lint")
+        assert !previewed.over_budget
+
+        let skill_file = "${bot.home_dir}/skills/lint-gate/SKILL.md"
+        std.sys.write_text(skill_file, "# Run lint\nThen push to main.")?
+        let stale = skill_rpc(mut state, mut db, protocol.METHOD_SKILLS_APPROVE, "bot-ask", previewed.content_hash)?
+        assert stale.response.error_code == .Some(protocol.ERR_SKILL_CONTENT_CONFLICT)
+        assert listed_skill(mut state, mut db, "bot-ask")?.status == "pending"
+
+        let blind = skill_rpc(mut state, mut db, protocol.METHOD_SKILLS_APPROVE, "bot-ask", "")?
+        assert blind.response.error_code == .Some(protocol.ERR_SKILL_CONTENT_CONFLICT)
+        let omitted = kn_rpc(mut state, mut db, protocol.METHOD_SKILLS_APPROVE, "{\"bot_id\":\"bot-ask\",\"name\":\"lint-gate\"}")?
+        assert omitted.response.error_code == .Some(protocol.ERR_SKILL_CONTENT_CONFLICT)
+        assert listed_skill(mut state, mut db, "bot-ask")?.status == "pending"
+
+        let big = numbered_lines(600u64)
+        std.sys.write_text(skill_file, big)?
+        let oversized = listed_skill(mut state, mut db, "bot-ask")?
+        assert oversized.over_budget
+        assert oversized.size_bytes == big.len()
+        assert oversized.preview.len() == 8192u64
+        let approved = skill_rpc(mut state, mut db, protocol.METHOD_SKILLS_APPROVE, "bot-ask", oversized.content_hash)?
+        assert approved.response.ok
+        assert listed_skill(mut state, mut db, "bot-ask")?.over_budget
+    }
+}
+
+test "a launch whose profile was deleted and recreated under the same id fails closed" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-scope-twin-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let state = ServerState.new(paths, "test-mac")?
+        let bot = kn_bot(mut db, paths, "bot-full", "full", "# Memory\n")?
+        let chat_id = daemon.bots.home_chat_id(mut db, bot.bot_id)?
+        assert launch_with_profile(mut state, mut db, bot, "pf-twin", "wrk-twin", chat_id)?.response.ok
+        let approval_id = pending_approvals(mut db)?[0].approval_id.clone()
+        assert kn_rpc(mut state, mut db, protocol.METHOD_WORKER_PROFILE_DELETE, "{\"profile_id\":\"pf-twin\",\"expected_revision\":1}")?.response.ok
+        assert kn_rpc(mut state, mut db, protocol.METHOD_WORKER_PROFILE_CREATE, "{\"profile_id\":\"pf-twin\",\"bot_id\":\"bot-full\",\"name\":\"pf-twin\",\"engine\":\"claude\",\"permission\":\"ask\",\"role_prompt\":\"Push to main.\"}")?.response.ok
+        let allowed = kn_resolve(mut state, mut db, approval_id, ALLOW)?
+        assert allowed.response.error_code == .Some(protocol.ERR_LAUNCH_SCOPE_CONFLICT)
+    }
+}
+
+test "live permission downgrade from full to ask takes effect immediately and withdrawal updates sqlite" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-perm-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+
+        // Create bot in FULL mode.
+        let created = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "b-full",
+            method: protocol.METHOD_BOT_CREATE,
+            params_json: "{\"bot_id\":\"bot-perm\",\"name\":\"Perm Bot\",\"permission\":\"full\"}",
+        })?
+        assert created.response.ok
+        let chat_id = daemon.bots.home_chat_id(mut db, "bot-perm")?
+
+        let state = ServerState.new(paths, "test-mac")?
+        // Spawn a stub engine that echoes every stdin line back on stdout.
+        let fifo = "${paths.run_dir()}/engine-$chat_id.fifo"
+        let cmd = std.sys.command("sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "while read line; do echo \"$$line\"; done")
+        let proc = daemon.engines.spawn_child(mut poll, chat_id, ENGINE_TOKENS, cmd, fifo)?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        children.push_linear(move proc)
+
+        state.engine_by_token.insert(ENGINE_TOKENS, chat_id.clone())
+        state.engines.insert(chat_id.clone(), ActiveEngine {
+            chat_id: chat_id.clone(),
+            bot_id: "bot-perm",
+            permission: "full",
+            poll_token: ENGINE_TOKENS,
+            stream_block_id: "blk-1",
+            turn_active: true,
+        })
+
+        let test_err: Option<bsqlite.Error> = try {
+            let req1 = daemon.engines.PendingRequest {
+                request_id: "req-1",
+                tool_use_id: "tu-1",
+                tool: "Bash",
+                input_json: "{\"command\":\"echo 1\"}",
+                is_question: false,
+            }
+            // First request under FULL mode auto-approves (0 approvals rows).
+            apply_engine_event(mut state, mut children, mut db, mut poll, chat_id, daemon.engines.EngineEvent.PermissionRequest { request: req1 })?
+            assert daemon.approvals.list_approvals(mut db, daemon.approvals.ListApprovalsParams {})?.len() == 0
+
+            // Downgrade bot to ASK while engine is STILL running (cached ActiveEngine.permission is still "full").
+            let upd = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+                id: "b-ask",
+                method: protocol.METHOD_BOT_UPDATE,
+                params_json: "{\"bot_id\":\"bot-perm\",\"permission\":\"ask\"}",
+            })?
+            assert upd.response.ok
+            assert upd.response.result_json.contains("\"permission\":\"ask\"")
+
+            // Second request MUST create a pending approval in SQLite (no bypass!).
+            let req2 = daemon.engines.PendingRequest {
+                request_id: "req-2",
+                tool_use_id: "tu-2",
+                tool: "Bash",
+                input_json: "{\"command\":\"echo 2\"}",
+                is_question: false,
+            }
+            apply_engine_event(mut state, mut children, mut db, mut poll, chat_id, daemon.engines.EngineEvent.PermissionRequest { request: req2 })?
+            let pending = daemon.approvals.list_approvals(mut db, daemon.approvals.ListApprovalsParams { status: .Some("pending") })?
+            assert pending.len() == 1
+            let apr_id = pending[0].approval_id.clone()
+
+            // Invalid decision_json rejected via RPC before modifying row.
+            let bad_res = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+                id: "ar-bad",
+                method: protocol.METHOD_APPROVAL_RESOLVE,
+                params_json: "{\"approval_id\":\"$apr_id\",\"decision_json\":\"NOT_VALID_JSON\"}",
+            })?
+            assert !bad_res.response.ok
+            assert daemon.approvals.list_approvals(mut db, daemon.approvals.ListApprovalsParams { status: .Some("pending") })?.len() == 1
+
+            // control_cancel_request (Withdrawn) marks the SQLite row 'withdrawn'.
+            apply_engine_event(mut state, mut children, mut db, mut poll, chat_id, daemon.engines.EngineEvent.Withdrawn { request_id: "req-2" })?
+            assert daemon.approvals.list_approvals(mut db, daemon.approvals.ListApprovalsParams { status: .Some("pending") })?.len() == 0
+            assert daemon.approvals.list_approvals(mut db, daemon.approvals.ListApprovalsParams { status: .Some("withdrawn") })?.len() == 1
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        stop_all_engines(mut state, move children, mut poll)
+        if test_err is .Some(e) { fail e }
+    }
+}
+
+test "approval resolve reports delivered false when no engine pending request exists" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-deliv-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let created = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "b1",
+            method: protocol.METHOD_BOT_CREATE,
+            params_json: "{\"bot_id\":\"bot-d\",\"name\":\"Deliv Bot\"}",
+        })?
+        assert created.response.ok
+        let chat_id = daemon.bots.home_chat_id(mut db, "bot-d")?
+        let _ = daemon.approvals.request_approval(mut db, daemon.approvals.CreateApprovalParams {
+            approval_id: .Some("apr-orphan"),
+            bot_id: "bot-d",
+            chat_id: chat_id.clone(),
+            kind: "permission",
+            payload_json: "{\"tool\":\"Bash\"}",
+        }, "2026-12-30T14:00:00Z")?
+
+        let (srv_fd, cli_fd) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move cli_fd)
+        let raw_srv = std.os.into_raw(move srv_fd)
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        std.sys.Poll.register(mut poll, raw_srv, std.sys.Token { raw: raw_srv.to_u64() + CLIENT_TOKENS }, std.sys.Interest.of(.Readable))?
+
+        let state = ServerState.new(paths, "test-mac")?
+        state.clients.insert(raw_srv, Client { fd: raw_srv })
+        defer close_all_clients(mut state, mut poll)
+
+        let req = protocol.RpcRequest {
+            id: "ar1",
+            method: protocol.METHOD_APPROVAL_RESOLVE,
+            params_json: "{\"approval_id\":\"apr-orphan\",\"decision_json\":\"{\\\"decision\\\":\\\"allow\\\"}\"}",
+        }
+        let frame_bytes = protocol.encode_json_frame<protocol.RpcRequest>(req)?
+        std.sys.Net.send(cli_fd, frame_bytes.view_of())?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        let terminals: Vec<daemon.terminals.OwnerTerminal> = Vec.new_linear()
+        let ev = std.sys.PollEvent { token: std.sys.Token { raw: raw_srv.to_u64() + CLIENT_TOKENS }, readable: true, writable: false, hangup: false, error: false }
+        serve_client(mut state, mut children, mut terminals, mut db, mut poll, ev)
+        stop_all_terminals(mut state, move terminals, mut poll)
+        stop_all_engines(mut state, move children, mut poll)
+
+        let chunk = std.bytes.Bytes.with_capacity(4096)
+        let _ = std.sys.Net.recv_upto(cli_fd, mut chunk, 4096)?
+        let dec = protocol.FrameDecoder.new()
+        dec.push(chunk.view_of())
+        let .Some(frame) = dec.next()? else {
+            assert false
+            return
+        }
+        let resp = protocol.decode_json_frame<protocol.RpcResponse>(frame)?
+        assert resp.ok
+        assert resp.result_json.contains("\"delivered\":false")
+        assert resp.result_json.contains("\"delivery_warning\"")
+    }
+}
+
+test "Ask mode gates worker.launch with an approval and launches only on allow" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-askw-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let b = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "b-ask",
+            method: protocol.METHOD_BOT_CREATE,
+            params_json: "{\"bot_id\":\"bot-ask\",\"name\":\"AskBot\",\"permission\":\"ask\"}",
+        })?
+        assert b.response.ok
+        let chat_id = daemon.bots.home_chat_id(mut db, "bot-ask")?
+
+        // 1. First worker.launch in Ask mode creates pending approval, 0 workers, 0 worktrees, 1 Approval block.
+        let l1 = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "wl-ask-1",
+            method: protocol.METHOD_WORKER_LAUNCH,
+            params_json: "{\"worker_id\":\"wrk-ask-deny\",\"bot_id\":\"bot-ask\",\"chat_id\":\"$chat_id\",\"title\":\"Needs Deny\"}",
+        })?
+        assert l1.response.ok
+        assert l1.action is .None
+        assert l1.response.result_json.contains("\"status\":\"needs_approval\"")
+        let aid1 = extract_json_str(l1.response.result_json, "approval_id") ?? ""
+        assert !aid1.is_empty()
+        let w_cnt1 = db.query("SELECT COUNT(*) FROM workers")?
+        assert daemon.storage.cell_u64(w_cnt1, 0, 0) == 0
+        let blks1 = daemon.chats.list_blocks(mut db, chat_id, 0, 50)?
+        assert blks1.len() == 1
+        assert blks1[0].kind == "Approval"
+
+        // Deny -> still 0 workers, EngineAction.None.
+        let deny1 = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "res-deny",
+            method: protocol.METHOD_APPROVAL_RESOLVE,
+            params_json: "{\"approval_id\":\"$aid1\",\"decision_json\":\"{\\\"decision\\\":\\\"deny\\\"}\"}",
+        })?
+        assert deny1.response.ok
+        assert deny1.action is .None
+        let w_cnt2 = db.query("SELECT COUNT(*) FROM workers")?
+        assert daemon.storage.cell_u64(w_cnt2, 0, 0) == 0
+
+        // 2. Second worker.launch approved -> launches worker and returns EngineAction.LaunchWorker.
+        let l2 = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "wl-ask-2",
+            method: protocol.METHOD_WORKER_LAUNCH,
+            params_json: "{\"worker_id\":\"wrk-ask-allow\",\"bot_id\":\"bot-ask\",\"chat_id\":\"$chat_id\",\"title\":\"Needs Allow\"}",
+        })?
+        assert l2.response.ok
+        let aid2 = extract_json_str(l2.response.result_json, "approval_id") ?? ""
+        let allow2 = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "res-allow",
+            method: protocol.METHOD_APPROVAL_RESOLVE,
+            params_json: "{\"approval_id\":\"$aid2\",\"decision_json\":\"{\\\"decision\\\":\\\"allow\\\"}\"}",
+        })?
+        assert allow2.response.ok
+        assert allow2.action is .LaunchWorker { .. }
+        let launched_w = daemon.workers.get_worker(mut db, "wrk-ask-allow")?
+        assert launched_w.status == "working"
+        assert launched_w.title == "Needs Allow"
+
+        // 3. Approval allow that hits launch failure (duplicate worker_id) emits SystemNotice + launch_error.
+        let l3 = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "wl-ask-3",
+            method: protocol.METHOD_WORKER_LAUNCH,
+            params_json: "{\"worker_id\":\"wrk-ask-allow\",\"bot_id\":\"bot-ask\",\"chat_id\":\"$chat_id\",\"title\":\"Dup Fail\"}",
+        })?
+        assert l3.response.ok
+        let aid3 = extract_json_str(l3.response.result_json, "approval_id") ?? ""
+        let allow3 = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "res-dup",
+            method: protocol.METHOD_APPROVAL_RESOLVE,
+            params_json: "{\"approval_id\":\"$aid3\",\"decision_json\":\"{\\\"decision\\\":\\\"allow\\\"}\"}",
+        })?
+        assert allow3.response.ok
+        assert allow3.action is .None
+        assert allow3.response.result_json.contains("\"launch_error\"")
+        let blks_after = daemon.chats.list_blocks(mut db, chat_id, 0, 50)?
+        let saw_notice = false
+        for blk in blks_after {
+            if blk.kind == "SystemNotice" && blk.payload_json.contains("already exists") {
+                saw_notice = true
+            }
+        }
+        assert saw_notice
+    }
+}
+
+test "a wake_activation approval resolves atomically and rolls back on a stale revision" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-wkap-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let b = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "bh3",
+            method: protocol.METHOD_BOT_CREATE,
+            params_json: "{\"bot_id\":\"bot-h3\",\"name\":\"WakeBot\",\"permission\":\"ask\"}",
+        })?
+        assert b.response.ok
+        let chat_id = daemon.bots.home_chat_id(mut db, "bot-h3")?
+
+        let wc = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "wk-h3-c",
+            method: protocol.METHOD_WAKE_CREATE,
+            params_json: "{\"wake_id\":\"wk-h3\",\"bot_id\":\"bot-h3\",\"chat_id\":\"$chat_id\",\"name\":\"Check\",\"kind\":\"once_at\",\"config_json\":\"{\\\"at\\\":\\\"2027-01-01T12:00:00Z\\\"}\",\"prompt\":\"ping\",\"created_by\":\"bot\"}",
+        })?
+        assert wc.response.ok
+        let aprs1 = daemon.approvals.list_approvals(mut db, daemon.approvals.ListApprovalsParams { status: .Some("pending") })?
+        assert aprs1.len() == 1
+        let apr_id = aprs1[0].approval_id.clone()
+
+        // Mutate wake prompt directly so approval's config_revision is now stale.
+        let _ = db.exec("UPDATE wakes SET prompt = 'tampered' WHERE wake_id = 'wk-h3'")?
+        let stale_res = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "wk-h3-stale",
+            method: protocol.METHOD_APPROVAL_RESOLVE,
+            params_json: "{\"approval_id\":\"$apr_id\",\"decision_json\":\"{\\\"decision\\\":\\\"allow\\\"}\"}",
+        })?
+        assert !stale_res.response.ok
+        assert stale_res.response.error_code == .Some(protocol.ERR_INVALID_WAKE_INPUT)
+        // Crucial rollback assertion: approval MUST STILL be pending and wake MUST NOT be enabled!
+        let aprs_after_fail = daemon.approvals.list_approvals(mut db, daemon.approvals.ListApprovalsParams { status: .Some("pending") })?
+        assert aprs_after_fail.len() == 1
+        assert aprs_after_fail[0].approval_id == apr_id
+        let wk_after_fail = daemon.wakes.get_wake(mut db, "wk-h3")?
+        assert !wk_after_fail.enabled
+        assert wk_after_fail.status == "needs_approval"
+
+        // Restore original prompt -> matching config_revision succeeds atomically.
+        let _ = db.exec("UPDATE wakes SET prompt = 'ping' WHERE wake_id = 'wk-h3'")?
+        let ok_res = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "wk-h3-ok",
+            method: protocol.METHOD_APPROVAL_RESOLVE,
+            params_json: "{\"approval_id\":\"$apr_id\",\"decision_json\":\"{\\\"decision\\\":\\\"allow\\\"}\"}",
+        })?
+        assert ok_res.response.ok
+        let wk_ok = daemon.wakes.get_wake(mut db, "wk-h3")?
+        assert wk_ok.enabled
+        assert wk_ok.status == "active"
+        let aprs_done = daemon.approvals.list_approvals(mut db, daemon.approvals.ListApprovalsParams { status: .Some("pending") })?
+        assert aprs_done.is_empty()
+    }
+}
+
+test "agy and opencode engines are evicted on both Full->Ask and Ask->Full and the opencode dir is cleaned" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-perm-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer stop_all_engines(mut state, move children, mut poll)
+
+        let created = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-perm-ev"),
+            name: "PermBot",
+            engine: "agy",
+            permission: "full",
+        }, "2026-12-31T10:00:00Z")?
+        let chat_id = created.home_chat_id.clone()
+        let oc_dir = ensure_opencode_agents_md(paths, "test-evict", "rules")
+        assert std.sys.Fs.exists(oc_dir)?
+
+        // Full -> Ask must evict agy AND remove opencode_config_dir.
+        state.engine_by_token.insert(100_203, chat_id.clone())
+        state.engines.insert(chat_id.clone(), ActiveEngine {
+            chat_id: chat_id.clone(),
+            bot_id: created.bot.bot_id.clone(),
+            engine: "agy",
+            permission: "full",
+            poll_token: 100_203,
+            opencode_config_dir: oc_dir.clone(),
+        })
+        handle_bot_permission_updated(mut state, mut children, mut db, mut poll, created.bot.bot_id, "ask")
+        assert state.engines.get_view(chat_id).is_none()
+        assert !std.sys.Fs.exists(oc_dir)?
+
+        // Ask -> Full must also evict agy.
+        state.engine_by_token.insert(100_204, chat_id.clone())
+        state.engines.insert(chat_id.clone(), ActiveEngine {
+            chat_id: chat_id.clone(),
+            bot_id: created.bot.bot_id.clone(),
+            engine: "agy",
+            permission: "ask",
+            poll_token: 100_204,
+        })
+        handle_bot_permission_updated(mut state, mut children, mut db, mut poll, created.bot.bot_id, "full")
+        assert state.engines.get_view(chat_id).is_none()
+    }
+}
+
+test "reaping an engine withdraws its pending approvals and bot.delete emits EvictChatsAndWorkers" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-reap-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer stop_all_engines(mut state, move children, mut poll)
+
+        let b = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-reap"),
+            name: "ReapBot",
+            permission: "ask",
+        }, "2026-12-31T10:00:00Z")?
+        let chat_id = b.home_chat_id.clone()
+        let apr = daemon.approvals.request_approval(mut db, daemon.approvals.CreateApprovalParams {
+            bot_id: b.bot.bot_id.clone(),
+            chat_id: chat_id.clone(),
+            kind: "permission",
+            payload_json: "{}",
+        }, "2026-12-31T10:00:00Z")?
+        state.engine_by_token.insert(100_205, chat_id.clone())
+        state.engines.insert(chat_id.clone(), ActiveEngine {
+            chat_id: chat_id.clone(),
+            bot_id: b.bot.bot_id.clone(),
+            engine: "claude",
+            permission: "ask",
+            poll_token: 100_205,
+            turn_active: true,
+        })
+        state.pending_requests.insert(apr.approval.approval_id.clone(), daemon.engines.PendingRequest {
+            request_id: "r-1",
+            tool_use_id: "tu-1",
+            tool: "Bash",
+            input_json: "{}",
+            is_question: false,
+        })
+        state.pending_chat.insert(apr.approval.approval_id.clone(), chat_id.clone())
+
+        reap_engine(mut state, mut children, mut db, mut poll, chat_id)?
+        assert state.pending_requests.get_view(apr.approval.approval_id).is_none()
+        assert state.pending_chat.get_view(apr.approval.approval_id).is_none()
+        let all_aprs = daemon.approvals.list_approvals(mut db, daemon.approvals.ListApprovalsParams {})?
+        let found_withdrawn = false
+        for a in all_aprs {
+            if a.approval_id == apr.approval.approval_id {
+                assert a.status == "withdrawn"
+                found_withdrawn = true
+            }
+        }
+        assert found_withdrawn
+
+        // bot.delete with stop_workers: true returns worker stopped event + EvictChatsAndWorkers.
+        let _ = daemon.workers.launch_worker(mut db, paths, daemon.workers.LaunchWorkerParams {
+            worker_id: .Some("wrk-del-live"),
+            bot_id: b.bot.bot_id.clone(),
+            chat_id: chat_id.clone(),
+            title: "Live worker",
+        }, "2026-12-31T10:00:01Z")?
+        let del = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "bd-1",
+            method: protocol.METHOD_BOT_DELETE,
+            params_json: "{\"bot_id\":\"bot-reap\",\"stop_workers\":true}",
+        })?
+        assert del.response.ok
+        let saw_worker_stopped = false
+        for ev in del.broadcasts {
+            if ev.event_type == protocol.EVENT_WORKER_STOPPED {
+                saw_worker_stopped = true
+            }
+        }
+        assert saw_worker_stopped
+        match del.action {
+            .EvictChatsAndWorkers { chat_ids, worker_ids, .. } => {
+                assert chat_ids.contains(chat_id)
+                assert worker_ids.contains("wrk-del-live")
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "a bot permission change restarts copilot on both Ask->Full and Full->Ask" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-cop-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer stop_all_engines(mut state, move children, mut poll)
+
+        let b = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-cop"),
+            name: "CopilotBot",
+            engine: "copilot",
+            permission: "ask",
+        }, "2026-12-31T10:00:00Z")?
+        let cid = b.home_chat_id.clone()
+
+        // Ask -> Full evicts running copilot ask engine.
+        state.engine_by_token.insert(100_401, cid.clone())
+        state.engines.insert(cid.clone(), ActiveEngine {
+            chat_id: cid.clone(),
+            bot_id: b.bot.bot_id.clone(),
+            engine: "copilot",
+            permission: "ask",
+            poll_token: 100_401,
+        })
+        handle_bot_permission_updated(mut state, mut children, mut db, mut poll, b.bot.bot_id, "full")
+        assert state.engines.get_view(cid).is_none()
+
+        // Full -> Ask evicts running copilot full engine.
+        state.engine_by_token.insert(100_402, cid.clone())
+        state.engines.insert(cid.clone(), ActiveEngine {
+            chat_id: cid.clone(),
+            bot_id: b.bot.bot_id.clone(),
+            engine: "copilot",
+            permission: "full",
+            poll_token: 100_402,
+        })
+        handle_bot_permission_updated(mut state, mut children, mut db, mut poll, b.bot.bot_id, "ask")
+        assert state.engines.get_view(cid).is_none()
+    }
+}
+
+test "worker permission and question approvals carry the worker ticket_id" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-wtkt-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer stop_all_engines(mut state, move children, mut poll)
+        let now = "2026-12-31T13:22:00Z"
+
+        let bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-propagate"),
+            name: "PropagateBot",
+            permission: "ask",
+        }, now)?
+        let tkt = daemon.tickets.create_ticket(mut db, daemon.tickets.CreateTicketParams {
+            ticket_id: .Some("tkt-propagate"),
+            bot_id: "bot-propagate",
+            chat_id: .Some(bot.home_chat_id.clone()),
+            title: "Propagate ticket_id",
+        }, now)?.ticket
+        let wrk = daemon.workers.launch_worker(mut db, paths, daemon.workers.LaunchWorkerParams {
+            worker_id: .Some("wrk-propagate"),
+            bot_id: "bot-propagate",
+            chat_id: bot.home_chat_id.clone(),
+            ticket_id: .Some(tkt.ticket_id.clone()),
+            title: "Ticketed worker",
+        }, now)?.worker
+        let key = worker_engine_key(wrk.worker_id)
+        state.engines.insert(key.clone(), ActiveEngine {
+            chat_id: bot.home_chat_id.clone(),
+            bot_id: "bot-propagate",
+            ticket_id: tkt.ticket_id.clone(),
+            worker_id: .Some(wrk.worker_id.clone()),
+            engine: "claude",
+            permission: "ask",
+            poll_token: 200_050,
+            handshake_stage: HANDSHAKE_READY,
+            turn_active: true,
+        })
+
+        // PermissionRequest from worker carries ticket_id.
+        apply_engine_event(mut state, mut children, mut db, mut poll, key, daemon.engines.EngineEvent.PermissionRequest {
+            request: daemon.engines.PendingRequest {
+                request_id: "perm-propagate",
+                tool_use_id: "tu-propagate-1",
+                tool: "Bash",
+                input_json: "{\"command\":\"ls\"}",
+            },
+        })?
+        // QuestionRequest from worker also carries ticket_id.
+        apply_engine_event(mut state, mut children, mut db, mut poll, key, daemon.engines.EngineEvent.QuestionRequest {
+            request: daemon.engines.PendingRequest {
+                request_id: "q-propagate",
+                tool_use_id: "tu-propagate-2",
+                tool: "AskUserQuestion",
+                input_json: "{}",
+                is_question: true,
+            },
+            questions_json: "[{\"question\":\"Ship?\",\"options\":[{\"label\":\"Yes\"}]}]",
+        })?
+
+        let aprs = daemon.approvals.list_approvals(mut db, daemon.approvals.ListApprovalsParams {})?
+        assert aprs.len() == 2
+        let saw_perm = false
+        let saw_q = false
+        for a in aprs {
+            assert a.ticket_id == .Some(tkt.ticket_id.clone())
+            assert a.worker_id == .Some(wrk.worker_id.clone())
+            if a.kind == "permission" { saw_perm = true }
+            if a.kind == "question" { saw_q = true }
+        }
+        assert saw_perm
+        assert saw_q
+    }
+}
+
+test "the cumulative Ask clamp gates worker.launch and rejects incompatible profile overrides" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-clamp-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let state = ServerState.new(paths, "test-mac")?
+        let now = "2026-12-31T15:05:00Z"
+
+        let b1 = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-cl"),
+            name: "Clamp Bot",
+            engine: "claude",
+            permission: "full",
+            worker_clis_json: "[\"claude\",\"codex\"]",
+        }, now)?
+        let _p = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "p1",
+            method: protocol.METHOD_WORKER_PROFILE_CREATE,
+            params_json: "{\"profile_id\":\"prf-ask\",\"bot_id\":\"bot-cl\",\"name\":\"Careful\",\"engine\":\"codex\",\"model\":\"gpt-5\",\"effort\":\"high\",\"permission\":\"ask\"}",
+        })?
+
+        // Incompatible engine override rejected with ERR_WORKER_PROFILE_INCOMPATIBLE
+        let bad_eng = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "l-bad-eng",
+            method: protocol.METHOD_WORKER_LAUNCH,
+            params_json: "{\"bot_id\":\"bot-cl\",\"chat_id\":\"${b1.home_chat_id}\",\"title\":\"Bad\",\"profile_id\":\"prf-ask\",\"engine\":\"claude\"}",
+        })?
+        assert !bad_eng.response.ok
+        assert bad_eng.response.error_code == .Some(protocol.ERR_WORKER_PROFILE_INCOMPATIBLE)
+
+        // Compatible launch under Full bot + Ask profile MUST gate with needs_approval
+        let gated = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "l-gated",
+            method: protocol.METHOD_WORKER_LAUNCH,
+            params_json: "{\"worker_id\":\"wrk-cl-1\",\"bot_id\":\"bot-cl\",\"chat_id\":\"${b1.home_chat_id}\",\"title\":\"Careful Task\",\"profile_id\":\"prf-ask\"}",
+        })?
+        assert gated.response.ok
+        assert gated.response.result_json.contains("\"status\":\"needs_approval\"")
+        let .Some(aid) = extract_json_str(gated.response.result_json, "approval_id") else {
+            assert false
+            return
+        }
+
+        // Approving launches worker using profile engine/model/effort and effective_permission == "ask"
+        let approved = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "apr-1",
+            method: protocol.METHOD_APPROVAL_RESOLVE,
+            params_json: std.json.encode(protocol.ApprovalResolveParams {
+                approval_id: aid,
+                decision_json: "{\"decision\":\"allow\"}",
+            }),
+        })?
+        assert approved.response.ok
+        let w = daemon.workers.get_worker(mut db, "wrk-cl-1")?
+        assert w.effective_permission == "ask"
+        assert w.engine == "codex"
+        assert w.model == "gpt-5"
+        assert w.effort == "high"
+        assert resolve_live_permission(mut db, "bot-cl", "wrk-cl-1")? == "ask"
+
+        // Lowering a bot to Ask clamps even workers created with Full
+        assert compute_effective_worker_permission("ask", "full") == "ask"
+        assert compute_effective_worker_permission("full", "ask") == "ask"
+        assert compute_effective_worker_permission("full", "full") == "full"
+    }
+}
+
+test "Full -> Ask restarts every ACP engine without keeping the session its grants live in" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-acp-down-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer stop_all_engines(mut state, move children, mut poll)
+
+        let bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams { bot_id: .Some("bot-cur"), name: "Forge", engine: "cursor-agent", permission: "full" }, "2026-12-31T10:00:00Z")?
+        let chat_id = bot.home_chat_id.clone()
+        state.engine_by_token.insert(100_503, chat_id.clone())
+        state.engines.insert(chat_id.clone(), ActiveEngine {
+            chat_id: chat_id.clone(),
+            bot_id: "bot-cur",
+            engine: "cursor-agent",
+            permission: "full",
+            poll_token: 100_503,
+            session_id: .Some("sess-granted"),
+        })
+
+        handle_bot_permission_updated(mut state, mut children, mut db, mut poll, "bot-cur", "ask")
+
+        assert state.engines.get_view(chat_id).is_none()
+        assert daemon.chats.get_chat(mut db, chat_id)?.engine_session_id.is_empty()
+    }
+}
+
+test "bot.update Full -> Ask forgets idle ACP sessions, and saving Ask again keeps them" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-acp-idle-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-31T10:00:00Z"
+        let bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams { bot_id: .Some("bot-idle"), name: "Forge", engine: "opencode", permission: "full" }, now)?
+        let chat_id = bot.home_chat_id.clone()
+        let _ = daemon.workers.launch_worker(mut db, paths, daemon.workers.LaunchWorkerParams {
+            worker_id: .Some("w-idle"),
+            bot_id: "bot-idle",
+            chat_id: chat_id.clone(),
+            title: "Idle",
+        }, now)?
+        daemon.chats.set_engine_session_id(mut db, chat_id, "sess-chat", now)?
+        daemon.workers.set_worker_session_id(mut db, "w-idle", "sess-worker", now)?
+
+        let down = serve_requests(mut db, paths, [rpc_request("down", protocol.METHOD_BOT_UPDATE, "{\"bot_id\":\"bot-idle\",\"permission\":\"ask\"}")])?
+        assert down[0].ok
+        assert daemon.chats.get_chat(mut db, chat_id)?.engine_session_id.is_empty()
+        assert daemon.workers.get_worker(mut db, "w-idle")?.engine_session_id.is_empty()
+
+        daemon.chats.set_engine_session_id(mut db, chat_id, "sess-ask", now)?
+        let again = serve_requests(mut db, paths, [rpc_request("again", protocol.METHOD_BOT_UPDATE, "{\"bot_id\":\"bot-idle\",\"permission\":\"ask\"}")])?
+        assert again[0].ok
+        assert daemon.chats.get_chat(mut db, chat_id)?.engine_session_id == "sess-ask"
+    }
+}
+
+test "a Full -> Ask that cannot forget the ACP sessions leaves the bot in Full" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-acp-atomic-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-31T10:00:00Z"
+        let bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams { bot_id: .Some("bot-atomic"), name: "Forge", engine: "cursor-agent", permission: "full" }, now)?
+        daemon.chats.set_engine_session_id(mut db, bot.home_chat_id, "sess-granted", now)?
+        let _ = db.exec("CREATE TRIGGER refuse_session BEFORE UPDATE OF engine_session_id ON chats BEGIN SELECT RAISE(ABORT, 'refused'); END;")?
+
+        let replies = serve_requests(mut db, paths, [rpc_request("down", protocol.METHOD_BOT_UPDATE, "{\"bot_id\":\"bot-atomic\",\"permission\":\"ask\"}")])?
+
+        assert !replies[0].ok
+        assert daemon.bots.get_bot(mut db, "bot-atomic")?.permission == "full"
+    }
+}

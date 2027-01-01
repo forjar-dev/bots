@@ -1,0 +1,251 @@
+namespace daemon.terminals
+
+fn close_poller_quiet(mut poll: std.sys.Poller) -> bool needs { std.sys.Poll } {
+    try {
+        std.sys.Poll.close(mut poll)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+test "terminal validation rejects bad ids, dims, and cwd" {
+    provide { std.sys.Host } {
+        // Bad terminal ids.
+        let bad_ids = ["", "abc", "00112233445566778899aabbccddeef", "00112233445566778899aabbccddeeff00", "zz112233445566778899aabbccddeeff", "00112233445566778899aabbccddee\n\n"]
+        for bad in bad_ids {
+            let rejected = try {
+                let _ = parse_terminal_id(bad)?
+                false
+            } catch {
+                InvalidTerminalInputError { .. } => true
+            }
+            assert rejected
+        }
+        let valid = parse_terminal_id("00112233445566778899AABBCCDDEEFF")?
+        assert protocol.format_terminal_id(valid) == "00112233445566778899aabbccddeeff"
+
+        // Bad dims.
+        let bad_dims: [(u16, u16); 4] = [(0, 80), (24, 0), (501, 80), (24, 501)]
+        for (r, c) in bad_dims {
+            let rejected = try {
+                validate_dims(r, c)?
+                false
+            } catch {
+                InvalidTerminalInputError { .. } => true
+            }
+            assert rejected
+        }
+        validate_dims(1, 1)?
+        validate_dims(500, 500)?
+
+        // Bad cwds.
+        let bad_cwds = ["/tmp/does-not-exist-forjar-xyz", "/tmp\0evil", "/tmp\nevil"]
+        for bc in bad_cwds {
+            let rejected = try {
+                let _ = validate_cwd(bc)?
+                false
+            } catch {
+                InvalidTerminalInputError { .. } => true
+            }
+            assert rejected
+        }
+
+        // Symlink cwd is canonicalized to its resolved real directory path.
+        let real_tmp = std.r#test.TempDir.with_prefix("forjar-cwd-real-")?
+        defer { std.r#test.TempDir.close_quiet(move real_tmp) }
+        let link_tmp = std.r#test.TempDir.with_prefix("forjar-cwd-link-")?
+        defer { std.r#test.TempDir.close_quiet(move link_tmp) }
+        let sym_dir = "${link_tmp.path()}/dir-link"
+        std.sys.Fs.symlink(real_tmp.path(), sym_dir)?
+        let expected_real = std.sys.Fs.resolve(real_tmp.path())?
+        let canonical = validate_cwd(sym_dir)?
+        assert canonical == expected_real
+    }
+}
+
+test "live owner PTY spawns, streams raw TerminalBytes, resizes, and exits cleanly" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-pty-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+
+        let term = spawn_owner_terminal(mut poll, 200_001, OpenTerminalParams {
+            cwd: tmp.path(),
+            rows: 24,
+            cols: 80,
+            shell: "/bin/sh",
+        }, "2026-12-30T16:00:00Z")?
+        let pid = term.info.pid
+        let id_bytes = term.id_bytes
+        assert pid > 0
+        assert term.info.owner_only
+
+        let wrote = write_pty_bytes(mut term, "echo HELLO_PTY\n")
+
+        let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+        let captured = std.bytes.Bytes.new()
+        let saw_hello = false
+        let roundtrip_ok = true
+        for _ in 0..20 {
+            let wait_ok = try {
+                let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(200_000_000))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !wait_ok {
+                continue
+            }
+            let (chunk, _more_pending) = read_pty_bytes_chunk(mut term)
+            if !chunk.bytes.is_empty() {
+                // Verify raw FrameKind.TerminalBytes roundtrip (zero base64).
+                let frame_ok: bool = try {
+                    let frame_bytes = protocol.encode_terminal_bytes(id_bytes, chunk.bytes.view_of())?
+                    let dec = protocol.FrameDecoder.new()
+                    dec.push(frame_bytes.view_of())
+                    match dec.next()? {
+                        .Some(frame) => {
+                            if frame.kind != .TerminalBytes {
+                                false
+                            } else {
+                                let decoded = protocol.decode_terminal_bytes(frame.payload.view_of())?
+                                if decoded.terminal_id != id_bytes {
+                                    false
+                                } else {
+                                    captured.push_bytes(decoded.data.view_of())
+                                    true
+                                }
+                            }
+                        }
+                        .None => false
+                    }
+                } catch {
+                    protocol.InvalidFrameError { .. } => false
+                }
+                if !frame_ok {
+                    roundtrip_ok = false
+                    break
+                }
+                let text = std.text.from_utf8_lossy(captured.view_of())
+                if text.contains("HELLO_PTY") {
+                    saw_hello = true
+                    break
+                }
+            }
+            if chunk.eof {
+                break
+            }
+        }
+
+        let resize_ok = try {
+            resize_owner_terminal(mut term, 40, 120)?
+            term.info.rows == 40 && term.info.cols == 120
+        } catch {
+            InvalidTerminalInputError { .. } | std.sys.IoError { .. } => false
+        }
+
+        let _status = close_owner_terminal(move term, mut poll)
+        assert wrote
+        assert roundtrip_ok
+        assert saw_hello
+        assert resize_ok
+
+        // Confirm child process is gone (kill -0 must fail).
+        let probe = std.sys.command("kill")
+        std.sys.arg(mut probe, "-0")
+        std.sys.arg(mut probe, "$pid")
+        let still_alive = try {
+            let _ = std.sys.Process.run(probe)?
+            true
+        } catch {
+            std.sys.IoError { .. } | std.sys.Nonzero { .. } => false
+        }
+        assert !still_alive
+    }
+}
+
+test "pty write outbox queues bytes up to cap and rejects overflow" {
+    let outbox = std.bytes.Bytes.new()
+    let (ok1, sent1) = queue_outbox_bytes(mut outbox, 0, "hello ")
+    assert ok1
+    assert sent1 == 0
+    let (ok2, sent2) = queue_outbox_bytes(mut outbox, sent1, "world")
+    assert ok2
+    assert sent2 == 0
+    assert std.text.from_utf8_lossy(outbox.view_of()) == "hello world"
+
+    // Simulate oversized chunk exceeding MAX_PTY_OUTBOX_BYTES (4 MiB).
+    let huge = std.bytes.Bytes.with_capacity(MAX_PTY_OUTBOX_BYTES)
+    for _ in 0..(MAX_PTY_OUTBOX_BYTES / 16) {
+        huge.push_str("0123456789abcdef")
+    }
+    let (ok_huge, _sent3) = queue_outbox_bytes(mut outbox, 0, huge.view_of())
+    assert !ok_huge
+}
+
+test "resolve_shell picks executable shell across macOS and Linux fallbacks" {
+    provide { std.sys.Host } {
+        let sh = resolve_shell("")?
+        assert sh.starts_with("/")
+        assert !sh.is_empty()
+    }
+}
+
+test "find_safe_ring_start skips leading UTF-8 continuation bytes and incomplete ANSI CSI sequences" {
+    // '€' is [0xE2, 0x82, 0xAC] followed by 'a' (0x61).
+    let utf8_bytes: [u8; 5] = [0x61u8, 0xE2u8, 0x82u8, 0xACu8, 0x62u8]
+    assert find_safe_ring_start(utf8_bytes, 2) == 4
+    assert find_safe_ring_start(utf8_bytes, 3) == 4
+    assert find_safe_ring_start(utf8_bytes, 1) == 1
+
+    // ANSI CSI "\x1b[38;5;208mOK": cut at index 4 (inside "38;5;208m") skips past 'm' to "OK".
+    let ansi_bytes: [u8; 13] = [0x1Bu8, 0x5Bu8, 0x33u8, 0x38u8, 0x3Bu8, 0x35u8, 0x3Bu8, 0x32u8, 0x30u8, 0x38u8, 0x6Du8, 0x4Fu8, 0x4Bu8]
+    assert find_safe_ring_start(ansi_bytes, 4) == 11
+    assert find_safe_ring_start(ansi_bytes, 11) == 11
+}
+
+test "spawn_owner_terminal injects effective_path into login shell" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-pty-path-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        let custom_dir = "${tmp.path()}/custom-bin"
+        let term = spawn_owner_terminal(mut poll, 200_002, OpenTerminalParams {
+            cwd: tmp.path(),
+            rows: 24,
+            cols: 80,
+            shell: "/bin/sh",
+            effective_path: "$custom_dir:/usr/bin:/bin",
+        }, "2026-12-30T16:00:00Z")?
+        let wrote = write_pty_bytes(mut term, "echo PATHVAL=$$PATH\n")
+        let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+        let captured = std.bytes.Bytes.new()
+        let saw_path = false
+        for _ in 0..20 {
+            let _ = try {
+                let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(200_000_000))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            let (chunk, _more) = read_pty_bytes_chunk(mut term)
+            if !chunk.bytes.is_empty() {
+                captured.push_bytes(chunk.bytes.view_of())
+                if std.text.from_utf8_lossy(captured.view_of()).contains("PATHVAL=") && std.text.from_utf8_lossy(captured.view_of()).contains(custom_dir) {
+                    saw_path = true
+                    break
+                }
+            }
+            if chunk.eof {
+                break
+            }
+        }
+        let _ = close_owner_terminal(move term, mut poll)
+        assert wrote
+        assert saw_path
+    }
+}

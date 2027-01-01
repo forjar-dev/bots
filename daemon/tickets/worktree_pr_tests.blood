@@ -1,0 +1,494 @@
+/// Closing a ticket never deletes work the owner has not seen, and a `gh pr merge` whose answer is lost is
+/// never reported as failed or repeated blindly.
+namespace daemon.tickets
+
+const DS_NOW: str = "2026-12-31T09:00:00Z"
+
+fn ticket_with_worktrees(mut db: bsqlite.Database, paths: daemon.storage.Paths, repo: str, chat_id: str, worker_ids: [str]) -> Vec<str> needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { TicketAlreadyExistsError, InvalidTicketInputError, daemon.bots.BotNotFoundError, daemon.chats.ChatNotFoundError, daemon.workers.WorkerAlreadyExistsError, daemon.workers.WorkerLimitReachedError, daemon.workers.InvalidWorkerInputError, daemon.workers.WorkerProfileNotFoundError, daemon.workers.WorkerProfileIncompatibleError, bsqlite.Error } {
+    let _ = create_ticket(mut db, CreateTicketParams {
+        ticket_id: .Some("tkt-wt"),
+        bot_id: "bot-t",
+        chat_id: .Some(chat_id.clone()),
+        title: "Worktrees",
+    }, DS_NOW)?
+    let paths_of: Vec<str> = []
+    for worker_id in worker_ids {
+        let w = daemon.workers.launch_worker(mut db, paths, daemon.workers.LaunchWorkerParams {
+            worker_id: .Some(worker_id.clone()),
+            bot_id: "bot-t",
+            chat_id: chat_id.clone(),
+            ticket_id: .Some("tkt-wt"),
+            title: worker_id.clone(),
+            repo_path: repo.clone(),
+        }, DS_NOW)?.worker
+        paths_of.push(w.worktree_path.clone())
+    }
+    paths_of
+}
+
+fn git_worktree(repo: str, verb: str, path: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, repo)
+    std.sys.arg(mut cmd, "worktree")
+    std.sys.arg(mut cmd, verb)
+    std.sys.arg(mut cmd, path)
+    let _ = std.sys.Process.run(cmd)?
+}
+
+fn delete_close(seen_map: Option<str>) -> CloseTicketParams {
+    CloseTicketParams { ticket_id: "tkt-wt", stop_workers: true, delete_worktrees: true, seen_map: seen_map.clone() }
+}
+
+test "a worktree changed after the owner confirmed its deletion aborts the close and deletes nothing" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-tkt-late-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let repo = "${tmp.path()}/repo"
+        init_temp_git_repo(repo)?
+        let trees = ticket_with_worktrees(mut db, paths, repo, chat_id, ["w-a1", "w-a2"])?
+
+        // The owner confirms discarding "v2" in the first worktree; the second one was clean.
+        daemon.storage.write_private_atomic("${trees[0]}/file.txt", "v2\n")?
+        let seen = ticket_pending(mut db, paths, "tkt-wt")?.worktrees[0].seen.clone()
+        let params = delete_close(.Some("{\"w-a1\":${std.json.encode(seen)}}"))
+        let stopped = stop_ticket_workers_only(mut db, paths, params, DS_NOW)?
+
+        daemon.storage.write_private_atomic("${trees[1]}/late.txt", "written while stopping\n")?
+        let closed = finalize_ticket_close_after_stop(mut db, paths, params, stopped.workers.view_of(), stopped.events.view_of(), DS_NOW)?
+        assert closed.mutated.is_none()
+        assert closed.failed_worker_id == "w-a2"
+        assert std.sys.Fs.read_text("${trees[0]}/file.txt")? == "v2\n"
+        assert std.sys.Fs.exists("${trees[1]}/late.txt")?
+        assert get_ticket(mut db, "tkt-wt")?.status != "closed"
+
+        // The same applies to more changes in the worktree that was already dirty.
+        daemon.storage.write_private_atomic("${trees[0]}/file.txt", "v3\n")?
+        let again = finalize_ticket_close_after_stop(mut db, paths, params, stopped.workers.view_of(), [], DS_NOW)?
+        assert again.failed_worker_id == "w-a1"
+        assert std.sys.Fs.read_text("${trees[0]}/file.txt")? == "v3\n"
+    }
+}
+
+test "a writer that ignores SIGTERM is killed before its worktree is inspected" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-tkt-writer-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let repo = "${tmp.path()}/repo"
+        init_temp_git_repo(repo)?
+        let trees = ticket_with_worktrees(mut db, paths, repo, chat_id, ["w-a1"])?
+
+        let cmd = std.sys.command("sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "trap '' TERM; while :; do echo x >> '${trees[0]}/late.txt'; sleep 0.02; done")
+        let writer = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: false,
+        })?
+        let pid = writer.pid().to_u64()
+        defer std.sys.IoChild.abort(move writer)
+        let wait = std.sys.command("sh")
+        std.sys.arg(mut wait, "-c")
+        std.sys.arg(mut wait, "while [ ! -s '${trees[0]}/late.txt' ]; do sleep 0.02; done")
+        wait.timeout_ns = 5_000_000_000
+        let _ = std.sys.Process.run(wait)?
+        let .Some(identity) = daemon.workers.read_proc_identity(pid) else {
+            assert false
+            return
+        }
+        let worker = daemon.workers.attach_worker_process(mut db, "w-a1", identity, DS_NOW)?
+
+        let closed = finalize_ticket_close_after_stop(mut db, paths, delete_close(.None), [worker], [], DS_NOW)?
+        assert closed.failed_worker_id == "w-a1"
+        assert std.sys.Fs.exists("${trees[0]}/late.txt")?
+        assert !daemon.workers.verify_proc_identity(identity, daemon.workers.read_proc_identity(pid))
+    }
+}
+
+test "a child left behind by a dead worker process blocks the deletion" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-tkt-orphan-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let repo = "${tmp.path()}/repo"
+        init_temp_git_repo(repo)?
+        let trees = ticket_with_worktrees(mut db, paths, repo, chat_id, ["w-a1"])?
+        let pid_file = "${tmp.path()}/leader"
+
+        // The group leader exits; its child keeps running and ignores SIGTERM.
+        let cmd = std.sys.command("sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "trap '' TERM; sleep 30 & echo ready > '$pid_file'; while [ ! -e '$pid_file.go' ]; do sleep 0.02; done")
+        let leader = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: false,
+        })?
+        let pid = leader.pid().to_u64()
+        defer {
+            let _ = daemon.workers.confirm_process_group_exited(pid)
+        }
+        defer std.sys.IoChild.abort(move leader)
+        let wait = std.sys.command("sh")
+        std.sys.arg(mut wait, "-c")
+        std.sys.arg(mut wait, "while [ ! -s '$pid_file' ]; do sleep 0.02; done")
+        wait.timeout_ns = 5_000_000_000
+        let _ = std.sys.Process.run(wait)?
+        let .Some(identity) = daemon.workers.read_proc_identity(pid) else {
+            assert false
+            return
+        }
+        let worker = daemon.workers.attach_worker_process(mut db, "w-a1", identity, DS_NOW)?
+        daemon.storage.write_private_atomic("$pid_file.go", "")?
+        assert leader.wait_within(5_000_000_000)?.is_some()
+
+        let closed = finalize_ticket_close_after_stop(mut db, paths, delete_close(.None), [worker], [], DS_NOW)?
+        assert closed.failed_worker_id == "w-a1"
+        assert (closed.worktree_error ?? "").contains("still running")
+        assert std.sys.Fs.exists(trees[0])?
+    }
+}
+
+fn run_git(dir: str, args: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    for part in ["-C", dir.clone(), "-c", "protocol.file.allow=always", "-c", "user.name=Forjar Test", "-c", "user.email=test@forjar.local"] {
+        std.sys.arg(mut cmd, part)
+    }
+    for part in std.text.split(args, " ") {
+        std.sys.arg(mut cmd, part)
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+test "a clean worktree with submodules is removed unless one holds commits found nowhere else" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-tkt-sub-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let library = "${tmp.path()}/library"
+        init_temp_git_repo(library)?
+        let repo = "${tmp.path()}/repo"
+        init_temp_git_repo(repo)?
+        run_git(repo, "submodule add -q $library lib")?
+        run_git(repo, "commit -q -m lib")?
+        let trees = ticket_with_worktrees(mut db, paths, repo, chat_id, ["w-a1", "w-a2"])?
+        run_git(trees[0], "submodule update --init -q")?
+        run_git(trees[1], "submodule update --init -q")?
+        // A branch that only exists inside the second worktree's submodule.
+        run_git("${trees[1]}/lib", "checkout -q -b only-here")?
+        run_git("${trees[1]}/lib", "commit -q --allow-empty -m local")?
+        run_git("${trees[1]}/lib", "checkout -q --detach HEAD~1")?
+
+        let params = delete_close(.Some(seen_of(mut db, paths)?))
+        let stopped = stop_ticket_workers_only(mut db, paths, params, DS_NOW)?
+        let closed = finalize_ticket_close_after_stop(mut db, paths, params, stopped.workers.view_of(), [], DS_NOW)?
+        assert !std.sys.Fs.exists(trees[0])?
+        assert closed.failed_worker_id == "w-a2"
+        assert std.sys.Fs.exists(trees[1])?
+    }
+}
+
+/// A repo with a pushed submodule at `lib`, and one dirty worker worktree with it checked out.
+fn ticket_with_submodule(mut db: bsqlite.Database, paths: daemon.storage.Paths, dir: str, chat_id: str) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, TicketAlreadyExistsError, InvalidTicketInputError, daemon.bots.BotNotFoundError, daemon.chats.ChatNotFoundError, daemon.workers.WorkerAlreadyExistsError, daemon.workers.WorkerLimitReachedError, daemon.workers.InvalidWorkerInputError, daemon.workers.WorkerProfileNotFoundError, daemon.workers.WorkerProfileIncompatibleError, bsqlite.Error } {
+    let library = "$dir/library"
+    init_temp_git_repo(library)?
+    let repo = "$dir/repo"
+    init_temp_git_repo(repo)?
+    run_git(repo, "submodule add -q $library lib")?
+    run_git(repo, "commit -q -m lib")?
+    let trees = ticket_with_worktrees(mut db, paths, repo, chat_id, ["w-a1"])?
+    run_git(trees[0], "submodule update --init -q")?
+    daemon.storage.write_private_atomic("${trees[0]}/file.txt", "uncommitted\n")?
+    trees[0].clone()
+}
+
+test "confirming uncommitted files never deletes commits that exist only inside a submodule" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-tkt-subdirty-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let tree = ticket_with_submodule(mut db, paths, tmp.path(), chat_id)?
+        run_git("$tree/lib", "commit -q --allow-empty -m local")?
+
+        let params = delete_close(.Some(seen_of(mut db, paths)?))
+        let stopped = stop_ticket_workers_only(mut db, paths, params, DS_NOW)?
+        let closed = finalize_ticket_close_after_stop(mut db, paths, params, stopped.workers.view_of(), [], DS_NOW)?
+        assert closed.mutated.is_none()
+        assert (closed.worktree_error ?? "").contains("submodule")
+        assert std.sys.Fs.exists("$tree/lib/file.txt")?
+
+        // Deinitialising hides the submodule from `foreach`; its repository still holds the commit.
+        run_git(tree, "submodule deinit -q -f lib")?
+        let again = delete_close(.Some(seen_of(mut db, paths)?))
+        let retried = finalize_ticket_close_after_stop(mut db, paths, again, stopped.workers.view_of(), [], DS_NOW)?
+        assert retried.mutated.is_none()
+        assert std.sys.Fs.exists(tree)?
+    }
+}
+
+test "a commit left only in a submodule's reflog, or in a repository git does not list, is not deleted" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-tkt-subreflog-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let tree = ticket_with_submodule(mut db, paths, tmp.path(), chat_id)?
+        // Committed on the detached HEAD and then checked out away: only the reflog reaches it.
+        run_git("$tree/lib", "commit -q --allow-empty -m left-behind")?
+        run_git(tree, "submodule update -q")?
+
+        let closed = finalize_ticket_close_after_stop(mut db, paths, delete_close(.Some(seen_of(mut db, paths)?)), [daemon.workers.get_worker(mut db, "w-a1")?], [], DS_NOW)?
+        assert closed.mutated.is_none()
+        assert std.sys.Fs.exists("$tree/lib")?
+    }
+}
+
+test "a nested repository that .gitmodules does not name does not block a confirmed deletion" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-tkt-gitlink-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let repo = "${tmp.path()}/repo"
+        init_temp_git_repo(repo)?
+        run_git(repo, "update-index --add --cacheinfo 160000,1234567890123456789012345678901234567890,nested")?
+        run_git(repo, "commit -q -m gitlink")?
+        let trees = ticket_with_worktrees(mut db, paths, repo, chat_id, ["w-a1"])?
+        daemon.storage.write_private_atomic("${trees[0]}/file.txt", "uncommitted\n")?
+
+        let closed = close_ticket(mut db, paths, delete_close(.Some(seen_of(mut db, paths)?)), DS_NOW)?
+        assert closed.ticket.status == "closed"
+        assert !std.sys.Fs.exists(trees[0])?
+    }
+}
+
+test "a change inside an already dirty submodule after confirming aborts the deletion" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-tkt-subseen-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let tree = ticket_with_submodule(mut db, paths, tmp.path(), chat_id)?
+        daemon.storage.write_private_atomic("$tree/lib/file.txt", "v2\n")?
+        daemon.storage.write_private_atomic("$tree/lib/notes.txt", "n1\n")?
+
+        for late in ["$tree/lib/file.txt", "$tree/lib/notes.txt"] {
+            let params = delete_close(.Some(seen_of(mut db, paths)?))
+            let stopped = stop_ticket_workers_only(mut db, paths, params, DS_NOW)?
+            daemon.storage.write_private_atomic(late, "written after confirming\n")?
+            let closed = finalize_ticket_close_after_stop(mut db, paths, params, stopped.workers.view_of(), [], DS_NOW)?
+            assert closed.mutated.is_none()
+            assert (closed.worktree_error ?? "").contains("changed after you confirmed")
+            assert std.sys.Fs.read_text(late)? == "written after confirming\n"
+        }
+
+        // Confirming what is there now discards it: the submodule holds nothing that exists only here.
+        let closed = close_ticket(mut db, paths, delete_close(.Some(seen_of(mut db, paths)?)), DS_NOW)?
+        assert closed.ticket.status == "closed"
+        assert !std.sys.Fs.exists(tree)?
+    }
+}
+
+test "a worktree removed before its path was cleared does not keep the ticket open" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-tkt-gone-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let repo = "${tmp.path()}/repo"
+        init_temp_git_repo(repo)?
+        let trees = ticket_with_worktrees(mut db, paths, repo, chat_id, ["w-a1"])?
+        // What a crash between `git worktree remove` and clearing the path leaves behind.
+        git_worktree(repo, "remove", trees[0])?
+
+        let closed = close_ticket(mut db, paths, delete_close(.None), DS_NOW)?
+        assert closed.ticket.status == "closed"
+        assert daemon.workers.get_worker(mut db, "w-a1")?.worktree_path.is_empty()
+    }
+}
+
+/// What the owner confirms after reading the pending worktrees.
+fn seen_of(mut db: bsqlite.Database, paths: daemon.storage.Paths) -> str needs { std.sys.Fs, std.sys.Process } fails { TicketNotFoundError, bsqlite.Error } {
+    let entries: Vec<str> = []
+    for w in ticket_pending(mut db, paths, "tkt-wt")?.worktrees {
+        entries.push("${std.json.encode(w.worker_id)}:${std.json.encode(w.seen)}")
+    }
+    "{${std.text.join(entries, ",")}}"
+}
+
+test "a failed removal of the second worktree leaves a recorded, retryable state" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-tkt-partial-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let repo = "${tmp.path()}/repo"
+        init_temp_git_repo(repo)?
+        let trees = ticket_with_worktrees(mut db, paths, repo, chat_id, ["w-a1", "w-a2"])?
+        git_worktree(repo, "lock", trees[1])?
+
+        let params = delete_close(.None)
+        let stopped = stop_ticket_workers_only(mut db, paths, params, DS_NOW)?
+        let closed = finalize_ticket_close_after_stop(mut db, paths, params, stopped.workers.view_of(), [], DS_NOW)?
+        assert closed.mutated.is_none()
+        assert closed.failed_worker_id == "w-a2"
+        assert (closed.worktree_error ?? "").contains("Removed: w-a1")
+        assert !std.sys.Fs.exists(trees[0])?
+        assert std.sys.Fs.exists(trees[1])?
+        assert daemon.workers.get_worker(mut db, "w-a1")?.worktree_path.is_empty()
+        assert daemon.workers.get_worker(mut db, "w-a2")?.worktree_path == trees[1]
+        assert get_ticket(mut db, "tkt-wt")?.status != "closed"
+        assert closed.events.len() == 2u64
+        assert closed.events[0].payload_json.contains("\"intent\":\"worktree_removed\"")
+        assert closed.events[1].payload_json.contains("\"intent\":\"worktree_remove_failed\"")
+
+        git_worktree(repo, "unlock", trees[1])?
+        let retried = close_ticket(mut db, paths, params, DS_NOW)?
+        assert retried.ticket.status == "closed"
+        assert !std.sys.Fs.exists(trees[1])?
+    }
+}
+
+/// A `gh` whose `pr merge` behaves as `$dir/mode` says and whose `pr view` prints `$dir/view.json`. While
+/// merging it records the `merge_state` already committed to the database.
+fn fake_gh(dir: str, paths: daemon.storage.Paths) -> GhCli needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    daemon.storage.make_private_dir(dir)?
+    let script = "#!/bin/sh\nif [ \"$$2\" = view ]; then cat '$dir/view.json'; exit $$?; fi\necho merge >> '$dir/merges'\nsqlite3 '${paths.database()}' 'SELECT merge_state FROM ticket_prs' > '$dir/state_during_merge'\ncase \"$$(cat '$dir/mode')\" in\n  ok) exit 0 ;;\n  refuse) echo 'not mergeable' >&2; exit 1 ;;\n  hang) exec sleep 5 ;;\nesac\n"
+    daemon.storage.write_private_atomic("$dir/gh", script)?
+    let chmod = std.sys.command("chmod")
+    std.sys.arg(mut chmod, "700")
+    std.sys.arg(mut chmod, "$dir/gh")
+    let _ = std.sys.Process.run(chmod)?
+    GhCli { program: "$dir/gh", timeout_ns: 1_000_000_000 }
+}
+
+fn gh_answers(dir: str, mode: str, state: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    daemon.storage.write_private_atomic("$dir/mode", mode)?
+    daemon.storage.write_private_atomic("$dir/view.json", "{\"state\":\"$state\"}")?
+}
+
+fn merge_state_of(mut db: bsqlite.Database, number: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    daemon.storage.cell_text(db.query("SELECT merge_state FROM ticket_prs WHERE number = $number")?, 0, 0)
+}
+
+/// `ticket.pr_merge` of `acme/app#number`, as `merged` or the reason it was not.
+fn merge_outcome(mut db: bsqlite.Database, gh: GhCli, number: u64) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { TicketNotFoundError, daemon.bots.BotNotFoundError, bsqlite.Error } {
+    try {
+        let merged = pr_merge(mut db, PrMergeParams { ticket_id: "tkt-gh", repo: "acme/app", number }, true, .Some(GhCli { program: gh.program.clone(), timeout_ns: gh.timeout_ns }), DS_NOW)?
+        if merged.result.merged { "merged" } else { "not merged" }
+    } catch {
+        InvalidTicketInputError { .. } => "failed"
+        PrMergeUncertainError { .. } => "uncertain"
+        e => fail e
+    }
+}
+
+test "pr_merge commits its intent before gh runs and settles it by what GitHub says" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-tkt-merge-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let _ = create_ticket(mut db, CreateTicketParams {
+            ticket_id: .Some("tkt-gh"),
+            bot_id: "bot-t",
+            chat_id: .Some(chat_id.clone()),
+            title: "Merge",
+        }, DS_NOW)?
+        let dir = "${tmp.path()}/fake"
+        let gh = fake_gh(dir, paths)?
+
+        gh_answers(dir, "ok", "OPEN")?
+        assert merge_outcome(mut db, gh, 1u64)? == "merged"
+        assert std.sys.Fs.read_text("$dir/state_during_merge")?.trim() == "merging"
+        assert merge_state_of(mut db, 1u64)? == "merged"
+
+        // An answered refusal of a PR still open is a failure.
+        let _ = db.exec("DELETE FROM ticket_prs;")?
+        let _ = link_pr(mut db, LinkPrParams { ticket_id: "tkt-gh", repo: "acme/app", number: 2 }, DS_NOW)?
+        gh_answers(dir, "refuse", "OPEN")?
+        assert merge_outcome(mut db, gh, 2u64)? == "failed"
+        assert merge_state_of(mut db, 2u64)? == "failed"
+
+        // GitHub merged and gh failed afterwards: it is merged.
+        gh_answers(dir, "refuse", "MERGED")?
+        assert merge_outcome(mut db, gh, 3u64)? == "merged"
+
+        // No answer and the PR still open: unknown, not failed.
+        gh_answers(dir, "hang", "OPEN")?
+        assert merge_outcome(mut db, gh, 4u64)? == "uncertain"
+        assert merge_state_of(mut db, 4u64)? == "uncertain"
+
+        // The retry asks GitHub first and does not merge twice.
+        let merges_before = std.sys.Fs.read_text("$dir/merges")?
+        gh_answers(dir, "ok", "MERGED")?
+        assert merge_outcome(mut db, gh, 4u64)? == "merged"
+        assert std.sys.Fs.read_text("$dir/merges")? == merges_before
+
+        // A refused merge of a PR the ticket never listed leaves nothing behind.
+        gh_answers(dir, "refuse", "OPEN")?
+        assert merge_outcome(mut db, gh, 999u64)? == "failed"
+        assert daemon.storage.cell_u64(db.query("SELECT COUNT(*) FROM ticket_prs WHERE number = 999")?, 0, 0) == 0u64
+
+        // While GitHub cannot be asked about an earlier attempt, it is not repeated.
+        gh_answers(dir, "hang", "OPEN")?
+        assert merge_outcome(mut db, gh, 6u64)? == "uncertain"
+        let merges_so_far = std.sys.Fs.read_text("$dir/merges")?
+        daemon.storage.write_private_atomic("$dir/view.json", "not json")?
+        assert merge_outcome(mut db, gh, 6u64)? == "uncertain"
+        assert std.sys.Fs.read_text("$dir/merges")? == merges_so_far
+
+        // A gh that cannot start never reached GitHub.
+        let _ = link_pr(mut db, LinkPrParams { ticket_id: "tkt-gh", repo: "acme/app", number: 5 }, DS_NOW)?
+        assert merge_outcome(mut db, GhCli { program: "$dir/missing" }, 5u64)? == "failed"
+        assert merge_state_of(mut db, 5u64)? == "failed"
+    }
+}
+
+test "a merge cut off by a daemon restart is flagged uncertain in the ticket's chat" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db, chat_id) = open_test_env("forjar-tkt-restart-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let _ = create_ticket(mut db, CreateTicketParams {
+            ticket_id: .Some("tkt-gh"),
+            bot_id: "bot-t",
+            chat_id: .Some(chat_id.clone()),
+            title: "Merge",
+        }, DS_NOW)?
+        let _ = db.exec("INSERT INTO ticket_prs (ticket_id, repo, number, created_at, merge_state) VALUES ('tkt-gh', 'acme/app', 9, '2026-12-31T08:00:00Z', 'merging');")?
+
+        let events = mark_interrupted_pr_merges_uncertain(mut db, DS_NOW)?
+        assert events.len() == 1u64
+        assert events[0].payload_json.contains("pr_merge_uncertain")
+        assert merge_state_of(mut db, 9u64)? == "uncertain"
+        assert mark_interrupted_pr_merges_uncertain(mut db, DS_NOW)?.is_empty()
+    }
+}

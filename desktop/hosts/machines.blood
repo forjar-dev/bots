@@ -1,0 +1,581 @@
+/// Multi-machine registry (`$FORJAR_HOME/machines.json`, mode `0600`, atomic write),
+/// strict SSH target & machine-id validation, per-machine offline snapshot cache,
+/// and `machine.info` RPC DTO/parser.
+namespace desktop.hosts
+
+pub const LOCAL_MACHINE_ID: str = "local"
+pub const LOCAL_MACHINE_NAME: str = "This Mac"
+pub const DEFAULT_REMOTE_SOCK_REL: str = ".forjar-bots/daemon.sock"
+pub const DEFAULT_REMOTE_BIN: str = "~/.forjar-bots/bin/forjar-botsd"
+const MAX_CONFIG_BYTES: u64 = 1_048_576u64
+const MAX_CACHE_BYTES: u64 = 16_777_216u64
+const MAX_MACHINE_ID_LEN: u64 = 64u64
+const MAX_SSH_TARGET_LEN: u64 = 256u64
+
+@derive(Copy, std.Eq, std.Show)
+pub enum MachineStatus {
+    Connected
+    Connecting
+    Offline
+    VersionMismatch
+}
+
+pub fn MachineStatus.label(status: MachineStatus) -> str {
+    match status {
+        .Connected => "Connected"
+        .Connecting => "Connecting"
+        .Offline => "Offline"
+        .VersionMismatch => "Version mismatch"
+    }
+}
+
+pub fn MachineStatus.from_connection(status: ConnectionStatus) -> MachineStatus {
+    match status {
+        .Connected => .Connected
+        .Connecting => .Connecting
+        .Disconnected => .Offline
+        .Offline => .Offline
+        .VersionMismatch => .VersionMismatch
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub enum MachineError {
+    InvalidTarget { target: str, reason: str }
+    InvalidMachineId { machine_id: str, reason: str }
+    InvalidPath { path: str, reason: str }
+    DuplicateMachine { machine_id: str }
+    MachineNotFound { machine_id: str }
+    CannotRemoveLocal
+    Io { detail: str }
+}
+
+pub fn MachineError.summary(err: MachineError) -> str {
+    match err {
+        .InvalidTarget { reason, .. } => "Invalid SSH target: $reason"
+        .InvalidPath { reason, .. } => "Invalid path: $reason"
+        .InvalidMachineId { reason, .. } => "Invalid machine id: $reason"
+        .DuplicateMachine { machine_id } => "Duplicate machine: $machine_id"
+        .MachineNotFound { machine_id } => "Unknown machine: $machine_id"
+        .CannotRemoveLocal => "Cannot remove local machine"
+        .Io { detail } => "I/O error: $detail"
+    }
+}
+
+pub fn MachineError.reason_text(err: MachineError) -> str {
+    match err {
+        .InvalidTarget { reason, .. } => reason.clone()
+        .InvalidPath { reason, .. } => reason.clone()
+        .InvalidMachineId { reason, .. } => reason.clone()
+        .DuplicateMachine { machine_id } => "Duplicate machine: $machine_id"
+        .MachineNotFound { machine_id } => "Unknown machine: $machine_id"
+        .CannotRemoveLocal => "Cannot remove local machine"
+        .Io { detail } => detail.clone()
+    }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct MachineConfig {
+    pub machine_id: str
+    pub name: str
+    pub kind: str = "ssh"
+    pub ssh_target: str = ""
+    pub remote_sock: str = ""
+    pub local_sock: str = ""
+    pub remote_bin: str = "~/.forjar-bots/bin/forjar-botsd"
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct MachineRegistryFile {
+    pub version: u32 = 1u32
+    pub machines: Vec<MachineConfig> = []
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct MachineSnapshotCache {
+    pub machine_id: str
+    pub cached_at_iso: str
+    pub last_seq: u64 = 0u64
+    pub bots_json: str = "[]"
+    pub chats_json: str = "[]"
+    pub approvals_json: str = "[]"
+    pub detected_clis: Vec<str> = []
+    pub daemon_version: str = ""
+}
+
+@derive(std.Eq, std.Show)
+pub struct ParsedSshTarget {
+    pub user_host: str
+    pub port: Option<u16>
+}
+
+pub fn default_local_machine(local_sock: str) -> MachineConfig {
+    MachineConfig {
+        machine_id: LOCAL_MACHINE_ID,
+        name: LOCAL_MACHINE_NAME,
+        kind: "local",
+        ssh_target: "",
+        remote_sock: "",
+        local_sock: local_sock.clone(),
+        remote_bin: "",
+    }
+}
+
+pub fn default_machines_path() -> str needs { std.sys.Env } {
+    let home = default_home_dir()
+    "$home/machines.json"
+}
+
+pub fn default_cache_dir() -> str needs { std.sys.Env } {
+    let home = default_home_dir()
+    "$home/cache"
+}
+
+pub fn default_run_dir() -> str needs { std.sys.Env } {
+    let home = default_home_dir()
+    "$home/run"
+}
+
+pub fn tunnel_sock_path_in(run_dir: str, machine_id: str) -> str {
+    "$run_dir/remote-$machine_id.sock"
+}
+
+pub fn default_tunnel_sock_path(machine_id: str) -> str needs { std.sys.Env } {
+    tunnel_sock_path_in(default_run_dir(), machine_id)
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_safe_target_char(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '.' || b == '_' || b == '-'
+}
+
+priv fn is_safe_path_char(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '.' || b == '_' || b == '/' || b == '~' || b == '+' || b == '-'
+}
+
+/// Validates a machine identifier to prevent path traversal, option injection, and invalid filenames.
+/// Allows `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`.
+pub fn validate_machine_id(machine_id: str) fails { MachineError } {
+    let bytes = std.bytes.of_str(machine_id)
+    if bytes.is_empty() {
+        fail MachineError.InvalidMachineId { machine_id: machine_id.clone(), reason: "machine_id must not be empty" }
+    }
+    if bytes.len() > MAX_MACHINE_ID_LEN {
+        fail MachineError.InvalidMachineId { machine_id: machine_id.clone(), reason: "machine_id exceeds 64 characters" }
+    }
+    if !is_ascii_alnum(bytes[0]) {
+        fail MachineError.InvalidMachineId { machine_id: machine_id.clone(), reason: "machine_id must start with an ASCII letter or digit" }
+    }
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if !(is_ascii_alnum(b) || b == '-' || b == '_') {
+            fail MachineError.InvalidMachineId { machine_id: machine_id.clone(), reason: "machine_id may contain only ASCII letters, digits, '-' and '_'" }
+        }
+    }
+}
+
+/// Derives a safe `machine_id` slug from a user-supplied display name or SSH target.
+pub fn derive_machine_id(name: str, fallback: str) -> str {
+    let src = if name.trim().is_empty() { fallback } else { name }
+    let cleaned = src.trim().lower()
+    let raw = std.bytes.of_str(cleaned)
+    let out = ""
+    let last_dash = false
+    for i in 0..raw.len() {
+        if out.len() >= 40u64 {
+            break
+        }
+        let b = raw[i]
+        if is_ascii_alnum(b) {
+            out.push("${cleaned[i..i + 1]}")
+            last_dash = false
+        } else if !out.is_empty() && !last_dash {
+            out.push("-")
+            last_dash = true
+        }
+    }
+    while out.ends_with("-") {
+        let n = out.len()
+        out = "${out[0..n - 1]}"
+    }
+    if out.is_empty() || out == LOCAL_MACHINE_ID {
+        return "ssh-vm"
+    }
+    out
+}
+
+priv fn parse_port(raw: str, target: str) -> u16 fails { MachineError } {
+    let bytes = std.bytes.of_str(raw)
+    if bytes.is_empty() || bytes.len() > 5u64 {
+        fail MachineError.InvalidTarget { target: target.clone(), reason: "port must be 1..65535" }
+    }
+    for i in 0..bytes.len() {
+        if !is_ascii_digit(bytes[i]) {
+            fail MachineError.InvalidTarget { target: target.clone(), reason: "port must contain only digits" }
+        }
+    }
+    let val = std.num.parse_u16(raw) catch {
+        _ => fail MachineError.InvalidTarget { target: target.clone(), reason: "port must be 1..65535" }
+    }
+    if val == 0u16 {
+        fail MachineError.InvalidTarget { target: target.clone(), reason: "port must be 1..65535" }
+    }
+    val
+}
+
+/// Strictly validates and parses an SSH target to prevent option injection (`-oProxyCommand=...`),
+/// whitespace splitting, shell metacharacters, path traversal, and control characters.
+/// Accepts `host`, `user@host`, `[ipv6]`, `user@[ipv6]`, and optional `:port` (returned separately).
+pub fn parse_ssh_target(target: str) -> ParsedSshTarget fails { MachineError } {
+    let bytes = std.bytes.of_str(target)
+    if bytes.is_empty() {
+        fail MachineError.InvalidTarget { target: target.clone(), reason: "SSH target must not be empty" }
+    }
+    if bytes.len() > MAX_SSH_TARGET_LEN {
+        fail MachineError.InvalidTarget { target: target.clone(), reason: "SSH target exceeds 256 characters" }
+    }
+    if bytes[0] == '-' {
+        fail MachineError.InvalidTarget { target: target.clone(), reason: "SSH target must not start with '-'" }
+    }
+
+    let at_pos: Option<u64> = .None
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < 0x20u8 || b == 0x7fu8 {
+            fail MachineError.InvalidTarget { target: target.clone(), reason: "SSH target contains control characters" }
+        }
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            fail MachineError.InvalidTarget { target: target.clone(), reason: "SSH target must not contain whitespace" }
+        }
+        if b == '@' {
+            if at_pos is .Some(_) {
+                fail MachineError.InvalidTarget { target: target.clone(), reason: "SSH target must contain at most one '@'" }
+            }
+            at_pos = .Some(i)
+        }
+    }
+
+    let user_part = ""
+    let host_part = target.clone()
+    if at_pos is .Some(at) {
+        if at == 0u64 || at + 1u64 >= bytes.len() {
+            fail MachineError.InvalidTarget { target: target.clone(), reason: "SSH target has empty user or host around '@'" }
+        }
+        user_part = "${target[0..at]}"
+        host_part = "${target[at + 1u64..bytes.len()]}"
+        let ubytes = std.bytes.of_str(user_part)
+        if ubytes[0] == '-' {
+            fail MachineError.InvalidTarget { target: target.clone(), reason: "SSH username must not start with '-'" }
+        }
+        for i in 0..ubytes.len() {
+            if !is_safe_target_char(ubytes[i]) {
+                fail MachineError.InvalidTarget { target: target.clone(), reason: "SSH username contains disallowed character" }
+            }
+        }
+    }
+
+    let hbytes = std.bytes.of_str(host_part)
+    if hbytes.is_empty() || hbytes[0] == '-' || hbytes[0] == '.' {
+        fail MachineError.InvalidTarget { target: target.clone(), reason: "SSH host must not be empty or start with '-' or '.'" }
+    }
+
+    let clean_host = ""
+    let port: Option<u16> = .None
+    if hbytes[0] == '[' {
+        let close_pos: Option<u64> = .None
+        for i in 1u64..hbytes.len() {
+            if hbytes[i] == ']' {
+                close_pos = .Some(i)
+                break
+            }
+            let b = hbytes[i]
+            if !(is_ascii_hex(b) || b == ':' || b == '.') {
+                fail MachineError.InvalidTarget { target: target.clone(), reason: "IPv6 literal contains disallowed character" }
+            }
+        }
+        let .Some(close_at) = close_pos else {
+            fail MachineError.InvalidTarget { target: target.clone(), reason: "unclosed IPv6 bracket in SSH target" }
+        }
+        if close_at <= 1u64 {
+            fail MachineError.InvalidTarget { target: target.clone(), reason: "empty IPv6 literal in SSH target" }
+        }
+        clean_host = "${host_part[1u64..close_at]}"
+        if close_at + 1u64 < hbytes.len() {
+            if hbytes[close_at + 1u64] != ':' {
+                fail MachineError.InvalidTarget { target: target.clone(), reason: "unexpected trailing characters after IPv6 literal" }
+            }
+            let p_str = "${host_part[close_at + 2u64..hbytes.len()]}"
+            port = .Some(parse_port(p_str, target)?)
+        }
+    } else {
+        let colon_pos: Option<u64> = .None
+        for i in 0..hbytes.len() {
+            let b = hbytes[i]
+            if b == ':' {
+                if colon_pos is .Some(_) {
+                    fail MachineError.InvalidTarget { target: target.clone(), reason: "SSH host has multiple ':' (use [ipv6] brackets)" }
+                }
+                colon_pos = .Some(i)
+                continue
+            }
+            if !is_safe_target_char(b) {
+                fail MachineError.InvalidTarget { target: target.clone(), reason: "SSH host contains disallowed character" }
+            }
+        }
+        if colon_pos is .Some(ci) {
+            if ci == 0u64 {
+                fail MachineError.InvalidTarget { target: target.clone(), reason: "SSH host before ':port' must not be empty" }
+            }
+            clean_host = "${host_part[0..ci]}"
+            let p_str = "${host_part[ci + 1u64..hbytes.len()]}"
+            port = .Some(parse_port(p_str, target)?)
+        } else {
+            clean_host = host_part.clone()
+        }
+        if clean_host.contains("..") {
+            fail MachineError.InvalidTarget { target: target.clone(), reason: "SSH host must not contain '..'" }
+        }
+    }
+
+    let user_host = if user_part.is_empty() { clean_host } else { "$user_part@$clean_host" }
+    ParsedSshTarget { user_host, port }
+}
+
+/// Validates an SSH target string. Fails closed on option injection, whitespace, or shell metacharacters.
+pub fn validate_ssh_target(target: str) fails { MachineError } {
+    let _ = parse_ssh_target(target)?
+}
+
+/// Validates a local or remote socket/binary path so no shell metacharacters, whitespace,
+/// control characters, or leading `-` flags can be injected into `ssh`/`scp` commands.
+pub fn validate_safe_path(path: str) fails { MachineError } {
+    let bytes = std.bytes.of_str(path)
+    if bytes.is_empty() {
+        fail MachineError.InvalidPath { path: path.clone(), reason: "path must not be empty" }
+    }
+    if bytes[0] == '-' {
+        fail MachineError.InvalidPath { path: path.clone(), reason: "path must not start with '-'" }
+    }
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < 0x20u8 || b == 0x7fu8 || !is_safe_path_char(b) {
+            fail MachineError.InvalidPath { path: path.clone(), reason: "path contains disallowed character" }
+        }
+    }
+    if path.contains("..") {
+        fail MachineError.InvalidPath { path: path.clone(), reason: "path must not contain '..'" }
+    }
+}
+
+/// Validates that a machine kind is strictly `"local"` or `"ssh"`.
+pub fn validate_machine_kind(kind: str) fails { MachineError } {
+    if kind != "local" && kind != "ssh" {
+        fail MachineError.InvalidTarget { target: kind.clone(), reason: "machine kind must be 'local' or 'ssh'" }
+    }
+}
+
+/// Validates a remote Unix socket path passed to OpenSSH `-L`.
+/// OpenSSH `-L` does not invoke a shell and never expands `~`, so paths must be absolute.
+pub fn validate_remote_socket_path(path: str) fails { MachineError } {
+    validate_safe_path(path)?
+    if path.starts_with("~") {
+        fail MachineError.InvalidPath {
+            path: path.clone(),
+            reason: "OpenSSH -L does not expand '~' in remote socket paths; use an absolute path or resolve $$HOME first",
+        }
+    }
+    if !path.starts_with("/") {
+        fail MachineError.InvalidPath {
+            path: path.clone(),
+            reason: "remote socket path must be absolute (start with '/')",
+        }
+    }
+}
+
+pub fn ensure_private_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() || std.sys.Fs.exists(path)? {
+        return
+    }
+    if std.path.parent_view_in(std.path.host_flavor(), path) is .Some(parent) {
+        let owned = parent.to_owned()
+        if !owned.is_empty() && owned != path && !std.sys.Fs.exists(owned)? {
+            ensure_private_dir(owned)?
+        }
+    }
+    std.sys.Fs.create_dir_mode(path, 0o700)?
+}
+
+pub fn parent_dir_of(path: str) -> str {
+    if std.path.parent_view_in(std.path.host_flavor(), path) is .Some(parent) {
+        return parent.to_owned()
+    }
+    ""
+}
+
+pub fn write_private_atomic(path: str, contents: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = parent_dir_of(path)
+    if !parent.is_empty() {
+        ensure_private_dir(parent)?
+    }
+    let f = std.sys.AtomicFile.create(path, 0o600)?
+    let write_err: Option<std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(f, std.bytes.of_str(contents).view_of())?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if write_err is .Some(e) {
+        std.sys.AtomicFile.abort(move f)
+        fail e
+    }
+    std.sys.AtomicFile.commit(move f)?
+}
+
+/// Loads `machines.json`. Always ensures `"local"` (`"This Mac"`) exists at index 0.
+/// Rejects symlinks, unknown `kind`, unsafe paths, and duplicate `machine_id` entries.
+pub fn load_machines(path: str, default_local_sock: str) -> Vec<MachineConfig> needs { std.sys.Fs } {
+    let out: Vec<MachineConfig> = [default_local_machine(default_local_sock)]
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_CONFIG_BYTES) catch {
+        std.sys.IoError { .. } => return out
+    }
+    let decoded = std.json.decode_bytes<MachineRegistryFile>(raw.view_of()) catch {
+        std.json.Bad { .. } => return out
+    }
+    let seen: Vec<str> = [LOCAL_MACHINE_ID]
+    for m in decoded.machines {
+        if m.machine_id == LOCAL_MACHINE_ID || m.kind == "local" {
+            if m.kind != "local" {
+                continue
+            }
+            if !m.local_sock.is_empty() {
+                let lsock_ok = match try validate_safe_path(m.local_sock) {
+                    .Ok(_) => true
+                    .Err(_) => false
+                }
+                if !lsock_ok {
+                    continue
+                }
+            }
+            out[0] = MachineConfig {
+                machine_id: LOCAL_MACHINE_ID,
+                name: if m.name.trim().is_empty() { LOCAL_MACHINE_NAME } else { m.name.clone() },
+                kind: "local",
+                ssh_target: "",
+                remote_sock: "",
+                local_sock: if m.local_sock.is_empty() { default_local_sock.clone() } else { m.local_sock.clone() },
+                remote_bin: "",
+            }
+            continue
+        }
+        if seen.contains(m.machine_id) {
+            continue
+        }
+        let valid_res: std.Result<bool, MachineError> = try {
+            validate_machine_kind(m.kind)?
+            validate_machine_id(m.machine_id)?
+            validate_ssh_target(m.ssh_target)?
+            if !m.remote_sock.is_empty() {
+                validate_remote_socket_path(m.remote_sock)?
+            }
+            if !m.local_sock.is_empty() {
+                validate_safe_path(m.local_sock)?
+            }
+            if !m.remote_bin.is_empty() {
+                validate_safe_path(m.remote_bin)?
+            }
+            true
+        }
+        let valid = match valid_res {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+        if valid {
+            seen.push(m.machine_id.clone())
+            out.push(m.clone())
+        }
+    }
+    out
+}
+
+/// Validates and atomically persists `machines.json` with mode `0600`.
+pub fn save_machines(path: str, machines: Vec<MachineConfig>) needs { std.sys.Fs } fails { MachineError } {
+    let seen: Vec<str> = []
+    for m in machines {
+        validate_machine_kind(m.kind)?
+        validate_machine_id(m.machine_id)?
+        if seen.contains(m.machine_id) {
+            fail MachineError.DuplicateMachine { machine_id: m.machine_id.clone() }
+        }
+        seen.push(m.machine_id.clone())
+        if m.kind == "ssh" {
+            validate_ssh_target(m.ssh_target)?
+            if !m.remote_sock.is_empty() {
+                validate_remote_socket_path(m.remote_sock)?
+            }
+            if !m.local_sock.is_empty() {
+                validate_safe_path(m.local_sock)?
+            }
+            if !m.remote_bin.is_empty() {
+                validate_safe_path(m.remote_bin)?
+            }
+        } else if !m.local_sock.is_empty() {
+            validate_safe_path(m.local_sock)?
+        }
+    }
+    let payload = MachineRegistryFile { version: 1u32, machines: machines.clone() }
+    let encoded = std.json.encode<MachineRegistryFile>(payload)
+    write_private_atomic(path, encoded) catch {
+        e => fail MachineError.Io { detail: "failed to write machines registry: ${e.path}" }
+    }
+}
+
+/// Builds a safe per-machine cache file path `<cache_dir>/<machine_id>.json`.
+/// Rejects path traversal and invalid characters in `machine_id`.
+pub fn snapshot_cache_path(cache_dir: str, machine_id: str) -> str fails { MachineError } {
+    validate_machine_id(machine_id)?
+    "$cache_dir/$machine_id.json"
+}
+
+pub fn save_machine_snapshot_cache(cache_dir: str, cache: MachineSnapshotCache) needs { std.sys.Fs } fails { MachineError } {
+    let path = snapshot_cache_path(cache_dir, cache.machine_id)?
+    let encoded = std.json.encode<MachineSnapshotCache>(cache)
+    write_private_atomic(path, encoded) catch {
+        e => fail MachineError.Io { detail: "failed to write snapshot cache: ${e.path}" }
+    }
+}
+
+pub fn load_machine_snapshot_cache(cache_dir: str, machine_id: str) -> Option<MachineSnapshotCache> needs { std.sys.Fs } fails { MachineError } {
+    let path = snapshot_cache_path(cache_dir, machine_id)?
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_CACHE_BYTES) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let decoded = std.json.decode_bytes<MachineSnapshotCache>(raw.view_of()) catch {
+        std.json.Bad { .. } => return .None
+    }
+    if decoded.machine_id != machine_id {
+        return .None
+    }
+    .Some(decoded)
+}
+
+/// Parses the JSON result of a `machine.info` RPC call.
+pub fn parse_machine_info(raw_json: str) -> protocol.MachineInfo fails { HostError } {
+    std.json.decode<protocol.MachineInfo>(raw_json) catch {
+        _ => fail HostError.Protocol { detail: "invalid machine.info payload from daemon" }
+    }
+}

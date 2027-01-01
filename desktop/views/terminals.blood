@@ -1,0 +1,452 @@
+/// Native Terminals View.
+/// Renders owner PTY tabs across local and SSH machines via `ui.terminal.PaneState` + `vt.Terminal`.
+/// Workers NEVER appear in this view.
+namespace desktop.views
+
+const TERM_BAR_H: f32 = 46.0
+
+fn terminal_tab_label(s: desktop.state.AppState, ix: u64) -> str {
+    let title = s.terminals.tabs[ix].title.trim()
+    if !title.is_empty() {
+        return title
+    }
+    let cwd = s.terminals.tabs[ix].cwd.trim()
+    let short_dir = if cwd.is_empty() || cwd == "~" || cwd == "/" {
+        "~"
+    } else {
+        path_basename(cwd)
+    }
+    let cmd = s.terminals.tabs[ix].command.trim()
+    if cmd.is_empty() { short_dir } else { "$short_dir · $cmd" }
+}
+
+fn ui_mods_to_vt(mods: ui.Mods) -> vt.KeyMods {
+    vt.KeyMods {
+        shift: mods.shift,
+        alt: mods.opt,
+        ctrl: mods.ctrl,
+        super_key: mods.cmd,
+        caps_lock: false,
+        num_lock: false,
+        alt_side: .Either,
+    }
+}
+
+fn ui_button_to_vt(button: ui.Button) -> vt.MouseButton {
+    match button {
+        .Left => .Left
+        .Right => .Right
+        .Middle => .Middle
+    }
+}
+
+fn clicks_to_kind(clicks: u32) -> ui.terminal.ClickKind {
+    if clicks >= 3u32 {
+        .Triple
+    } else if clicks == 2u32 {
+        .Double
+    } else {
+        .Single
+    }
+}
+
+fn is_ascii_letter_ci(ch: u32, lower: u32) -> bool {
+    ch == lower || (ch >= 65u32 && ch <= 90u32 && (ch + 32u32) == lower)
+}
+
+fn ui_key_to_vt(key: ui.KeyIn) -> Option<(vt.Key, str)> {
+    match key {
+        .Tab => .Some((.Tab, ""))
+        .Enter => .Some((.Enter, ""))
+        .Escape => .Some((.Escape, ""))
+        .Backspace => .Some((.Backspace, ""))
+        .Space => .Some((.Char(32u32), " "))
+        .Insert => .Some((.Insert, ""))
+        .Delete => .Some((.Delete, ""))
+        .Home => .Some((.Home, ""))
+        .End => .Some((.End, ""))
+        .PageUp => .Some((.PageUp, ""))
+        .PageDown => .Some((.PageDown, ""))
+        .Left => .Some((.Left, ""))
+        .Right => .Some((.Right, ""))
+        .Up => .Some((.Up, ""))
+        .Down => .Some((.Down, ""))
+        .F { n } => .Some((.F(n), ""))
+        .Char { ch } => .Some((.Char(ch), ""))
+        .Hotkey { .. } => .None
+    }
+}
+
+fn wheel_delta_lines(dy: f32, precise: bool, cell_h: f32) -> i64 {
+    if dy == 0.0 {
+        return 0i64
+    }
+    let raw = if precise {
+        let ch = if cell_h > 0.0 { cell_h } else { 16.0 }
+        (0.0 - dy) / ch
+    } else {
+        0.0 - dy
+    }
+    let rounded = if raw >= 0.0 {
+        (raw + 0.5).to_i64()
+    } else {
+        (raw - 0.5).to_i64()
+    }
+    if rounded == 0i64 {
+        if raw > 0.0 { 1i64 } else { -1i64 }
+    } else {
+        rounded
+    }
+}
+
+/// Translates a `ui.InputEvent` delivered to `View.on_input` into a `ui.terminal.PaneInput`.
+/// Returns `None` for events owned elsewhere (unmodified `KeyIn.Char` arrives via `InputKind.Text`,
+/// and unbound `Cmd` chords fall through to app-level shortcuts).
+pub fn translate_ui_input_to_pane_input(
+    ev: ui.InputEvent,
+    metrics: ui.terminal.CellMetrics,
+    size: vt.GridSize,
+) -> Option<ui.terminal.PaneInput> {
+    let mods = ui_mods_to_vt(ev.mods)
+    match ev.kind {
+        .Down { button, clicks } => {
+            let (col, row) = metrics.hit_cell(ev.x, ev.y, size)
+            .Some(.PointerDown {
+                button: ui_button_to_vt(button),
+                col,
+                row,
+                x_pt: ev.x,
+                y_pt: ev.y,
+                clicks: clicks_to_kind(clicks),
+                mods,
+            })
+        }
+        .Move => {
+            let (col, row) = metrics.hit_cell(ev.x, ev.y, size)
+            .Some(.PointerMove {
+                col,
+                row,
+                x_pt: ev.x,
+                y_pt: ev.y,
+                mods,
+            })
+        }
+        .Up { button } => {
+            let (col, row) = metrics.hit_cell(ev.x, ev.y, size)
+            .Some(.PointerUp {
+                button: ui_button_to_vt(button),
+                col,
+                row,
+                x_pt: ev.x,
+                y_pt: ev.y,
+                mods,
+            })
+        }
+        .Wheel { dx: _, dy, precise } => {
+            let delta_lines = wheel_delta_lines(dy, precise, metrics.cell_h)
+            if delta_lines == 0i64 {
+                return .None
+            }
+            let (col, row) = metrics.hit_cell(ev.x, ev.y, size)
+            .Some(.Scroll {
+                delta_lines,
+                mods,
+                col,
+                row,
+                x_pt: ev.x,
+                y_pt: ev.y,
+            })
+        }
+        .Key { key, repeat } => {
+            let cmd_only = mods.super_key && !mods.ctrl && !mods.alt && !mods.shift
+            let ctrl_shift = mods.ctrl && mods.shift && !mods.super_key && !mods.alt
+            match key {
+                .Char { ch } => {
+                    if (cmd_only || ctrl_shift) && is_ascii_letter_ci(ch, 99u32) {
+                        return .Some(.Copy)
+                    }
+                    if (cmd_only || ctrl_shift) && is_ascii_letter_ci(ch, 118u32) {
+                        return .Some(.Paste(""))
+                    }
+                    if (cmd_only || ctrl_shift) && is_ascii_letter_ci(ch, 102u32) {
+                        return .Some(.OpenFind)
+                    }
+                    // Let unbound Cmd chords pass through to app shortcuts (e.g. Cmd+K, Cmd+Q).
+                    if mods.super_key {
+                        return .None
+                    }
+                    // Ordinary unmodified printable characters arrive as `InputKind.Text`.
+                    if !mods.ctrl && !mods.alt {
+                        return .None
+                    }
+                    .Some(.Key(vt.KeyEvent {
+                        key: .Char(ch),
+                        mods,
+                        action: if repeat { .Repeat } else { .Press },
+                        text: "",
+                        shifted_key: .None,
+                        base_layout_key: .None,
+                    }))
+                }
+                .Up if cmd_only => .Some(.JumpPrompt(-1i64))
+                .Down if cmd_only => .Some(.JumpPrompt(1i64))
+                _ => {
+                    if mods.super_key {
+                        return .None
+                    }
+                    let .Some((vt_key, text)) = ui_key_to_vt(key) else {
+                        return .None
+                    }
+                    .Some(.Key(vt.KeyEvent {
+                        key: vt_key,
+                        mods,
+                        action: if repeat { .Repeat } else { .Press },
+                        text,
+                        shifted_key: .None,
+                        base_layout_key: .None,
+                    }))
+                }
+            }
+        }
+        .KeyUp { key } => {
+            if mods.super_key {
+                return .None
+            }
+            let .Some((vt_key, _)) = ui_key_to_vt(key) else {
+                return .None
+            }
+            .Some(.Key(vt.KeyEvent {
+                key: vt_key,
+                mods,
+                action: .Release,
+                text: "",
+                shifted_key: .None,
+                base_layout_key: .None,
+            }))
+        }
+        .Text { text } => {
+            if text.is_empty() {
+                .None
+            } else {
+                .Some(.Commit { text: text.clone(), composed: false, repeat: false })
+            }
+        }
+        .Composing { text, caret } => .Some(.Preedit { text: text.clone(), cursor: caret })
+        .Focus => .Some(.Focus(true))
+        .Blur => .Some(.Focus(false))
+        _ => .None
+    }
+}
+
+pub fn draw_terminals_view(s: desktop.state.AppState, p: desktop.theme.Palette, mut v: ui.View<Msg>) {
+    let bar_bg = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.surface)),
+        pad: ui.Insets {
+            left: if s.sidebar.collapsed { COLLAPSED_BAR_LEFT_PAD } else { 12.0 },
+            top: 0.0,
+            right: 12.0,
+            bottom: 0.0,
+            specified: true,
+        },
+    })
+    let sep_st = v.style(ui.Style { bg: .Some(desktop.theme.color_of(p.hairline)) })
+    let term_bg = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.terminal_bg)),
+        pad: ui.Insets.xy(16.0, 14.0),
+        clip_children: true,
+    })
+    let term_inner_bg = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.terminal_bg)),
+        radius: 6.0,
+        clip_children: true,
+    })
+    let picker_card_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.popover)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 12.0,
+        shadow_blur: 18.0,
+        shadow_dy: 6.0,
+        shadow_alpha: if p.mode == .Dark { 0.35 } else { 0.1 },
+        pad: ui.Insets.all(14.0),
+    })
+    let lbl_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(11.5, ui.FACE_MEDIUM, 1.3),
+    })
+    let _btn_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        radius: 7.0,
+        pad: ui.Insets.xy(12.0, 6.0),
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.25),
+    })
+    let primary_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.text)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(14.0, 6.0),
+        color: .Some(desktop.theme.color_of(p.text_on)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.25),
+    })
+    let close_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.transparent)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_3)),
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        corners: .Circle,
+        pad: ui.Insets.xy(4.0, 1.0),
+        font: ui_font(11.0, ui.FACE_MEDIUM, 1.0),
+    })
+    let empty_title_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.terminal_text)),
+        font: ui_font(16.0, ui.FACE_SEMIBOLD, 1.3),
+    })
+    let empty_sub_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.terminal_text_muted)),
+        font: ui_font(13.0, ui.FACE_REGULAR, 1.4),
+    })
+    let ic_fb = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(13.0, ui.FACE_MEDIUM, 1.0),
+    })
+
+    // Borrow active tab by index instead of cloning the whole TerminalTabItem every frame.
+    let active_tab_ix: Option<u64> = match s.terminals.active_terminal_id {
+        .Some(aid) => s.terminal_tab_index(aid)
+        .None => if !s.terminals.tabs.is_empty() { .Some(0u64) } else { .None }
+    }
+
+    let term_rev = s.terminals.rev * 3u64 + s.sidebar.rev * 7u64 + s.settings.rev * 13u64 + (if p.mode == .Dark { 53u64 } else { 0u64 })
+    v.col_rev("terminals_root", term_rev, ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        // Tab bar (compact short titles, green dot only while running, exit badge when exited, overflow-safe)
+        v.row("term_tabbar", ui.Box { w: .Fill, h: .Fixed { pt: TERM_BAR_H }, gap: 6.0, align: .Center, style: bar_bg }) { mut v =>
+            v.scroll("term_tabs_scroll", ui.Box { w: .Fill, h: .Fixed { pt: TERM_BAR_H }, gap: 6.0, align: .Center }) { mut v =>
+                v.row("term_tabs_row", ui.Box { w: .Hug, h: .Fixed { pt: TERM_BAR_H }, gap: 6.0, align: .Center }) { mut v =>
+                    for i in 0..s.terminals.tabs.len() {
+                        let is_active = active_tab_ix == .Some(i)
+                        let is_running = s.terminals.tabs[i].connected
+                        let tab_st = v.style(ui.Style {
+                            bg: .Some(desktop.theme.color_of(if is_active { p.fill_2 } else { p.transparent })),
+                            hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+                            radius: 9.0,
+                            pad: ui.Insets.xy(11.0, 6.0),
+                        })
+                        let txt_st = v.style(ui.Style {
+                            color: .Some(if is_active { desktop.theme.color_of(p.text) } else { desktop.theme.color_of(p.text_3) }),
+                            font: ui_font(12.5, if is_active { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, 1.2),
+                        })
+                        let dot_st = v.style(ui.Style {
+                            bg: .Some(desktop.theme.color_of(p.success)),
+                            corners: .Circle,
+                        })
+                        let exit_st = v.style(ui.Style {
+                            color: .Some(desktop.theme.color_of(p.text_4)),
+                            font: ui_font(10.5, ui.FACE_MONO, 1.0),
+                        })
+                        let tid = s.terminals.tabs[i].tab_id.clone()
+                        let tkey = "ttab_$tid"
+                        v.row(tkey, ui.Box { w: .Hug, h: .Hug, gap: 7.0, align: .Center, style: tab_st }) { mut v =>
+                            v.on_click(.SelectTerminalTab { tab_id: tid.clone() })
+                            if is_running {
+                                v.rect("${tkey}_dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot_st })
+                            } else {
+                                v.text("${tkey}_exit", "○", exit_st)
+                            }
+                            v.text("${tkey}_lbl", terminal_tab_label(s, i), txt_st)
+                            if is_active {
+                                v.button_styled("${tkey}_close", "×", close_st, .CloseTerminalTab { tab_id: tid.clone() })
+                            }
+                        }
+                    }
+                    draw_icon_btn(mut v, "term_add_btn", 28.0, 14.0, s.atlas.plus, "+", s.terminals.picker_open, p, .ToggleTerminalPicker)
+                }
+            }
+            if active_tab_ix is .Some(aix) {
+                let mname = s.machine_name(s.terminals.tabs[aix].machine_id)
+                v.text("term_active_meta", "$mname · ${s.terminals.tabs[aix].cwd}", lbl_st)
+            }
+        }
+        v.rect("term_bar_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+
+        if active_tab_ix is .Some(aix) {
+            let active_mid = s.terminals.tabs[aix].machine_id.clone()
+            let active_machine_offline = s.is_machine_offline(active_mid)
+            if active_machine_offline || !s.terminals.tabs[aix].connected {
+                let notice_bg = v.style(ui.Style {
+                    bg: .Some(desktop.theme.color_of(p.fill_1)),
+                    pad: ui.Insets.xy(14.0, 7.0),
+                })
+                let notice_dot_st = v.style(ui.Style {
+                    bg: .Some(desktop.theme.color_of(p.waiting)),
+                    corners: .Circle,
+                })
+                let notice_txt_st = v.style(ui.Style {
+                    color: .Some(desktop.theme.color_of(p.text_2)),
+                    font: ui_font(12.0, ui.FACE_MEDIUM, 1.25),
+                })
+                let notice_msg = if active_machine_offline {
+                    let mname = s.machine_name(active_mid)
+                    "$mname is offline — stream disconnected. Keystrokes are not buffered or replayed."
+                } else {
+                    "Terminal stream disconnected — keystrokes are not buffered or replayed."
+                }
+                v.row("term_disconnected_bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: notice_bg }) { mut v =>
+                    v.rect("term_disconnected_dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: notice_dot_st })
+                    v.text("term_disconnected_txt", notice_msg, notice_txt_st)
+                }
+                v.rect("term_disconnected_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+            }
+        }
+
+        // Main dark terminal surface wrapping ui.terminal.view_pane + interactive on_input + optional '+' picker overlay
+        v.stack("term_body_stack", ui.Box { w: .Fill, h: .Fill, style: term_bg }) { mut v =>
+            match active_tab_ix {
+                .Some(aix) => {
+                    let active_tid = s.terminals.tabs[aix].tab_id.clone()
+                    let active_rows = if s.terminals.tabs[aix].rows > 0u16 { s.terminals.tabs[aix].rows.to_u64() } else { 28u64 }
+                    let active_cols = if s.terminals.tabs[aix].cols > 0u16 { s.terminals.tabs[aix].cols.to_u64() } else { 108u64 }
+                    match s.terminal_pane_index(active_tid) {
+                        .Some(pix) => {
+                            let metrics = ui.terminal.CellMetrics.default_mono()
+                            let grid_size = vt.GridSize.new(active_rows, active_cols)
+                            v.col("term_pane_host", ui.Box { w: .Fill, h: .Fill, style: term_inner_bg }) { mut v =>
+                                ui.terminal.view_pane(s.terminals.panes[pix].pane, mut v)
+                            }
+                            v.on_input(|move ev| {
+                                let w_pt = ev.rect.w
+                                let h_pt = ev.rect.h
+                                let t_ns = ev.time_ns
+                                match translate_ui_input_to_pane_input(ev, metrics, grid_size) {
+                                    .Some(input) => ui.Reply.Send(Msg.TerminalInput {
+                                        tab_id: active_tid.clone(),
+                                        input,
+                                        width_pt: w_pt,
+                                        height_pt: h_pt,
+                                        time_ns: t_ns,
+                                    })
+                                    .None => ui.Reply.Pass
+                                }
+                            })
+                        }
+                        .None => {
+                            v.col("term_empty_state", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
+                                v.text("term_initializing", "Starting terminal session...", empty_sub_st)
+                            }
+                        }
+                    }
+                }
+                .None => {
+                    v.col("term_empty_state", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
+                        desktop.theme.draw_icon(mut v, "term_empty_ic", 26.0, s.atlas.terminal, ">_", ic_fb)
+                        v.text("term_empty_title", "No terminals open", empty_title_st)
+                        v.text("term_empty_sub", "Open an owner shell on This Mac or any configured SSH machine. Workers never appear here.", empty_sub_st)
+                        v.button_styled("term_empty_new", "+ New terminal", primary_st, .ToggleTerminalPicker)
+                    }
+                }
+            }
+
+            // '+' picker popover floats on root_stack so it dismisses cleanly on outside click / Esc.
+            let _ = picker_card_st
+        }
+    }
+}

@@ -1,0 +1,334 @@
+/// Live desktop <-> daemon Unix socket contract tests against `out/forjar-botsd serve`.
+/// Verifies handshake Snapshot delivery, non-blocking `read_available()`, full RPC DTO round-trips
+/// (`bot.create`, `chat.create`, `ticket.create`, `wake.create`), and reconnect Snapshot hydration.
+/// Without the binary they return early, unless `FORJAR_REQUIRE_LIVE` is set (`./scripts/check`).
+namespace desktop.hosts
+
+const LIVE_DAEMON_REL: str = "out/forjar-botsd"
+const LIVE_DAEMON_WAIT_MS: u64 = 3000u64
+const LIVE_DAEMON_STEP_MS: u64 = 25u64
+const LIVE_DAEMON_STOP_NS: u64 = 500_000_000u64
+
+@derive(std.Json, std.Eq, std.Show)
+struct LiveCreatedBotResp {
+    pub bot: protocol.BotDto
+    pub home_chat_id: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct LiveCreatedWakeResp {
+    pub wake: protocol.WakeDto
+}
+
+priv fn live_daemon_required() -> bool needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("FORJAR_REQUIRE_LIVE") is .Some(_)
+}
+
+priv fn wait_for_socket(sock_path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let waited: u64 = 0u64
+    while waited < LIVE_DAEMON_WAIT_MS {
+        let ok = std.sys.Fs.exists(sock_path) catch {
+            std.sys.IoError { .. } => false
+        }
+        if ok {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: (LIVE_DAEMON_STEP_MS * 1_000_000u64).to_i64() })
+        waited += LIVE_DAEMON_STEP_MS
+    }
+    false
+}
+
+priv fn wait_for_snapshot(
+    mut link: LocalSocketLink,
+) -> Option<protocol.Snapshot> needs { std.sys.Net, std.sys.Clock } {
+    let waited: u64 = 0u64
+    while waited < 1000u64 {
+        let _ = link.read_available()
+        let snaps = link.take_snapshots()
+        if !snaps.is_empty() {
+            return .Some(snaps[0].clone())
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+        waited += 10u64
+    }
+    .None
+}
+
+priv fn stop_daemon_child(move child: std.sys.IoChild) needs { std.sys.Process } {
+    let pid = child.pid()
+    send_pgid_signal(pid, "-TERM")
+    let exited = try {
+        child.wait_within(LIVE_DAEMON_STOP_NS)?.is_some()
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exited {
+        send_pgid_signal(pid, "-KILL")
+    }
+    std.sys.IoChild.abort(move child)
+}
+
+test "live daemon handshake yields Welcome and Snapshot and persists RPC DTOs across reconnect" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let bin_exists = std.sys.Fs.exists(LIVE_DAEMON_REL) catch {
+            std.sys.IoError { .. } => false
+        }
+        if !bin_exists {
+            assert !live_daemon_required()
+            return
+        }
+        let home_tmp = std.r#test.TempDir.with_prefix("fb-live-home-")?
+        defer std.r#test.TempDir.close_quiet(move home_tmp)
+        let sock_tmp = std.r#test.TempDir.new_in("/tmp", "fbl-")?
+        defer std.r#test.TempDir.close_quiet(move sock_tmp)
+        let sock_path = "${sock_tmp.path()}/d.sock"
+        let home_dir = home_tmp.path()
+
+        let env_pairs: Vec<str> = [
+            "FORJAR_HOME=$home_dir",
+            "FORJAR_SOCK=$sock_path",
+            "PATH=/usr/bin:/bin",
+        ]
+        let cmd = std.sys.Command {
+            program: LIVE_DAEMON_REL,
+            args: ["serve"],
+            cwd: "",
+            env: .Some(env_pairs),
+            stdout: .Null,
+            stderr: .Null,
+            timeout_ns: 0u64,
+            raw_win_args: .None,
+        }
+        let opts = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: false,
+        }
+        let daemon_child = std.sys.spawn_io(cmd, opts)?
+        defer stop_daemon_child(move daemon_child)
+
+        assert wait_for_socket(sock_path)
+
+        let link = LocalSocketLink.new(sock_path)
+        defer LocalSocketLink.close(move link)
+
+        let welcome = link.connect("desktop-live-contract", 0u64)?
+        assert welcome.protocol_version == protocol.PROTOCOL_VERSION
+        assert link.raw_fd() is .Some(_)
+        // Initial Snapshot arrives as followup frame after Welcome; read_available must stay non-blocking.
+        assert wait_for_snapshot(mut link) is .Some(_)
+        assert link.read_available()
+
+        // bot.create
+        let bot_params = protocol.CreateBotParams {
+            bot_id: .Some("bot-live-1"),
+            name: "Forge",
+            role: "Engineer",
+            engine: "claude",
+            permission: "ask",
+        }
+        let bot_resp = link.rpc(protocol.METHOD_BOT_CREATE, std.json.encode(bot_params))?
+        assert bot_resp.ok
+        let created_bot = std.json.decode<LiveCreatedBotResp>(bot_resp.result_json)?
+        assert created_bot.bot.bot_id == "bot-live-1"
+        assert !created_bot.home_chat_id.is_empty()
+
+        // chat.create
+        let chat_params = protocol.CreateChatParams {
+            chat_id: .Some("chat-live-1"),
+            bot_id: "bot-live-1",
+            title: "Live Contract Chat",
+        }
+        let chat_resp = link.rpc(protocol.METHOD_CHAT_CREATE, std.json.encode(chat_params))?
+        assert chat_resp.ok
+        let created_chat = std.json.decode<protocol.ChatDto>(chat_resp.result_json)?
+        assert created_chat.chat_id == "chat-live-1"
+
+        // ticket.create
+        let ticket_params = protocol.CreateTicketParams {
+            ticket_id: .Some("tkt-live-1"),
+            bot_id: "bot-live-1",
+            chat_id: .Some("chat-live-1"),
+            title: "Verify live snapshot",
+            brief: "Contract check",
+            status: "todo",
+            priority: "high",
+            project: "Forjar",
+            key_prefix: "FB",
+            created_by_kind: "owner",
+            created_by_name: "You",
+        }
+        let ticket_resp = link.rpc(protocol.METHOD_TICKET_CREATE, std.json.encode(ticket_params))?
+        assert ticket_resp.ok
+        let created_ticket = std.json.decode<protocol.TicketDto>(ticket_resp.result_json)?
+        assert created_ticket.ticket_id == "tkt-live-1"
+
+        // wake.create
+        let wake_params = protocol.CreateWakeParams {
+            wake_id: .Some("wake-live-1"),
+            bot_id: "bot-live-1",
+            chat_id: .Some("chat-live-1"),
+            ticket_id: .Some("tkt-live-1"),
+            name: "Daily check",
+            kind: "cron",
+            config_json: "{\"expr\":\"0 9 * * *\"}",
+            prompt: "Check ticket progress",
+        }
+        let wake_resp = link.rpc(protocol.METHOD_WAKE_CREATE, std.json.encode(wake_params))?
+        assert wake_resp.ok
+        let created_wake = std.json.decode<LiveCreatedWakeResp>(wake_resp.result_json)?
+        assert created_wake.wake.wake_id == "wake-live-1"
+
+        // Disconnect and reconnect with since_seq = 0 -> Snapshot must contain all 4 entities.
+        link.disconnect()
+        assert link.raw_fd() is .None
+        let _ = link.connect("desktop-live-contract", 0u64)?
+        let .Some(snap) = wait_for_snapshot(mut link) else {
+            assert false
+            return
+        }
+        let bots = std.json.decode<Vec<protocol.BotDto>>(snap.bots_json)?
+        let chats = std.json.decode<Vec<protocol.ChatDto>>(snap.chats_json)?
+        let tickets = std.json.decode<Vec<protocol.TicketDto>>(snap.tickets_json)?
+        let wakes = std.json.decode<Vec<protocol.WakeDto>>(snap.wakes_json)?
+        assert bots.len() == 1u64 && bots[0].bot_id == "bot-live-1"
+        assert chats.len() >= 2u64
+        assert tickets.len() == 1u64 && tickets[0].ticket_id == "tkt-live-1"
+        assert wakes.len() == 1u64 && wakes[0].wake_id == "wake-live-1"
+    }
+}
+
+priv fn wait_for_events_since(
+    mut link: LocalSocketLink,
+    expected_count: u64,
+) -> Vec<protocol.EventEnvelope> needs { std.sys.Net, std.sys.Clock } {
+    let collected: Vec<protocol.EventEnvelope> = []
+    let waited: u64 = 0u64
+    while waited < 1000u64 {
+        let _ = link.read_available()
+        let batch = link.take_events()
+        for ev in batch {
+            collected.push(ev.clone())
+        }
+        if collected.len() >= expected_count {
+            return move collected
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 })
+        waited += 5u64
+    }
+    move collected
+}
+
+test "live daemon incremental reconnect replays every missed event across 100 disconnect cycles" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let bin_exists = std.sys.Fs.exists(LIVE_DAEMON_REL) catch {
+            std.sys.IoError { .. } => false
+        }
+        if !bin_exists {
+            assert !live_daemon_required()
+            return
+        }
+        let home_tmp = std.r#test.TempDir.with_prefix("fb-live-inc-")?
+        defer std.r#test.TempDir.close_quiet(move home_tmp)
+        let sock_tmp = std.r#test.TempDir.new_in("/tmp", "fbi-")?
+        defer std.r#test.TempDir.close_quiet(move sock_tmp)
+        let sock_path = "${sock_tmp.path()}/d.sock"
+        let home_dir = home_tmp.path()
+
+        let env_pairs: Vec<str> = [
+            "FORJAR_HOME=$home_dir",
+            "FORJAR_SOCK=$sock_path",
+            "PATH=/usr/bin:/bin",
+        ]
+        let cmd = std.sys.Command {
+            program: LIVE_DAEMON_REL,
+            args: ["serve"],
+            cwd: "",
+            env: .Some(env_pairs),
+            stdout: .Null,
+            stderr: .Null,
+            timeout_ns: 0u64,
+            raw_win_args: .None,
+        }
+        let opts = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: false,
+        }
+        let daemon_child = std.sys.spawn_io(cmd, opts)?
+        defer stop_daemon_child(move daemon_child)
+
+        assert wait_for_socket(sock_path)
+
+        let writer = LocalSocketLink.new(sock_path)
+        defer LocalSocketLink.close(move writer)
+        let _ = writer.connect("desktop-writer", 0u64)?
+        assert wait_for_snapshot(mut writer) is .Some(_)
+
+        let bot_resp = writer.rpc(protocol.METHOD_BOT_CREATE, std.json.encode(protocol.CreateBotParams {
+            bot_id: .Some("bot-inc-1"),
+            name: "Relay",
+            engine: "claude",
+            permission: "ask",
+        }))?
+        assert bot_resp.ok
+
+        let reader = LocalSocketLink.new(sock_path)
+        defer LocalSocketLink.close(move reader)
+        let w0 = reader.connect("desktop-reader", 0u64)?
+        let .Some(snap0) = wait_for_snapshot(mut reader) else {
+            assert false
+            return
+        }
+        // connect() sets announced_seq only; last_seq advances strictly when snapshot/events apply.
+        assert reader.announced_seq == w0.current_seq
+        assert reader.last_seq == 0u64
+        let applied_seq = snap0.current_seq
+        reader.record_applied_seq(applied_seq)
+        assert reader.last_seq == applied_seq
+        reader.disconnect()
+
+        let seen_chat_ids: Vec<str> = []
+        let total_cycles: u64 = 100u64
+        for cycle in 1u64..=total_cycles {
+            let cid = "chat-inc-$cycle"
+            let cresp = writer.rpc(protocol.METHOD_CHAT_CREATE, std.json.encode(protocol.CreateChatParams {
+                chat_id: .Some(cid.clone()),
+                bot_id: "bot-inc-1",
+                title: "Cycle $cycle",
+            }))?
+            assert cresp.ok
+
+            // Reconnect strictly with true applied_seq (NOT announced_seq).
+            let wc = reader.connect("desktop-reader", applied_seq)?
+            assert wc.current_seq > applied_seq
+            assert reader.last_seq == applied_seq
+            assert reader.announced_seq >= wc.current_seq
+
+            let replayed = wait_for_events_since(mut reader, 1u64)
+            assert !replayed.is_empty()
+            let got_cycle_chat = false
+            for ev in replayed {
+                assert ev.seq > applied_seq
+                applied_seq = ev.seq
+                reader.record_applied_seq(ev.seq)
+                if ev.event_type == protocol.EVENT_CHAT_CREATED && ev.entity_id == cid {
+                    seen_chat_ids.push(cid.clone())
+                    got_cycle_chat = true
+                }
+            }
+            assert got_cycle_chat
+            assert applied_seq == wc.current_seq
+            assert reader.last_seq == applied_seq
+            reader.disconnect()
+        }
+        assert seen_chat_ids.len() == total_cycles
+    }
+}

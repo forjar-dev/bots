@@ -1,0 +1,525 @@
+/// Unix socket client connection I/O, framing, outbox flushing, and synchronous CLI RPC helper.
+namespace daemon.server
+
+fn accept_client(mut clients: std.SecureMap<i32, Client>, mut poll: std.sys.Poller, listener_fd: i32) needs { std.sys.Unix, std.sys.Poll, std.sys.Net } {
+    let l = std.os.from_raw(listener_fd)
+    let accepted: Option<std.os.Fd> = try {
+        .Some(std.sys.Unix.accept(l)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let _ = std.os.into_raw(move l)
+    let .Some(socket) = move accepted else { return }
+    let ready: bool = try {
+        std.sys.Net.set_nonblocking(socket, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ready {
+        std.sys.Net.close_quiet(move socket)
+        return
+    }
+    let fd = std.os.into_raw(move socket)
+    let watched: bool = try {
+        std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: fd.to_u64() + CLIENT_TOKENS }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    clients.insert(fd, Client { fd, gone: !watched })
+}
+
+fn serve_client(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut terminals: Vec<daemon.terminals.OwnerTerminal>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    ev: std.sys.PollEvent,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, pty.PtySys, std.os.Libc } {
+    let fd = (ev.token.raw - CLIENT_TOKENS).to_i32()
+    let .Some(c) = state.clients.remove(fd) else { return }
+    if ev.writable {
+        flush_client(mut c, mut poll)
+    }
+    let frames: Vec<protocol.Frame> = []
+    if (ev.readable || ev.hangup || ev.error) && !c.gone {
+        read_frames(mut c, mut poll, mut frames)
+    }
+    state.clients.insert(fd, move c)
+    for frame in frames {
+        let should_stop = handle_frame(mut state, mut children, mut terminals, mut db, mut poll, fd, frame)
+        if should_stop {
+            state.quitting = true
+            break
+        }
+    }
+}
+
+fn read_frames(mut c: Client, mut poll: std.sys.Poller, mut out: Vec<protocol.Frame>) needs { std.sys.Poll, std.sys.Net } {
+    let chunk = std.bytes.Bytes.with_capacity(READ_CHUNK_BYTES)
+    let f = std.os.from_raw(c.fd)
+    let max_buf = protocol.HEADER_LEN + protocol.MAX_FRAME_LEN
+    while !c.gone && c.decoder.buffered_len() <= max_buf {
+        chunk.clear()
+        let stop = false
+        try {
+            let n = std.sys.Net.recv_upto(f, mut chunk, READ_CHUNK_BYTES)?
+            if n == 0 {
+                c.gone = true
+                stop = true
+            } else {
+                c.decoder.push(chunk.view_of())
+            }
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) {
+                    c.gone = true
+                }
+                stop = true
+            }
+        }
+        if stop {
+            break
+        }
+    }
+    let _ = std.os.into_raw(move f)
+    while !c.gone {
+        let decoded: Option<protocol.Frame> = try {
+            c.decoder.next()?
+        } catch {
+            protocol.InvalidFrameError { reason } => {
+                queue_response(mut c, mut poll, protocol.RpcResponse.failure("", protocol.ERR_INVALID_FRAME, reason))
+                c.gone = true
+                return
+            }
+        }
+        match move decoded {
+            .Some(frame) => out.push(move frame)
+            .None => break
+        }
+    }
+    if c.decoder.buffered_len() > max_buf {
+        c.gone = true
+    }
+}
+
+/// One request is one unit of work: its events leave together, in `seq` order, after the response.
+fn handle_frame(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut terminals: Vec<daemon.terminals.OwnerTerminal>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    fd: i32,
+    frame: protocol.Frame,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, pty.PtySys, std.os.Libc } {
+    let should_stop = process_frame(mut state, mut children, mut terminals, mut db, mut poll, fd, frame)
+    flush_events(mut state, mut poll)
+    should_stop
+}
+
+fn process_frame(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut terminals: Vec<daemon.terminals.OwnerTerminal>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    fd: i32,
+    frame: protocol.Frame,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, pty.PtySys, std.os.Libc } {
+    // Waiting transcript is stored before a request can append after it (`chat.send`).
+    if frame.kind == .ControlJson && !state.deferred.is_empty() {
+        retry_deferred_writes(mut state, mut children, mut db, mut poll)
+    }
+    let .Some(c) = state.clients.remove(fd) else { return false }
+    if c.gone {
+        state.clients.insert(fd, move c)
+        return false
+    }
+    if frame.kind == .TerminalBytes {
+        if !c.greeted {
+            queue_response(mut c, mut poll, protocol.RpcResponse.failure("", protocol.ERR_INVALID_FRAME, "client must complete system.hello before sending terminal bytes"))
+            c.gone = true
+            state.clients.insert(fd, move c)
+            return false
+        }
+        state.clients.insert(fd, move c)
+        handle_terminal_bytes_frame(mut state, mut terminals, mut poll, fd, frame.payload.view_of())
+        return false
+    }
+    if frame.kind != .ControlJson {
+        queue_response(mut c, mut poll, protocol.RpcResponse.failure("", protocol.ERR_INVALID_FRAME, "expected ControlJson or TerminalBytes frame"))
+        c.gone = true
+        state.clients.insert(fd, move c)
+        return false
+    }
+    let req_opt: Option<protocol.RpcRequest> = try {
+        .Some(protocol.decode_json_frame<protocol.RpcRequest>(frame)?)
+    } catch {
+        protocol.InvalidFrameError { reason } => {
+            queue_response(mut c, mut poll, protocol.RpcResponse.failure("", protocol.ERR_INVALID_FRAME, reason))
+            c.gone = true
+            state.clients.insert(fd, move c)
+            return false
+        }
+    }
+    let .Some(req) = req_opt else {
+        state.clients.insert(fd, move c)
+        return false
+    }
+    let is_hello = req.method == protocol.METHOD_SYSTEM_HELLO
+    let hello_client_id = if is_hello {
+        let h_opt = std.json.decode<protocol.Hello>(req.params_json) catch {
+            std.json.Bad { .. } => protocol.Hello { protocol_version: 0, client_id: "", since_seq: 0 }
+        }
+        h_opt.client_id
+    } else {
+        ""
+    }
+    let is_terminal_open = req.method == protocol.METHOD_TERMINAL_OPEN
+    let is_terminal_attach = req.method == protocol.METHOD_TERMINAL_ATTACH
+    let is_engine_catalog = req.method == protocol.METHOD_ENGINE_CATALOG
+    state.clients.insert(fd, move c)
+    if is_engine_catalog {
+        handle_engine_catalog_frame(mut state, mut children, mut poll, fd, req)
+        return false
+    }
+    let req_id = req.id.clone()
+    let method = req.method.clone()
+    let dispatched = try {
+        route_request(mut state, mut children, mut terminals, mut db, mut poll, req)?
+    } catch {
+        e => {
+            log_storage_failure(mut db, state.paths, "rpc method=$method", e)
+            plain_result(protocol.RpcResponse.failure(req_id, protocol.ERR_DATABASE, "storage error while handling $method; see daemon.log"))
+        }
+    }
+    if is_hello && dispatched.response.ok {
+        if state.clients.remove(fd) is .Some(mut_c) {
+            mut_c.greeted = true
+            mut_c.client_id = hello_client_id.clone()
+            mut_c.wants_terminal_bytes = !is_cli_or_mcp_client(hello_client_id)
+            state.clients.insert(fd, move mut_c)
+        }
+    } else if (is_terminal_open || is_terminal_attach) && dispatched.response.ok {
+        if state.clients.remove(fd) is .Some(mut_c) {
+            mut_c.wants_terminal_bytes = true
+            state.clients.insert(fd, move mut_c)
+        }
+    }
+    let response = dispatched.response
+    let deferred_action = dispatched.action
+    if deferred_action is .DeliverDecision { approval_id, chat_id, decision_json } {
+        let outcome = try {
+            deliver_decision_to_engine(mut state, mut children, mut db, mut poll, approval_id, decision_json)?
+        } catch {
+            e => {
+                log_storage_failure(mut db, state.paths, "deliver decision method=$method", e)
+                DeliveryOutcome { delivered: false, warning: "The decision was saved but could not be delivered to the engine; see daemon.log." }
+            }
+        }
+        let patched_json = attach_delivery_status(response.result_json, outcome)
+        response = protocol.RpcResponse.success(response.id, patched_json)
+        if !outcome.delivered && !outcome.warning.is_empty() {
+            try {
+                emit_system_notice(mut state, mut db, chat_id, outcome.warning)?
+            } catch {
+                e => log_storage_failure(mut db, state.paths, "delivery notice method=$method", e)
+            }
+        }
+        deferred_action = .None
+    }
+    if state.clients.remove(fd) is .Some(c2) {
+        queue_response(mut c2, mut poll, response)
+        for bytes in dispatched.followups {
+            queue_raw(mut c2, mut poll, bytes.view_of())
+        }
+        state.clients.insert(fd, move c2)
+    }
+    for ev in dispatched.broadcasts {
+        broadcast_event(mut state, ev)
+    }
+    try {
+        if !dispatched.wake_run_id.is_empty() && deferred_action is .SendMessage { chat_id, bot_id, message_id, text } {
+            deliver_wake_run(mut state, mut children, mut db, mut poll, dispatched.wake_run_id, OutboundMessage {
+                chat_id: chat_id.clone(),
+                bot_id: bot_id.clone(),
+                message_id: message_id.clone(),
+                text: text.clone(),
+            })?
+        } else {
+            execute_engine_action(mut state, mut children, mut db, mut poll, deferred_action)?
+        }
+    } catch {
+        e => log_storage_failure(mut db, state.paths, "engine action method=$method", e)
+    }
+    dispatched.should_stop
+}
+
+/// Every fallible RPC route. `handle_frame` turns any storage error from here into a failed response.
+fn route_request(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut terminals: Vec<daemon.terminals.OwnerTerminal>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    req: protocol.RpcRequest,
+) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, pty.PtySys, std.os.Libc } fails { bsqlite.Error } {
+    let is_hello = req.method == protocol.METHOD_SYSTEM_HELLO
+    let is_snapshot = req.method == protocol.METHOD_SYSTEM_SNAPSHOT
+    let is_machine_info = req.method == protocol.METHOD_MACHINE_INFO
+    let is_terminal_rpc = req.method == protocol.METHOD_TERMINAL_OPEN
+        || req.method == protocol.METHOD_TERMINAL_LIST
+        || req.method == protocol.METHOD_TERMINAL_RESIZE
+        || req.method == protocol.METHOD_TERMINAL_CLOSE
+        || req.method == protocol.METHOD_TERMINAL_ATTACH
+    if is_terminal_rpc {
+        handle_terminal_rpc(mut state, mut terminals, mut db, mut poll, req)?
+    } else if is_hello {
+        let terms_json = std.json.encode(list_terminal_infos(state))
+        dispatch_system_hello_with_terminals(mut db, state.machine_name, state.effective_path, terms_json, req)?
+    } else if is_machine_info {
+        let info = build_machine_info_with_terminals_in_path(mut db, state.machine_name, state.terminal_info.len(), state.effective_path)?
+        info.pid = std.os.current_pid()
+        info.socket_path = state.paths.socket()
+        info.home_dir = state.paths.root.clone()
+        plain_result(protocol.RpcResponse.success(req.id, std.json.encode(info)))
+    } else if req.method == protocol.METHOD_TICKET_CLOSE {
+        let decoded_cp: Option<daemon.tickets.CloseTicketParams> = try {
+            .Some(decode_close_ticket_params(req.params_json)?)
+        } catch {
+            BadCloseParams {} => .None
+        }
+        let term_block: Option<(str, str)> = match decoded_cp {
+            .None => .Some((protocol.ERR_INVALID_FRAME, "invalid ticket.close params JSON"))
+            .Some(cp) => {
+                if cp.delete_worktrees {
+                    let ws = daemon.workers.list_workers_for_ticket(mut db, cp.ticket_id)?
+                    let terms = list_terminal_infos(state)
+                    let blocked_msg: Option<(str, str)> = .None
+                    for w in ws {
+                        if w.worktree_path.is_empty() {
+                            continue
+                        }
+                        let wt_prefix = if w.worktree_path.ends_with("/") { w.worktree_path.clone() } else { "${w.worktree_path}/" }
+                        for t in terms {
+                            if t.alive && (t.cwd == w.worktree_path || t.cwd.starts_with(wt_prefix)) {
+                                blocked_msg = .Some((protocol.ERR_INVALID_TICKET_INPUT, "Close owner terminal inside worktree ${w.worktree_path} before deleting it."))
+                                break
+                            }
+                        }
+                        if blocked_msg.is_some() { break }
+                    }
+                    blocked_msg
+                } else {
+                    .None
+                }
+            }
+        }
+        if term_block is .Some((code, msg)) {
+            plain_result(protocol.RpcResponse.failure(req.id, code, msg))
+        } else if decoded_cp is .Some(cp) {
+            let close_now = daemon.storage.now_rfc3339()
+            let was_closed = is_ticket_closed(mut db, cp.ticket_id)?
+            try {
+                // First cancel queued/starting workers and signal active workers in DB.
+                let stopped = daemon.tickets.stop_ticket_workers_only(mut db, state.paths, cp, close_now)?
+                // Before any deletion, every engine of the ticket (idle ones too) must be gone. Runs first: it
+                // needs the pid of each live child to wait for its whole process group.
+                let survivor: Option<str> = if cp.delete_worktrees {
+                    stop_worker_engines_confirmed(mut state, mut children, mut db, mut poll, stopped.workers.view_of())
+                } else {
+                    .None
+                }
+                // Immediately terminate live worker engines BEFORE removing any worktree directory.
+                for wid in stopped.stopped_ids {
+                    stop_live_worker_engine(mut state, mut children, mut db, mut poll, wid)
+                }
+                let kill_dl = std.sys.Clock.now() + daemon.workers.KILL_GRACE_NS
+                for identity in stopped.pending_kills {
+                    state.pending_kills.push(PendingKill {
+                        identity: identity.clone(),
+                        deadline_ns: kill_dl,
+                    })
+                }
+                // Then remove worktrees and close ticket; always preserve prior events.
+                let finalized = if survivor is .Some(wid) {
+                    daemon.tickets.TicketCloseFinalized {
+                        mutated: .None,
+                        events: stopped.events.clone(),
+                        worktree_error: .Some("worker engine is still running; nothing was deleted"),
+                        failed_worker_id: wid.clone(),
+                    }
+                } else {
+                    daemon.tickets.finalize_ticket_close_after_stop(
+                        mut db,
+                        state.paths,
+                        cp,
+                        stopped.workers.view_of(),
+                        stopped.events.view_of(),
+                        close_now,
+                    )?
+                }
+                let close_events: Vec<protocol.EventEnvelope> = finalized.events
+                if finalized.mutated is .Some(closed) {
+                    let closed_events: Vec<protocol.EventEnvelope> = []
+                    for ev in closed.events {
+                        closed_events.push(ev.clone())
+                    }
+                    let paused_wakes = daemon.wakes.pause_pr_watches_for_ticket(mut db, cp.ticket_id, close_now)?
+                    for pm in paused_wakes {
+                        closed_events.push(pm.event.clone())
+                    }
+                    if !was_closed {
+                        for ev in reflect_on_ticket_close(mut db, state.paths, cp.ticket_id, close_now)? {
+                            closed_events.push(ev.clone())
+                        }
+                    }
+                    DispatchResult {
+                        response: protocol.RpcResponse.success(req.id, std.json.encode(closed.ticket)),
+                        followups: [],
+                        broadcasts: with_wake_stats_in_events(mut db, closed_events, close_now)?,
+                        action: .None,
+                        should_stop: false,
+                    }
+                } else {
+                    let err_msg = finalized.worktree_error ?? "failed to safely remove worktree"
+                    DispatchResult {
+                        response: protocol.RpcResponse.failure(req.id, protocol.ERR_TICKET_DIRTY_WORKTREE_MISMATCH, "ticket ${cp.ticket_id} worktree ${finalized.failed_worker_id}: $err_msg"),
+                        followups: [],
+                        broadcasts: close_events,
+                        action: .None,
+                        should_stop: false,
+                    }
+                }
+            } catch {
+                daemon.tickets.TicketNotFoundError { ticket_id } =>
+                    plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TICKET_NOT_FOUND, "ticket not found: $ticket_id"))
+                daemon.tickets.TicketHasActiveWorkersError { ticket_id, active_count } =>
+                    plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TICKET_HAS_ACTIVE_WORKERS, "ticket $ticket_id has $active_count active worker(s); pass stop_workers: true"))
+                daemon.tickets.TicketDirtyWorktreeMismatchError { ticket_id, worker_id, reason } =>
+                    plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TICKET_DIRTY_WORKTREE_MISMATCH, "ticket $ticket_id worktree $worker_id: $reason"))
+                daemon.tickets.InvalidTicketInputError { reason } =>
+                    plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_TICKET_INPUT, reason))
+                err => fail err
+            }
+        } else {
+            plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid ticket.close params JSON"))
+        }
+    } else if is_snapshot {
+        let snap = build_live_snapshot_with_terminals(mut db, std.json.encode(list_terminal_infos(state)))?
+        plain_result(protocol.RpcResponse.success(req.id, std.json.encode(snap)))
+    } else {
+        dispatch_rpc_live(mut state, mut db, req)?
+    }
+}
+
+fn queue_response(mut c: Client, mut poll: std.sys.Poller, resp: protocol.RpcResponse) needs { std.sys.Poll, std.sys.Net } {
+    if try_encode_json(resp) is .Some(bytes) {
+        queue_raw(mut c, mut poll, bytes.view_of())
+    }
+}
+
+fn queue_raw(mut c: Client, mut poll: std.sys.Poller, bytes: [u8]) needs { std.sys.Poll, std.sys.Net } {
+    if c.gone {
+        return
+    }
+    c.outbox.push_bytes(bytes)
+    flush_client(mut c, mut poll)
+}
+
+fn flush_client(mut c: Client, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+    let f = std.os.from_raw(c.fd)
+    try {
+        while c.sent < c.outbox.len() {
+            c.sent += std.sys.Net.send_from(f, c.outbox, c.sent)?
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => if !(kind is .WouldBlock) {
+            c.gone = true
+        }
+    }
+    let _ = std.os.into_raw(move f)
+    if c.sent >= c.outbox.len() {
+        c.outbox.clear()
+        c.sent = 0
+    } else if c.outbox.len() - c.sent > MAX_BACKLOG {
+        c.gone = true
+    }
+    let waiting = c.sent < c.outbox.len()
+    if waiting == c.waiting_for_room || c.gone {
+        return
+    }
+    let interest = std.sys.Interest.of(.Readable)
+    try {
+        std.sys.Poll.modify(
+            mut poll,
+            c.fd,
+            std.sys.Token { raw: c.fd.to_u64() + CLIENT_TOKENS },
+            if waiting { interest.with(.Writable) } else { interest },
+        )?
+        c.waiting_for_room = waiting
+    } catch {
+        std.sys.IoError { .. } => { c.gone = true }
+    }
+}
+
+fn flush_all(mut state: ServerState, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+    let fds: Vec<i32> = [fd for fd in state.clients.keys_view()]
+    for fd in fds {
+        let .Some(c) = state.clients.remove(fd) else { continue }
+        flush_client(mut c, mut poll)
+        state.clients.insert(fd, move c)
+    }
+}
+
+fn close_all_clients(mut state: ServerState, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+    let fds: Vec<i32> = [fd for fd in state.clients.keys_view()]
+    for fd in fds {
+        let _ = state.clients.remove(fd)
+        let _ = daemon.storage.deregister_quiet(mut poll, fd)
+        std.sys.Net.close_quiet(std.os.from_raw(fd))
+    }
+}
+
+fn drop_gone(mut clients: std.SecureMap<i32, Client>, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+    let gone: Vec<i32> = []
+    for fd in clients.keys_view() {
+        if clients.get_view(fd) is .Some(c) && c.gone {
+            gone.push(fd)
+        }
+    }
+    for fd in gone {
+        let _ = clients.remove(fd)
+        let _ = daemon.storage.deregister_quiet(mut poll, fd)
+        std.sys.Net.close_quiet(std.os.from_raw(fd))
+    }
+}
+
+/// Synchronous framed RPC client helper for CLI commands and smoke tests.
+pub fn call_rpc(
+    socket_path: str,
+    req: protocol.RpcRequest,
+) -> protocol.RpcResponse needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError, protocol.InvalidFrameError } {
+    let fd = std.sys.Unix.connect(socket_path)?
+    defer std.sys.Net.close_quiet(move fd)
+    let frame_bytes = protocol.encode_json_frame<protocol.RpcRequest>(req)?
+    std.sys.Net.send(fd, frame_bytes.view_of())?
+
+    let decoder = protocol.FrameDecoder.new()
+    let chunk = std.bytes.Bytes.with_capacity(READ_CHUNK_BYTES)
+    while true {
+        if decoder.next()? is .Some(frame) {
+            return protocol.decode_json_frame<protocol.RpcResponse>(frame)?
+        }
+        chunk.clear()
+        let n = std.sys.Net.recv_upto(fd, mut chunk, READ_CHUNK_BYTES)?
+        if n == 0 {
+            fail protocol.InvalidFrameError { reason: "daemon closed connection before replying" }
+        }
+        decoder.push(chunk.view_of())
+    }
+    fail protocol.InvalidFrameError { reason: "unreachable" }
+}

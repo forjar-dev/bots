@@ -1,0 +1,299 @@
+/// Verifiable wake run history (`wake_runs`): one row per occurrence, deduplicated by
+/// `UNIQUE (wake_id, occurrence_key)`, plus bounded cron catch-up.
+namespace daemon.wakes
+
+const WAKE_RUN_COLUMNS: str = "run_id, wake_id, occurrence_key, status, started_at, finished_at, ticket_id, chat_id, summary, failure_reason"
+const MAX_WAKE_RUN_TEXT_BYTES: u64 = 2_000
+const DEFAULT_WAKE_RUNS_LIMIT: i64 = 20
+const MAX_WAKE_RUNS_LIMIT: i64 = 200
+const SEVEN_DAYS_NS: i64 = 604_800_000_000_000
+const INTERRUPTED_REASON: str = "daemon_restarted_while_running"
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WakeRun {
+    pub run_id: str
+    pub wake_id: str
+    pub occurrence_key: str
+    pub status: str = "running"
+    pub started_at: str = ""
+    pub finished_at: str = ""
+    pub ticket_id: str = ""
+    pub chat_id: str = ""
+    pub summary: str = ""
+    pub failure_reason: str = ""
+}
+
+@derive(std.Eq, std.Show)
+pub enum WakeRunStart {
+    AlreadyRecorded
+    Started(WakeRun)
+}
+
+@derive(std.Eq, std.Show)
+pub struct WakeRunFinished {
+    pub run: WakeRun
+    pub event: protocol.EventEnvelope
+}
+
+@derive(std.Eq, std.Show)
+pub struct WakeRunNotFoundError {
+    pub run_id: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct WakeRunAlreadyFinishedError {
+    pub run_id: str
+    pub status: str
+}
+
+fn wake_run_from_row(rows: bsqlite.RowSet, i: u64) -> WakeRun {
+    WakeRun {
+        run_id: daemon.storage.cell_text(rows, i, 0),
+        wake_id: daemon.storage.cell_text(rows, i, 1),
+        occurrence_key: daemon.storage.cell_text(rows, i, 2),
+        status: daemon.storage.cell_text(rows, i, 3),
+        started_at: daemon.storage.cell_text(rows, i, 4),
+        finished_at: daemon.storage.cell_text(rows, i, 5),
+        ticket_id: daemon.storage.cell_text(rows, i, 6),
+        chat_id: daemon.storage.cell_text(rows, i, 7),
+        summary: daemon.storage.cell_text(rows, i, 8),
+        failure_reason: daemon.storage.cell_text(rows, i, 9),
+    }
+}
+
+pub struct NewWakeRun {
+    pub run_id: str
+    pub wake_id: str
+    pub occurrence_key: str
+    pub started_at: str
+    pub ticket_id: str = ""
+    pub chat_id: str = ""
+}
+
+/// Inserts a `running` run inside the caller's transaction, unless that occurrence was already recorded.
+pub fn record_wake_run_start_in_tx(
+    mut db: bsqlite.Database,
+    start: NewWakeRun,
+) -> WakeRunStart needs { std.sys.Fs } fails { bsqlite.Error } {
+    let dup = db.query_params(
+        "SELECT run_id FROM wake_runs WHERE wake_id = ?1 AND occurrence_key = ?2 LIMIT 1",
+        [daemon.storage.text(start.wake_id), daemon.storage.text(start.occurrence_key)],
+    )?
+    if dup.len() > 0 {
+        return .AlreadyRecorded
+    }
+    let _ = db.exec_params(
+        "INSERT INTO wake_runs ($WAKE_RUN_COLUMNS) VALUES (?1, ?2, ?3, 'running', ?4, NULL, ?5, ?6, '', '')",
+        [
+            daemon.storage.text(start.run_id),
+            daemon.storage.text(start.wake_id),
+            daemon.storage.text(start.occurrence_key),
+            daemon.storage.text(start.started_at),
+            daemon.storage.text(start.ticket_id),
+            daemon.storage.text(start.chat_id),
+        ],
+    )?
+    .Started(WakeRun {
+        run_id: start.run_id.clone(),
+        wake_id: start.wake_id.clone(),
+        occurrence_key: start.occurrence_key.clone(),
+        started_at: start.started_at.clone(),
+        ticket_id: start.ticket_id.clone(),
+        chat_id: start.chat_id.clone(),
+    })
+}
+
+fn bounded_run_text(text: str) -> str {
+    if text.len() <= MAX_WAKE_RUN_TEXT_BYTES {
+        return text.clone()
+    }
+    text[0..text.floor_char_boundary(MAX_WAKE_RUN_TEXT_BYTES)].clone()
+}
+
+/// Final state of a run: `status` is `succeeded | failed | uncertain | skipped`.
+pub struct WakeRunOutcome {
+    pub run_id: str
+    pub status: str
+    pub finished_at: str
+    pub summary: str = ""
+    pub failure_reason: str = ""
+}
+
+/// `running -> outcome.status` plus its `forjar.wakes.run.updated` event, inside the caller's transaction.
+fn finish_wake_run_in_tx(
+    mut db: bsqlite.Database,
+    outcome: WakeRunOutcome,
+) -> WakeRunFinished needs { std.sys.Fs } fails { WakeRunNotFoundError, WakeRunAlreadyFinishedError, bsqlite.Error } {
+    let affected = db.exec_params(
+        "UPDATE wake_runs SET status = ?1, finished_at = ?2, summary = ?3, failure_reason = ?4 WHERE run_id = ?5 AND status = 'running'",
+        [
+            daemon.storage.text(outcome.status),
+            daemon.storage.text(outcome.finished_at),
+            daemon.storage.text(bounded_run_text(outcome.summary)),
+            daemon.storage.text(bounded_run_text(outcome.failure_reason)),
+            daemon.storage.text(outcome.run_id),
+        ],
+    )?
+    let rows = db.query_params(
+        "SELECT $WAKE_RUN_COLUMNS FROM wake_runs WHERE run_id = ?1 LIMIT 1",
+        [daemon.storage.text(outcome.run_id)],
+    )?
+    if rows.len() == 0 {
+        fail WakeRunNotFoundError { run_id: outcome.run_id.clone() }
+    }
+    let run = wake_run_from_row(rows, 0)
+    if affected != 1 {
+        fail WakeRunAlreadyFinishedError { run_id: run.run_id.clone(), status: run.status.clone() }
+    }
+    let payload = std.json.encode(run)
+    let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+        event_type: protocol.EVENT_WAKE_RUN_UPDATED,
+        entity_id: run.wake_id.clone(),
+        occurred_on: outcome.finished_at.clone(),
+        payload_json: payload.clone(),
+    })?
+    let event = protocol.EventEnvelope {
+        seq,
+        event_type: protocol.EVENT_WAKE_RUN_UPDATED,
+        entity_id: run.wake_id.clone(),
+        occurred_on: outcome.finished_at.clone(),
+        payload_json: payload,
+    }
+    WakeRunFinished { run, event }
+}
+
+/// Closes a `running` run as `succeeded | failed | uncertain | skipped`. Must be called outside a transaction.
+pub fn finish_wake_run(
+    mut db: bsqlite.Database,
+    outcome: WakeRunOutcome,
+) -> WakeRunFinished needs { std.sys.Fs } fails { WakeRunNotFoundError, WakeRunAlreadyFinishedError, InvalidWakeInputError, bsqlite.Error } {
+    match outcome.status {
+        "succeeded" | "failed" | "uncertain" | "skipped" => {}
+        _ => fail InvalidWakeInputError { reason: "invalid final wake run status '${outcome.status}' (expected succeeded|failed|uncertain|skipped)" }
+    }
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    defer daemon.storage.rollback_quiet(mut db)
+    let finished = finish_wake_run_in_tx(mut db, outcome)?
+    let _ = db.exec("COMMIT;")?
+    finished
+}
+
+/// Newest first; `limit <= 0` means 20, capped at 200.
+pub fn list_wake_runs(mut db: bsqlite.Database, wake_id: str, limit: i64) -> Vec<WakeRun> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let bounded = if limit <= 0 { DEFAULT_WAKE_RUNS_LIMIT } else { std.num.min(limit, MAX_WAKE_RUNS_LIMIT) }
+    let rows = db.query_params(
+        "SELECT $WAKE_RUN_COLUMNS FROM wake_runs WHERE wake_id = ?1 ORDER BY started_at DESC, run_id DESC LIMIT ?2",
+        [daemon.storage.text(wake_id), daemon.storage.int(bounded)],
+    )?
+    let out: Vec<WakeRun> = []
+    for i in 0..rows.len() {
+        out.push(wake_run_from_row(rows, i))
+    }
+    out
+}
+
+/// `failed` runs started at or after `since_iso` (`uncertain` ones are not counted as failures).
+pub fn count_failed_wake_runs_since(mut db: bsqlite.Database, wake_id: str, since_iso: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT COUNT(*) FROM wake_runs WHERE wake_id = ?1 AND status = 'failed' AND started_at >= ?2",
+        [daemon.storage.text(wake_id), daemon.storage.text(since_iso)],
+    )?
+    daemon.storage.cell_u64(rows, 0, 0).to_i64()
+}
+
+/// Finish time of the latest `succeeded` run, or `""`.
+pub fn last_success_wake_run_at(mut db: bsqlite.Database, wake_id: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT COALESCE(MAX(finished_at), '') FROM wake_runs WHERE wake_id = ?1 AND status = 'succeeded'",
+        [daemon.storage.text(wake_id)],
+    )?
+    daemon.storage.cell_text(rows, 0, 0)
+}
+
+/// Fills `failed_7d_count` and `last_success_at` from `wake_runs` for the wakes sent to clients.
+pub fn with_run_stats(mut db: bsqlite.Database, wakes: Vec<Wake>, now: str) -> Vec<Wake> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let since = format_ns_rfc3339(parse_now_ns(now) - SEVEN_DAYS_NS)
+    let out: Vec<Wake> = []
+    for wake in wakes {
+        let next = wake.clone()
+        next.failed_7d_count = count_failed_wake_runs_since(mut db, wake.wake_id, since)?
+        next.last_success_at = last_success_wake_run_at(mut db, wake.wake_id)?
+        out.push(next)
+    }
+    out
+}
+
+/// Daemon startup: a run still `running` was interrupted; the owner must inspect it (never retried silently).
+pub fn mark_interrupted_wake_runs_uncertain(mut db: bsqlite.Database, now: str) -> Vec<WakeRunFinished> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    defer daemon.storage.rollback_quiet(mut db)
+    let rows = db.query("SELECT run_id FROM wake_runs WHERE status = 'running' ORDER BY started_at ASC, run_id ASC")?
+    let out: Vec<WakeRunFinished> = []
+    for i in 0..rows.len() {
+        let finished: Option<WakeRunFinished> = try {
+            .Some(finish_wake_run_in_tx(mut db, WakeRunOutcome {
+                run_id: daemon.storage.cell_text(rows, i, 0),
+                status: "uncertain",
+                finished_at: now.clone(),
+                summary: "",
+                failure_reason: INTERRUPTED_REASON,
+            })?)
+        } catch {
+            WakeRunNotFoundError { .. } | WakeRunAlreadyFinishedError { .. } => .None
+            _ => ?
+        }
+        if finished is .Some(f) {
+            out.push(f)
+        }
+    }
+    let _ = db.exec("COMMIT;")?
+    out
+}
+
+/// Latest scheduled occurrence of a due `cron` wake at `now`, or `.None` when it is not due. However many
+/// windows were missed (machine asleep), this yields exactly one occurrence, so catch-up never bursts.
+pub fn bounded_cron_occurrence(wake: Wake, now: str) -> Option<str> {
+    if wake.kind != "cron" {
+        return .None
+    }
+    let .Some(due_str) = wake.next_run_at else { return .None }
+    let due_ns = parse_now_ns(due_str)
+    let now_ns = parse_now_ns(now)
+    if due_ns <= 0 || due_ns > now_ns {
+        return .None
+    }
+    let doc = std.json.decode<std.json.Value>(wake.config_json) catch {
+        std.json.Bad { .. } => return .Some(format_ns_rfc3339(due_ns))
+    }
+    let expr = json_get_str(doc, "expr") ?? (json_get_str(doc, "cron") ?? "")
+    let sched = schedule.CronSchedule.parse(expr.trim()) catch {
+        schedule.CronError { .. } => return .Some(format_ns_rfc3339(due_ns))
+    }
+    // Search backwards from `now` in growing windows so a long sleep does not replay every missed slot.
+    let windows: [i64; 4] = [3_600_000_000_000, 86_400_000_000_000, 2_764_800_000_000_000, 31_622_400_000_000_000]
+    for window in windows {
+        let cursor = std.num.max(due_ns - 1, now_ns - window)
+        let latest: Option<i64> = .None
+        while schedule.CronSchedule.next_after_utc(sched, cursor) is .Some(next_ns) && next_ns <= now_ns && next_ns > cursor {
+            latest = .Some(next_ns)
+            cursor = next_ns
+        }
+        if latest is .Some(found) {
+            return .Some(format_ns_rfc3339(found))
+        }
+    }
+    .Some(format_ns_rfc3339(due_ns))
+}
+
+/// Occurrence identity of a schedule fire: the due slot, or `.None` for a manual run ahead of schedule.
+fn due_occurrence(wake: Wake, now: str) -> Option<str> {
+    if wake.kind == "cron" {
+        return bounded_cron_occurrence(wake, now)
+    }
+    let .Some(due_str) = wake.next_run_at else { return .None }
+    let due_ns = parse_now_ns(due_str)
+    if due_ns <= 0 || due_ns > parse_now_ns(now) {
+        return .None
+    }
+    .Some(due_str.clone())
+}

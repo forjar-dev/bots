@@ -1,0 +1,592 @@
+/// Normalized engine interface, events, env sanitization, and line buffering shared by all engines.
+namespace daemon.engines
+
+@derive(std.Eq, std.Show)
+pub struct PendingRequest {
+    pub request_id: str = ""
+    pub tool_use_id: str = ""
+    pub tool: str = ""
+    pub input_json: str = ""
+    pub is_question: bool = false
+}
+
+@derive(std.Eq, std.Show, Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Decision {
+    Allow
+    Deny
+}
+
+@derive(std.Eq, std.Show)
+pub enum ApprovalDecision {
+    Allow
+    Deny
+    Answer { answers: Vec<str> }
+}
+
+@derive(std.Eq, std.Show)
+pub enum EngineEvent {
+    TurnStarted { session_id: str }
+    TurnActive { turn_id: str }
+    Delta { text: str }
+    ThinkingDelta { text: str }
+    AssistantBlock { text: str }
+    ThinkingBlock { text: str }
+    ToolCallBlock { id: str, name: str, detail: str, failed: bool, finished: bool }
+    PermissionRequest { request: PendingRequest }
+    QuestionRequest { request: PendingRequest, questions_json: str }
+    RateLimit { resets_at_epoch_s: u64 }
+    SignedOut { message: str }
+    TurnDone { failed: bool, interrupted: bool, message: str }
+    EngineError { message: str }
+    Withdrawn { request_id: str }
+    Unsupported { request_id: str }
+    Confirmed { request_id: str }
+    Heard { uuid: str }
+    Interrupted { still_queued: Vec<str> }
+}
+
+pub const IDLE_ENGINE_EVICT_NS: u64 = 600_000_000_000
+pub const INTERRUPT_GRACE_NS: u64 = 2_000_000_000
+pub const HANDSHAKE_TIMEOUT_NS: u64 = 15_000_000_000
+
+@derive(std.Eq, std.Show)
+pub struct EngineConfig {
+    pub engine: str = "claude"
+    pub program: str = "claude"
+    pub model: str = ""
+    pub effort: str = "medium"
+    pub permission: str = "ask"
+    pub cwd: str = ""
+    pub system_prompt: str = ""
+    pub skills_prompt: str = ""
+    pub resume_session_id: Option<str> = .None
+    pub mcp_config_path: Option<str> = .None
+    pub mcp_servers_json: str = ""
+    pub forjar_mcp_exe: Option<str> = .None
+    pub forjar_mcp_sock: Option<str> = .None
+    pub forjar_role: str = "bot"
+    pub forjar_bot_id: str = ""
+    pub forjar_chat_id: str = ""
+    pub forjar_worker_id: str = ""
+    pub opencode_config_dir: str = ""
+    pub codex_mcp_flags: Vec<str> = []
+    pub extra_env: Vec<(str, str)> = []
+}
+
+/// Joins base system prompt with approved skills markdown when present.
+pub fn combine_system_prompt(system_prompt: str, skills_prompt: str) -> str {
+    let base = system_prompt.trim()
+    let skills = skills_prompt.trim()
+    if base.is_empty() {
+        skills.clone()
+    } else if skills.is_empty() {
+        base.clone()
+    } else {
+        "$base\n\n$skills"
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct EngineFailure {
+    pub message: str
+}
+
+/// Nesting guards stripped when spawning engines from inside another Claude session.
+/// `CLAUDE_CODE_OAUTH_TOKEN` is NEVER stripped.
+pub fn is_claude_nesting_guard(key: str) -> bool {
+    key == "CLAUDECODE" || key == "CLAUDE_CODE_ENTRYPOINT"
+}
+
+/// Sanitizes environment variables for spawning engines:
+/// strips nesting guards (`CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`), overrides any keys supplied in `extra`,
+/// and NEVER strips `CLAUDE_CODE_OAUTH_TOKEN` unless explicitly overridden.
+pub fn sanitize_claude_env(vars: [(str, str)], extra: [(str, str)]) -> Vec<str> {
+    let out: Vec<str> = []
+    for (key, value) in vars {
+        if is_claude_nesting_guard(key) {
+            continue
+        }
+        let overridden = for (ek, _ev) in extra {
+            if ek == key {
+                break true
+            }
+        } else {
+            false
+        }
+        if overridden {
+            continue
+        }
+        out.push("$key=$value")
+    }
+    for (key, value) in extra {
+        out.push("$key=$value")
+    }
+    out
+}
+
+/// Collects the host environment sanitized for child engines (strips nesting guards, preserves OAuth token).
+pub fn engine_env_from_host(extra: [(str, str)]) -> Vec<str> needs { std.sys.Env } {
+    let vars = std.sys.Env.vars()
+    sanitize_claude_env(vars.view_of(), extra)
+}
+
+/// Truncates a single-line tool detail string cleanly on a UTF-8 boundary with ellipsis.
+pub fn truncate_engine_detail(raw: str, max_bytes: u64) -> str {
+    let one_line = raw.replace("\n", " ")
+    if one_line.len() <= max_bytes {
+        one_line
+    } else {
+        "${one_line[0..one_line.floor_char_boundary(max_bytes)]}…"
+    }
+}
+
+/// The `bot.memory.write` MCP tool under any engine's naming.
+pub fn is_memory_write_tool(tool: str) -> bool {
+    tool.replace(".", "_").contains("bot_memory_write")
+}
+
+const MEMORY_PATH_KEYS: [str; 6] = ["file", "path", "file_path", "filePath", "target", "filename"]
+/// Keys under which a write carries its text, most telling first.
+const MEMORY_TEXT_KEYS: [str; 8] = ["content", "newText", "new_text", "new_string", "newString", "patch", "diff", "text"]
+const TOOL_NAME_KEYS: [str; 4] = ["name", "toolName", "tool_name", "tool"]
+
+fn one_of(wanted: [str], key: str) -> bool {
+    for candidate in wanted {
+        if candidate == key {
+            return true
+        }
+    }
+    false
+}
+
+/// Every key of every object in `value`, however deeply nested.
+fn collect_fields(value: std.json.Value, mut out: Vec<(str, std.json.Value)>) {
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            out.push((keys.get(i).clone(), values.get(i).clone()))
+            collect_fields(values.get(i).clone(), mut out)
+        }
+    } else if value is .List { items } {
+        for i in 0..items.len() {
+            collect_fields(items.get(i).clone(), mut out)
+        }
+    }
+}
+
+fn input_fields(input_json: str) -> Option<Vec<(str, std.json.Value)>> {
+    let input = std.json.decode<std.json.Value>(input_json) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let out: Vec<(str, std.json.Value)> = []
+    collect_fields(input, mut out)
+    .Some(out)
+}
+
+fn first_str(fields: [(str, std.json.Value)], key: str) -> Option<str> {
+    for (k, v) in fields {
+        if k == key && v is .Str { value } {
+            return .Some(value.clone())
+        }
+    }
+    .None
+}
+
+/// The first path in the input that names a file of the bot's memory.
+fn memory_file_in(fields: [(str, std.json.Value)]) -> Option<str> {
+    for (key, v) in fields {
+        if !one_of(MEMORY_PATH_KEYS, key) {
+            continue
+        }
+        let .Str { value: path } = v else { continue }
+        let segments = std.text.split(path, "/")
+        let leaf = segments[segments.len() - 1]
+        // `memory/*.md` only as the memory tool writes it: a repository may have its own `memory/` folder.
+        if leaf == "MEMORY.md" || leaf == "SOUL.md" || (key == "file" && path.starts_with("memory/") && path.ends_with(".md")) {
+            return .Some(path.clone())
+        }
+    }
+    .None
+}
+
+/// Whether a call writes the bot's memory, whatever its title says: it names the memory tool, or it carries
+/// text for a memory file.
+pub fn is_memory_write_input(input_json: str) -> bool {
+    let .Some(fields) = input_fields(input_json) else { return false }
+    for (key, v) in fields {
+        if one_of(TOOL_NAME_KEYS, key) && v is .Str { value } && is_memory_write_tool(value) {
+            return true
+        }
+    }
+    if memory_file_in(fields.view_of()).is_none() {
+        return false
+    }
+    for (key, _) in fields {
+        if one_of(MEMORY_TEXT_KEYS, key) {
+            return true
+        }
+    }
+    false
+}
+
+/// What may be stored of a memory write: the target and the size. The text itself is reviewed through its
+/// knowledge change, so no permission card or tool block keeps a copy.
+pub fn memory_write_record(input_json: str) -> str {
+    let .Some(fields) = input_fields(input_json) else { return "{\"content\":\"not stored\"}" }
+    let file = memory_file_in(fields.view_of()) ?? first_str(fields.view_of(), "file") ?? ""
+    let size = "not stored"
+    for key in MEMORY_TEXT_KEYS {
+        if first_str(fields.view_of(), key) is .Some(text) {
+            size = "${text.len()} bytes, not stored"
+            break
+        }
+    }
+    "{\"file\":${std.json.encode(file)},\"content\":${std.json.encode(size)}}"
+}
+
+/// Drains all complete newline-terminated lines from `buf`, keeping any partial tail buffered.
+pub fn take_lines(mut buf: std.bytes.Bytes) -> Vec<str> {
+    let out: Vec<str> = []
+    loop {
+        let view = buf.view_of()
+        let nl: Option<u64> = .None
+        for i in 0..view.len() {
+            if view[i] == '\n' {
+                nl = .Some(i)
+                break
+            }
+        }
+        let .Some(pos) = nl else { break }
+        let end = if pos > 0 && view[pos - 1] == '\r' { pos - 1 } else { pos }
+        let line = std.text.from_utf8_lossy(view[0..end])
+        buf.consume(pos + 1)
+        out.push(line)
+    }
+    out
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum EngineKind {
+    Claude
+    Codex
+    Acp
+}
+
+/// Capabilities supported natively by an engine driver.
+@derive(Copy, std.Eq, std.Show)
+pub struct EngineCapabilities {
+    pub resume: bool = true
+    pub interrupt: bool = true
+    pub system_prompt: bool = true
+    pub permissions: bool = true
+    pub mcp_stdio: bool = true
+    pub mcp_http: bool = false
+    pub effort: bool = false
+    pub thought_level: bool = false
+}
+
+/// Returns the capability matrix for the given engine identifier.
+pub fn capabilities_for_engine(engine: str) -> EngineCapabilities {
+    match engine.trim() {
+        "claude" => EngineCapabilities {
+            resume: true,
+            interrupt: true,
+            system_prompt: true,
+            permissions: true,
+            mcp_stdio: true,
+            mcp_http: true,
+            effort: true,
+            thought_level: false,
+        }
+        "codex" => EngineCapabilities {
+            resume: true,
+            interrupt: true,
+            system_prompt: true,
+            permissions: true,
+            mcp_stdio: true,
+            mcp_http: false,
+            effort: true,
+            thought_level: false,
+        }
+        "agy" => EngineCapabilities {
+            resume: true,
+            interrupt: true,
+            system_prompt: true,
+            permissions: true,
+            mcp_stdio: true,
+            mcp_http: false,
+            effort: false,
+            thought_level: true,
+        }
+        "opencode" => EngineCapabilities {
+            resume: true,
+            interrupt: true,
+            system_prompt: true,
+            permissions: true,
+            mcp_stdio: true,
+            mcp_http: false,
+            effort: false,
+            thought_level: true,
+        }
+        "cursor-agent" => EngineCapabilities {
+            resume: true,
+            interrupt: true,
+            system_prompt: false,
+            permissions: true,
+            mcp_stdio: true,
+            mcp_http: false,
+            effort: false,
+            thought_level: true,
+        }
+        _ => EngineCapabilities {
+            resume: true,
+            interrupt: true,
+            system_prompt: false,
+            permissions: true,
+            mcp_stdio: true,
+            mcp_http: false,
+            effort: false,
+            thought_level: false,
+        }
+    }
+}
+
+/// Resolves the effective model argument for `engine`, returning `""` (CLI default)
+/// when `requested_model` is empty, `"default"`, or incompatible with `engine`
+/// (for example, Claude aliases `"opus"`/`"sonnet"`/`"haiku"` on Codex or ACP, or `"claude-*"` on Codex).
+pub fn effective_model_for(engine: str, requested_model: str) -> str {
+    let model = requested_model.trim()
+    let low = model.lower()
+    if model.is_empty() || low == "default" {
+        return ""
+    }
+    let is_claude_alias = low == "opus" || low == "sonnet" || low == "haiku"
+    match engine_kind_of(engine) {
+        .Some(.Claude) => if is_claude_alias { low } else { model.clone() }
+        .Some(.Codex) => if is_claude_alias || low.starts_with("claude-") { "" } else { model.clone() }
+        .Some(.Acp) => if is_claude_alias { "" } else { model.clone() }
+        .None => ""
+    }
+}
+
+/// Classifies a CLI engine id into its wire driver family.
+pub fn engine_kind_of(engine_id: str) -> Option<EngineKind> {
+    match engine_id.trim() {
+        "claude" => .Some(.Claude)
+        "codex" => .Some(.Codex)
+        "opencode" | "cursor-agent" | "agy" | "copilot" => .Some(.Acp)
+        _ => .None
+    }
+}
+
+pub fn is_supported_engine(engine_id: str) -> bool {
+    engine_kind_of(engine_id).is_some()
+}
+
+/// Parses a bot's `worker_clis_json` array, keeping supported engine IDs in order without duplicates.
+pub fn parse_worker_clis(worker_clis_json: str) -> Vec<str> {
+    let trimmed = worker_clis_json.trim()
+    if trimmed.is_empty() || trimmed == "[]" {
+        return []
+    }
+    let raw: Vec<str> = std.json.decode<Vec<str>>(trimmed) catch {
+        std.json.Bad { .. } => return []
+    }
+    let out: Vec<str> = []
+    for entry in raw {
+        let id = entry.trim()
+        if is_supported_engine(id) && !out.contains(id) {
+            out.push(id.clone())
+        }
+    }
+    out
+}
+
+/// Resolves the primary chat engine strictly from `bot_engine`.
+/// NEVER consults `worker_clis_json` and NEVER falls back silently to `claude`.
+pub fn resolve_chat_engine(bot_engine: str) -> str fails { EngineFailure } {
+    let primary = bot_engine.trim()
+    if primary.is_empty() || !is_supported_engine(primary) {
+        fail EngineFailure { message: "unsupported bot engine '$primary'" }
+    }
+    primary.clone()
+}
+
+/// Resolves the engine for a worker strictly respecting `worker_clis_json`.
+/// An explicit empty array `"[]"` means NO CLIs are permitted for workers (never falls back to `claude`).
+/// An empty string `""` (unset) defaults to `[bot_engine]` if supported.
+pub fn resolve_worker_engine(bot_engine: str, worker_clis_json: str, requested_engine: str) -> str fails { EngineFailure } {
+    let raw = worker_clis_json.trim()
+    let allowed: Vec<str> = []
+    if raw.is_empty() {
+        let primary = bot_engine.trim()
+        if !primary.is_empty() && is_supported_engine(primary) {
+            allowed.push(primary.clone())
+        }
+    } else {
+        allowed = parse_worker_clis(raw)
+    }
+    if allowed.is_empty() {
+        fail EngineFailure { message: "no worker CLIs are enabled for this bot" }
+    }
+    let req = requested_engine.trim()
+    if !req.is_empty() {
+        if !is_supported_engine(req) {
+            fail EngineFailure { message: "unsupported engine '$req'" }
+        }
+        if !allowed.contains(req) {
+            fail EngineFailure { message: "engine '$req' is not enabled in bot worker_clis" }
+        }
+        return req.clone()
+    }
+    let primary = bot_engine.trim()
+    if !primary.is_empty() && is_supported_engine(primary) && allowed.contains(primary) {
+        return primary.clone()
+    }
+    allowed[0].clone()
+}
+
+/// Builds the CLI command for any supported engine (`claude`, `codex`, or ACP CLI).
+pub fn build_engine_command(config: EngineConfig) -> std.sys.Command needs { std.sys.Env } fails { EngineFailure } {
+    let .Some(kind) = engine_kind_of(config.engine) else {
+        fail EngineFailure { message: "unsupported engine '${config.engine}'" }
+    }
+    match kind {
+        .Claude => build_claude_command(config)
+        .Codex => build_codex_command(config)
+        .Acp => build_acp_command(config)?
+    }
+}
+
+/// Parses one JSON/JSON-RPC line emitted by any supported engine into normalized `EngineEvent`s.
+pub fn parse_engine_line(engine: str, line: str) -> Vec<EngineEvent> {
+    match engine_kind_of(engine) {
+        .Some(.Codex) => parse_codex_line(line)
+        .Some(.Acp) => parse_acp_line(line)
+        _ => parse_claude_line(line)
+    }
+}
+
+/// Encodes an owner decision into the JSON/JSON-RPC line written to the engine's stdin.
+pub fn encode_engine_decision(engine: str, request: PendingRequest, decision: ApprovalDecision) -> str {
+    match engine_kind_of(engine) {
+        .Some(.Codex) => codex_encode_decision(request, decision)
+        .Some(.Acp) => acp_encode_decision(request, decision)
+        _ => encode_decision(request, decision)
+    }
+}
+
+/// Encodes an automatic `Full`-permission allow decision. For ACP, strictly picks `allow_once`/`allow`
+/// so session-scoped `"always"` grants never leak past a permission downgrade.
+pub fn encode_engine_auto_allow(engine: str, request: PendingRequest) -> str {
+    match engine_kind_of(engine) {
+        .Some(.Acp) => acp_auto_allow_line(request)
+        _ => encode_engine_decision(engine, request, .Allow)
+    }
+}
+
+/// Encodes a refusal/cancel line for an unsupported or malformed engine request.
+pub fn encode_engine_refusal(engine: str, request_id: str) -> str {
+    match engine_kind_of(engine) {
+        .Some(.Codex) => codex_refusal_line(request_id)
+        .Some(.Acp) => acp_refusal_line(request_id)
+        _ => refusal_line(request_id)
+    }
+}
+
+/// Returns a JSON-RPC scalar id literal (`7` or `"req-7"`), validating strictly against injection.
+pub fn jsonrpc_id_literal(raw: str) -> str {
+    let s = raw.trim()
+    if s.is_empty() {
+        return "null"
+    }
+    let all_digits = true
+    let start: u64 = if s.starts_with("-") && s.len() > 1 { 1 } else { 0 }
+    for i in start..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            all_digits = false
+            break
+        }
+    }
+    if all_digits {
+        s.clone()
+    } else {
+        std.json.encode(s)
+    }
+}
+
+/// Extracts a JSON-RPC `id` field as a string (handling both integer and string IDs).
+pub fn jsonrpc_id_string(raw_id: str) -> str {
+    let s = raw_id.trim()
+    if s.is_empty() || s == "null" {
+        return ""
+    }
+    let parsed = std.json.decode<std.json.Value>(s) catch {
+        std.json.Bad { .. } => return ""
+    }
+    match parsed {
+        .Str { value } => value.clone()
+        .Number { .. } => s.clone()
+        _ => ""
+    }
+}
+
+pub fn is_valid_json_object(raw: str) -> bool {
+    let parsed = std.json.decode<std.json.Value>(raw) catch {
+        std.json.Bad { .. } => return false
+    }
+    parsed is .Object { .. }
+}
+
+/// Returns `true` when `line` is a successful JSON-RPC response (`result`, no `error`, no `method`) for `expected_id`.
+pub fn is_jsonrpc_response_for(line: str, expected_id: u64) -> bool {
+    jsonrpc_reply_to(line, expected_id) == .Some(.Result)
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum JsonRpcReply {
+    Result
+    Error
+}
+
+/// How `line` answers our request `expected_id`; `.None` when it is not an answer to it.
+pub fn jsonrpc_reply_to(line: str, expected_id: u64) -> Option<JsonRpcReply> {
+    let doc = std.json.decode<std.json.Value>(line) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let .Object { keys, values } = doc else { return .None }
+    let has_method = false
+    let has_result = false
+    let has_error = false
+    let id_matches = false
+    let expected_str = "$expected_id"
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        let v = values.get(i)
+        if k == "method" {
+            has_method = true
+        } else if k == "result" {
+            has_result = true
+        } else if k == "error" {
+            has_error = true
+        } else if k == "id" {
+            match v {
+                .Number { .. } => { id_matches = std.json.encode(v) == expected_str }
+                .Str { value } => { id_matches = value == expected_str }
+                _ => {}
+            }
+        }
+    }
+    if has_method || !id_matches {
+        return .None
+    }
+    if has_error {
+        return .Some(.Error)
+    }
+    if has_result { .Some(.Result) } else { .None }
+}
+
+pub fn should_auto_approve(permission: str, is_question: bool) -> bool {
+    permission == "full" && !is_question
+}

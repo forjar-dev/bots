@@ -1,0 +1,321 @@
+namespace desktop.hosts
+
+fn read_one_frame(fd: std.os.Fd, mut decoder: protocol.FrameDecoder) -> protocol.Frame needs { std.sys.Net } fails { HostError } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let maybe_frame = decoder.next() catch {
+            e => fail HostError.Protocol { detail: e.reason.clone() }
+        }
+        if maybe_frame is .Some(frame) {
+            return frame
+        }
+        buf.clear()
+        let n = std.sys.Net.recv(fd, mut buf) catch {
+            _ => fail HostError.Io { detail: "failed to read frame from daemon socket" }
+        }
+        if n == 0 {
+            fail HostError.Offline { detail: "unexpected eof on unix pair" }
+        }
+        decoder.push(buf.view_of())
+    }
+}
+
+test "handshake round-trips RpcRequest system.hello and RpcResponse Welcome over unix_pair" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live } {
+        let (client_fd, server_fd) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move client_fd)
+        defer std.sys.Net.close_quiet(move server_fd)
+
+        let expected_welcome = protocol.Welcome {
+            protocol_version: protocol.PROTOCOL_VERSION,
+            daemon_version: "0.1.0-test",
+            machine_name: "mac-local",
+            detected_clis: ["claude", "codex"],
+            current_seq: 42u64,
+        }
+        let queued_ev = protocol.EventEnvelope {
+            seq: 41u64,
+            event_type: protocol.EVENT_CHAT_DELTA_EMITTED,
+            entity_id: "chat-1",
+            occurred_on: "2026-12-30T15:00:00Z",
+            payload_json: "{\"delta\":\"pre\"}",
+        }
+        let queued_snap = protocol.Snapshot {
+            current_seq: 42u64,
+            bots_json: "[]",
+            chats_json: "[]",
+            tickets_json: "[]",
+            workers_json: "[]",
+            approvals_json: "[]",
+            wakes_json: "[]",
+            terminals_json: "[]",
+        }
+        let resp = protocol.RpcResponse.success("hello-1", std.json.encode<protocol.Welcome>(expected_welcome))
+        std.sys.Net.send(server_fd, protocol.encode_json_frame<protocol.EventEnvelope>(queued_ev)?)?
+        std.sys.Net.send(server_fd, protocol.encode_json_frame<protocol.Snapshot>(queued_snap)?)?
+        std.sys.Net.send(server_fd, protocol.encode_json_frame<protocol.RpcResponse>(resp)?)?
+
+        let client_decoder = protocol.FrameDecoder.new()
+        let pending: Vec<protocol.EventEnvelope> = []
+        let pending_snaps: Vec<protocol.Snapshot> = []
+        let pending_term: Vec<protocol.TerminalChunk> = []
+        let received = handshake_on_fd_buffered(client_fd, mut client_decoder, mut pending, mut pending_snaps, mut pending_term, "desktop-test", 5u64)?
+        assert received == expected_welcome
+        assert pending.len() == 1u64
+        assert pending[0].seq == 41u64
+        assert pending_snaps.len() == 1u64
+        assert pending_snaps[0].current_seq == 42u64
+
+        let server_decoder = protocol.FrameDecoder.new()
+        let req_frame = read_one_frame(server_fd, mut server_decoder)?
+        let req = protocol.decode_json_frame<protocol.RpcRequest>(req_frame)?
+        assert req.id == "hello-1"
+        assert req.method == protocol.METHOD_SYSTEM_HELLO
+        let hello = std.json.decode<protocol.Hello>(req.params_json)?
+        assert hello.protocol_version == protocol.PROTOCOL_VERSION
+        assert hello.client_id == "desktop-test"
+        assert hello.since_seq == 5u64
+    }
+}
+
+test "handshake rejects protocol version mismatch" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live } {
+        let (client_fd, server_fd) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move client_fd)
+        defer std.sys.Net.close_quiet(move server_fd)
+
+        let bad_ver = protocol.PROTOCOL_VERSION + 99u32
+        let resp = protocol.RpcResponse.failure(
+            "hello-1",
+            protocol.ERR_PROTOCOL_VERSION_MISMATCH,
+            "protocol version mismatch: expected ${protocol.PROTOCOL_VERSION}, received $bad_ver",
+        )
+        std.sys.Net.send(server_fd, protocol.encode_json_frame<protocol.RpcResponse>(resp)?)?
+
+        let decoder = protocol.FrameDecoder.new()
+        let pending: Vec<protocol.EventEnvelope> = []
+        let pending_snaps: Vec<protocol.Snapshot> = []
+        let pending_term: Vec<protocol.TerminalChunk> = []
+        let _ = handshake_on_fd_buffered(client_fd, mut decoder, mut pending, mut pending_snaps, mut pending_term, "desktop-test", 0u64) catch {
+            HostError.VersionMismatch { expected, received } => {
+                assert expected == protocol.PROTOCOL_VERSION
+                assert received == bad_ver
+                return
+            }
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert false
+    }
+}
+
+test "local socket connect reports Offline when socket path does not exist" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live } {
+        let link = LocalSocketLink.new("/tmp/forjar-bots-definitely-missing.sock")
+        defer LocalSocketLink.close(move link)
+        let _ = link.connect("desktop-test", 0u64) catch {
+            HostError.Offline { .. } => {
+                assert link.status() == .Offline
+                return
+            }
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert false
+    }
+}
+
+test "rpc_on_fd buffers interleaved push events without dropping them" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live } {
+        let (client_fd, server_fd) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move client_fd)
+        defer std.sys.Net.close_quiet(move server_fd)
+
+        let ev = protocol.EventEnvelope {
+            seq: 7u64,
+            event_type: protocol.EVENT_CHAT_DELTA_EMITTED,
+            entity_id: "chat-1",
+            occurred_on: "2026-12-30T15:00:00Z",
+            payload_json: "{\"delta\":\"hi\"}",
+        }
+        let resp = protocol.RpcResponse.success("req-1", "{\"ok\":true}")
+        let term_id = protocol.parse_terminal_id(format_terminal_id_hex(99u64))?
+        std.sys.Net.send(server_fd, protocol.encode_json_frame<protocol.EventEnvelope>(ev)?)?
+        std.sys.Net.send(server_fd, protocol.encode_terminal_bytes(term_id, std.bytes.of_str("pty-hi"))?)?
+        std.sys.Net.send(server_fd, protocol.encode_json_frame<protocol.RpcResponse>(resp)?)?
+
+        let decoder = protocol.FrameDecoder.new()
+        let pending: Vec<protocol.EventEnvelope> = []
+        let pending_snaps: Vec<protocol.Snapshot> = []
+        let pending_term: Vec<protocol.TerminalChunk> = []
+        let got = rpc_on_fd(client_fd, mut decoder, mut pending, mut pending_snaps, mut pending_term, "req-1", protocol.METHOD_SYSTEM_PING, "{}")?
+        assert got.ok
+        assert pending.len() == 1
+        assert pending[0].event_type == protocol.EVENT_CHAT_DELTA_EMITTED
+        assert pending_term.len() == 1
+        assert pending_term[0].terminal_id == term_id
+        assert pending_term[0].data.view_of() == std.bytes.of_str("pty-hi")
+    }
+}
+
+test "theme preference persists Light and Dark to ui-prefs.json" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-bots-prefs-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${tmp.path()}/ui-prefs.json"
+        assert save_ui_prefs(path, UiPrefs { theme_mode: "dark" })
+        assert theme_mode_from_pref(load_ui_prefs(path).theme_mode) == .Dark
+        assert save_ui_prefs(path, UiPrefs { theme_mode: "light" })
+        assert theme_mode_from_pref(load_ui_prefs(path).theme_mode) == .Light
+    }
+}
+
+test "UiPrefs full roundtrip, mode 0600, backward-compat defaults, and symlink refusal" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-bots-full-prefs-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${tmp.path()}/ui-prefs.json"
+        let prefs = UiPrefs {
+            theme_mode: "dark",
+            notifications_enabled: false,
+            sounds_enabled: true,
+            default_shell: "/bin/fish",
+            show_unread_count: false,
+            reduce_motion: true,
+        }
+        assert save_ui_prefs(path, prefs)
+        let st = std.sys.Fs.lstat(path)?
+        assert (st.mode & 0o777u16) == 0o600u16
+        let loaded = load_ui_prefs(path)
+        assert loaded == prefs
+
+        // Old minimal ui-prefs.json with only theme_mode loads backward-compatible defaults.
+        let legacy_path = "${tmp.path()}/legacy-ui-prefs.json"
+        write_private_atomic(legacy_path, "{\"theme_mode\":\"dark\"}")?
+        let legacy = load_ui_prefs(legacy_path)
+        assert legacy.theme_mode == "dark"
+        assert legacy.notifications_enabled
+        assert !legacy.sounds_enabled
+        assert legacy.default_shell == "/bin/zsh"
+        assert legacy.show_unread_count
+        assert !legacy.reduce_motion
+
+        // A file written by an older build, with since-removed keys, keeps every other preference.
+        let retired_path = "${tmp.path()}/retired-ui-prefs.json"
+        write_private_atomic(retired_path, "{\"theme_mode\":\"dark\",\"open_at_login\":true,\"sign_commits\":false,\"sounds_enabled\":true}")?
+        let retired = load_ui_prefs(retired_path)
+        assert retired.theme_mode == "dark"
+        assert retired.sounds_enabled
+
+        // Symlinked ui-prefs.json must be refused (_nofollow) and fall back to defaults.
+        let sym_path = "${tmp.path()}/sym-ui-prefs.json"
+        let _ = std.r#test.try_make_file_link(sym_path, path)?
+        let sym_loaded = load_ui_prefs(sym_path)
+        assert sym_loaded == UiPrefs {}
+    }
+}
+
+test "memory read and write DTOs use file field matching daemon contract" {
+    let r = protocol.MemoryReadParams { bot_id: "bot-1", file: "MEMORY.md" }
+    let r_json = std.json.encode(r)
+    assert r_json.contains("\"bot_id\":\"bot-1\"")
+    assert r_json.contains("\"file\":\"MEMORY.md\"")
+    assert !r_json.contains("\"path\"")
+    assert !r_json.contains("\"content\"")
+
+    let w = protocol.MemoryWriteParams { bot_id: "bot-1", file: "SOUL.md", content: "# Soul" }
+    let w_json = std.json.encode(w)
+    assert w_json.contains("\"bot_id\":\"bot-1\"")
+    assert w_json.contains("\"file\":\"SOUL.md\"")
+    assert w_json.contains("\"content\":\"# Soul\"")
+    assert !w_json.contains("\"path\"")
+}
+
+test "approval resolve DTO encodes valid decision_json matching daemon contract" {
+    let allow_dj = approval_decision_json(true)
+    assert allow_dj == "{\"decision\":\"allow\"}"
+    let deny_dj = approval_decision_json(false)
+    assert deny_dj == "{\"decision\":\"deny\"}"
+    let ans_dj = approval_answers_json(["main"])
+    assert ans_dj == "{\"answers\":[\"main\"]}"
+
+    let req = protocol.ApprovalResolveParams { approval_id: "apr-1", decision_json: allow_dj }
+    let req_json = std.json.encode(req)
+    assert req_json.contains("\"approval_id\":\"apr-1\"")
+    assert req_json.contains("\"decision_json\":")
+}
+
+test "bot create and update DTOs serialize lowercase permission and engine values" {
+    let create = protocol.CreateBotParams {
+        bot_id: .Some("bot-1"),
+        name: "Forge",
+    }
+    let create_json = std.json.encode(create)
+    assert create_json.contains("\"permission\":\"full\"")
+    assert create_json.contains("\"engine\":\"claude\"")
+    assert !create_json.contains("\"Ask\"")
+    assert !create_json.contains("\"Full\"")
+    assert !create_json.contains("\"Claude Code\"")
+
+    let update = protocol.UpdateBotParams {
+        bot_id: "bot-1",
+        name: .Some("Forge"),
+        permission: .Some("ask"),
+    }
+    let update_json = std.json.encode(update)
+    assert update_json.contains("\"permission\":\"ask\"")
+    assert !update_json.contains("\"Ask\"")
+}
+
+test "worker.send DTO encodes message field matching daemon contract" {
+    let params = protocol.WorkerSendParams {
+        worker_id: "w-1",
+        message: "continue with tests",
+        message_id: .Some("wmsg-1"),
+    }
+    let encoded = std.json.encode(params)
+    assert encoded.contains("\"worker_id\":\"w-1\"")
+    assert encoded.contains("\"message\":\"continue with tests\"")
+    assert encoded.contains("\"message_id\":\"wmsg-1\"")
+    assert !encoded.contains("\"text\"")
+    let decoded = std.json.decode<protocol.WorkerSendParams>(encoded)?
+    assert decoded == params
+}
+
+test "send_terminal_bytes_on_fd frames raw TerminalBytes over unix_pair and offline links fail cleanly" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess, std.sys.SystemFs } {
+        let (client_fd, server_fd) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move client_fd)
+        defer std.sys.Net.close_quiet(move server_fd)
+
+        let tid_hex = format_terminal_id_hex(7u64)
+        let tid = protocol.parse_terminal_id(tid_hex)?
+        let payload = std.bytes.of_str("echo hi\n")
+        send_terminal_bytes_on_fd(client_fd, tid, payload)?
+
+        let decoder = protocol.FrameDecoder.new()
+        let frame = read_one_frame(server_fd, mut decoder)?
+        assert frame.kind == .TerminalBytes
+        let chunk = decode_terminal_frame(frame)?
+        assert chunk.terminal_id == tid
+        assert chunk.data.view_of() == payload
+
+        // Empty writes are skipped cleanly (zero frame sent).
+        send_terminal_bytes_on_fd(client_fd, tid, std.bytes.of_str(""))?
+
+        // Disconnected LocalSocketLink and HostRegistry return HostError.Offline.
+        let link = LocalSocketLink.new("/tmp/forjar-bots-missing-term-write.sock")
+        defer LocalSocketLink.close(move link)
+        let offline_link = try link.send_terminal_bytes(tid, payload)
+        assert offline_link is .Err(HostError.Offline { .. })
+
+        let reg = HostRegistry.new()
+        defer HostRegistry.close(move reg)
+        let offline_reg = try reg.send_terminal_bytes(LOCAL_MACHINE_ID, tid, payload)
+        assert offline_reg is .Err(HostError.Offline { .. })
+    }
+}

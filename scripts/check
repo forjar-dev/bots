@@ -1,0 +1,866 @@
+#!/bin/sh
+# Forjar Bots verification gate.
+#
+#   ./scripts/check                full macOS gate: protocol + daemon + desktop
+#   ./scripts/check --quick        inner loop: boundaries, doc drift, check, cached tests, lint
+#   ./scripts/check --daemon-only  headless, Linux-safe gate: protocol + daemon
+#   ./scripts/check --drift-only   doc and version drift only (no Blood toolchain needed)
+set -eu
+cd "$(dirname "$0")/.."
+export PATH="$HOME/.blood/bin:$PATH"
+
+usage() {
+    echo "usage: $0 [--quick | --daemon-only | --drift-only]"
+}
+
+MODE=full
+case "${1:-}" in
+    "") ;;
+    --quick) MODE=quick ;;
+    --daemon-only) MODE=daemon ;;
+    --drift-only) MODE=drift ;;
+    -h | --help)
+        usage
+        exit 0
+        ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+esac
+if [ "$#" -gt 1 ]; then
+    usage >&2
+    exit 2
+fi
+if [ "$MODE" = full ] && [ "$(uname -s)" != Darwin ]; then
+    echo "check: the full gate builds the macOS desktop; use --daemon-only on $(uname -s)" >&2
+    exit 2
+fi
+
+TMP=""
+DAEMON_PID=""
+cleanup() {
+    rc=$?
+    if [ -n "$DAEMON_PID" ] && kill -0 "$DAEMON_PID" 2>/dev/null; then
+        out/forjar-botsd shutdown --sock "$TMP/daemon.sock" >/dev/null 2>&1 || kill -TERM "$DAEMON_PID" 2>/dev/null || true
+        wait "$DAEMON_PID" 2>/dev/null || true
+    fi
+    if [ -n "$TMP" ]; then
+        rm -rf "$TMP"
+    fi
+    return "$rc"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+now_ms() { python3 -c 'import time; print(int(time.monotonic() * 1000))'; }
+seconds() { awk -v ms="$1" 'BEGIN { printf "%.1fs", ms / 1000 }'; }
+
+TIMINGS=""
+RUN_START=$(now_ms)
+
+stage() {
+    stage_label=$1
+    shift
+    echo "==> $stage_label"
+    stage_start=$(now_ms)
+    "$@"
+    stage_time=$(seconds $(($(now_ms) - stage_start)))
+    echo "    $stage_label: $stage_time"
+    TIMINGS="${TIMINGS}    ${stage_time}	${stage_label}
+"
+}
+
+boundaries() {
+    scope=$1
+    # protocol/ stays pure: no capabilities, no dependencies.
+    grep -q 'caps: \[\]' protocol/package.blood || {
+        echo "boundary error: protocol/package.blood must declare caps: []" >&2
+        exit 1
+    }
+    if grep -q 'deps:' protocol/package.blood; then
+        echo "boundary error: protocol/package.blood must have zero deps" >&2
+        exit 1
+    fi
+    # daemon/ never depends on or imports ui* or desktop.
+    if grep -Eq '"ui(\.|")|"desktop"' daemon/package.blood; then
+        echo "boundary error: daemon/package.blood must not depend on ui* or desktop" >&2
+        exit 1
+    fi
+    if grep -rnEq '\b(ui\.[a-zA-Z_]|ui\.app|ui\.desktop|ui\.tokens|ui\.terminal|desktop\.)' daemon/ --include='*.blood'; then
+        echo "boundary error: daemon/ must not reference ui* or desktop" >&2
+        exit 1
+    fi
+    # Repository rules: error catalog, SQL ownership, acyclic imports, portability,
+    # UTF-8 slicing and (scope "all") the desktop view rules.
+    python3 - "$scope" <<'PY'
+import glob
+import os
+import re
+import sys
+
+SCOPE = sys.argv[1]  # "all" or "daemon"
+
+errors = []
+notes = []
+
+STR_OR_COMMENT_RE = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/')
+STR_RE = re.compile(r'"(?:\\.|[^"\\])*"')
+
+def strip_comments(src: str) -> str:
+    def repl(m: re.Match) -> str:
+        s = m.group(0)
+        if s.startswith('"'):
+            return s
+        return "\n" * s.count("\n")
+    return STR_OR_COMMENT_RE.sub(repl, src)
+
+def split_top_level_args(text: str, start_idx: int):
+    # start_idx points to the character right after '('
+    args = []
+    cur = []
+    depth = 1
+    in_str = False
+    esc = False
+    i = start_idx
+    while i < len(text) and depth > 0:
+        ch = text[i]
+        if in_str:
+            cur.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+                cur.append(ch)
+            elif ch in "([{":
+                depth += 1
+                cur.append(ch)
+            elif ch in ")]}":
+                depth -= 1
+                if depth == 0:
+                    args.append("".join(cur))
+                    break
+                cur.append(ch)
+            elif ch == "," and depth == 1:
+                args.append("".join(cur))
+                cur = []
+            else:
+                cur.append(ch)
+        i += 1
+    return args
+
+# a. Zero raw string error literals in daemon/server/ RpcResponse.failure(..., "...").
+FAILURE_CALL_RE = re.compile(r'\bRpcResponse\.failure\s*\(')
+for path in sorted(glob.glob(os.path.join("daemon", "server", "*.blood"))):
+    if path.endswith("_tests.blood"):
+        continue
+    with open(path, encoding="utf-8") as f:
+        src = strip_comments(f.read())
+    for m in FAILURE_CALL_RE.finditer(src):
+        args = split_top_level_args(src, m.end())
+        if len(args) >= 2 and args[1].lstrip().startswith('"'):
+            line_no = src.count("\n", 0, m.start()) + 1
+            errors.append(
+                f"{path}:{line_no}: raw string error code {args[1].strip()} in RpcResponse.failure; "
+                "use protocol.ERR_* (see protocol/catalog.blood)"
+            )
+
+# b. Daemon SQL table ownership (from daemon/storage/schema.sql) and acyclic tickets <-> wakes.
+OWNED_TABLES = {
+    "bots": {"bots"},
+    "chats": {"chats", "blocks"},
+    "tickets": {"tickets", "ticket_prs", "ticket_comments", "ticket_stages"},
+    "workers": {"workers", "worker_profiles"},
+    "approvals": {"approvals"},
+    "wakes": {"wakes", "wake_runs"},
+    "terminals": set(),
+    "skills": {"knowledge_changes"},
+    "server": set(),
+}
+ALL_TABLES = set().union(*OWNED_TABLES.values()) | {"event_log", "pending_deliveries", "bot_turn_notes", "worker_batches"}
+SQL_VERB_RE = re.compile(r'\b(?:SELECT|INSERT|UPDATE|DELETE)\b', re.I)
+SQL_TBL_RE = re.compile(r'\b(?:FROM|INTO|UPDATE|DELETE\s+FROM|JOIN)\s+([a-z_][a-z0-9_]*)\b', re.I)
+
+for mod, owned in sorted(OWNED_TABLES.items()):
+    mod_dir = os.path.join("daemon", mod)
+    if not os.path.isdir(mod_dir):
+        continue
+    for path in sorted(glob.glob(os.path.join(mod_dir, "*.blood"))):
+        if path.endswith("_tests.blood"):
+            continue
+        with open(path, encoding="utf-8") as f:
+            src = strip_comments(f.read())
+        for sm in STR_RE.finditer(src):
+            lit = sm.group(0)
+            if not SQL_VERB_RE.search(lit):
+                continue
+            line_no = src.count("\n", 0, sm.start()) + 1
+            for tm in SQL_TBL_RE.finditer(lit):
+                tbl = tm.group(1).lower()
+                if tbl in ALL_TABLES and tbl not in owned:
+                    errors.append(
+                        f"{path}:{line_no}: module '{mod}' directly references table '{tbl}' "
+                        "(call a helper exported by the owning module; see AGENTS.md)"
+                    )
+
+def module_imports(mod_dir: str, pattern: str) -> list:
+    rx = re.compile(pattern)
+    hits = []
+    for path in sorted(glob.glob(os.path.join(mod_dir, "*.blood"))):
+        if path.endswith("_tests.blood"):
+            continue
+        with open(path, encoding="utf-8") as f:
+            src = strip_comments(f.read())
+        for m in rx.finditer(src):
+            line_no = src.count("\n", 0, m.start()) + 1
+            hits.append(f"{path}:{line_no}")
+    return hits
+
+tickets_uses_wakes = module_imports(os.path.join("daemon", "tickets"), r'\bdaemon\.wakes\b')
+wakes_uses_tickets = module_imports(os.path.join("daemon", "wakes"), r'\bdaemon\.tickets\b')
+if tickets_uses_wakes and wakes_uses_tickets:
+    errors.append(
+        "circular import between daemon.tickets and daemon.wakes: "
+        f"tickets->wakes ({', '.join(tickets_uses_wakes[:3])}) and "
+        f"wakes->tickets ({', '.join(wakes_uses_tickets[:3])})"
+    )
+
+# d. Portability: no macOS-only `stat -f` in daemon/ or scripts/ (skip comments and scripts/check).
+STAT_F_RE = re.compile(r'\bstat\s+-f\b')
+for path in sorted(glob.glob(os.path.join("daemon", "**", "*.blood"), recursive=True)):
+    with open(path, encoding="utf-8") as f:
+        src = strip_comments(f.read())
+    for line_no, line in enumerate(src.splitlines(), 1):
+        if STAT_F_RE.search(line):
+            errors.append(f"{path}:{line_no}: macOS-only 'stat -f'; use portable stat/Python os.lstat")
+
+# A negative `kill` target needs `--` after the signal (same reason as the daemon rule below).
+SHELL_KILL_RE = re.compile(r"""\bkill\s+(?=["']?[-$%0-9])([^;&|)<>]*)""")
+
+def has_bare_negative_target(code):
+    # `$(...)` is one word; its ")" must not end the command.
+    for call in SHELL_KILL_RE.finditer(re.sub(r"\$\([^()]*\)", "$sub", code)):
+        words = [w.strip("\"'") for w in call.group(1).split()]
+        if words and words[0] in ("-s", "-n", "--signal"):
+            words = words[2:]
+        elif words and words[0].startswith("-") and words[0] != "--":
+            words = words[1:]
+        for word in words:
+            if word == "--":
+                break
+            if word.startswith("-"):
+                return True
+            if not word.startswith(("$", "%")) and not word[:1].isdigit():
+                break
+    return False
+
+for entry in sorted(os.listdir("scripts")):
+    path = os.path.join("scripts", entry)
+    if not os.path.isfile(path):
+        continue
+    with open(path, encoding="utf-8", errors="ignore") as f:
+        for line_no, raw_line in enumerate(f, 1):
+            stripped = raw_line.lstrip()
+            if stripped.startswith("#"):
+                continue
+            code = raw_line.split(" #", 1)[0]
+            if path != os.path.join("scripts", "check") and STAT_F_RE.search(code):
+                errors.append(f"{path}:{line_no}: macOS-only 'stat -f'; use portable stat/Python os.lstat")
+            if has_bare_negative_target(code):
+                errors.append(f'{path}:{line_no}: `kill` with a negative target needs "--" before it')
+
+# f. UTF-8 safety: daemon/ slices [0..*_MAX_*] must use floor_char_boundary nearby.
+MAX_SLICE_RE = re.compile(r'\[0\.\.[A-Z0-9_]*_MAX_[A-Z0-9_]*\]')
+UTF8_SLICE_ALLOWLIST = set()
+allowlist_hits = set()
+for path in sorted(glob.glob(os.path.join("daemon", "**", "*.blood"), recursive=True)):
+    if path.endswith("_tests.blood"):
+        continue
+    with open(path, encoding="utf-8") as f:
+        src = strip_comments(f.read())
+    lines = src.splitlines()
+    for idx, line in enumerate(lines):
+        if MAX_SLICE_RE.search(line):
+            lo = max(0, idx - 10)
+            hi = min(len(lines), idx + 3)
+            window = "\n".join(lines[lo:hi])
+            if "floor_char_boundary" not in window:
+                if path in UTF8_SLICE_ALLOWLIST:
+                    allowlist_hits.add(path)
+                else:
+                    errors.append(
+                        f"{path}:{idx + 1}: slice '{line.strip()}' lacks floor_char_boundary nearby"
+                    )
+
+for path in sorted(UTF8_SLICE_ALLOWLIST):
+    if path not in allowlist_hits:
+        notes.append(f"note: UTF-8 allowlist entry {path} is now clean; remove it from scripts/check")
+
+# Process kill: without `--`, procps reads `-<pgid>` as a single-digit pid (`-1` = everything).
+# Every production `kill` command passes "--" before its target, whatever the target looks like.
+# A command this rule cannot follow (not bound with `let`) fails too.
+KILL_RE = re.compile(r'\bstd\.sys\.command\(\s*"(?:/(?:usr/)?bin/)?kill"\s*\)')
+LET_RE = re.compile(r'\blet\s+(?:mut\s+)?(\w+)\s*(?::\s*[\w.<>]+\s*)?=\s*$')
+for path in sorted(glob.glob(os.path.join("daemon", "**", "*.blood"), recursive=True)
+                   + glob.glob(os.path.join("desktop", "**", "*.blood"), recursive=True)):
+    if path.endswith("_tests.blood"):
+        continue
+    with open(path, encoding="utf-8") as f:
+        src = strip_comments(f.read())
+    for m in KILL_RE.finditer(src):
+        bound = LET_RE.search(src[:m.start()])
+        args = []
+        if bound:
+            end = src.find("\n}", m.end())
+            body = src[m.end():end if end >= 0 else len(src)].split("std.sys.command(", 1)[0]
+            pattern = r'std\.sys\.arg\(mut ' + bound.group(1) + r',\s*([^)]*)\)'
+            args = [a.strip() for a in re.findall(pattern, body)]
+        sep = args.index('"--"') if '"--"' in args else None
+        # Only the signal may come before "--", and a target must follow it.
+        if sep is None or sep > 1 or sep == len(args) - 1 or any(a.startswith('"-$') for a in args[:sep]):
+            line_no = src.count("\n", 0, m.start()) + 1
+            errors.append(f'{path}:{line_no}: `kill` needs "--" before its target')
+
+if SCOPE == "all":
+    # c. Forbidden ui-spec delta strings in desktop/views/*.blood.
+    FORBIDDEN_UI_STRINGS = [
+        "Close on merge",
+        "Bot identity",
+        "Files & Editor",
+        "Diff & Graph",
+    ]
+    for path in sorted(glob.glob(os.path.join("desktop", "views", "*.blood"))):
+        if path.endswith("_tests.blood"):
+            continue
+        with open(path, encoding="utf-8") as f:
+            src = strip_comments(f.read())
+        for line_no, line in enumerate(src.splitlines(), 1):
+            for forbidden in FORBIDDEN_UI_STRINGS:
+                if forbidden in line:
+                    errors.append(
+                        f"{path}:{line_no}: forbidden ui-spec delta string '{forbidden}' (see docs/ui-spec.md)"
+                    )
+
+    # e. Theme token discipline: no hardcoded 0xXXXXXXXXu32 RGBA hex colors in desktop/views/*.blood.
+    HEX_COLOR_RE = re.compile(r'\b0x[0-9a-fA-F]{8}u32\b')
+    for path in sorted(glob.glob(os.path.join("desktop", "views", "*.blood"))):
+        if path.endswith("_tests.blood"):
+            continue
+        with open(path, encoding="utf-8") as f:
+            src = strip_comments(f.read())
+        for line_no, line in enumerate(src.splitlines(), 1):
+            m = HEX_COLOR_RE.search(line)
+            if m:
+                errors.append(
+                    f"{path}:{line_no}: hardcoded color literal {m.group(0)}; "
+                    "move to desktop/theme/tokens.blood"
+                )
+
+    # g. Dark-mode button cutout guard: no `.None` in any `bg:` field in desktop/views/*.blood.
+    BG_FIELD_RE = re.compile(r'\bbg\s*:')
+    NONE_LIT_RE = re.compile(r'(?<!\w)\.None\b')
+    for path in sorted(glob.glob(os.path.join("desktop", "views", "*.blood"))):
+        if path.endswith("_tests.blood"):
+            continue
+        with open(path, encoding="utf-8") as f:
+            src = strip_comments(f.read())
+        for m in BG_FIELD_RE.finditer(src):
+            pos = m.end()
+            depth = 0
+            in_str = False
+            esc = False
+            end = len(src)
+            i = pos
+            while i < len(src):
+                ch = src[i]
+                if in_str:
+                    if esc:
+                        esc = False
+                    elif ch == "\\":
+                        esc = True
+                    elif ch == '"':
+                        in_str = False
+                else:
+                    if ch == '"':
+                        in_str = True
+                    elif ch in "([{":
+                        depth += 1
+                    elif ch in ")]}":
+                        if depth == 0:
+                            end = i
+                            break
+                        depth -= 1
+                    elif ch == "," and depth == 0:
+                        end = i
+                        break
+                i += 1
+            expr = src[pos:end]
+            nm = NONE_LIT_RE.search(expr)
+            if nm:
+                line_no = src.count("\n", 0, pos + nm.start()) + 1
+                errors.append(
+                    f"{path}:{line_no}: `bg:` resolves to `.None` in desktop view (causes dark-mode .Button cutouts); "
+                    "use `bg: .Some(desktop.theme.color_of(p.transparent))` or components.blood primitives"
+                )
+
+    # h. No legacy sidebar folder regressions.
+    for path in sorted(glob.glob(os.path.join("desktop", "views", "*.blood"))):
+        if path.endswith("_tests.blood"):
+            continue
+        with open(path, encoding="utf-8") as f:
+            src = strip_comments(f.read())
+        for line_no, line in enumerate(src.splitlines(), 1):
+            if "NewFolder" in line or "sidebar.folders" in line:
+                errors.append(
+                    f"{path}:{line_no}: forbidden legacy sidebar folder reference (use Add project popover)"
+                )
+
+for n in notes:
+    print(n)
+if errors:
+    for e in errors:
+        print(f"rule error: {e}", file=sys.stderr)
+    sys.exit(1)
+PY
+    echo "ok: boundaries ($scope)"
+}
+
+# Docs and version strings must not drift from the code they describe.
+drift() {
+    python3 - <<'PY'
+import re
+import sys
+
+errors = []
+
+def read(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+schema = read("daemon/storage/schema.sql")
+tables = re.findall(r"^CREATE TABLE IF NOT EXISTS\s+([a-z_]+)", schema, re.M)
+architecture = read("docs/architecture.md")
+
+# 1. AGENTS.md and docs/architecture.md state the real table count.
+for doc in ("AGENTS.md", "docs/architecture.md"):
+    stated = [int(n) for n in re.findall(r"\b(\d+)(?:-table\b| (?:core )?tables\b)", read(doc))]
+    if not stated:
+        errors.append(f"{doc}: states no table count (schema.sql has {len(tables)} tables)")
+    for n in stated:
+        if n != len(tables):
+            errors.append(f"{doc}: states {n} tables, schema.sql has {len(tables)}")
+
+def table_rows(heading):
+    """Cells of every Markdown table row under `heading`, up to the next heading."""
+    section = re.search(rf"^{re.escape(heading)}[^\n]*\n(.*?)(?=^#|\Z)", architecture, re.M | re.S)
+    if section is None:
+        errors.append(f"docs/architecture.md: section '{heading}' is missing")
+        return []
+    lines = section.group(1).splitlines()
+    return [line.split("|")[1:-1] for line in lines if line.startswith("|") and line.count("|") > 1]
+
+# The catalogs must match in both directions: code -> docs and docs -> code.
+def compare(label, code, listed, mentioned, source):
+    for value in sorted(code - listed):
+        errors.append(f"docs/architecture.md: {label} `{value}` is not documented")
+    for value in sorted(mentioned - code):
+        errors.append(f"docs/architecture.md: {label} `{value}` is not in {source}")
+
+listed_tables = set()
+for row in table_rows("## 6. Storage")[2:]:  # header and separator
+    name = re.fullmatch(r"\s*`(\w+)`\s*", row[0])
+    if name is None:
+        errors.append(f"docs/architecture.md: storage row '{row[0].strip()}' must name exactly one table")
+    else:
+        listed_tables.add(name.group(1))
+compare("table", set(tables), listed_tables, listed_tables, "daemon/storage/schema.sql")
+
+# 2. schema.sql is the SCHEMA_SQL constant the daemon runs.
+def ddl(text):
+    return "\n".join(l for l in text.splitlines() if not l.strip().startswith("--")).strip()
+
+constant = re.search(r'^pub const SCHEMA_SQL: str = """\n(.*?)\n"""', read("daemon/storage/storage.blood"), re.M | re.S)
+if constant is None:
+    errors.append("daemon/storage/storage.blood: SCHEMA_SQL constant not found")
+elif ddl(constant.group(1)) != ddl(schema):
+    errors.append("daemon/storage/schema.sql differs from SCHEMA_SQL in daemon/storage/storage.blood")
+
+# 3. Every RPC method, push event and named error is in docs/architecture.md.
+catalog = read("protocol/catalog.blood")
+# In prose, `area.action` is an RPC name when the area is one the catalog uses.
+methods = re.findall(r'^pub const METHOD_\w+: str = "([^"]+)"', catalog, re.M)
+areas = "|".join(sorted({m.split(".")[0] for m in methods}))
+for kind, label, heading, pattern in (
+    ("METHOD", "RPC method", "### RPC methods", rf"`((?:{areas})(?:\.[a-z_]+)+)(?<!\.blood)(?<!\.md)(?<!\.env)(?<!\.json)`"),
+    ("EVENT", "event", "### Events", r"`(forjar\.[a-z_.]+)`"),
+    ("ERR", "error", "### Named errors", r"`([A-Z]\w*Error)`"),
+):
+    code = set(re.findall(rf'^pub const {kind}_\w+: str = "([^"]+)"', catalog, re.M))
+    listed = {v for row in table_rows(heading) for v in re.findall(r"`([^`]+)`", "|".join(row[1:]))}
+    mentioned = listed | set(re.findall(pattern, architecture))
+    compare(label, code, listed, mentioned, "protocol/catalog.blood")
+
+# 4. VERSION is the only version: changelog and daemon strings match it.
+raw = read("VERSION")
+version = raw.strip()
+if raw != version + "\n" or not re.fullmatch(r"\d+\.\d+\.\d+", version):
+    errors.append("VERSION: must be a single X.Y.Z line")
+headings = re.findall(r"^## \[([^\]]+)\]", read("CHANGELOG.md"), re.M)
+if not headings or headings[0] != version:
+    errors.append(f"CHANGELOG.md: top release heading must be ## [{version}]")
+for path, pattern in (
+    ("daemon/storage/storage.blood", r'DAEMON_VERSION: str = "([^"]*)"'),
+    ("daemon/engines/codex.blood", r'\\"name\\":\\"forjar-bots\\",\\"version\\":\\"([^\\]*)\\"'),
+    ("daemon/engines/acp.blood", r'\\"name\\":\\"forjar-bots\\",\\"version\\":\\"([^\\]*)\\"'),
+):
+    found = re.findall(pattern, read(path))
+    if found != [version]:
+        errors.append(f"{path}: version string {found} does not match VERSION {version}")
+
+# 5. The other docs point at VERSION instead of repeating it.
+repeated = re.compile(rf"(?<!\d)(?<!\d\.){re.escape(version)}(?!\.?\d)")
+for doc in ("README.md", "docs/architecture.md", "docs/ui-spec.md"):
+    if repeated.search(read(doc)):
+        errors.append(f"{doc}: repeats the version {version}; refer to the VERSION file")
+
+if errors:
+    for e in errors:
+        print(f"drift error: {e}", file=sys.stderr)
+    sys.exit(1)
+print(f"ok: no drift (version {version}, {len(tables)} tables)")
+PY
+}
+
+# Test files and titles name behaviour and domain, never the stage of work that added them.
+test_names() {
+    python3 - <<'PY'
+import glob
+import os
+import re
+import sys
+
+# `p50`, `p75`, `p90`, `p95` and `p99` are latency percentiles, not stages.
+STAGE_RE = re.compile(r'(?<![a-z0-9])(?:(?:phase|wave|ola|milestone|sprint|fase|paso)s?[\s_-]*[0-9]|p(?!(?:50|75|90|95|99)(?![0-9]))[0-9]+(?![a-z0-9]))', re.I)
+TITLE_RE = re.compile(r'^\s*test\s+"((?:\\.|[^"\\])*)"', re.M)
+
+errors = []
+for root in ("protocol", "daemon", "desktop"):
+    for path in sorted(glob.glob(f"{root}/**/*.blood", recursive=True)):
+        if path.endswith("_tests.blood") and STAGE_RE.search(os.path.basename(path)):
+            errors.append(f"{path}: test file is named after a work stage; name it after its domain")
+        with open(path, encoding="utf-8") as f:
+            src = f.read()
+        for m in TITLE_RE.finditer(src):
+            if STAGE_RE.search(m.group(1)):
+                line_no = src.count("\n", 0, m.start(1)) + 1
+                errors.append(f'{path}:{line_no}: test title "{m.group(1)}" names a work stage; describe the behaviour')
+
+if errors:
+    for e in errors:
+        print(f"naming error: {e}", file=sys.stderr)
+    sys.exit(1)
+print("ok: test names")
+PY
+}
+
+type_check() {
+    if [ "$MODE" = daemon ]; then
+        blood check daemon
+    else
+        blood check
+    fi
+}
+
+build_binaries() {
+    mkdir -p out
+    blood build daemon.main -o out/forjar-botsd
+    if [ "$MODE" = full ]; then
+        blood build desktop.main -o out/forjar-bots
+    fi
+}
+
+tests_cached() {
+    blood test
+}
+
+tests_daemon() {
+    BLOOD_NO_VERDICT_CACHE=1 blood test protocol daemon
+}
+
+# The live desktop <-> daemon contract tests return early without a daemon binary.
+# The full gate must never pass that way: FORJAR_REQUIRE_LIVE makes them fail instead.
+tests_full() {
+    if [ ! -x out/forjar-botsd ]; then
+        echo "test error: out/forjar-botsd is missing; live contract tests need it" >&2
+        exit 1
+    fi
+    FORJAR_REQUIRE_LIVE=1 BLOOD_NO_VERDICT_CACHE=1 blood test
+}
+
+lint() {
+    lint_out=$(blood lint "$@" 2>&1) || {
+        printf '%s\n' "$lint_out"
+        exit 1
+    }
+    printf '%s\n' "$lint_out"
+    # Advice-only findings exit 0, so require the clean summary line.
+    if [ "$lint_out" != "ok: 0 lint findings" ]; then
+        echo "lint: findings present" >&2
+        exit 1
+    fi
+}
+
+dead_code() {
+    if [ "$MODE" = daemon ]; then
+        blood lint --dead --entry daemon.main daemon/
+    else
+        blood lint --dead --entry daemon.main --entry desktop.main
+    fi
+}
+
+smoke() {
+    TMP=$(mktemp -d)
+    version=$(cat VERSION)
+    protocol=$(sed -n 's/^pub const PROTOCOL_VERSION: u32 = \([0-9][0-9]*\).*/\1/p' protocol/wire.blood)
+
+    out/forjar-botsd version | grep -qx "forjar-botsd $version (protocol $protocol)" || {
+        echo "smoke error: unexpected version output" >&2
+        exit 1
+    }
+
+    out/forjar-botsd serve --home "$TMP" --sock "$TMP/daemon.sock" &
+    DAEMON_PID=$!
+
+    # Bounded wait for the socket (max 10 s).
+    i=0
+    while [ ! -S "$TMP/daemon.sock" ]; do
+        i=$((i + 1))
+        if [ "$i" -ge 500 ]; then
+            echo "smoke error: daemon socket did not appear" >&2
+            exit 1
+        fi
+        if ! kill -0 "$DAEMON_PID" 2>/dev/null; then
+            echo "smoke error: daemon exited before listening" >&2
+            exit 1
+        fi
+        sleep 0.02
+    done
+
+    # Socket permission must be 0600.
+    python3 - "$TMP/daemon.sock" <<'PY'
+import os, stat, sys
+mode = stat.S_IMODE(os.lstat(sys.argv[1]).st_mode)
+if mode != 0o600:
+    sys.stderr.write(f"smoke error: expected socket mode 0600, got {oct(mode)}\n")
+    sys.exit(1)
+PY
+
+    # Ping latency budget (< 300 ms).
+    PING_MS=$(
+        python3 - out/forjar-botsd "$TMP/daemon.sock" <<'PY'
+import subprocess, sys, time
+t0 = time.monotonic()
+res = subprocess.run([sys.argv[1], "ping", "--sock", sys.argv[2]], capture_output=True, text=True, check=True)
+dt_ms = (time.monotonic() - t0) * 1000.0
+if '"ok":true' not in res.stdout:
+    sys.stderr.write(f"smoke error: unexpected ping output: {res.stdout}\n")
+    sys.exit(1)
+print(f"{dt_ms:.1f}")
+if dt_ms >= 300.0:
+    sys.stderr.write(f"smoke error: ping took {dt_ms:.1f} ms (budget < 300 ms)\n")
+    sys.exit(1)
+PY
+    )
+    echo "ok: live ping ${PING_MS} ms (mode 0600)"
+
+    # Binary-framed Unix socket RPC smoke (1-byte kind + 4-byte LE length + UTF-8 JSON).
+    python3 - "$TMP/daemon.sock" <<'PY'
+import json
+import socket
+import struct
+import sys
+
+sock_path = sys.argv[1]
+KIND_CONTROL_JSON = 1
+
+class FrameClient:
+    def __init__(self, path: str):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(3.0)
+        self.sock.connect(path)
+        self.buf = bytearray()
+
+    def close(self):
+        self.sock.close()
+
+    def send_json(self, obj: dict):
+        payload = json.dumps(obj).encode("utf-8")
+        header = struct.pack("<BI", KIND_CONTROL_JSON, len(payload))
+        self.sock.sendall(header + payload)
+
+    def recv_json(self) -> dict:
+        while True:
+            if len(self.buf) >= 5:
+                kind, length = struct.unpack_from("<BI", self.buf, 0)
+                if kind != KIND_CONTROL_JSON:
+                    raise AssertionError(f"expected frame kind 1, got {kind}")
+                if len(self.buf) >= 5 + length:
+                    raw = bytes(self.buf[5:5 + length])
+                    del self.buf[:5 + length]
+                    return json.loads(raw.decode("utf-8"))
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise AssertionError("socket closed while waiting for frame")
+            self.buf.extend(chunk)
+
+    def rpc(self, req_id: str, method: str, params: dict) -> dict:
+        self.send_json({
+            "id": req_id,
+            "method": method,
+            "params_json": json.dumps(params),
+        })
+        while True:
+            frame = self.recv_json()
+            if frame.get("id") == req_id and "ok" in frame:
+                return frame
+            # Ignore asynchronous EventEnvelope broadcasts between RPC responses.
+
+client = FrameClient(sock_path)
+try:
+    # 1. system.hello (since_seq: 0) must yield Welcome (in RpcResponse) AND Snapshot frame.
+    client.send_json({
+        "id": "smoke-hello",
+        "method": "system.hello",
+        "params_json": json.dumps({
+            "protocol_version": 1,
+            "client_id": "smoke-test",
+            "since_seq": 0,
+        }),
+    })
+    welcome_ok = False
+    snapshot_ok = False
+    for _ in range(10):
+        frame = client.recv_json()
+        if frame.get("id") == "smoke-hello" and "ok" in frame:
+            if not frame.get("ok"):
+                raise AssertionError(f"system.hello failed: {frame}")
+            welcome = json.loads(frame["result_json"])
+            for key in ("protocol_version", "daemon_version", "machine_name", "current_seq"):
+                if key not in welcome:
+                    raise AssertionError(f"Welcome missing '{key}': {welcome}")
+            if welcome["protocol_version"] != 1:
+                raise AssertionError(f"unexpected protocol_version: {welcome}")
+            welcome_ok = True
+        elif "bots_json" in frame and "chats_json" in frame and "tickets_json" in frame:
+            for key in ("current_seq", "workers_json", "approvals_json", "wakes_json", "terminals_json"):
+                if key not in frame:
+                    raise AssertionError(f"Snapshot missing '{key}': {frame}")
+            snapshot_ok = True
+        if welcome_ok and snapshot_ok:
+            break
+    if not (welcome_ok and snapshot_ok):
+        raise AssertionError(f"hello handshake incomplete: welcome={welcome_ok}, snapshot={snapshot_ok}")
+
+    # 2. bot.create -> {"bot": {"bot_id": ...}, "home_chat_id": ...}
+    bot_resp = client.rpc("smoke-bot", "bot.create", {"name": "Smoke Bot"})
+    if not bot_resp.get("ok"):
+        raise AssertionError(f"bot.create failed: {bot_resp}")
+    bot_result = json.loads(bot_resp["result_json"])
+    bot_id = bot_result["bot"]["bot_id"]
+    if not bot_result.get("home_chat_id"):
+        raise AssertionError(f"bot.create missing home_chat_id: {bot_result}")
+
+    # 3. chat.create -> {"chat_id": ...}
+    chat_resp = client.rpc("smoke-chat", "chat.create", {"bot_id": bot_id, "title": "Smoke Chat"})
+    if not chat_resp.get("ok"):
+        raise AssertionError(f"chat.create failed: {chat_resp}")
+    chat_id = json.loads(chat_resp["result_json"])["chat_id"]
+
+    # 4. ticket.create -> {"ticket_id": ...}
+    ticket_resp = client.rpc("smoke-ticket", "ticket.create", {
+        "bot_id": bot_id,
+        "chat_id": chat_id,
+        "title": "Smoke Ticket",
+    })
+    if not ticket_resp.get("ok"):
+        raise AssertionError(f"ticket.create failed: {ticket_resp}")
+    ticket_id = json.loads(ticket_resp["result_json"])["ticket_id"]
+
+    # 5. wake.create -> {"wake": {"wake_id": ...}, "approval": ...}
+    wake_resp = client.rpc("smoke-wake", "wake.create", {
+        "bot_id": bot_id,
+        "chat_id": chat_id,
+        "ticket_id": ticket_id,
+        "name": "Smoke Wake",
+        "kind": "cron",
+        "config_json": json.dumps({"expr": "0 9 * * *"}),
+    })
+    if not wake_resp.get("ok"):
+        raise AssertionError(f"wake.create failed: {wake_resp}")
+    wake_result = json.loads(wake_resp["result_json"])
+    if not wake_result["wake"].get("wake_id"):
+        raise AssertionError(f"wake.create missing wake.wake_id: {wake_result}")
+finally:
+    client.close()
+print("ok: live RPC smoke (hello+Welcome+Snapshot, bot/chat/ticket/wake.create)")
+PY
+
+    out/forjar-botsd shutdown --sock "$TMP/daemon.sock" >/dev/null
+    wait "$DAEMON_PID"
+    DAEMON_PID=""
+
+    if [ -e "$TMP/daemon.sock" ]; then
+        echo "smoke error: socket was not removed on shutdown" >&2
+        exit 1
+    fi
+    if pgrep -f "$TMP/daemon.sock" >/dev/null 2>&1; then
+        echo "smoke error: leftover forjar-botsd process found for $TMP" >&2
+        exit 1
+    fi
+}
+
+case "$MODE" in
+    drift)
+        stage "doc drift" drift
+        ;;
+    quick)
+        stage "boundaries" boundaries all
+        stage "doc drift" drift
+        stage "test naming" test_names
+        stage "blood check" type_check
+        stage "blood test (cached)" tests_cached
+        stage "blood lint" lint
+        ;;
+    daemon)
+        stage "boundaries" boundaries daemon
+        stage "doc drift" drift
+        stage "test naming" test_names
+        stage "blood check daemon" type_check
+        stage "build daemon" build_binaries
+        stage "blood test protocol daemon (uncached)" tests_daemon
+        stage "blood lint" lint protocol/ daemon/
+        stage "blood lint --dead" dead_code
+        stage "live daemon smoke" smoke
+        ;;
+    full)
+        stage "boundaries" boundaries all
+        stage "doc drift" drift
+        stage "test naming" test_names
+        stage "blood check" type_check
+        stage "build daemon + desktop" build_binaries
+        stage "blood test (uncached)" tests_full
+        stage "blood lint" lint
+        stage "blood lint --dead" dead_code
+        stage "live daemon smoke" smoke
+        ;;
+esac
+
+printf 'timings:\n%s' "$TIMINGS"
+echo "ok: all checks passed ($MODE, $(seconds $(($(now_ms) - RUN_START))))"

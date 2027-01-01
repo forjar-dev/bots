@@ -1,0 +1,971 @@
+namespace desktop.state
+
+test "per-chat drafts persist independently when switching chats" {
+    provide { desktop.text.ApproxLetters } {
+        let s = AppState.new()
+        s.upsert_bot(BotItem { bot_id: "b1", name: "Forge" })
+        let home_id = s.sidebar.chats[0].chat_id.clone()
+        let second_id = s.create_chat_for_bot("b1", "Design")
+
+        s.chat.composer.set_text("Draft for Design")
+        s.select_chat(home_id)
+        assert s.chat.composer.text.is_empty()
+        s.chat.composer.set_text("Draft for Home")
+
+        s.select_chat(second_id)
+        assert s.chat.composer.text == "Draft for Design"
+        s.select_chat(home_id)
+        assert s.chat.composer.text == "Draft for Home"
+    }
+}
+
+test "machine filter hides non-matching bots without losing offline cached bots" {
+    let s = AppState.new()
+    s.upsert_machine(MachineEntry {
+        machine_id: "vm-1",
+        name: "Linux VM",
+        kind: "ssh",
+        ssh_target: "alice@vm-1.local",
+        status: .Offline,
+        offline_since: .Some("2026-12-30T16:00:00Z"),
+    })
+    s.upsert_bot(BotItem { bot_id: "b-mac", machine_id: "local", name: "Forge" })
+    s.apply_machine_snapshot_cache(desktop.hosts.MachineSnapshotCache {
+        machine_id: "vm-1",
+        cached_at_iso: "2026-12-30T16:01:00Z",
+        last_seq: 19u64,
+        bots_json: "[{\"bot_id\":\"b-vm\",\"name\":\"Atlas\",\"folder\":\"Infra\"}]",
+        chats_json: "[{\"chat_id\":\"c-vm\",\"bot_id\":\"b-vm\",\"title\":\"Home Chat\",\"is_home\":true}]",
+        approvals_json: "[]",
+        detected_clis: ["claude", "gh"],
+        daemon_version: "0.1.0",
+    })
+
+    assert s.sidebar.bots.len() == 2u64
+    assert s.machine_filter_label() == "All machines"
+    assert s.visible_bots().len() == 2u64
+
+    s.set_machine_filter(.Some("vm-1"))
+    assert s.machine_filter_label() == "Linux VM"
+    let vm_bots = s.visible_bots()
+    assert vm_bots.len() == 1u64
+    assert vm_bots[0].bot_id == "b-vm"
+
+    s.set_machine_filter(.Some("local"))
+    let local_bots = s.visible_bots()
+    assert local_bots.len() == 1u64
+    assert local_bots[0].bot_id == "b-mac"
+
+    s.set_machine_filter(.None)
+    assert s.visible_bots().len() == 2u64
+
+    s.select_bot("b-vm")
+    assert s.is_active_bot_offline()
+    assert s.offline_banner_text() == .Some("Offline since 2026-12-30T16:00:00Z · Read-only cached state")
+
+    // apply_machine_info clears offline state and updates counts
+    s.apply_machine_info("vm-1", protocol.MachineInfo {
+        daemon_version: "0.1.0",
+        protocol_version: 1u32,
+        machine_name: "vm-1",
+        os: "linux",
+        arch: "arm64",
+        detected_clis: ["claude", "codex"],
+        current_seq: 25u64,
+        counts: protocol.MachineCounts { bots: 1u64, open_tickets: 2u64, active_workers: 1u64, active_terminals: 0u64, pending_approvals: 0u64 },
+    })
+    assert !s.is_active_bot_offline()
+    assert s.offline_banner_text() is .None
+
+    // remove_machine refuses local and clears active filter on SSH VM removal
+    assert !s.remove_machine("local")
+    s.set_machine_filter(.Some("vm-1"))
+    assert s.remove_machine("vm-1")
+    assert s.sidebar.machine_filter is .None
+}
+
+test "enqueue_host_rpc gates on target machine status rather than local conn_status" {
+    let s = AppState.new()
+    s.conn_status = .Offline
+    s.sidebar.machines[0].status = .Offline
+    s.upsert_machine(MachineEntry {
+        machine_id: "vm-1",
+        name: "Remote VM",
+        kind: "ssh",
+        ssh_target: "user@vm-1.local",
+        status: .Connected,
+    })
+
+    s.enqueue_host_rpc("local", protocol.METHOD_SYSTEM_PING, "{}")
+    assert s.pending_rpcs.is_empty()
+
+    s.enqueue_host_rpc("vm-1", protocol.METHOD_SYSTEM_PING, "{}")
+    assert s.pending_rpcs.len() == 1u64
+    assert s.pending_rpcs[0].machine_id == "vm-1"
+}
+
+test "bot profile draft allows spaces and empty intermediate input before commit" {
+    let s = AppState.new()
+    s.upsert_bot(BotItem { bot_id: "b-1", name: "Forge", role: "Dev", instructions: "Be crisp" })
+    s.load_bot_profile_draft("b-1")
+    s.settings.bot_profile_name_draft = ""
+    assert !s.commit_bot_profile_draft("b-1")
+    assert s.sidebar.bots[0].name == "Forge"
+
+    s.settings.bot_profile_name_draft = "Forge Bot "
+    assert s.commit_bot_profile_draft("b-1")
+    assert s.sidebar.bots[0].name == "Forge Bot"
+}
+
+test "queued messages die with their chat or bot" {
+    let s = AppState.new()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    s.upsert_bot(BotItem { bot_id: "b-gone", name: "Forge" })
+    s.upsert_bot(BotItem { bot_id: "b-stays", name: "Anvil" })
+    let gone = s.create_chat_for_bot("b-gone", "Side")
+    let stays = s.create_chat_for_bot("b-stays", "Side")
+    s.queue_chat_message(gone, "never sent")
+    s.queue_chat_message(stays, "still queued")
+
+    s.delete_bot("b-gone")
+
+    assert s.queued_message_count(gone) == 0u64
+    assert s.queued_message_count(stays) == 1u64
+    assert s.delete_chat(stays)
+    assert s.queued_message_count(stays) == 0u64
+}
+
+test "ToastQueue pushes, ticks, and dismisses toasts on AppState" {
+    let s = AppState.new()
+    assert s.toasts.is_empty()
+    s.push_toast("Copied code", false)
+    s.push_toast("Failed to send", true)
+    assert s.toasts.len() == 2u64
+    let items = s.toasts.items()
+    assert items[0].title == "Copied code"
+    assert items[1].tone == .Error
+    let id0 = items[0].id
+    s.dismiss_toast(id0)
+    assert s.toasts.len() == 1u64
+    let removed = s.tick_toasts(5000u32)
+    assert removed == 1u64
+    assert s.toasts.is_empty()
+}
+
+test "chat attachments append cleanly on send and remove individually" {
+    let s = AppState.new()
+    s.add_chat_attachments(["/tmp/a.txt", "/tmp/b.png", "/tmp/a.txt"])
+    assert s.chat.attachments.len() == 2u64
+    let composed = s.compose_message_with_attachments("Review these")
+    assert composed.contains("Review these")
+    assert composed.contains("- /tmp/a.txt")
+    assert composed.contains("- /tmp/b.png")
+    s.remove_chat_attachment("/tmp/a.txt")
+    assert s.chat.attachments == ["/tmp/b.png"]
+    s.clear_chat_attachments()
+    assert s.chat.attachments.is_empty()
+}
+
+test "cross-block selection copies visible text and persists toast on AppState" {
+    let s = AppState.new()
+    s.append_block_at(StreamBlock { block_id: "b1", chat_id: "c1", kind: .UserText, text: "First line" }, 100u64)
+    s.append_block_at(StreamBlock { block_id: "b2", chat_id: "c1", kind: .AssistantText, text: "**Second** line" }, 100u64)
+    s.chat.active_chat_id = .Some("c1")
+    s.chat.selection.start_at("b1", 0u64, 0u64)
+    s.chat.selection.extend_to("b2", 1u64, 11u64)
+    s.chat.selection.end_drag()
+    assert s.chat.selection.covers_index(0u64)
+    assert s.chat.selection.covers_index(1u64)
+    assert !s.chat.selection.covers_index(2u64)
+    assert s.copy_selected_chat_text()
+    assert s.chat.pending_clipboard_copy == .Some("First line\n\nSecond line")
+    assert s.toasts.len() == 1u64
+    assert s.toasts.items()[0].title == "Copied"
+}
+
+test "per-chat VList persists scroll position across frames and shows jump-to-latest pill" {
+    let s = AppState.new()
+    let win = ChatBlockWindow.new()
+    for i in 0u64..120u64 {
+        win.push_block(StreamBlock {
+            block_id: "v-$i",
+            chat_id: "c-big",
+            kind: .AssistantText,
+            text: "Message #$i",
+        })
+    }
+    win.ensure_vlist()
+    s.chat.windows.insert("c-big", move win)
+    s.chat.active_chat_id = .Some("c-big")
+    s.scroll_active_chat_by(-600.0)
+    assert !s.chat.sticky_bottom
+    assert s.chat.show_scroll_pill
+    s.set_chat_sticky_bottom(true)
+    assert s.chat.sticky_bottom
+    assert !s.chat.show_scroll_pill
+}
+
+test "seed_id_session produces disjoint valid IDs across sessions" {
+    let a = AppState.new()
+    let b = AppState.new()
+    a.seed_id_session("aaaa1111bbbb2222", 0x1122334455667788u64)
+    b.seed_id_session("cccc3333dddd4444", 0x8877665544332211u64)
+
+    let a_msg = a.next_id("msg")
+    let b_msg = b.next_id("msg")
+    assert a_msg != b_msg
+    assert a_msg == "msg-aaaa1111bbbb2222-1"
+    assert b_msg == "msg-cccc3333dddd4444-1"
+    assert a.next_id("bot") != b.next_id("bot")
+    assert a.next_id("chat") != b.next_id("chat")
+    assert a.next_id("tkt") != b.next_id("tkt")
+    assert a.next_id("wake") != b.next_id("wake")
+
+    let a_term = a.next_terminal_id_hex()
+    let b_term = b.next_terminal_id_hex()
+    assert a_term != b_term
+    let _ = protocol.parse_terminal_id(a_term)?
+    let _ = protocol.parse_terminal_id(b_term)?
+
+    for ch in std.bytes.of_str(a_msg) {
+        let ok = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-'
+        assert ok
+    }
+}
+
+test "append_block_at clears is_streaming on SystemNotice Permission and Question" {
+    let s = AppState.new()
+
+    s.chat.is_streaming = true
+    s.append_block_at(StreamBlock {
+        block_id: "sn-1",
+        chat_id: "c-stream",
+        kind: .SystemNotice,
+        text: "Could not start engine",
+    }, 100u64)
+    assert !s.chat.is_streaming
+
+    s.chat.is_streaming = true
+    s.append_block_at(StreamBlock {
+        block_id: "perm-1",
+        chat_id: "c-stream",
+        kind: .Permission,
+        text: "ls -la",
+        approval_id: .Some("apr-1"),
+    }, 200u64)
+    assert !s.chat.is_streaming
+
+    s.chat.is_streaming = true
+    s.append_block_at(StreamBlock {
+        block_id: "q-1",
+        chat_id: "c-stream",
+        kind: .Question,
+        text: "Pick one?",
+        approval_id: .Some("apr-2"),
+    }, 300u64)
+    assert !s.chat.is_streaming
+}
+
+test "recompute_bot_live_status enforces NeedsYou > Working > Paused > Available and tracks unread" {
+    let s = AppState.new()
+    s.upsert_bot(BotItem { bot_id: "b-1", name: "Forge", paused: false })
+    s.upsert_bot(BotItem { bot_id: "b-2", name: "Anvil", paused: true })
+    assert s.sidebar.bots[0].live_status == .Available
+    s.recompute_bot_live_status("b-2")
+    assert s.sidebar.bots[1].live_status == .Paused
+
+    let c1 = s.sidebar.chats[0].chat_id.clone()
+    let c2 = s.sidebar.chats[1].chat_id.clone()
+    s.select_chat(c1)
+
+    // Streaming chat makes bot Working.
+    s.set_chat_streaming(c1, true)
+    assert s.sidebar.bots[0].live_status == .Working
+
+    // Pending approval escalates to NeedsYou over Working.
+    s.push_inbox_approval_at(InboxApprovalItem {
+        approval_id: "apr-1",
+        machine_id: "local",
+        bot_id: "b-1",
+        chat_id: c1.clone(),
+        kind: "permission",
+        command: "ls",
+    }, 100u64)
+    assert s.sidebar.bots[0].live_status == .NeedsYou
+
+    // Bot update preserves computed live_status instead of resetting to Available.
+    upsert_bot_from_dto_for_machine(mut s, protocol.BotDto { bot_id: "b-1", name: "Forge v2" }, "local")
+    assert s.sidebar.bots[0].live_status == .NeedsYou
+
+    // Non-selected chat receiving a block sets bot.unread = true.
+    assert !s.sidebar.bots[1].unread
+    s.append_block_at(StreamBlock { block_id: "blk-u", chat_id: c2.clone(), kind: .AssistantText, text: "Ping" }, 200u64)
+    assert s.sidebar.bots[1].unread
+    s.select_chat(c2)
+    assert !s.sidebar.bots[1].unread
+
+    // Resolving approval drops back to Working while chat streams, then Available.
+    s.mark_approval_answered("apr-1", "Allowed")
+    assert s.sidebar.bots[0].live_status == .Working
+    s.finish_chat_streaming(c1)
+    assert s.sidebar.bots[0].live_status == .Available
+}
+
+test "skills and connectors hydrate missing_keys and survive bot.updated" {
+    let s = AppState.new()
+    s.upsert_bot(BotItem { bot_id: "b-1", name: "Forge" })
+    s.apply_bot_skills("b-1", [
+        protocol.SkillDto { bot_id: "b-1", name: "review", description: "Code review", source: "mac", status: "approved" },
+        protocol.SkillDto { bot_id: "b-1", name: "deploy", description: "Deploy helper", source: "bot", status: "pending" },
+    ])
+    s.apply_bot_connectors("b-1", [
+        protocol.ConnectorDto {
+            name: "linear",
+            url: "https://mcp.linear.app",
+            secret_refs: ["{{secret:LINEAR_API_KEY}}"],
+            missing_keys: ["LINEAR_API_KEY"],
+        },
+    ])
+    assert s.sidebar.bots[0].skills.len() == 2u64
+    assert !s.sidebar.bots[0].skills[0].proposed
+    assert s.sidebar.bots[0].skills[1].proposed
+    assert s.sidebar.bots[0].connectors.len() == 1u64
+    assert s.sidebar.bots[0].connectors[0].missing_keys == ["LINEAR_API_KEY"]
+
+    upsert_bot_from_dto_for_machine(mut s, protocol.BotDto { bot_id: "b-1", name: "Forge Updated" }, "local")
+    assert s.sidebar.bots[0].skills.len() == 2u64
+    assert s.sidebar.bots[0].connectors.len() == 1u64
+    assert s.sidebar.bots[0].connectors[0].missing_keys == ["LINEAR_API_KEY"]
+}
+
+test "escape precedence clears chat selection search automation detail and leaves terminals alone" {
+    let s = AppState.new()
+    s.upsert_bot(BotItem { bot_id: "b-1", name: "Forge" })
+    let cid = s.sidebar.chats[0].chat_id.clone()
+    s.select_chat(cid)
+    s.chat.selection.start_at("blk-1", 0u64, 0u64)
+    s.handle_escape_shortcut()
+    assert s.chat.selection.is_empty()
+    assert s.active_view == .Chat
+
+    s.select_view(.Board)
+    s.board.search_open = true
+    s.handle_escape_shortcut()
+    assert !s.board.search_open
+    assert s.active_view == .Board
+
+    s.select_view(.Automations)
+    s.automations.selected_wake_id = .Some("wk-1")
+    s.handle_escape_shortcut()
+    assert s.automations.selected_wake_id is .None
+    assert s.active_view == .Automations
+
+    s.select_view(.Terminals)
+    s.handle_escape_shortcut()
+    assert s.active_view == .Terminals
+
+    // open_contextual_settings loads bot profile draft when opening Bot Settings.
+    s.select_chat(cid)
+    s.open_contextual_settings()
+    assert s.settings.bot_profile_draft_bot_id == "b-1"
+    assert s.settings.bot_profile_name_draft == "Forge"
+}
+
+test "small chat under 80 blocks honors auto_scroll_bottom and ScrollToBottom via VList" {
+    let s = AppState.new()
+    s.upsert_bot(BotItem { bot_id: "b-small", name: "Forge" })
+    let cid = s.sidebar.chats[0].chat_id.clone()
+    s.select_chat(cid)
+    for i in 0u64..30u64 {
+        s.append_block_at(StreamBlock {
+            block_id: "sb-$i",
+            chat_id: cid.clone(),
+            kind: .AssistantText,
+            text: "Line $i\nLine $i b\nLine $i c",
+        }, 1000u64 + i)
+    }
+    assert s.chat.sticky_bottom
+    assert s.chat.auto_scroll_bottom
+    let bottom_off: i64 = 0i64
+    if s.chat.windows.get_view_str(cid) is .Some(w) {
+        assert w.vlist_ready
+        assert w.vlist.len() == 30u64
+        bottom_off = w.vlist.offset()
+    } else {
+        assert false
+    }
+    assert bottom_off > 0i64
+
+    s.scroll_active_chat_by(-300.0)
+    assert !s.chat.sticky_bottom
+    assert !s.chat.auto_scroll_bottom
+    assert s.chat.show_scroll_pill
+    let scrolled_off: i64 = 0i64
+    if s.chat.windows.get_view_str(cid) is .Some(w) {
+        scrolled_off = w.vlist.offset()
+    }
+    assert scrolled_off < bottom_off
+
+    // Appending while scrolled up keeps offset and increments unseen_count.
+    s.append_block_at(StreamBlock {
+        block_id: "sb-30",
+        chat_id: cid.clone(),
+        kind: .AssistantText,
+        text: "New unseen reply",
+    }, 2000u64)
+    assert s.chat.unseen_count == 1u64
+    if s.chat.windows.get_view_str(cid) is .Some(w) {
+        assert !w.sticky_bottom
+        assert w.vlist.offset() == scrolled_off
+    }
+
+    // ScrollToBottom restores sticky bottom and jumps to latest.
+    s.set_chat_sticky_bottom(true)
+    assert s.chat.sticky_bottom
+    assert s.chat.auto_scroll_bottom
+    assert !s.chat.show_scroll_pill
+    assert s.chat.unseen_count == 0u64
+    if s.chat.windows.get_view_str(cid) is .Some(w) {
+        assert w.vlist.offset() >= bottom_off
+    }
+}
+
+test "visible_cli_ids filters by enabled_clis while keeping active and checked CLIs" {
+    let all = known_cli_ids()
+    assert visible_cli_ids([], []) == all
+
+    let filtered = visible_cli_ids(["claude", "agy"], ["codex"])
+    assert filtered.contains("claude")
+    assert filtered.contains("agy")
+    assert filtered.contains("codex")
+    assert !filtered.contains("opencode")
+    assert !filtered.contains("cursor-agent")
+    assert !filtered.contains("copilot")
+
+    let with_workers = visible_cli_ids(["claude"], ["opencode", "copilot"])
+    assert with_workers == ["claude", "opencode", "copilot"]
+}
+
+test "work cluster projection groups contiguous thinking and tool calls and extends incrementally" {
+    let win = ChatBlockWindow.new()
+    win.push_block(StreamBlock { block_id: "u1", chat_id: "c1", kind: .UserText, text: "Check repos" })
+    win.push_block(StreamBlock { block_id: "th1", chat_id: "c1", kind: .Thinking, text: "Inspecting" })
+    win.push_block(StreamBlock { block_id: "tl1", chat_id: "c1", kind: .ToolCall, text: "", tool_name: "read_file", tool_detail: "/a/b/README.md", finished: true })
+    win.push_block(StreamBlock { block_id: "tl2", chat_id: "c1", kind: .ToolCall, text: "", tool_name: "run_command", tool_detail: "git status", finished: true })
+    win.push_block(StreamBlock { block_id: "a1", chat_id: "c1", kind: .AssistantText, text: "Done." })
+    win.push_block(StreamBlock { block_id: "th2", chat_id: "c1", kind: .Thinking, text: "Second thought" })
+    win.push_block(StreamBlock { block_id: "tc1", chat_id: "c1", kind: .TicketCard, text: "Ticket", ticket_id: .Some("t1") })
+
+    assert win.blocks.len() == 7u64
+    assert win.display_rows.len() == 5u64
+    assert win.display_rows[0] == .Single { block_ix: 0u64 }
+    assert win.display_rows[1] == .WorkCluster { cluster_id: "wc_th1", first_ix: 1u64, end_ix: 4u64 }
+    assert win.display_rows[2] == .Single { block_ix: 4u64 }
+    assert win.display_rows[3] == .WorkCluster { cluster_id: "wc_th2", first_ix: 5u64, end_ix: 6u64 }
+    assert win.display_rows[4] == .Single { block_ix: 6u64 }
+
+    win.rebuild_display_rows()
+    assert win.display_rows.len() == 5u64
+    assert win.display_rows[1] == .WorkCluster { cluster_id: "wc_th1", first_ix: 1u64, end_ix: 4u64 }
+}
+
+test "short chat never shows jump to latest pill and vlist_max_offset preserves scroll offset" {
+    let s = AppState.new()
+    let cid = "c-short-vlist"
+    s.upsert_bot(BotItem { bot_id: "b1", name: "Forge" })
+    s.sidebar.chats.push(ChatItem { chat_id: cid.clone(), bot_id: "b1", title: "Home", is_home: true })
+    s.select_chat(cid)
+    s.append_block_at(StreamBlock { block_id: "s1", chat_id: cid.clone(), kind: .UserText, text: "Hi" }, 1000u64)
+    s.append_block_at(StreamBlock { block_id: "s2", chat_id: cid.clone(), kind: .AssistantText, text: "Hello!" }, 1001u64)
+
+    s.scroll_active_chat_by(-400.0)
+    assert s.chat.sticky_bottom
+    assert !s.chat.show_scroll_pill
+    if s.chat.windows.index_of_opt(cid) is .Some(widx) {
+        s.chat.windows.with_value_mut(widx) { mut w =>
+            assert vlist_max_offset(mut w.vlist) == 0i64
+        }
+    }
+    let changed = s.sync_active_chat_vlist_rects(500.0, [(0u64, "s1", 40.0), (1u64, "s2", 44.0)])
+    assert changed
+    assert !s.chat.show_scroll_pill
+    assert s.chat.sticky_bottom
+}
+
+test "BotItem worker_clis_json round-trips unset inherit vs explicit empty disable" {
+    let s = AppState.new()
+
+    // Unset default on newly created BotItem inherits primary engine (encodes "").
+    let fresh = BotItem { bot_id: "b-fresh", name: "Fresh" }
+    assert !fresh.worker_clis_explicit
+    assert fresh.worker_clis.is_empty()
+    assert bot_to_create_params(fresh).worker_clis_json == ""
+
+    // Daemon DTO with "" stays unset/inherit.
+    upsert_bot_from_dto_for_machine(mut s, protocol.BotDto {
+        bot_id: "b-inherit",
+        name: "Inherit",
+        engine: "claude",
+        worker_clis_json: "",
+    }, "local")
+    let .Some(i_ix) = s.bot_index("b-inherit") else { assert false; return }
+    assert !s.sidebar.bots[i_ix].worker_clis_explicit
+    assert s.sidebar.bots[i_ix].worker_clis.is_empty()
+    assert bot_to_create_params(s.sidebar.bots[i_ix]).worker_clis_json == ""
+    assert bot_to_update_params(s.sidebar.bots[i_ix]).worker_clis_json == .Some("")
+
+    // Daemon DTO with "[]" stays explicitly disabled (encodes "[]").
+    upsert_bot_from_dto_for_machine(mut s, protocol.BotDto {
+        bot_id: "b-disabled",
+        name: "Disabled",
+        engine: "claude",
+        worker_clis_json: "[]",
+    }, "local")
+    let .Some(d_ix) = s.bot_index("b-disabled") else { assert false; return }
+    assert s.sidebar.bots[d_ix].worker_clis_explicit
+    assert s.sidebar.bots[d_ix].worker_clis.is_empty()
+    assert bot_to_create_params(s.sidebar.bots[d_ix]).worker_clis_json == "[]"
+    assert bot_to_update_params(s.sidebar.bots[d_ix]).worker_clis_json == .Some("[]")
+
+    // Inherit mode reports primary CLI as enabled and seeds it before toggling another CLI.
+    assert bot_inherits_worker_cli(s.sidebar.bots[i_ix])
+    assert bot_worker_cli_enabled(s.sidebar.bots[i_ix], "claude")
+    assert !bot_worker_cli_enabled(s.sidebar.bots[i_ix], "codex")
+    assert !bot_inherits_worker_cli(s.sidebar.bots[d_ix])
+    assert !bot_worker_cli_enabled(s.sidebar.bots[d_ix], "claude")
+
+    // Toggling "codex" from inherit mode seeds primary "claude" first -> ["claude", "codex"].
+    s.toggle_bot_worker_cli("b-inherit", "codex")
+    assert s.sidebar.bots[i_ix].worker_clis_explicit
+    assert bot_to_update_params(s.sidebar.bots[i_ix]).worker_clis_json == .Some("[\"claude\",\"codex\"]")
+    assert bot_worker_cli_enabled(s.sidebar.bots[i_ix], "claude")
+    assert bot_worker_cli_enabled(s.sidebar.bots[i_ix], "codex")
+
+    // Toggling off the last explicitly selected CLIs keeps explicit "[]".
+    s.toggle_bot_worker_cli("b-inherit", "codex")
+    assert bot_to_update_params(s.sidebar.bots[i_ix]).worker_clis_json == .Some("[\"claude\"]")
+    s.toggle_bot_worker_cli("b-inherit", "claude")
+    assert s.sidebar.bots[i_ix].worker_clis_explicit
+    assert bot_to_update_params(s.sidebar.bots[i_ix]).worker_clis_json == .Some("[]")
+}
+
+test "bot_memory_draft tracks bot_id and reload respects per-bot dirty flag" {
+    let s = AppState.new()
+    s.upsert_bot(BotItem { bot_id: "b-a", name: "Alpha", memory_md: "alpha mem" })
+    s.upsert_bot(BotItem { bot_id: "b-b", name: "Beta", memory_md: "beta mem" })
+
+    s.load_bot_memory_draft("b-a")
+    assert s.settings.bot_memory_draft_bot_id == "b-a"
+    assert s.settings.bot_memory_draft.text == "alpha mem"
+    assert !s.settings.bot_memory_dirty
+
+    // Mark Bot A dirty; reload for Bot A must not clobber local edit.
+    s.settings.bot_memory_draft.set_text("alpha unsaved")
+    s.settings.bot_memory_dirty = true
+    s.set_bot_memory_from_reload("b-a", "alpha remote")
+    assert s.settings.bot_memory_draft.text == "alpha unsaved"
+
+    // Reload for Bot B updates Bot B's model without overwriting Bot A's active draft.
+    s.set_bot_memory_from_reload("b-b", "beta remote")
+    if s.bot_index("b-b") is .Some(bix) {
+        assert s.sidebar.bots[bix].memory_md == "beta remote"
+    } else {
+        assert false
+    }
+    assert s.settings.bot_memory_draft_bot_id == "b-a"
+    assert s.settings.bot_memory_draft.text == "alpha unsaved"
+
+    // Switching to Bot B resets draft and dirty flag.
+    s.load_bot_memory_draft("b-b")
+    assert s.settings.bot_memory_draft_bot_id == "b-b"
+    assert s.settings.bot_memory_draft.text == "beta remote"
+    assert !s.settings.bot_memory_dirty
+}
+
+test "a reverted outbound action restores drafts, marks the block Failed and reverts approval and worker state" {
+    let s = AppState.new()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    s.upsert_bot(BotItem { bot_id: "b-1", name: "Forge" })
+    let cid = s.sidebar.chats[0].chat_id.clone()
+    s.select_chat(cid)
+
+    // ChatSend failure marks block Failed, clears streaming, and restores draft when composer is empty.
+    s.append_block(StreamBlock {
+        block_id: "msg-fail-1",
+        chat_id: cid.clone(),
+        kind: .UserText,
+        text: "please check CI",
+        delivery: .Sending,
+    })
+    s.set_chat_streaming(cid, true)
+    s.revert_outbound_action(PendingRpcMeta {
+        kind: .ChatSend,
+        target_id: cid.clone(),
+        block_id: "msg-fail-1",
+        original_draft: "please check CI",
+    }, "socket error")
+    assert !s.is_chat_streaming(cid)
+    assert s.chat.composer.text == "please check CI"
+    assert s.chat.draft == "please check CI"
+    if s.chat.windows.get_view_str(cid) is .Some(w) {
+        assert w.blocks[0].delivery == .Failed
+    } else {
+        assert false
+    }
+
+    // Must NOT clobber newer typing in composer.
+    s.chat.composer.set_text("new draft text")
+    s.revert_outbound_action(PendingRpcMeta {
+        kind: .ChatSend,
+        target_id: cid.clone(),
+        block_id: "msg-fail-1",
+        original_draft: "old failed draft",
+    }, "late failure")
+    assert s.chat.composer.text == "new draft text"
+
+    // WorkerSend failure restores draft, removes optimistic line, and restores previous status/archived.
+    s.upsert_worker(WorkerItem {
+        worker_id: "w-1",
+        bot_id: "b-1",
+        chat_id: cid.clone(),
+        title: "Worker",
+        status: "working",
+        archived: false,
+        stream_lines: ["started", "You: follow up"],
+    })
+    s.board.worker_reply_draft = ""
+    s.revert_outbound_action(PendingRpcMeta {
+        kind: .WorkerSend,
+        target_id: "w-1",
+        original_draft: "follow up",
+        prev_worker_status: "sleeping",
+        prev_worker_archived: true,
+        prev_worker_line_count: 1u64,
+    }, "offline")
+    assert s.board.worker_reply_draft == "follow up"
+    assert s.board.workers[0].stream_lines.len() == 1u64
+    assert s.board.workers[0].status == "sleeping"
+    assert s.board.workers[0].archived
+
+    // ApprovalResolve failure restores pending approval item and resets block answered=false.
+    let apr_item = InboxApprovalItem {
+        approval_id: "apr-revert-1",
+        machine_id: "local",
+        bot_id: "b-1",
+        chat_id: cid.clone(),
+        kind: "permission",
+        title: "Command permission",
+        summary: "git push",
+        command: "git push",
+    }
+    s.push_inbox_approval_at(apr_item.clone(), 1_000_000_000u64)
+    s.append_block_at(StreamBlock {
+        block_id: "blk-apr-1",
+        chat_id: cid.clone(),
+        kind: .Permission,
+        text: "git push",
+        approval_id: .Some("apr-revert-1"),
+    }, 1_000_000_000u64)
+    s.mark_approval_answered("apr-revert-1", "Allowed")
+    assert s.inbox.needs_you.is_empty()
+
+    s.revert_outbound_action(PendingRpcMeta {
+        kind: .ApprovalResolve,
+        target_id: "apr-revert-1",
+        prev_approval: .Some(apr_item),
+        prev_approval_label: "Allowed",
+    }, "daemon disconnected")
+    assert s.inbox.needs_you.len() == 1u64
+    assert s.inbox.needs_you_count == 1u64
+    assert s.inbox.needs_you[0].approval_id == "apr-revert-1"
+    if s.chat.windows.get_view_str(cid) is .Some(w) {
+        assert !w.blocks[1].answered
+        assert w.blocks[1].decision_label.is_empty()
+    } else {
+        assert false
+    }
+}
+
+test "a failed chat send restores the draft to its original chat without clobbering the active composer" {
+    let s = AppState.new()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    s.upsert_bot(BotItem { bot_id: "b-1", name: "Forge" })
+    let cid_a = s.sidebar.chats[0].chat_id.clone()
+    let cid_b = "chat-b"
+    s.sidebar.chats.push(ChatItem { chat_id: cid_b.clone(), bot_id: "b-1", title: "Chat B" })
+
+    s.select_chat(cid_a)
+    s.append_block(StreamBlock {
+        block_id: "msg-a",
+        chat_id: cid_a.clone(),
+        kind: .UserText,
+        text: "failed msg A",
+        delivery: .Sending,
+    })
+    s.set_chat_streaming(cid_a, true)
+
+    // Switch to Chat B and type a draft before Chat A's send fails.
+    s.select_chat(cid_b)
+    s.set_chat_draft("typing in B")
+
+    s.revert_outbound_action(
+        PendingRpcMeta {
+            kind: .ChatSend,
+            target_id: cid_a.clone(),
+            block_id: "msg-a",
+            original_draft: "failed msg A",
+        },
+        "daemon offline",
+    )
+
+    assert !s.is_chat_streaming(cid_a)
+    assert s.chat.composer.text == "typing in B"
+    assert s.chat.draft == "typing in B"
+    if s.chat.drafts.get_view_str(cid_a) is .Some(d_a) {
+        assert d_a.text == "failed msg A"
+    } else {
+        assert false
+    }
+
+    // Switching back to Chat A restores Chat A's failed draft without losing Chat B's draft.
+    s.select_chat(cid_a)
+    assert s.chat.composer.text == "failed msg A"
+    assert s.chat.draft == "failed msg A"
+
+    // Non-empty existing draft in target chat is never overwritten by a late failure.
+    s.set_chat_draft("newer draft A")
+    s.select_chat(cid_b)
+    s.revert_outbound_action(
+        PendingRpcMeta {
+            kind: .ChatSend,
+            target_id: cid_a.clone(),
+            block_id: "msg-a",
+            original_draft: "older failed msg A",
+        },
+        "late failure",
+    )
+    if s.chat.drafts.get_view_str(cid_a) is .Some(d_a2) {
+        assert d_a2.text == "newer draft A"
+    } else {
+        assert false
+    }
+}
+
+test "draining a queued message while connecting requeues the text and shows an error toast" {
+    let s = AppState.new()
+    s.conn_status = .Connecting
+    s.sidebar.machines[0].status = .Connecting
+    s.upsert_bot(BotItem { bot_id: "b-1", name: "Forge" })
+    let cid = s.sidebar.chats[0].chat_id.clone()
+    s.select_chat(cid)
+    s.queue_chat_message(cid, "queued-1")
+    s.queue_chat_message(cid, "queued-2")
+
+    s.drain_queued_chat_message(cid)
+
+    assert s.queued_message_count(cid) == 2u64
+    if s.chat.queued_messages.get_view(cid) is .Some(queue) {
+        assert queue[0] == "queued-1"
+        assert queue[1] == "queued-2"
+    } else {
+        assert false
+    }
+    assert !s.toasts.is_empty()
+    if s.chat.windows.get_view_str(cid) is .Some(w) {
+        assert w.blocks.is_empty()
+    }
+}
+
+test "the default engine is the first detected engine CLI and never gh" {
+    let s = AppState.new()
+    // No detected CLIs -> falls back to claude
+    assert s.default_engine_for_machine("local") == "claude"
+
+    // Skips non-engine CLI ("gh") and selects first detected engine ("codex")
+    s.sidebar.machines[0].detected_clis = ["gh", "codex", "claude"]
+    assert s.default_engine_for_machine("local") == "codex"
+}
+
+test "model and effort start at the neutral Default, and switching engine resets an incompatible alias" {
+    let s = AppState.new()
+    let (def_m, def_e) = s.default_model_effort_for_machine_engine("local", "codex")
+    assert def_m == ""
+    assert def_e == "default"
+
+    s.upsert_bot(BotItem { bot_id: "b1", name: "Forge", engine: "claude", model: "opus", effort: "high" })
+    s.set_bot_engine("b1", "codex")
+    assert s.sidebar.bots[0].engine == "codex"
+    assert s.sidebar.bots[0].model == ""
+    assert s.sidebar.bots[0].effort == "default"
+}
+
+test "engine catalogs are keyed per (machine_id, engine_id) with zero cross-machine bleed" {
+    let s = AppState.new()
+    s.upsert_machine(MachineEntry { machine_id: "mac-a", name: "Mac A", kind: "ssh", status: .Connected })
+    s.upsert_machine(MachineEntry { machine_id: "vm-b", name: "VM B", kind: "ssh", status: .Connected })
+    s.upsert_bot(BotItem { bot_id: "bot-a", machine_id: "mac-a", name: "Alpha", engine: "claude" })
+    s.upsert_bot(BotItem { bot_id: "bot-b", machine_id: "vm-b", name: "Beta", engine: "claude" })
+
+    assert catalog_key(" mac-a ", "Codex") == "mac-a:codex"
+    assert catalog_key("vm-b", "codex") == "vm-b:codex"
+
+    s.apply_engine_catalogs_for_machine("mac-a", protocol.EngineCatalogListDto {
+        catalogs: [
+            protocol.EngineCatalogDto {
+                engine_id: "codex",
+                display_name: "Codex",
+                installed: true,
+                auth_status: "connected",
+                models: [
+                    protocol.EngineModelDto { id: "gpt-5-a", label: "GPT-5 A", efforts: ["low", "high"], default_effort: "high" },
+                ],
+                last_error: "",
+            },
+        ],
+    })
+    s.apply_engine_catalogs_for_machine("vm-b", protocol.EngineCatalogListDto {
+        catalogs: [
+            protocol.EngineCatalogDto {
+                engine_id: "codex",
+                display_name: "Codex",
+                installed: true,
+                auth_status: "unknown",
+                models: [
+                    protocol.EngineModelDto { id: "gpt-5-b", label: "GPT-5 B", efforts: ["medium"], default_effort: "medium" },
+                ],
+                last_error: "codex debug models returned no models",
+            },
+        ],
+    })
+
+    // Exact per-machine lookup returns only that machine's catalog.
+    let .Some(cat_a) = s.engine_catalog_for_machine("mac-a", "codex") else { assert false; return }
+    let .Some(cat_b) = s.engine_catalog_for_machine("vm-b", "codex") else { assert false; return }
+    assert cat_a.models[0].id == "gpt-5-a"
+    assert cat_b.models[0].id == "gpt-5-b"
+    assert s.engine_catalog_for_machine("local", "codex") is .None
+
+    // Fallback hints distinguish live vs fallback vs offline/not-installed catalogs honestly.
+    assert engine_catalog_fallback_hint(cat_a) is .None
+    assert engine_catalog_fallback_hint(cat_b) == .Some("Fallback list")
+    assert engine_catalog_fallback_hint(protocol.EngineCatalogDto {
+        engine_id: "codex",
+        display_name: "Codex",
+        installed: false,
+        auth_status: "not_installed",
+    }) == .Some("Offline catalog")
+
+    // Active bot delegation resolves to selected bot's machine catalog only.
+    s.select_bot("bot-a")
+    let .Some(sel_a) = s.engine_catalog_for("codex") else { assert false; return }
+    assert sel_a.models[0].id == "gpt-5-a"
+
+    s.select_bot("bot-b")
+    let .Some(sel_b) = s.engine_catalog_for("codex") else { assert false; return }
+    assert sel_b.models[0].id == "gpt-5-b"
+
+    // Switching bot engine uses that bot's own machine catalog (never bleeding mac-a into vm-b).
+    s.set_bot_engine("bot-a", "codex")
+    s.set_bot_engine("bot-b", "codex")
+    let .Some(aix) = s.bot_index("bot-a") else { assert false; return }
+    let .Some(bix) = s.bot_index("bot-b") else { assert false; return }
+    assert s.sidebar.bots[aix].model == "gpt-5-a"
+    assert s.sidebar.bots[aix].effort == "high"
+    assert s.sidebar.bots[bix].model == "gpt-5-b"
+    assert s.sidebar.bots[bix].effort == "medium"
+}
+
+test "a message queued in one chat is only ever sent to that chat" {
+    let s = AppState.new()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    s.upsert_bot(BotItem { bot_id: "b-a", name: "Forge" })
+    s.upsert_bot(BotItem { bot_id: "b-b", name: "Atlas" })
+    let chat_a = s.sidebar.chats[0].chat_id.clone()
+    let chat_b = s.sidebar.chats[1].chat_id.clone()
+    s.select_chat(chat_a)
+    s.set_chat_streaming(chat_a, true)
+    s.queue_chat_message(chat_a, "only for A")
+
+    s.select_chat(chat_b)
+    s.set_chat_streaming(chat_b, true)
+    s.finish_chat_streaming(chat_b)
+
+    assert s.pending_rpcs.is_empty()
+    assert s.queued_message_count(chat_a) == 1u64
+
+    // A's turn ends while B is still on screen.
+    s.finish_chat_streaming(chat_a)
+
+    assert s.pending_rpcs.len() == 1u64
+    assert s.pending_rpcs[0].params_json.contains("\"chat_id\":\"$chat_a\"")
+    assert s.pending_rpcs[0].params_json.contains("\"text\":\"only for A\"")
+    assert s.queued_message_count(chat_a) == 0u64
+    assert test_chat_blocks_for(s, chat_b).is_empty()
+}
+
+test "a memory save refused as stale keeps the text and, once told, the next save builds on the new disk version" {
+    let s = make_connected_state()
+    s.settings.bot_memory_draft_bot_id = "b1"
+    s.set_bot_memory_from_reload("b1", "# Memory\n")
+    s.set_bot_memory("b1", "# Memory\nowner note\n")
+    s.settings.bot_memory_dirty = true
+    let .Some(first) = s.take_memory_save("b1") else {
+        assert false
+        return
+    }
+    assert first.expected_base_hash == .Some(memory_content_hash("# Memory\n"))
+
+    let refused = std.json.encode(first)
+    s.restore_memory_save(refused)
+    s.reread_after_memory_conflict(refused)
+    assert !queued(s, protocol.METHOD_BOT_MEMORY_READ).is_empty()
+    s.set_bot_memory_from_reload("b1", "# Memory\nbot learning\n")
+    assert s.settings.bot_memory_dirty
+    let .Some(second) = s.take_memory_save("b1") else {
+        assert false
+        return
+    }
+    assert second.content == "# Memory\nowner note\n"
+    assert second.expected_base_hash == .Some(memory_content_hash("# Memory\nbot learning\n"))
+
+    // Without a reported conflict a reload never moves the base under unsaved text.
+    s.restore_memory_save(std.json.encode(second))
+    s.set_bot_memory_from_reload("b1", "# Memory\nsomething newer\n")
+    let .Some(third) = s.take_memory_save("b1") else {
+        assert false
+        return
+    }
+    assert third.expected_base_hash == .Some(memory_content_hash("# Memory\nbot learning\n"))
+}
+
+test "a failed reread after a refused save leaves no conflict for a later reload to consume" {
+    let s = make_connected_state()
+    s.settings.bot_memory_draft_bot_id = "b1"
+    s.set_bot_memory_from_reload("b1", "# Memory\n")
+    s.set_bot_memory("b1", "# Memory\nowner note\n")
+    s.settings.bot_memory_dirty = true
+    let .Some(first) = s.take_memory_save("b1") else {
+        assert false
+        return
+    }
+    let refused = std.json.encode(first)
+    s.restore_memory_save(refused)
+    s.reread_after_memory_conflict(refused)
+    s.abandon_memory_conflict_reread(std.json.encode(protocol.MemoryReadParams { bot_id: "b1", file: "MEMORY.md" }))
+
+    s.set_bot_memory_from_reload("b1", "# Memory\nsomething newer\n")
+    let .Some(second) = s.take_memory_save("b1") else {
+        assert false
+        return
+    }
+    assert second.expected_base_hash == .Some(memory_content_hash("# Memory\n"))
+}
+
+test "memory that was never read cannot be saved as blank" {
+    let s = make_connected_state()
+    assert s.take_memory_save("b1").is_none()
+}

@@ -1,0 +1,384 @@
+namespace desktop.text
+
+test "markdown parses headings, emphasis, code blocks, lists, and safe links" {
+    let src = "# Title\n\nHello **bold** and *italic* with `inline`.\n\n- First item\n- Second item\n\n[Safe](https://example.com) [Bad](javascript:alert(1))\n\n```blood\nfn ok() -> bool { true }\n```"
+    let doc = parse(src)
+    assert doc.plain.contains("Title")
+    assert doc.plain.contains("Hello bold and italic with inline.")
+    assert doc.plain.contains("• First item")
+    assert doc.plain.contains("• Second item")
+    assert doc.plain.contains("fn ok() -> bool { true }")
+
+    let saw_heading = false
+    let saw_code_block = false
+    let saw_safe_link = false
+    let saw_bad_link = false
+    let saw_bold = false
+    let saw_italic = false
+    for p in doc.passages {
+        if p.shape is .Heading { level: 1 } {
+            saw_heading = true
+        }
+        if p.shape == .Code {
+            saw_code_block = true
+            assert p.lang == "blood"
+        }
+        for m in p.marks {
+            if m.strong { saw_bold = true }
+            if m.emphasis { saw_italic = true }
+            if m.link == "https://example.com" { saw_safe_link = true }
+            if m.link.contains("javascript") { saw_bad_link = true }
+        }
+    }
+    assert saw_heading
+    assert saw_code_block
+    assert saw_bold
+    assert saw_italic
+    assert saw_safe_link
+    assert !saw_bad_link
+}
+
+test "streaming without_loose_mark strips trailing punctuation-only line" {
+    assert without_loose_mark("Hello world\n---") == "Hello world\n"
+    assert without_loose_mark("Hello world\n- item") == "Hello world\n- item"
+}
+
+test "draft supports undo/redo, option-enter queue, shift-enter newline, enter send, esc interrupt, and IME" {
+    provide { ApproxLetters } {
+        let d = Draft.new()
+        draft_type_text(mut d, "h")
+        draft_type_text(mut d, "i")
+        draft_type_text(mut d, " ")
+        draft_type_text(mut d, "t")
+        draft_type_text(mut d, "h")
+        draft_type_text(mut d, "e")
+        draft_type_text(mut d, "r")
+        draft_type_text(mut d, "e")
+        assert d.text == "hi there"
+
+        // Word-grouped undo reverts " there" back to "hi"
+        draft_undo(mut d)
+        assert d.text == "hi"
+        draft_redo(mut d)
+        assert d.text == "hi there"
+
+        // Shift+Enter inserts a newline
+        let a_nl = draft_key(mut d, .Enter, ui.Mods { shift: true })
+        assert a_nl == .Nothing
+        assert d.text == "hi there\n"
+
+        // Opt+Enter requests queue (newline/queue)
+        let a_q = draft_key(mut d, .Enter, ui.Mods { opt: true })
+        assert a_q == .Queue
+
+        // Enter requests send
+        let a_send = draft_key(mut d, .Enter, ui.Mods {})
+        assert a_send == .Send
+
+        // Escape requests interrupt
+        let a_esc = draft_key(mut d, .Escape, ui.Mods {})
+        assert a_esc == .Interrupt
+
+        // IME composition displays at caret without committing to text and blocks Enter send
+        draft_compose(mut d, "é")
+        assert d.text == "hi there\n"
+        assert d.composing == "é"
+        assert !d.composing_areas.is_empty()
+        let a_ime = draft_key(mut d, .Enter, ui.Mods {})
+        assert a_ime == .Nothing
+        draft_compose(mut d, "")
+        assert d.composing.is_empty()
+    }
+}
+
+test "cross-block selection copies visible text in forward and reverse order" {
+    let blocks: Vec<SelectableBlock> = [
+        SelectableBlock { id: "b1", kind: "user_text", body: "Hello world" },
+        SelectableBlock { id: "b2", kind: "assistant_text", body: "**Bold** reply" },
+        SelectableBlock { id: "b3", kind: "tool_call", body: "bash\tls" },
+    ]
+    let forward = selected_text(
+        blocks,
+        TextPosition { block_id: "b1", offset: 6 },
+        TextPosition { block_id: "b2", offset: 4 },
+    )
+    assert forward == "world\n\nBold"
+
+    let reverse = selected_text(
+        blocks,
+        TextPosition { block_id: "b2", offset: 4 },
+        TextPosition { block_id: "b1", offset: 6 },
+    )
+    assert reverse == "world\n\nBold"
+
+    // Tool call tabs are made visible so hidden chars cannot spoof commands
+    let tool_sel = selected_text(
+        blocks,
+        TextPosition { block_id: "b3", offset: 0 },
+        TextPosition { block_id: "b3", offset: 20 },
+    )
+    assert tool_sel.contains("⇥")
+}
+
+test "visible escapes bidi override and control characters" {
+    let shown = visible("ls\u{202E}txt\n\t")
+    assert shown.text.contains("⟨U+202E⟩")
+    assert shown.text.contains("⏎")
+    assert shown.text.contains("⇥")
+    assert !shown.loud.is_empty()
+}
+
+test "ordered and bullet lists with bold labels keep marker and never break before colon" {
+    let src = "1. **Communication style**: concise & direct, ultra-terse (bullets/diffs only), or more explanatory with trade-offs?\n2. **Autonomy**: act directly on small/clear tasks and plan first on bigger/riskier ones.\n\n- **Scope**: keep diffs minimal\n  - **Sub-item**: nested detail"
+    let doc = parse(src)
+    assert doc.passages.len() == 4u64
+    assert passage_marker(doc, doc.passages[0]) == "1. "
+    assert passage_marker(doc, doc.passages[1]) == "2. "
+    assert passage_marker(doc, doc.passages[2]) == "• "
+    assert passage_marker(doc, doc.passages[3]) == "• "
+    assert doc.passages[3].depth == 2u64
+
+    provide { ApproxLetters } {
+        let lines = layout_passage_lines(doc.plain, doc.passages[0].marks, 520.0, false)
+        assert lines.len() >= 2u64
+        // First line holds the bold label AND the colon + start of the description (no forced break before ": ").
+        let first_text = ""
+        for r in lines[0].runs {
+            first_text.push(r.text)
+        }
+        assert first_text.starts_with("Communication style: concise")
+        // No line starts with an orphaned ": "
+        for line in lines {
+            let ltxt = ""
+            for r in line.runs {
+                ltxt.push(r.text)
+            }
+            assert !ltxt.starts_with(":")
+        }
+    }
+}
+
+test "inline code stays attached to trailing punctuation across normal and narrow wraps" {
+    let src = "[SOUL.md](file:///tmp/SOUL.md) currently only has `# Forge` and `Role: Generalist engineer`."
+    let doc = parse(src)
+    assert doc.passages.len() == 1u64
+
+    provide { ApproxLetters } {
+        // Wide layout fits on one line with zero extra spaces before punctuation.
+        let wide = layout_passage_lines(doc.plain, doc.passages[0].marks, 700.0, false)
+        assert wide.len() == 1u64
+        let joined = ""
+        for r in wide[0].runs {
+            joined.push(r.text)
+        }
+        assert joined == "SOUL.md currently only has # Forge and Role: Generalist engineer."
+        let rlen = wide[0].runs.len()
+        assert rlen >= 2u64
+        assert wide[0].runs[rlen - 2u64].code
+        assert wide[0].runs[rlen - 2u64].text == "Role: Generalist engineer"
+        assert !wide[0].runs[rlen - 1u64].code
+        assert wide[0].runs[rlen - 1u64].text == "."
+
+        // Narrow layout wraps cleanly while keeping short code spans atomic and "." attached.
+        let narrow = layout_passage_lines(doc.plain, doc.passages[0].marks, 260.0, false)
+        assert narrow.len() >= 2u64
+        for line in narrow {
+            assert !line.runs.is_empty()
+            assert line.runs[0].text != "."
+            assert !line.runs[0].text.starts_with(".")
+        }
+        let saw_full_role_pill = false
+        for line in narrow {
+            for r in line.runs {
+                if r.code && r.text == "Role: Generalist engineer" {
+                    saw_full_role_pill = true
+                }
+            }
+        }
+        assert saw_full_role_pill
+    }
+}
+
+test "multi-line wrapping mixes bold, code, link, strikethrough, and plain text cleanly" {
+    let src = "Check **important** docs at [Example](https://example.com) with `cmd --flag`: ~~old~~ value stays aligned on wrap."
+    let doc = parse(src)
+    assert doc.passages.len() == 1u64
+
+    provide { ApproxLetters } {
+        let lines = layout_passage_lines(doc.plain, doc.passages[0].marks, 320.0, false)
+        assert lines.len() >= 2u64
+        let saw_bold = false
+        let saw_link = false
+        let saw_code = false
+        let saw_strike = false
+        let rebuilt = ""
+        for li in 0..lines.len() {
+            if li > 0u64 {
+                rebuilt.push(" ")
+            }
+            for r in lines[li].runs {
+                if r.strong { saw_bold = true }
+                if r.link == "https://example.com" { saw_link = true }
+                if r.code && r.text == "cmd --flag" { saw_code = true }
+                if r.strike && r.text == "old" { saw_strike = true }
+                rebuilt.push(r.text)
+            }
+        }
+        assert saw_bold
+        assert saw_link
+        assert saw_code
+        assert saw_strike
+        assert rebuilt.contains("cmd --flag:")
+        assert !rebuilt.contains("cmd --flag :")
+    }
+}
+
+test "quoted paragraph preserves quoted flag and wraps inline marks" {
+    let src = "> **Note**: keep `file.blood` concise."
+    let doc = parse(src)
+    assert doc.passages.len() == 1u64
+    assert doc.passages[0].quoted
+
+    provide { ApproxLetters } {
+        let lines = layout_passage_lines(doc.plain, doc.passages[0].marks, 400.0, false)
+        assert lines.len() == 1u64
+        let text = ""
+        for r in lines[0].runs {
+            text.push(r.text)
+        }
+        assert text == "Note: keep file.blood concise."
+    }
+}
+
+layer ProportionalMockLetters: Letters {
+    fn width(text: str, _letter: Letter) -> f32 {
+        let total: f32 = 0.0
+        for b in std.bytes.of_str(text) {
+            total += if b == 'f' || b == 'i' || b == 'l' {
+                3.5
+            } else if b == 'W' || b == 'M' {
+                12.0
+            } else {
+                7.0
+            }
+        }
+        total
+    }
+}
+
+test "draft scroll_wheel clamps, skips non-overflowing text, does not snap to caret, and subsequent edit snaps back" {
+    provide { ApproxLetters } {
+        let short = Draft.new()
+        short.set_text("one\ntwo\nthree")
+        short.arrange_in(400.0, 8u64)
+        assert !short.scroll_wheel(40.0, 8u64)
+        assert short.top == 0u64
+
+        let d = Draft.new()
+        d.set_text("l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12")
+        d.arrange_in(400.0, 8u64)
+        assert d.layout.lines.len() == 12u64
+        assert d.caret_row == 11u64
+        assert d.top == 4u64
+
+        // Scroll up toward top (negative dy, matching VList.scroll_by sign convention)
+        assert d.scroll_wheel(-40.0, 8u64)
+        assert d.top == 2u64
+        assert d.caret_row == 11u64
+
+        // Clamp at 0
+        assert d.scroll_wheel(-500.0, 8u64)
+        assert d.top == 0u64
+
+        // Sub-line trackpad deltas accumulate cleanly across events
+        assert d.scroll_wheel(10.0, 8u64)
+        assert d.top == 0u64
+        assert d.scroll_wheel(10.0, 8u64)
+        assert d.top == 1u64
+
+        // Clamp at max_top (12 - 8 = 4)
+        assert d.scroll_wheel(500.0, 8u64)
+        assert d.top == 4u64
+
+        // Scroll back to 0 without snapping to caret, then edit snaps back to caret_row
+        assert d.scroll_wheel(-500.0, 8u64)
+        assert d.top == 0u64
+        draft_type_text(mut d, "!")
+        assert d.caret_row == 11u64
+        assert d.top == 4u64
+    }
+}
+
+test "draft arrange_in respects custom max_lines 10 and 16" {
+    provide { ApproxLetters } {
+        let lines20 = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20"
+
+        let instr = Draft.new()
+        instr.set_text(lines20)
+        instr.arrange_in(400.0, 10u64)
+        assert instr.lines_in_sight() == 10u64
+        assert instr.top == 10u64
+        assert instr.scroll_wheel(-60.0, 10u64)
+        assert instr.top == 7u64
+
+        let mem = Draft.new()
+        mem.set_text(lines20)
+        mem.arrange_in(400.0, 16u64)
+        assert mem.lines_in_sight() == 16u64
+        assert mem.top == 4u64
+        assert mem.scroll_wheel(-40.0, 16u64)
+        assert mem.top == 2u64
+    }
+}
+
+test "proportional Letters layer places caret at exact measured widths for narrow vs wide glyphs" {
+    provide { ProportionalMockLetters } {
+        let narrow = Draft.new()
+        narrow.set_text("fffff")
+        narrow.arrange_in(400.0, 8u64)
+        assert narrow.caret_x == 17.5
+
+        let wide = Draft.new()
+        wide.set_text("WWWWW")
+        wide.arrange_in(400.0, 8u64)
+        assert wide.caret_x == 60.0
+    }
+}
+
+test "multiline paste updates top cleanly without exceeding max_lines" {
+    provide { ApproxLetters } {
+        let d = Draft.new()
+        d.arrange_in(400.0, 8u64)
+        d.insert("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\nm\nn")
+        assert d.layout.lines.len() == 14u64
+        assert d.caret_row == 13u64
+        assert d.top == 6u64
+        assert d.caret_row >= d.top
+        assert d.caret_row < d.top + 8u64
+    }
+}
+
+test "Draft set_text resets stale layout, scroll, caret, highlights, composing, and grip" {
+    provide { ApproxLetters } {
+        let d = Draft.new()
+        d.set_text("line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10")
+        d.arrange_in(400.0, 4u64)
+        let _ = d.scroll_wheel(-40.0, 4u64)
+        d.press(10.0, 10.0, .Word, false)
+        assert d.is_dragging()
+        assert !d.layout.lines.is_empty()
+        assert d.top > 0u64
+
+        d.set_text("fresh")
+        assert d.text == "fresh"
+        assert d.caret == 5u64
+        assert d.anchor == 5u64
+        assert d.layout.lines.is_empty()
+        assert d.top == 0u64
+        assert d.caret_row == 0u64
+        assert d.caret_x == 0.0
+        assert d.highlights.is_empty()
+        assert d.composing_areas.is_empty()
+        assert !d.is_dragging()
+    }
+}

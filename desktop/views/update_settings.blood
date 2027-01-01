@@ -1,0 +1,700 @@
+namespace desktop.views
+
+fn handle_check_machine(mut s: desktop.state.AppState, machine_id: str) {
+    if s.machine_index(machine_id) is .Some(ix) {
+        if s.sidebar.machines[ix].kind == "ssh" {
+            s.reset_machine_backoff(machine_id)
+        }
+        if !s.settings.pending_check_machines.contains(machine_id) {
+            s.settings.pending_check_machines.push(machine_id.clone())
+        }
+        s.settings.last_check_message = .Some("${s.machine_name(machine_id)}: Checking connection…")
+    } else {
+        s.settings.last_check_message = .Some("${s.machine_name(machine_id)}: Unknown")
+    }
+    s.settings.rev += 1
+}
+
+fn handle_deploy_machine(mut s: desktop.state.AppState, machine_id: str) {
+    if s.machine_index(machine_id) is .Some(_) {
+        s.settings.pending_deploy_machine_id = .Some(machine_id.clone())
+        s.settings.last_check_message = .Some("${s.machine_name(machine_id)}: Starting Linux daemon deploy…")
+        s.settings.rev += 1
+    }
+}
+
+fn handle_remove_machine(mut s: desktop.state.AppState, machine_id: str) {
+    if s.remove_machine(machine_id) {
+        s.settings.machines_dirty = true
+    }
+    s.settings.deploy_preview = .None
+}
+
+fn handle_preview_deploy_daemon(mut s: desktop.state.AppState, machine_id: str) {
+    let .Some(ix) = s.machine_index(machine_id) else {
+        return
+    }
+    let m = s.sidebar.machines[ix]
+    let rbin = if m.remote_bin.is_empty() { desktop.hosts.DEFAULT_REMOTE_BIN } else { m.remote_bin.clone() }
+    let preview = try {
+        let cmd = desktop.hosts.deploy_remote_daemon_cmd(m.ssh_target, "out/forjar-botsd-linux", rbin)?
+        cmd.preview()
+    } catch {
+        e => desktop.hosts.MachineError.summary(e)
+    }
+    s.settings.deploy_preview = .Some(preview)
+    s.settings.rev += 1
+}
+
+fn handle_submit_add_machine(mut s: desktop.state.AppState, now_ns: u64) {
+    let target = s.settings.add_machine_target.trim()
+    let rsock = s.settings.add_machine_remote_sock.trim()
+    let valid = try {
+        desktop.hosts.validate_ssh_target(target)?
+        if !rsock.is_empty() {
+            desktop.hosts.validate_remote_socket_path(rsock)?
+        }
+        ""
+    } catch {
+        e => desktop.hosts.MachineError.reason_text(e)
+    }
+    if !valid.is_empty() {
+        s.settings.machine_form_error = .Some(valid)
+        s.settings.rev += 1
+        return
+    }
+    let name = if s.settings.add_machine_name.trim().is_empty() { target.clone() } else { s.settings.add_machine_name.trim() }
+    let machine_id = desktop.hosts.derive_machine_id(name, target)
+    if s.machine_index(machine_id) is .Some(_) {
+        s.settings.machine_form_error = .Some("Machine '$machine_id' already exists.")
+        s.settings.rev += 1
+        return
+    }
+    let local_sock = if s.run_dir.is_empty() {
+        ""
+    } else {
+        desktop.hosts.tunnel_sock_path_in(s.run_dir, machine_id)
+    }
+    s.upsert_machine(desktop.state.MachineEntry {
+        machine_id: machine_id.clone(),
+        name,
+        kind: "ssh",
+        ssh_target: target,
+        remote_sock: rsock,
+        local_sock,
+        remote_bin: desktop.hosts.DEFAULT_REMOTE_BIN,
+        status: .Offline,
+        next_connect_at_ns: now_ns + 100_000_000u64,
+    })
+    s.settings.add_machine_name = ""
+    s.settings.add_machine_target = ""
+    s.settings.add_machine_remote_sock = ""
+    s.settings.machine_form_error = .None
+    s.settings.machines_dirty = true
+    s.settings.rev += 1
+}
+
+fn handle_toggle_show_unread_count(mut s: desktop.state.AppState) {
+    s.settings.show_unread_count = !s.settings.show_unread_count
+    s.settings.prefs_dirty = true
+    s.settings.rev += 1u64
+    s.sidebar.rev += 1u64
+}
+
+fn handle_set_bot_engine(mut s: desktop.state.AppState, bot_id: str, engine: str) {
+    let target_machine = s.bot_machine_id(bot_id)
+    if !s.guard_mutation_for_machine(target_machine, "change bot CLI") {
+        return
+    }
+    s.set_bot_engine(bot_id, engine)
+    s.settings.bot_dropdown_open = ""
+    s.enqueue_bot_update(bot_id)
+    let norm = desktop.state.normalize_engine_wire(engine)
+    if s.engine_catalog_for_machine(target_machine, norm) is .None {
+        s.enqueue_host_rpc(target_machine, protocol.METHOD_ENGINE_CATALOG, std.json.encode(protocol.EngineCatalogParams { engine: norm }))
+    }
+}
+
+fn handle_add_bot_project(mut s: desktop.state.AppState, bot_id: str) {
+    if !s.guard_mutation_for_machine(s.bot_machine_id(bot_id), "add bot project") {
+        return
+    }
+    let name = s.settings.add_project_draft.trim()
+    if !name.is_empty() {
+        s.add_bot_project(bot_id, name)
+        let _ = s.add_saved_project(name)
+        s.enqueue_bot_update(bot_id)
+        s.settings.add_project_draft = ""
+        s.settings.rev += 1u64
+    }
+}
+
+fn handle_add_bot_folder(mut s: desktop.state.AppState, bot_id: str) {
+    if !s.guard_mutation_for_machine(s.bot_machine_id(bot_id), "add bot folder") {
+        return
+    }
+    let path = s.settings.add_folder_draft.trim()
+    if !path.is_empty() {
+        s.add_bot_folder(bot_id, path)
+        s.enqueue_bot_update(bot_id)
+        s.settings.add_folder_draft = ""
+        s.settings.rev += 1u64
+    }
+}
+
+fn handle_toggle_import_skills_sheet(mut s: desktop.state.AppState) {
+    s.settings.import_skills_open = !s.settings.import_skills_open
+    if s.settings.import_skills_open {
+        let target_machine = match s.active_modal {
+            .BotSettings { bot_id, .. } => s.bot_machine_id(bot_id)
+            _ => s.active_bot_machine_id()
+        }
+        s.enqueue_host_rpc(target_machine, protocol.METHOD_SKILLS_DISCOVER_MAC, std.json.encode(protocol.DiscoverSkillsParams {}))
+    }
+    s.settings.rev += 1u64
+}
+
+fn handle_toggle_import_connectors_sheet(mut s: desktop.state.AppState) {
+    s.settings.connectors_import_open = !s.settings.connectors_import_open
+    if s.settings.connectors_import_open {
+        let target_machine = match s.active_modal {
+            .BotSettings { bot_id, .. } => s.bot_machine_id(bot_id)
+            _ => s.active_bot_machine_id()
+        }
+        s.enqueue_host_rpc(target_machine, protocol.METHOD_CONNECTORS_DISCOVER_MAC, "{}")
+    }
+    s.settings.rev += 1u64
+}
+
+fn handle_import_bot_connector(mut s: desktop.state.AppState, bot_id: str, name: str) {
+    let target_machine = s.bot_machine_id(bot_id)
+    if !s.guard_mutation_for_machine(target_machine, "import connector") {
+        return
+    }
+    let clean_name = name.trim()
+    let found: Option<protocol.DiscoveredConnectorDto> = .None
+    for disc in s.settings.discovered_connectors {
+        if disc.name == clean_name {
+            found = .Some(disc.clone())
+            break
+        }
+    }
+    let .Some(disc) = found else {
+        return
+    }
+    let target = if disc.transport == "url" || !disc.url.trim().is_empty() {
+        disc.url.clone()
+    } else {
+        disc.command.clone()
+    }
+    let transport = if disc.transport == "url" || !disc.url.trim().is_empty() { "url" } else { "command" }
+    let secret_ref = if !disc.env_keys.is_empty() {
+        "{{secret:${disc.env_keys[0]}}}"
+    } else {
+        ""
+    }
+    let _ = s.add_bot_connector(bot_id, desktop.hosts.ConnectorSpec {
+        name: disc.name.clone(),
+        transport,
+        target,
+        secret_ref,
+    })
+    let params = protocol.AddConnectorParams {
+        bot_id: bot_id.clone(),
+        name: disc.name.clone(),
+        command: disc.command.clone(),
+        args: disc.args.clone(),
+        url: disc.url.clone(),
+        env_refs: disc.env_keys.clone(),
+        secrets: [],
+    }
+    s.enqueue_host_rpc(target_machine, protocol.METHOD_CONNECTORS_ADD, std.json.encode(params))
+    s.enqueue_host_rpc(target_machine, protocol.METHOD_CONNECTORS_LIST, std.json.encode(protocol.BotIdParams { bot_id: bot_id.clone() }))
+    s.settings.connectors_import_open = false
+    s.settings.rev += 1u64
+}
+
+fn handle_import_bot_skill(mut s: desktop.state.AppState, bot_id: str, name: str) {
+    let target_machine = s.bot_machine_id(bot_id)
+    if !s.guard_mutation_for_machine(target_machine, "import skill") {
+        return
+    }
+    let clean_name = name.trim()
+    let source_path = ""
+    let description = "Imported from This Mac"
+    for item in s.settings.discovered_mac_skill_items {
+        if item.name == clean_name {
+            source_path = item.source_path.clone()
+            if !item.description.is_empty() {
+                description = item.description.clone()
+            }
+            break
+        }
+    }
+    s.import_bot_skill(bot_id, clean_name)
+    let params = protocol.SkillImportParams {
+        bot_id: bot_id.clone(),
+        name: clean_name.clone(),
+        description,
+        content: if source_path.is_empty() { "# $clean_name\n\nImported from This Mac.\n" } else { "" },
+        source: "mac",
+        source_path,
+    }
+    s.enqueue_host_rpc(target_machine, protocol.METHOD_SKILLS_IMPORT, std.json.encode(params))
+    s.enqueue_host_rpc(target_machine, protocol.METHOD_SKILLS_LIST, std.json.encode(protocol.BotIdParams { bot_id: bot_id.clone() }))
+    s.settings.import_skills_open = false
+    s.settings.rev += 1u64
+}
+
+fn handle_approve_skill(mut s: desktop.state.AppState, move bot_id: str, skill_id: str, move expected_content_hash: str) {
+    let target_machine = s.bot_machine_id(bot_id)
+    if !s.guard_mutation_for_machine(target_machine, "approve skill") {
+        return
+    }
+    // The approval is bound to the `SKILL.md` drawn beside the button; without that hash there is nothing to approve.
+    if expected_content_hash.is_empty() {
+        return
+    }
+    let skill_name = match s.find_skill_meta(bot_id, skill_id) {
+        .Some((n, _)) => n
+        .None => skill_id.clone()
+    }
+    s.approve_bot_skill(bot_id, skill_id)
+    s.enqueue_host_rpc(target_machine, protocol.METHOD_SKILLS_APPROVE, std.json.encode(protocol.SkillNameParams { bot_id: bot_id.clone(), name: skill_name, expected_content_hash }))
+    s.enqueue_host_rpc(target_machine, protocol.METHOD_SKILLS_LIST, std.json.encode(protocol.BotIdParams { bot_id }))
+}
+
+fn handle_reject_or_remove_skill(mut s: desktop.state.AppState, move bot_id: str, skill_id: str) {
+    let target_machine = s.bot_machine_id(bot_id)
+    if !s.guard_mutation_for_machine(target_machine, "remove skill") {
+        return
+    }
+    let (skill_name, was_proposed) = match s.find_skill_meta(bot_id, skill_id) {
+        .Some((n, prop)) => (n, prop)
+        .None => (skill_id.clone(), false)
+    }
+    s.reject_or_remove_bot_skill(bot_id, skill_id)
+    let method = if was_proposed { protocol.METHOD_SKILLS_REJECT } else { protocol.METHOD_SKILLS_REMOVE }
+    s.enqueue_host_rpc(target_machine, method, std.json.encode(protocol.SkillNameParams { bot_id: bot_id.clone(), name: skill_name }))
+    s.enqueue_host_rpc(target_machine, protocol.METHOD_SKILLS_LIST, std.json.encode(protocol.BotIdParams { bot_id }))
+}
+
+fn handle_toggle_add_connector_sheet(mut s: desktop.state.AppState) {
+    s.settings.add_connector_open = !s.settings.add_connector_open
+    s.settings.connector_secret_value = ""
+    s.settings.connector_error = .None
+    s.settings.rev += 1u64
+}
+
+fn handle_check_connector_secret(mut s: desktop.state.AppState, secret_ref: str) {
+    let clean_ref = secret_ref.trim()
+    if !clean_ref.is_empty() {
+        s.settings.pending_secret_check_ref = .Some(clean_ref)
+        s.settings.last_secret_status = .Some("Checking Mac Keychain…")
+        s.settings.rev += 1u64
+    }
+}
+
+fn handle_sync_connector_secret(mut s: desktop.state.AppState, bot_id: str, secret_ref: str) {
+    let target_machine = s.bot_machine_id(bot_id)
+    if !s.guard_mutation_for_machine(target_machine, "sync connector secret") {
+        return
+    }
+    let clean_ref = secret_ref.trim()
+    if desktop.hosts.extract_secret_key(clean_ref) is .Some(key) {
+        s.settings.pending_secret_sync = .Some((target_machine.clone(), key))
+        s.settings.last_secret_status = .Some("Syncing Mac Keychain secret to ${s.machine_name(target_machine)}…")
+        s.settings.rev += 1u64
+    }
+}
+
+fn handle_delete_connector_secret(mut s: desktop.state.AppState, secret_ref: str) {
+    if !s.guard_mutation_for_machine(desktop.hosts.LOCAL_MACHINE_ID, "remove connector secret") {
+        return
+    }
+    if desktop.hosts.extract_secret_key(secret_ref.trim()) is .Some(key) {
+        s.settings.pending_secret_delete = .Some(key)
+        s.settings.connector_secret_statuses.insert(secret_ref.trim(), false)
+        s.settings.last_secret_status = .Some("Removing secret from Mac Keychain & target daemon…")
+        s.settings.rev += 1u64
+    }
+}
+
+fn handle_submit_add_connector(mut s: desktop.state.AppState, bot_id: str) {
+    let target_machine = s.bot_machine_id(bot_id)
+    if !s.guard_mutation_for_machine(target_machine, "add connector") {
+        return
+    }
+    let spec = desktop.hosts.ConnectorSpec {
+        name: s.settings.connector_name.clone(),
+        transport: s.settings.connector_transport.clone(),
+        target: s.settings.connector_target.clone(),
+        secret_ref: s.settings.connector_secret_ref.clone(),
+    }
+    let err = s.add_bot_connector(bot_id, spec)
+    if err is .Some(err_msg) {
+        s.settings.connector_error = .Some(err_msg)
+        s.settings.rev += 1u64
+        return
+    }
+    let clean_ref = s.settings.connector_secret_ref.trim()
+    let secret_val = std.mem.replace(mut s.settings.connector_secret_value, "")
+    if !clean_ref.is_empty() {
+        if !secret_val.is_empty() {
+            if desktop.hosts.extract_secret_key(clean_ref) is .Some(key) {
+                s.settings.pending_secret_store = .Some((key, secret_val))
+                s.settings.pending_secret_check_ref = .None
+            }
+        } else {
+            s.settings.pending_secret_check_ref = .Some(clean_ref.clone())
+        }
+    }
+    let transport = desktop.hosts.normalize_connector_transport(s.settings.connector_transport)
+    let target = s.settings.connector_target.trim()
+    let env_refs: Vec<str> = match desktop.hosts.extract_secret_key(clean_ref) {
+        .Some(k) => [k]
+        .None => []
+    }
+    let params = protocol.AddConnectorParams {
+        bot_id: bot_id.clone(),
+        name: s.settings.connector_name.trim(),
+        command: if transport == "command" { target.clone() } else { "" },
+        args: [],
+        url: if transport == "url" { target } else { "" },
+        env_refs,
+        secrets: [],
+    }
+    s.enqueue_host_rpc(target_machine, protocol.METHOD_CONNECTORS_ADD, std.json.encode(params))
+    s.enqueue_host_rpc(target_machine, protocol.METHOD_CONNECTORS_LIST, std.json.encode(protocol.BotIdParams { bot_id: bot_id.clone() }))
+    s.settings.connector_name = ""
+    s.settings.connector_target = ""
+    s.settings.connector_secret_ref = ""
+    s.settings.connector_secret_value = ""
+    s.settings.connector_error = .None
+    s.settings.add_connector_open = false
+    s.settings.rev += 1u64
+}
+
+fn handle_remove_bot_connector(mut s: desktop.state.AppState, move bot_id: str, connector_id: str) {
+    let target_machine = s.bot_machine_id(bot_id)
+    if !s.guard_mutation_for_machine(target_machine, "remove connector") {
+        return
+    }
+    let conn_name = match s.find_connector_name(bot_id, connector_id) {
+        .Some(n) => n
+        .None => connector_id.clone()
+    }
+    let maybe_ref = s.find_connector_secret_ref(bot_id, connector_id)
+    if maybe_ref is .Some(sref) {
+        if !s.any_other_connector_uses_secret(bot_id, connector_id, sref) {
+            if desktop.hosts.extract_secret_key(sref) is .Some(key) {
+                s.settings.pending_secret_delete = .Some(key)
+                s.settings.connector_secret_statuses.insert(sref, false)
+            }
+        }
+    }
+    s.remove_bot_connector(bot_id, connector_id)
+    s.enqueue_host_rpc(target_machine, protocol.METHOD_CONNECTORS_REMOVE, std.json.encode(protocol.ConnectorNameParams { bot_id: bot_id.clone(), name: conn_name }))
+    s.enqueue_host_rpc(target_machine, protocol.METHOD_CONNECTORS_LIST, std.json.encode(protocol.BotIdParams { bot_id }))
+}
+
+fn handle_set_bot_profile_name(mut s: desktop.state.AppState, bot_id: str, value: str) {
+    if s.settings.bot_profile_draft_bot_id != bot_id {
+        s.load_bot_profile_draft(bot_id)
+    }
+    s.settings.bot_profile_name_draft = value.clone()
+    s.settings.bot_profile_dirty = true
+    s.settings.rev += 1u64
+}
+
+fn handle_set_bot_profile_role(mut s: desktop.state.AppState, bot_id: str, value: str) {
+    if s.settings.bot_profile_draft_bot_id != bot_id {
+        s.load_bot_profile_draft(bot_id)
+    }
+    s.settings.bot_profile_role_draft = value.clone()
+    s.settings.bot_profile_dirty = true
+    s.settings.rev += 1u64
+}
+
+fn handle_set_bot_profile_instructions(mut s: desktop.state.AppState, bot_id: str, value: str) needs { desktop.text.Letters } {
+    if s.settings.bot_profile_draft_bot_id != bot_id {
+        s.load_bot_profile_draft(bot_id)
+    }
+    s.settings.bot_profile_instructions_draft = value.clone()
+    s.settings.bot_instructions_draft.set_text(value)
+    s.settings.bot_instructions_draft.arrange_in(580.0, 10u64)
+    s.settings.bot_instructions_dirty = true
+    s.settings.bot_profile_dirty = true
+    s.settings.rev += 1u64
+}
+
+fn handle_bot_instructions_input(mut s: desktop.state.AppState, bot_id: str, move event: ComposerEvent, rect: ui.Rect) needs { desktop.text.Letters } {
+    if event is .Drag { .. } && !s.settings.bot_instructions_draft.is_dragging() {
+        return
+    }
+    if s.settings.bot_profile_draft_bot_id != bot_id {
+        s.load_bot_profile_draft(bot_id)
+    }
+    let wrap_w = if rect.w > 0.0 { std.num.max(rect.w - DRAFT_PAD_X * 2.0, 80.0) } else { 580.0 }
+    let (asked, text_changed, handled) = apply_draft_composer_event(mut s.settings.bot_instructions_draft, move event, wrap_w, 10u64)
+    if !handled {
+        return
+    }
+    if text_changed {
+        s.settings.bot_profile_instructions_draft = s.settings.bot_instructions_draft.text.clone()
+        s.settings.bot_instructions_dirty = true
+        s.settings.bot_profile_dirty = true
+    }
+    s.settings.rev += 1u64
+    match asked {
+        .Copy => {
+            let sel = s.settings.bot_instructions_draft.selected()
+            if !sel.is_empty() {
+                s.chat.pending_clipboard_copy = .Some(sel)
+                s.push_toast("Copied", false)
+            }
+        }
+        .Cut => {
+            let sel = s.settings.bot_instructions_draft.selected()
+            if !sel.is_empty() {
+                s.chat.pending_clipboard_copy = .Some(sel)
+                s.settings.bot_instructions_draft.erase_selection()
+                s.settings.bot_profile_instructions_draft = s.settings.bot_instructions_draft.text.clone()
+                s.settings.bot_instructions_dirty = true
+                s.settings.bot_profile_dirty = true
+                s.push_toast("Cut", false)
+                s.settings.rev += 1u64
+            }
+        }
+        .Paste => {
+            s.chat.pending_clipboard_paste = .Some(.BotInstructions)
+        }
+        _ => {}
+    }
+}
+
+fn handle_bot_memory_input(mut s: desktop.state.AppState, bot_id: str, move event: ComposerEvent, rect: ui.Rect) needs { desktop.text.Letters } {
+    if event is .Drag { .. } && !s.settings.bot_memory_draft.is_dragging() {
+        return
+    }
+    if s.settings.bot_memory_draft_bot_id != bot_id {
+        s.load_bot_memory_draft(bot_id)
+    }
+    let wrap_w = if rect.w > 0.0 { std.num.max(rect.w - DRAFT_PAD_X * 2.0, 80.0) } else { 580.0 }
+    let (asked, text_changed, handled) = apply_draft_composer_event(mut s.settings.bot_memory_draft, move event, wrap_w, 16u64)
+    if !handled {
+        return
+    }
+    if text_changed {
+        if s.bot_index(bot_id) is .Some(bix) {
+            s.sidebar.bots[bix].memory_md = s.settings.bot_memory_draft.text.clone()
+        }
+        s.settings.bot_memory_dirty = true
+    }
+    s.settings.rev += 1u64
+    match asked {
+        .Copy => {
+            let sel = s.settings.bot_memory_draft.selected()
+            if !sel.is_empty() {
+                s.chat.pending_clipboard_copy = .Some(sel)
+                s.push_toast("Copied", false)
+            }
+        }
+        .Cut => {
+            let sel = s.settings.bot_memory_draft.selected()
+            if !sel.is_empty() {
+                s.chat.pending_clipboard_copy = .Some(sel)
+                s.settings.bot_memory_draft.erase_selection()
+                if s.bot_index(bot_id) is .Some(bix) {
+                    s.sidebar.bots[bix].memory_md = s.settings.bot_memory_draft.text.clone()
+                }
+                s.settings.bot_memory_dirty = true
+                s.push_toast("Cut", false)
+                s.settings.rev += 1u64
+            }
+        }
+        .Paste => {
+            s.chat.pending_clipboard_paste = .Some(.BotMemory)
+        }
+        _ => {}
+    }
+}
+
+fn handle_save_bot_profile(mut s: desktop.state.AppState, bot_id: str) {
+    let target_machine = s.bot_machine_id(bot_id)
+    if !s.guard_mutation_for_machine(target_machine, "save bot profile") {
+        return
+    }
+    if s.commit_bot_profile_draft(bot_id) {
+        s.enqueue_bot_update(bot_id)
+    }
+}
+
+fn handle_save_bot_memory(mut s: desktop.state.AppState, move bot_id: str) {
+    let target_machine = s.bot_machine_id(bot_id)
+    if !s.guard_mutation_for_machine(target_machine, "save bot memory") {
+        return
+    }
+    if s.take_memory_save(bot_id) is .Some(params) {
+        s.enqueue_host_rpc(target_machine, protocol.METHOD_BOT_MEMORY_WRITE, std.json.encode(params))
+    }
+}
+
+fn handle_set_bot_model_effort(mut s: desktop.state.AppState, bot_id: str, model: str, effort: str) {
+    if !s.guard_mutation_for_machine(s.bot_machine_id(bot_id), "change bot model") {
+        return
+    }
+    s.set_bot_model(bot_id, model, effort)
+    s.settings.bot_dropdown_open = ""
+    s.enqueue_bot_update(bot_id)
+}
+
+fn handle_open_new_worker_profile_preset(mut s: desktop.state.AppState, bot_id: str, preset: str) {
+    let .Some(bix) = s.bot_index(bot_id) else {
+        return
+    }
+    let bot = s.sidebar.bots[bix]
+    let norm_preset = preset.trim().lower()
+    s.settings.profile_draft = if norm_preset == "implementer" {
+        desktop.state.build_implementer_profile_draft(bot)
+    } else if norm_preset == "reviewer" {
+        desktop.state.build_reviewer_profile_draft(bot)
+    } else {
+        desktop.state.build_custom_profile_draft(bot)
+    }
+    s.settings.rev += 1u64
+}
+
+fn handle_edit_worker_profile(mut s: desktop.state.AppState, bot_id: str, profile_id: str) {
+    let mid = s.bot_machine_id(bot_id)
+    let .Some(ix) = s.worker_profile_index_for_machine(mid, profile_id) else {
+        return
+    }
+    let prof = s.settings.worker_profiles[ix]
+    s.settings.profile_draft = desktop.state.ProfileDraft {
+        open: true,
+        editing_profile_id: .Some(prof.profile_id.clone()),
+        expected_revision: prof.revision,
+        bot_id: prof.bot_id.clone(),
+        name: prof.name.clone(),
+        role_prompt: prof.role_prompt.clone(),
+        engine: desktop.state.normalize_engine_wire(prof.engine),
+        model: prof.model.clone(),
+        effort: prof.effort.clone(),
+        permission: desktop.state.normalize_permission_wire(prof.permission),
+        skill_refs: prof.skill_refs.clone(),
+        error: .None,
+    }
+    s.settings.rev += 1u64
+}
+
+fn handle_set_profile_draft_engine(mut s: desktop.state.AppState, bot_id: str, engine: str) {
+    let norm = desktop.state.normalize_engine_wire(engine)
+    s.settings.profile_draft.engine = norm.clone()
+    s.settings.profile_draft.model = ""
+    s.settings.profile_draft.error = .None
+    let target_machine = s.bot_machine_id(bot_id)
+    if s.engine_catalog_for_machine(target_machine, norm) is .None {
+        s.enqueue_host_rpc(
+            target_machine,
+            protocol.METHOD_ENGINE_CATALOG,
+            std.json.encode(protocol.EngineCatalogParams { engine: norm }),
+        )
+    }
+    s.settings.rev += 1u64
+}
+
+fn handle_toggle_profile_draft_skill(mut s: desktop.state.AppState, skill_name: str) {
+    let clean = skill_name.trim()
+    if clean.is_empty() {
+        return
+    }
+    if s.settings.profile_draft.skill_refs.contains(clean) {
+        s.settings.profile_draft.skill_refs.retain(|r| r != clean)
+    } else {
+        s.settings.profile_draft.skill_refs.push(clean)
+    }
+    s.settings.profile_draft.error = .None
+    s.settings.rev += 1u64
+}
+
+fn handle_save_worker_profile(mut s: desktop.state.AppState) {
+    let draft = s.settings.profile_draft.clone()
+    if !draft.open || draft.bot_id.trim().is_empty() {
+        return
+    }
+    let clean_name = draft.name.trim()
+    if clean_name.is_empty() {
+        s.settings.profile_draft.error = .Some("Profile name must not be empty.")
+        s.settings.rev += 1u64
+        return
+    }
+    let target_machine = s.bot_machine_id(draft.bot_id)
+    if !s.guard_mutation_for_machine(target_machine, "save worker profile") {
+        return
+    }
+    let norm_eng = desktop.state.normalize_engine_wire(draft.engine)
+    let norm_perm = desktop.state.normalize_permission_wire(draft.permission)
+    let refs_json = desktop.state.encode_skill_refs_json(draft.skill_refs)
+    match draft.editing_profile_id {
+        .Some(pid) => {
+            let params = protocol.UpdateWorkerProfileParams {
+                profile_id: pid,
+                expected_revision: draft.expected_revision,
+                name: .Some(clean_name),
+                role_prompt: .Some(draft.role_prompt.clone()),
+                engine: .Some(norm_eng),
+                model: .Some(draft.model.trim()),
+                effort: .Some(draft.effort.trim().lower()),
+                permission: .Some(norm_perm),
+                skill_refs_json: .Some(refs_json),
+            }
+            s.enqueue_host_rpc(
+                target_machine,
+                protocol.METHOD_WORKER_PROFILE_UPDATE,
+                std.json.encode(params),
+            )
+        }
+        .None => {
+            let params = protocol.CreateWorkerProfileParams {
+                profile_id: .None,
+                bot_id: draft.bot_id.clone(),
+                name: clean_name,
+                role_prompt: draft.role_prompt.clone(),
+                engine: norm_eng,
+                model: draft.model.trim(),
+                effort: draft.effort.trim().lower(),
+                permission: norm_perm,
+                skill_refs_json: refs_json,
+            }
+            s.enqueue_host_rpc(
+                target_machine,
+                protocol.METHOD_WORKER_PROFILE_CREATE,
+                std.json.encode(params),
+            )
+        }
+    }
+    s.settings.profile_draft = desktop.state.ProfileDraft {}
+    s.settings.rev += 1u64
+}
+
+fn handle_delete_worker_profile(mut s: desktop.state.AppState, bot_id: str, profile_id: str) {
+    let target_machine = s.bot_machine_id(bot_id)
+    if !s.guard_mutation_for_machine(target_machine, "delete worker profile") {
+        return
+    }
+    let .Some(ix) = s.worker_profile_index_for_machine(target_machine, profile_id) else {
+        return
+    }
+    let rev = s.settings.worker_profiles[ix].revision
+    let params = protocol.DeleteWorkerProfileParams {
+        profile_id: profile_id.clone(),
+        expected_revision: rev,
+    }
+    s.enqueue_host_rpc(
+        target_machine,
+        protocol.METHOD_WORKER_PROFILE_DELETE,
+        std.json.encode(params),
+    )
+    s.remove_worker_profile_for_machine(target_machine, profile_id)
+}

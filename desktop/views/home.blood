@@ -1,0 +1,240 @@
+/// `Home / New chat` view (`⌘N`) — 100% Forjar branding over the interactive Warm Craft dot field.
+namespace desktop.views
+
+pub fn draw_home_view(s: desktop.state.AppState, p: desktop.theme.Palette, mut v: ui.View<Msg>) {
+    let surface_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.page)),
+    })
+    let heading_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(26.0, ui.FACE_SEMIBOLD, 1.2),
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(13.5, ui.FACE_REGULAR, 1.35),
+    })
+    let composer_card_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.composer_surface)),
+        border: .Some(desktop.theme.color_of(p.separator_strong)),
+        border_w: 1.0,
+        radius: 16.0,
+        shadow_blur: 22.0,
+        shadow_dy: 8.0,
+        shadow_alpha: if p.mode == .Dark { 0.34 } else { 0.08 },
+        pad: ui.Insets { left: 16.0, top: 14.0, right: 14.0, bottom: 12.0, specified: true },
+    })
+    let picker_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        pressed_bg: .Some(desktop.theme.color_of(p.fill_3)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        corners: .Capsule,
+        pad: ui.Insets.xy(10.0, 5.0),
+    })
+    let picker_lbl_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(12.5, ui.FACE_MEDIUM, 1.2),
+    })
+    let chip_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.card)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        pressed_bg: .Some(desktop.theme.color_of(p.fill_3)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        corners: .Capsule,
+        pad: ui.Insets.xy(12.0, 6.0),
+    })
+    let chip_lbl_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.2),
+    })
+    let err_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.failed_text)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.3),
+    })
+    let ic_fb = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(12.0, ui.FACE_REGULAR, 1.0),
+    })
+
+    let chosen_bot: Option<desktop.state.BotItem> = match s.home_chosen_bot_id() {
+        .Some(bid) => match s.bot_index(bid) {
+            .Some(bix) => .Some(s.sidebar.bots[bix].clone())
+            .None => .None
+        }
+        .None => .None
+    }
+
+    let home_rev = s.home.rev * 3u64
+        + s.sidebar.rev * 5u64
+        + s.chat.rev * 7u64
+        + s.settings.rev * 11u64
+        + (if s.atlas.loaded { 101u64 } else { 0u64 })
+        + (if p.mode == .Dark { 53u64 } else { 0u64 })
+    let fallback_w: f32 = if s.sidebar.collapsed { s.window_w - FRAME_INSET } else { s.window_w - 280.0 }
+    let field_w: f32 = if v.width() > 120.0 { v.width() } else { fallback_w }
+    let field_h: f32 = if v.height() > 120.0 { v.height() } else { s.window_h }
+
+    let _ = home_rev
+    v.stack("home_root", ui.Box { w: .Fill, h: .Fill, style: surface_st }) { mut v =>
+        // Interactive cursor tracking for the Warm Craft contour field (0 CPU when settled).
+        v.on_input_masked(ui.InputMask.pointer(), |move ev| {
+            match ev.kind {
+                .Move => ui.Reply.Send(Msg.HomeFieldMove { x: ev.x, y: ev.y })
+                .Leave => ui.Reply.Send(Msg.HomeFieldLeave)
+                _ => ui.Reply.Pass
+            }
+        })
+
+        // Background dot field layer
+        v.row("home_field_layer", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            draw_home_dot_field(s, p, field_w, field_h, mut v)
+        }
+
+        // Foreground centered prompt column (max-width 600 pt)
+        v.col("home_center_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.xy(28.0, 48.0) }) { mut v =>
+            v.col("home_col", ui.Box { w: .Fixed { pt: 600.0 }, h: .Hug, gap: 18.0, align: .Center }) { mut v =>
+                if chosen_bot is .Some(bot) {
+                    let now_ns = std.perf.now_ns()
+                    let pose = desktop.theme.auto_pose(if bot.paused { .Paused } else { bot.live_status })
+                    let (anim, phase) = s.bot_anim_state(bot, true, now_ns)
+                    desktop.theme.draw_anvil_animated(
+                        mut v,
+                        "home_anvil",
+                        68.0,
+                        pose,
+                        anim,
+                        bot.avatar_color,
+                        p.mode,
+                        s.atlas,
+                        phase,
+                        s.motion_pref,
+                        now_ns,
+                    )
+                    v.text("home_title", "What should we forge next?", heading_st)
+                    v.text("home_sub", "Start a fresh chat with ${bot.name} — or switch bots below.", sub_st)
+
+                    // Centered calm 600px multiline composer card
+                    let base_home_mask = ui.InputMask.keys().union(ui.InputMask.ime()).union(ui.InputMask.pointer()).union(ui.InputMask.focus_change())
+                    let home_draft_mask = if s.home.draft.layout.lines.len() > desktop.text.DRAFT_LINES {
+                        base_home_mask.with(.Wheel)
+                    } else {
+                        base_home_mask
+                    }
+                    v.col("home_composer_card", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: composer_card_st }) { mut v =>
+                        if !s.chat.attachments.is_empty() {
+                            let attach_chip_box_st = v.style(ui.Style {
+                                bg: .Some(desktop.theme.color_of(p.fill_2)),
+                                corners: .Capsule,
+                                pad: ui.Insets.xy(10.0, 4.0),
+                            })
+                            let attach_chip_lbl_st = v.style(ui.Style {
+                                color: .Some(desktop.theme.color_of(p.text_2)),
+                                font: ui_font(12.0, ui.FACE_MEDIUM, 1.2),
+                            })
+                            let chip_x_st = v.style(ui.Style {
+                                bg: .Some(desktop.theme.color_of(p.transparent)),
+                                hover_bg: .Some(desktop.theme.color_of(p.fill_3)),
+                                corners: .Circle,
+                                pad: ui.Insets.xy(4.0, 1.0),
+                                color: .Some(desktop.theme.color_of(p.text_3)),
+                                font: ui_font(12.0, ui.FACE_MEDIUM, 1.0),
+                            })
+                            v.row("home_attachments_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                for ai in 0..s.chat.attachments.len() {
+                                    let path = s.chat.attachments[ai]
+                                    v.row("home_att_chip_$ai", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center, style: attach_chip_box_st }) { mut v =>
+                                        v.text("home_att_lbl_$ai", path_basename(path), attach_chip_lbl_st)
+                                        v.button_styled("home_att_x_$ai", "×", chip_x_st, .RemoveChatAttachment { path: path.clone() })
+                                    }
+                                }
+                            }
+                        }
+                        v.col("home_draft_host", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                            draw_multiline_draft_content(
+                                mut v,
+                                "home_prompt_field",
+                                "Ask ${bot.name} to build, debug, review, or plan…",
+                                s.home.draft,
+                                s.home.draft_focused,
+                                3u64,
+                                desktop.text.DRAFT_LINES,
+                                p,
+                            )
+                            v.on_input_masked(home_draft_mask, |move ev| {
+                                match translate_draft_input(ev) {
+                                    .Some(event) => ui.Reply.Send(Msg.HomeDraftInput { event, rect: ev.rect })
+                                    .None => ui.Reply.Pass
+                                }
+                            })
+                        }
+                        v.row("home_composer_bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            draw_circle_icon_btn(mut v, "home_attach_btn", 30.0, 14.0, s.atlas.plus, "+", false, p, .AttachFilePicker)
+                            // Bot picker trigger chip
+                            v.row("home_bot_picker_btn", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, gap: 6.0, align: .Center, style: picker_st }) { mut v =>
+                                v.on_click(.ToggleHomeBotPicker)
+                                desktop.theme.draw_anvil_img(mut v, "home_pk_av", 16.0, .Idle, bot.avatar_color, p.mode, s.atlas)
+                                v.text("home_pk_lbl", bot.name, picker_lbl_st)
+                                desktop.theme.draw_icon(mut v, "home_pk_chev", 11.0, s.atlas.chevron_down, "▾", ic_fb)
+                            }
+                            if bot.paused {
+                                let paused_st = v.style(ui.Style {
+                                    color: .Some(desktop.theme.color_of(p.waiting_text)),
+                                    font: ui_font(12.0, ui.FACE_MEDIUM, 1.2),
+                                })
+                                v.text("home_paused_lbl", "Paused", paused_st)
+                            }
+                            v.spacer("home_bar_sp", .Fill, .Fixed { pt: 1.0 })
+                            let can_send = (!s.home.draft.text.trim().is_empty() || !s.chat.attachments.is_empty()) && !bot.paused
+                            let send_st = v.style(ui.Style {
+                                bg: .Some(desktop.theme.color_of(if can_send { p.text } else { p.fill_2 })),
+                                hover_bg: .Some(desktop.theme.color_of(if can_send { p.text } else { p.fill_2 })),
+                                corners: .Circle,
+                                opacity: if bot.paused { 0.45 } else { 1.0 },
+                            })
+                            v.row("home_send_btn", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, style: send_st }) { mut v =>
+                                if can_send {
+                                    v.on_click(.SubmitHomePrompt)
+                                }
+                                desktop.theme.draw_icon(
+                                    mut v,
+                                    "home_send_ic",
+                                    14.0,
+                                    if can_send { s.atlas.arrow_up_on } else { s.atlas.arrow_up_muted },
+                                    "↑",
+                                    ic_fb,
+                                )
+                            }
+                        }
+                    }
+
+                    if s.home.error is .Some(err_msg) {
+                        v.text("home_err", err_msg, err_st)
+                    }
+
+                    // Starter prompt chips
+                    v.row("home_starters", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.row("hs_1", ui.Box { w: .Hug, h: .Hug, style: chip_st }) { mut v =>
+                            v.on_click(.UseHomeStarter { text: "Review recent changes and suggest the highest-impact fix." })
+                            v.text("hs_1_t", "Review recent changes", chip_lbl_st)
+                        }
+                        v.row("hs_2", ui.Box { w: .Hug, h: .Hug, style: chip_st }) { mut v =>
+                            v.on_click(.UseHomeStarter { text: "Plan the next vertical slice with clear contracts and tests." })
+                            v.text("hs_2_t", "Plan a vertical slice", chip_lbl_st)
+                        }
+                        v.row("hs_3", ui.Box { w: .Hug, h: .Hug, style: chip_st }) { mut v =>
+                            v.on_click(.UseHomeStarter { text: "Diagnose why this test or build is failing before editing anything." })
+                            v.text("hs_3_t", "Diagnose a failure", chip_lbl_st)
+                        }
+                    }
+                } else {
+                    desktop.theme.draw_anvil_img(mut v, "home_empty_anvil", 72.0, .Idle, .Ink, p.mode, s.atlas)
+                    v.text("home_empty_title", "Welcome to Forjar Bots", heading_st)
+                    v.text("home_empty_sub", "Create your first bot to start chatting, delegating workers, and tracking tickets.", sub_st)
+                    draw_button(mut v, "home_create_bot", "+ Create your first bot", .Primary, .Large, p, .OpenCreateBot)
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,741 @@
+/// Worktree pending-change inspection, untracked 16 MiB fingerprinting, and safe worktree removal.
+namespace daemon.tickets
+
+pub const MAX_UNTRACKED_HASH_BYTES: u64 = 16_777_216
+const UNTRACKED_SAMPLE_BYTES: u64 = 65_536
+
+fn parse_u64_ascii(raw: str) -> u64 {
+    std.num.parse_u64(raw.trim()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => 0
+    }
+}
+
+fn sha256_bytes_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    std.enc.hex_str(digest)
+}
+
+/// Computes a bounded SHA-256 fingerprint for an untracked file.
+/// Files `<= max_full_bytes` are hashed in full; larger files fall back to metadata + head/tail 64 KiB samples
+/// so huge build artifacts never spike daemon RSS past the 40 MB budget.
+pub fn fingerprint_untracked_file(
+    full: str,
+    st: std.sys.Stat,
+    max_full_bytes: u64,
+) -> Option<str> needs { std.sys.Fs } {
+    if st.len <= max_full_bytes {
+        let bytes = try {
+            std.sys.Fs.read(full)?
+        } catch {
+            std.sys.IoError { .. } => return .None
+        }
+        return .Some(sha256_bytes_hex(bytes.view_of()))
+    }
+    let fd = try {
+        std.sys.Fs.open(full, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let sample_len = std.num.min(st.len, UNTRACKED_SAMPLE_BYTES)
+    let head_buf = std.bytes.Bytes.with_capacity(sample_len)
+    let tail_buf = std.bytes.Bytes.with_capacity(sample_len)
+    let tail_at: u64 = if st.len > sample_len { st.len - sample_len } else { 0 }
+    let read_ok = try {
+        let _ = std.sys.Fs.read_at(fd, 0, sample_len, mut head_buf)?
+        let _ = std.sys.Fs.read_at(fd, tail_at, sample_len, mut tail_buf)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !read_ok {
+        return .None
+    }
+    let head_h = sha256_bytes_hex(head_buf.view_of())
+    let tail_h = sha256_bytes_hex(tail_buf.view_of())
+    .Some("capped:${st.len}:${st.modified.ns}:$head_h:$tail_h")
+}
+
+fn split_nul(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..raw.len() {
+        if raw.byte(i) == 0u8 {
+            if i > start {
+                out.push(raw[start..i].clone())
+            }
+            start = i + 1
+        }
+    }
+    if start < raw.len() {
+        out.push(raw[start..raw.len()].clone())
+    }
+    out
+}
+
+fn has_dotdot_segment(rel: str) -> bool {
+    for seg in std.text.split(rel, "/") {
+        if seg == ".." {
+            return true
+        }
+    }
+    false
+}
+
+/// Git or the file system could not answer about a tree, so nothing in it can be discarded.
+struct UnreadableTree {
+    reason: str
+}
+
+/// Stdout of `git -C dir <args>`.
+fn git_text(dir: str, args: [str]) -> str needs { std.sys.Process } fails { UnreadableTree } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, dir)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.timeout_ns = GIT_TIMEOUT_NS
+    let name = std.text.join(args.to_vec(), " ")
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => fail UnreadableTree { reason: "failed to invoke git $name" }
+    }
+    if out.status != (std.sys.Exit.Code { code: 0 }) {
+        fail UnreadableTree { reason: "git $name failed: ${out.stderr.trim()}" }
+    }
+    out.stdout.clone()
+}
+
+/// `path:size:hash` of every untracked, non-ignored file of the tree at `root` (fails closed on symlink
+/// escapes, non-regular entries and read failures).
+fn untracked_fingerprints(root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { UnreadableTree } {
+    let rels = split_nul(git_text(root, ["ls-files", "--others", "--exclude-standard", "-z"])?)
+    rels.sort()
+    let out: Vec<str> = []
+    for rel in rels {
+        if rel.is_empty() || rel.starts_with("/") || rel.contains("\0") || has_dotdot_segment(rel) {
+            fail UnreadableTree { reason: "unsafe untracked file path" }
+        }
+        let full = "$root/$rel"
+        if daemon.workers.has_symlink_from_root(root, full) {
+            fail UnreadableTree { reason: "untracked path traverses or is a symlink" }
+        }
+        let st = try {
+            std.sys.Fs.lstat(full)?
+        } catch {
+            std.sys.IoError { .. } => fail UnreadableTree { reason: "failed to stat untracked file: $rel" }
+        }
+        if st.kind != .File {
+            fail UnreadableTree { reason: "untracked entry is not a regular file: $rel" }
+        }
+        let h_opt: Option<str> = fingerprint_untracked_file(full, st, MAX_UNTRACKED_HASH_BYTES)
+        let .Some(h) = h_opt else {
+            fail UnreadableTree { reason: "failed to read untracked file: $rel" }
+        }
+        out.push("$rel:${st.len}:$h")
+    }
+    out
+}
+
+/// Appends the path, relative to `root`, of every checked-out submodule under `root/prefix`, nested ones
+/// included. It reads gitlinks from the index: `submodule foreach` fails on one `.gitmodules` does not name.
+fn collect_submodules(root: str, prefix: str, mut out: Vec<str>) needs { std.sys.Fs, std.sys.Process } fails { UnreadableTree } {
+    let dir = if prefix.is_empty() { root.clone() } else { "$root/$prefix" }
+    for entry in split_nul(git_text(dir, ["ls-files", "--stage", "-z"])?) {
+        // `160000 <sha> <stage>\t<path>`
+        if !entry.starts_with("160000 ") {
+            continue
+        }
+        let parts = std.text.split(entry, "\t")
+        if parts.len() < 2 {
+            fail UnreadableTree { reason: "unreadable submodule entry" }
+        }
+        let path = std.text.join([parts[i].clone() for i in 1..parts.len()], "\t")
+        let rel = if prefix.is_empty() { path } else { "$prefix/$path" }
+        let full = "$root/$rel"
+        let checked_out = try {
+            std.sys.Fs.exists("$full/.git")? && std.sys.Fs.lstat(full)?.kind == .Dir
+        } catch {
+            std.sys.IoError { .. } => fail UnreadableTree { reason: "failed to inspect submodule: $rel" }
+        }
+        if checked_out && !out.contains(rel) {
+            out.push(rel.clone())
+            collect_submodules(root, rel, mut out)?
+        }
+    }
+}
+
+/// Status, diffs, refs and untracked content of every checked-out submodule, so a change inside an already
+/// dirty submodule changes `seen`.
+fn submodule_fingerprints(wt: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { UnreadableTree } {
+    let rels: Vec<str> = []
+    collect_submodules(wt, "", mut rels)?
+    rels.sort()
+    let out: Vec<str> = []
+    for rel in rels {
+        let dir = "$wt/$rel"
+        let parts: Vec<str> = [
+            git_text(dir, ["rev-parse", "--abbrev-ref", "HEAD"])?,
+            git_text(dir, ["for-each-ref", "--format=%(refname) %(objectname)"])?,
+            git_text(dir, ["rev-parse", "HEAD"])?,
+            git_text(dir, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"])?,
+            git_text(dir, ["diff", "--binary", "HEAD"])?,
+            git_text(dir, ["diff", "--binary", "--cached"])?,
+            std.text.join(untracked_fingerprints(dir)?, "\n"),
+        ]
+        let hashes: Vec<str> = [daemon.storage.sha256_hex(part) for part in parts]
+        out.push("$rel:${std.text.join(hashes, ":")}")
+    }
+    out
+}
+
+/// The directory is gone and git no longer registers it: a removal that finished before its path was
+/// cleared, so there is nothing left to discard.
+fn is_already_removed(paths: daemon.storage.Paths, w: daemon.workers.Worker) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let wt = w.worktree_path.clone()
+    if w.repo_path.is_empty() || !daemon.workers.is_new_worktree_path_safe(daemon.workers.worktrees_dir(paths), wt) {
+        return false
+    }
+    let absent = try {
+        !std.sys.Fs.exists(wt)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !absent {
+        return false
+    }
+    let listed: Option<str> = try {
+        .Some(git_text(w.repo_path, ["worktree", "list", "--porcelain"])?)
+    } catch {
+        UnreadableTree { .. } => .None
+    }
+    let .Some(entries) = listed else {
+        return false
+    }
+    // Git prints resolved paths, so the worker's unique directory name is what identifies its entry.
+    let segments = std.text.split(wt, "/")
+    let leaf = "/${segments[segments.len() - 1]}"
+    // No `-z`: it needs git 2.36, and a directory name holds no newline.
+    for entry in std.text.split(entries, "\n") {
+        if entry.starts_with("worktree ") && entry.ends_with(leaf) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn unreadable_pending(w: daemon.workers.Worker, wt: str, dirty: bool, untracked: bool, reason: str) -> WorktreePending {
+    WorktreePending {
+        worker_id: w.worker_id.clone(),
+        worktree_path: wt.clone(),
+        branch: w.branch.clone(),
+        dirty,
+        untracked,
+        unpushed_commits: 0,
+        unreadable: true,
+        unreadable_reason: reason.clone(),
+        seen: "",
+    }
+}
+
+fn inspect_worktree_pending(
+    paths: daemon.storage.Paths,
+    w: daemon.workers.Worker,
+) -> WorktreePending needs { std.sys.Fs, std.sys.Process } {
+    let base = daemon.workers.worktrees_dir(paths)
+    let wt = w.worktree_path.clone()
+    let id_ok = try {
+        let _ = daemon.workers.validate_worker_id(w.worker_id)?
+        true
+    } catch {
+        daemon.workers.InvalidWorkerInputError { .. } => false
+    }
+    if !id_ok {
+        return unreadable_pending(w, wt, false, false, "invalid worker_id")
+    }
+    if daemon.workers.has_symlink_from_root(paths.root, base) || daemon.workers.has_symlink_from_root(paths.root, wt) {
+        return unreadable_pending(w, wt, false, false, "worktree or worktrees directory is a symlink or escapes daemon root")
+    }
+    let exists = try {
+        std.sys.Fs.exists(wt)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        if is_already_removed(paths, w) {
+            return WorktreePending {
+                worker_id: w.worker_id.clone(),
+                worktree_path: wt,
+                branch: w.branch.clone(),
+                dirty: false,
+                untracked: false,
+                unpushed_commits: 0,
+                unreadable: false,
+                seen: "",
+            }
+        }
+        return unreadable_pending(w, wt, false, false, "worktree path does not exist")
+    }
+    let is_symlink = try {
+        std.sys.Fs.lstat(wt)?.kind == .Symlink
+    } catch {
+        std.sys.IoError { .. } => true
+    }
+    if is_symlink || !daemon.workers.is_path_strictly_inside(base, wt) {
+        return unreadable_pending(w, wt, false, false, "worktree is a symlink or escapes worktrees directory")
+    }
+    // 1. Inspect dirty & untracked files via `git status --porcelain=v1 -z` plus current branch name.
+    let status_cmd = std.sys.command("git")
+    std.sys.arg(mut status_cmd, "-C")
+    std.sys.arg(mut status_cmd, wt)
+    std.sys.arg(mut status_cmd, "status")
+    std.sys.arg(mut status_cmd, "--porcelain=v1")
+    std.sys.arg(mut status_cmd, "-z")
+    // A user's `status.showUntrackedFiles=no` must not hide files about to be deleted.
+    std.sys.arg(mut status_cmd, "--untracked-files=all")
+    std.sys.arg(mut status_cmd, "--ignore-submodules=none")
+    status_cmd.timeout_ns = GIT_TIMEOUT_NS
+    let status_out = try {
+        std.sys.Process.run_status(status_cmd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return unreadable_pending(w, wt, false, false, "failed to invoke git status")
+        }
+    }
+    if status_out.status != (std.sys.Exit.Code { code: 0 }) {
+        return unreadable_pending(w, wt, false, false, "git status failed: ${status_out.stderr.trim()}")
+    }
+    let lines: Vec<str> = []
+    let dirty = false
+    let untracked = false
+    for entry in split_nul(status_out.stdout) {
+        if !entry.trim().is_empty() {
+            lines.push(entry.clone())
+            dirty = true
+            if entry.starts_with("??") {
+                untracked = true
+            }
+        }
+    }
+    lines.sort()
+
+    let br_cmd = std.sys.command("git")
+    std.sys.arg(mut br_cmd, "-C")
+    std.sys.arg(mut br_cmd, wt)
+    std.sys.arg(mut br_cmd, "branch")
+    std.sys.arg(mut br_cmd, "--show-current")
+    br_cmd.timeout_ns = GIT_TIMEOUT_NS
+    let current_branch_opt: Option<str> = try {
+        let bo = std.sys.Process.run_status(br_cmd)?
+        if bo.status == (std.sys.Exit.Code { code: 0 }) { .Some(bo.stdout.trim()) } else { .None }
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let current_branch = match current_branch_opt {
+        .Some(b) => b
+        .None => ""
+    }
+
+    // 2. Inspect HEAD and unpushed commits (fail closed on any git error).
+    let head_cmd = std.sys.command("git")
+    std.sys.arg(mut head_cmd, "-C")
+    std.sys.arg(mut head_cmd, wt)
+    std.sys.arg(mut head_cmd, "rev-parse")
+    std.sys.arg(mut head_cmd, "HEAD")
+    head_cmd.timeout_ns = GIT_TIMEOUT_NS
+    let head_sha = try {
+        let ho = std.sys.Process.run_status(head_cmd)?
+        if ho.status == (std.sys.Exit.Code { code: 0 }) {
+            ho.stdout.trim()
+        } else {
+            return unreadable_pending(w, wt, dirty, untracked, "git rev-parse HEAD failed")
+        }
+    } catch {
+        std.sys.IoError { .. } => {
+            return unreadable_pending(w, wt, dirty, untracked, "failed to invoke git rev-parse")
+        }
+    }
+
+    let up_cmd = std.sys.command("git")
+    std.sys.arg(mut up_cmd, "-C")
+    std.sys.arg(mut up_cmd, wt)
+    std.sys.arg(mut up_cmd, "rev-list")
+    std.sys.arg(mut up_cmd, "--count")
+    std.sys.arg(mut up_cmd, "@{u}..HEAD")
+    up_cmd.timeout_ns = GIT_TIMEOUT_NS
+    let unpushed: u64 = try {
+        let uo = std.sys.Process.run_status(up_cmd)?
+        if uo.status == (std.sys.Exit.Code { code: 0 }) {
+            parse_u64_ascii(uo.stdout)
+        } else {
+            // No upstream configured: if any remote exists, count commits not on any remote.
+            // Otherwise (local-only repo), count commits unique to this worktree branch (not on any other branch).
+            let rem_cmd = std.sys.command("git")
+            std.sys.arg(mut rem_cmd, "-C")
+            std.sys.arg(mut rem_cmd, wt)
+            std.sys.arg(mut rem_cmd, "remote")
+            rem_cmd.timeout_ns = GIT_TIMEOUT_NS
+            let ro = std.sys.Process.run_status(rem_cmd)?
+            if ro.status != (std.sys.Exit.Code { code: 0 }) {
+                return unreadable_pending(w, wt, dirty, untracked, "git remote failed: ${ro.stderr.trim()}")
+            }
+            let has_remote = !ro.stdout.trim().is_empty()
+            let nr_cmd = std.sys.command("git")
+            std.sys.arg(mut nr_cmd, "-C")
+            std.sys.arg(mut nr_cmd, wt)
+            std.sys.arg(mut nr_cmd, "rev-list")
+            std.sys.arg(mut nr_cmd, "--count")
+            std.sys.arg(mut nr_cmd, "HEAD")
+            std.sys.arg(mut nr_cmd, "--not")
+            nr_cmd.timeout_ns = GIT_TIMEOUT_NS
+            if has_remote {
+                std.sys.arg(mut nr_cmd, "--remotes")
+            } else if !w.branch.trim().is_empty() {
+                std.sys.arg(mut nr_cmd, "--exclude=${w.branch.trim()}")
+                std.sys.arg(mut nr_cmd, "--branches")
+            } else {
+                std.sys.arg(mut nr_cmd, "--remotes")
+            }
+            let nro = std.sys.Process.run_status(nr_cmd)?
+            if nro.status != (std.sys.Exit.Code { code: 0 }) {
+                return unreadable_pending(w, wt, dirty, untracked, "git rev-list failed: ${nro.stderr.trim()}")
+            }
+            parse_u64_ascii(nro.stdout)
+        }
+    } catch {
+        std.sys.IoError { .. } => {
+            return unreadable_pending(w, wt, dirty, untracked, "failed to invoke git rev-list for unpushed commits")
+        }
+    }
+
+    // 3. Include tracked diff content (HEAD + cached) so edits with identical porcelain status alter `seen`.
+    let diff_head_cmd = std.sys.command("git")
+    std.sys.arg(mut diff_head_cmd, "-C")
+    std.sys.arg(mut diff_head_cmd, wt)
+    std.sys.arg(mut diff_head_cmd, "diff")
+    std.sys.arg(mut diff_head_cmd, "--binary")
+    std.sys.arg(mut diff_head_cmd, "HEAD")
+    diff_head_cmd.timeout_ns = GIT_TIMEOUT_NS
+    let diff_head = try {
+        let do_out = std.sys.Process.run_status(diff_head_cmd)?
+        if do_out.status != (std.sys.Exit.Code { code: 0 }) {
+            return unreadable_pending(w, wt, dirty, untracked, "git diff HEAD failed: ${do_out.stderr.trim()}")
+        }
+        do_out.stdout.clone()
+    } catch {
+        std.sys.IoError { .. } => {
+            return unreadable_pending(w, wt, dirty, untracked, "failed to invoke git diff HEAD")
+        }
+    }
+
+    let diff_cached_cmd = std.sys.command("git")
+    std.sys.arg(mut diff_cached_cmd, "-C")
+    std.sys.arg(mut diff_cached_cmd, wt)
+    std.sys.arg(mut diff_cached_cmd, "diff")
+    std.sys.arg(mut diff_cached_cmd, "--binary")
+    std.sys.arg(mut diff_cached_cmd, "--cached")
+    diff_cached_cmd.timeout_ns = GIT_TIMEOUT_NS
+    let diff_cached = try {
+        let dc_out = std.sys.Process.run_status(diff_cached_cmd)?
+        if dc_out.status != (std.sys.Exit.Code { code: 0 }) {
+            return unreadable_pending(w, wt, dirty, untracked, "git diff --cached failed: ${dc_out.stderr.trim()}")
+        }
+        dc_out.stdout.clone()
+    } catch {
+        std.sys.IoError { .. } => {
+            return unreadable_pending(w, wt, dirty, untracked, "failed to invoke git diff --cached")
+        }
+    }
+
+    // 4. Hash content of every untracked file, and the state of every submodule.
+    let trees: Option<(Vec<str>, Vec<str>)> = .None
+    let tree_error = ""
+    try {
+        trees = .Some((untracked_fingerprints(wt)?, submodule_fingerprints(wt)?))
+    } catch {
+        UnreadableTree { reason } => { tree_error = reason }
+    }
+    let .Some((untracked_hashes, submodules)) = trees else {
+        return unreadable_pending(w, wt, dirty, untracked, tree_error)
+    }
+
+    let diff_head_hash = daemon.storage.sha256_hex(diff_head)
+    let diff_cached_hash = daemon.storage.sha256_hex(diff_cached)
+    let canonical = "branch:$current_branch\nstatus:\n${std.text.join(lines, "\n")}\nunpushed:$unpushed\nhead:$head_sha\ndiff_head:${diff_head.len()}:$diff_head_hash\ndiff_cached:${diff_cached.len()}:$diff_cached_hash\nuntracked:\n${std.text.join(untracked_hashes, "\n")}\nsubmodules:\n${std.text.join(submodules, "\n")}"
+    let seen = daemon.storage.sha256_hex(canonical)
+    WorktreePending {
+        worker_id: w.worker_id.clone(),
+        worktree_path: wt,
+        branch: w.branch.clone(),
+        dirty,
+        untracked,
+        unpushed_commits: unpushed,
+        unreadable: false,
+        unreadable_reason: "",
+        seen,
+    }
+}
+
+fn compute_pending(
+    ticket_id: str,
+    paths: daemon.storage.Paths,
+    workers: [daemon.workers.Worker],
+) -> TicketPendingResult needs { std.sys.Fs, std.sys.Process } {
+    let active_ids: Vec<str> = []
+    let worktrees: Vec<WorktreePending> = []
+    let has_unreadable = false
+    let has_dirty = false
+    for w in workers {
+        if daemon.workers.is_active_status(w.status) {
+            active_ids.push(w.worker_id.clone())
+        }
+        if !w.worktree_path.is_empty() {
+            let wt = inspect_worktree_pending(paths, w)
+            if wt.unreadable {
+                has_unreadable = true
+            }
+            if wt.dirty || wt.untracked || wt.unpushed_commits > 0 {
+                has_dirty = true
+            }
+            worktrees.push(wt)
+        }
+    }
+    TicketPendingResult {
+        ticket_id: ticket_id.clone(),
+        has_active_workers: !active_ids.is_empty(),
+        active_worker_ids: active_ids,
+        has_unreadable,
+        has_dirty,
+        worktrees,
+    }
+}
+
+/// Lazily inspects all worktrees attached to a ticket and returns deterministic SHA-256 `seen` hashes.
+pub fn ticket_pending(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    ticket_id: str,
+) -> TicketPendingResult needs { std.sys.Fs, std.sys.Process } fails { TicketNotFoundError, bsqlite.Error } {
+    let _ = get_ticket(mut db, ticket_id)?
+    let workers = daemon.workers.list_workers_for_ticket(mut db, ticket_id)?
+    compute_pending(ticket_id, paths, workers.view_of())
+}
+
+fn lookup_seen_hash(seen_map_json: Option<str>, worker_id: str) -> Option<str> {
+    let .Some(raw) = seen_map_json else { return .None }
+    if raw.trim().is_empty() {
+        return .None
+    }
+    let val = std.json.decode<std.json.Value>(raw) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let .Object { keys, values } = val else { return .None }
+    for i in 0..keys.len() {
+        if keys.get(i) == worker_id {
+            if values.get(i) is .Str { value } {
+                return .Some(value.clone())
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// What a removal may destroy.
+@derive(Copy)
+enum WorktreeDiscard {
+    /// The tree must be clean; git itself also refuses (no `--force`).
+    RefuseChanges
+    /// The owner confirmed discarding exactly the uncommitted state that was just re-read.
+    ConfirmedChanges
+}
+
+struct WorktreeRemovalSpec {
+    repo_path: str
+    worker_id: str
+    wt_path: str
+    expected_mark: str = ""
+    discard: WorktreeDiscard = .RefuseChanges
+}
+
+/// Whether a worktree, as just inspected, may be removed given what the owner confirmed (`seen_map`).
+enum RemovalCheck {
+    Allowed { discard: WorktreeDiscard }
+    Unreadable { reason: str }
+    ChangedSinceConfirm
+}
+
+fn check_removal(pending: WorktreePending, seen_map_json: Option<str>) -> RemovalCheck {
+    if pending.unreadable {
+        return .Unreadable { reason: pending.unreadable_reason.clone() }
+    }
+    let uncommitted = pending.dirty || pending.untracked
+    if (uncommitted || pending.unpushed_commits > 0) && lookup_seen_hash(seen_map_json, pending.worker_id) != .Some(pending.seen.clone()) {
+        return .ChangedSinceConfirm
+    }
+    // Unpushed commits stay on their branch, so only uncommitted files need `--force`.
+    .Allowed { discard: if uncommitted { .ConfirmedChanges } else { .RefuseChanges } }
+}
+
+/// Submodule repositories of a worktree. Git removes such a worktree only with `--force`, which also
+/// deletes them.
+@derive(Copy)
+enum SubmoduleState {
+    Absent
+    /// Every commit, branch and stash of every submodule is on a remote.
+    Pushed
+    /// Something exists only here, or it could not be checked.
+    Unsafe
+}
+
+fn collect_git_dirs(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(dir)? {
+        return
+    }
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.kind != .Dir {
+            continue
+        }
+        let child = "$dir/${entry.name}"
+        if std.sys.Fs.exists("$child/HEAD")? {
+            out.push(child.clone())
+            collect_git_dirs("$child/modules", mut out)?
+        } else {
+            collect_git_dirs(child, mut out)?
+        }
+    }
+}
+
+/// Repositories git keeps for this worktree's submodules, including deinitialised or removed ones, which
+/// `submodule foreach` skips and `worktree remove --force` deletes.
+fn stored_submodule_repos(wt_path: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { UnreadableTree } {
+    let git_dir = git_text(wt_path, ["rev-parse", "--absolute-git-dir"])?.trim()
+    let out: Vec<str> = []
+    try {
+        collect_git_dirs("$git_dir/modules", mut out)?
+    } catch {
+        std.sys.IoError { .. } => fail UnreadableTree { reason: "failed to list submodule repositories" }
+    }
+    out
+}
+
+fn submodules_of(wt_path: str) -> SubmoduleState needs { std.sys.Fs, std.sys.Process } {
+    try {
+        let checked_out: Vec<str> = []
+        collect_submodules(wt_path, "", mut checked_out)?
+        // `--reflog`: a commit left behind on a detached HEAD is reachable from nowhere else.
+        for rel in checked_out {
+            let local_only = git_text("$wt_path/$rel", ["rev-list", "--all", "--reflog", "--not", "--remotes"])?
+            if !local_only.trim().is_empty() {
+                return .Unsafe
+            }
+        }
+        let stored = stored_submodule_repos(wt_path)?
+        for repo in stored {
+            // The checkout a stored repository points at may be gone, so it is overridden.
+            let local_only = git_text(wt_path, ["-c", "core.worktree=.", "--git-dir=$repo", "rev-list", "--all", "--reflog", "--not", "--remotes"])?
+            if !local_only.trim().is_empty() {
+                return .Unsafe
+            }
+        }
+        if checked_out.is_empty() && stored.is_empty() { .Absent } else { .Pushed }
+    } catch {
+        UnreadableTree { .. } => .Unsafe
+    }
+}
+
+fn safe_remove_worktree(
+    paths: daemon.storage.Paths,
+    spec: WorktreeRemovalSpec,
+) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let repo_path = spec.repo_path
+    let worker_id = spec.worker_id
+    let wt_path = spec.wt_path
+    let expected_mark = spec.expected_mark
+    let id_ok = try {
+        let _ = daemon.workers.validate_worker_id(worker_id)?
+        true
+    } catch {
+        daemon.workers.InvalidWorkerInputError { .. } => false
+    }
+    if !id_ok {
+        return false
+    }
+    let base = daemon.workers.worktrees_dir(paths)
+    if daemon.workers.has_symlink_from_root(paths.root, base) || daemon.workers.has_symlink_from_root(paths.root, wt_path) {
+        return false
+    }
+    let is_sym = try {
+        std.sys.Fs.lstat(wt_path)?.kind == .Symlink
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    if is_sym || !daemon.workers.is_path_strictly_inside(base, wt_path) {
+        return false
+    }
+    // Verify <gitdir>/forjar-made ownership mark when recorded (fail closed if missing or mismatched).
+    if !expected_mark.trim().is_empty() {
+        let .Some(rec) = daemon.workers.read_worktree_record(wt_path) else {
+            return false
+        }
+        if rec.mark != expected_mark.trim() {
+            return false
+        }
+    }
+    // Fail safe if git status is unreadable (never destructively remove an uninspectable worktree), and
+    // read its output: a tree expected to be clean that lists anything is not removed.
+    let status_cmd = std.sys.command("git")
+    std.sys.arg(mut status_cmd, "-C")
+    std.sys.arg(mut status_cmd, wt_path)
+    std.sys.arg(mut status_cmd, "status")
+    std.sys.arg(mut status_cmd, "--porcelain=v1")
+    std.sys.arg(mut status_cmd, "-z")
+    std.sys.arg(mut status_cmd, "--untracked-files=all")
+    std.sys.arg(mut status_cmd, "--ignore-submodules=none")
+    status_cmd.timeout_ns = GIT_TIMEOUT_NS
+    let listed: Option<str> = try {
+        let out = std.sys.Process.run_status(status_cmd)?
+        if out.status == (std.sys.Exit.Code { code: 0 }) { .Some(out.stdout.clone()) } else { .None }
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(changes) = listed else {
+        return false
+    }
+    if spec.discard is .RefuseChanges && !changes.is_empty() {
+        return false
+    }
+    if !repo_path.is_empty() {
+        let cmd = std.sys.command("git")
+        std.sys.arg(mut cmd, "-C")
+        std.sys.arg(mut cmd, repo_path)
+        std.sys.arg(mut cmd, "worktree")
+        std.sys.arg(mut cmd, "remove")
+        // Confirming uncommitted files never covers what only exists inside a submodule repository.
+        let force = match submodules_of(wt_path) {
+            .Absent => spec.discard is .ConfirmedChanges
+            .Pushed => true
+            .Unsafe => return false
+        }
+        if force {
+            std.sys.arg(mut cmd, "--force")
+        }
+        std.sys.arg(mut cmd, "--")
+        std.sys.arg(mut cmd, wt_path)
+        cmd.timeout_ns = GIT_TIMEOUT_NS
+        let git_ok = try {
+            let out = std.sys.Process.run_status(cmd)?
+            out.status == (std.sys.Exit.Code { code: 0 })
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !git_ok {
+            return false
+        }
+    } else {
+        return false
+    }
+    try { !std.sys.Fs.exists(wt_path)? } catch { std.sys.IoError { .. } => false }
+}

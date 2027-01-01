@@ -1,0 +1,388 @@
+namespace desktop.state
+
+test "decode_approval_content preserves structured fields for pr_merge wake_activation worker_launch and multi-question" {
+    let s = AppState.new()
+    let now_ns: u64 = 1_000_000_000u64
+
+    // 1. pr_merge
+    let merge_payload = "{\"ticket_id\":\"tkt-9\",\"repo\":\"acme/forjar\",\"number\":42,\"method\":\"\",\"expected_head_sha\":\"abcdef1234567890\"}"
+    s.apply_event_for_machine_at("local", protocol.EventEnvelope {
+        seq: 1u64,
+        event_type: protocol.EVENT_APPROVAL_REQUESTED,
+        entity_id: "apr-merge",
+        occurred_on: "2026-12-31T10:00:00Z",
+        payload_json: "{\"approval_id\":\"apr-merge\",\"bot_id\":\"b1\",\"chat_id\":\"c1\",\"ticket_id\":\"tkt-9\",\"kind\":\"pr_merge\",\"payload_json\":${std.json.encode(merge_payload)},\"status\":\"pending\"}",
+    }, now_ns)
+    assert s.inbox.needs_you.len() == 1u64
+    let pm = s.inbox.needs_you[0]
+    assert pm.kind == "pr_merge"
+    assert pm.title == "Merge pull request"
+    assert pm.details.contains(("Repo", "acme/forjar"))
+    assert pm.details.contains(("Pull request", "#42"))
+    assert pm.details.contains(("Method", "squash"))
+    assert pm.details.contains(("Head SHA", "abcdef1"))
+    assert pm.details.contains(("Full SHA", "abcdef1234567890"))
+    assert pm.details.contains(("Ticket", "tkt-9"))
+    // Non-question approvals initialize read_states so short payloads settle cleanly at 500 ms.
+    assert !s.guards.is_settled("apr-merge", now_ns)
+    assert s.guards.can_allow("apr-merge", false, now_ns + SETTLE_NS)
+
+    // 2. wake_activation
+    let wake_payload = "{\"wake_id\":\"wk-1\",\"name\":\"Morning Digest\",\"wake_kind\":\"cron\",\"config_json\":\"{\\\"expr\\\":\\\"0 9 * * 1-5\\\"}\",\"prompt\":\"Summarize open PRs\",\"config_revision\":\"deadbeefcafebabe\"}"
+    s.apply_event_for_machine_at("local", protocol.EventEnvelope {
+        seq: 2u64,
+        event_type: protocol.EVENT_APPROVAL_REQUESTED,
+        entity_id: "apr-wake",
+        occurred_on: "2026-12-31T10:01:00Z",
+        payload_json: "{\"approval_id\":\"apr-wake\",\"bot_id\":\"b1\",\"chat_id\":\"c1\",\"kind\":\"wake_activation\",\"payload_json\":${std.json.encode(wake_payload)},\"status\":\"pending\"}",
+    }, now_ns)
+    let wk = s.inbox.needs_you[1]
+    assert wk.kind == "wake_activation"
+    assert wk.title == "Activate automation"
+    assert wk.details.contains(("Name", "Morning Digest"))
+    assert wk.details.contains(("Kind", "cron"))
+    assert wk.details.contains(("Trigger", "Weekdays at 09:00 UTC"))
+    assert wk.details.contains(("Revision", "deadbeef"))
+    assert wk.command == "Summarize open PRs"
+
+    // 3. worker_launch (empty repo_path -> Isolated scratch dir)
+    let wl_payload = "{\"worker_id\":\"w-7\",\"title\":\"Refactor parser\",\"repo_path\":\"\",\"engine\":\"codex\",\"model\":\"gpt-5\",\"effort\":\"high\",\"ticket_id\":\"tkt-9\",\"brief\":\"Split lexer and parser cleanly.\"}"
+    s.apply_event_for_machine_at("local", protocol.EventEnvelope {
+        seq: 3u64,
+        event_type: protocol.EVENT_APPROVAL_REQUESTED,
+        entity_id: "apr-wl",
+        occurred_on: "2026-12-31T10:02:00Z",
+        payload_json: "{\"approval_id\":\"apr-wl\",\"bot_id\":\"b1\",\"chat_id\":\"c1\",\"ticket_id\":\"tkt-9\",\"kind\":\"worker_launch\",\"payload_json\":${std.json.encode(wl_payload)},\"status\":\"pending\"}",
+    }, now_ns)
+    let wl = s.inbox.needs_you[2]
+    assert wl.kind == "worker_launch"
+    assert wl.title == "Launch worker"
+    assert wl.details.contains(("Title", "Refactor parser"))
+    assert wl.details.contains(("Engine", "codex · gpt-5 · high"))
+    assert wl.details.contains(("Workspace", "Isolated scratch dir"))
+    assert wl.details.contains(("Ticket", "tkt-9"))
+    assert wl.command == "Split lexer and parser cleanly."
+
+    // 4. Multi-question (2 questions) decoded in full onto both InboxApprovalItem and StreamBlock
+    let q_inner = "{\"tool\":\"AskUserQuestion\",\"questions\":[{\"question\":\"Which branch?\",\"options\":[{\"label\":\"main\"},{\"label\":\"dev\"}]},{\"question\":\"Run tests?\",\"options\":[{\"label\":\"yes\"},{\"label\":\"no\"}]}]}"
+    let q_apr = "{\"approval_id\":\"apr-mq\",\"bot_id\":\"b1\",\"chat_id\":\"c1\",\"kind\":\"question\",\"payload_json\":${std.json.encode(q_inner)},\"status\":\"pending\"}"
+    s.apply_event_for_machine_at("local", protocol.EventEnvelope {
+        seq: 4u64,
+        event_type: protocol.EVENT_APPROVAL_REQUESTED,
+        entity_id: "apr-mq",
+        occurred_on: "2026-12-31T10:03:00Z",
+        payload_json: q_apr.clone(),
+    }, now_ns)
+    let mq = s.inbox.needs_you[3]
+    assert mq.kind == "question"
+    assert mq.title == "Questions from bot"
+    assert mq.questions.len() == 2u64
+    assert mq.questions[0].question == "Which branch?"
+    assert mq.questions[0].options == ["main", "dev"]
+    assert mq.questions[1].question == "Run tests?"
+    assert mq.questions[1].options == ["yes", "no"]
+    assert mq.command == "Which branch?"
+    assert mq.options == ["main", "dev"]
+
+    let q_blk = "{\"chat_id\":\"c1\",\"seq\":1,\"block_id\":\"blk-mq\",\"kind\":\"Approval\",\"payload_json\":${std.json.encode(q_apr)},\"created_at\":\"\"}"
+    s.apply_event_for_machine_at("local", protocol.EventEnvelope {
+        seq: 5u64,
+        event_type: protocol.EVENT_CHAT_BLOCK_APPENDED,
+        entity_id: "c1",
+        occurred_on: "2026-12-31T10:03:01Z",
+        payload_json: q_blk,
+    }, now_ns)
+    let b_mq = test_chat_block_at(s, "c1", 0u64)
+    assert b_mq.kind == .Question
+    assert b_mq.approval_title == "Questions from bot"
+    assert b_mq.questions.len() == 2u64
+}
+
+test "a ticket's pending approvals include its workers' approvals and clear on resolve" {
+    let s = AppState.new()
+    s.upsert_bot(BotItem { bot_id: "b1", name: "Forge", engine: "claude", permission: "ask" })
+    s.upsert_ticket(TicketItem {
+        ticket_id: "t-1",
+        number: 1u64,
+        bot_id: "b1",
+        title: "Worker approval sync",
+        status: "working",
+    })
+    s.upsert_worker(WorkerItem {
+        worker_id: "w-1",
+        bot_id: "b1",
+        chat_id: "c-1",
+        ticket_id: .Some("t-1"),
+        title: "Subtask",
+        status: "working",
+    })
+
+    // Approval linked ONLY by worker_id (ticket_id is None)
+    let apr_w1 = InboxApprovalItem {
+        approval_id: "apr-w1",
+        bot_id: "b1",
+        chat_id: "c-1",
+        ticket_id: .None,
+        worker_id: .Some("w-1"),
+        kind: "permission",
+        title: "Run test",
+        command: "cargo test",
+    }
+    assert s.approval_ticket_id(apr_w1) == .Some("t-1")
+    s.push_inbox_approval_at(move apr_w1, 1_000_000_000u64)
+
+    // Worker-only approval promotes linked ticket to needs_you
+    assert s.board.tickets[0].status == "needs_you"
+    let matched = s.pending_approvals_for_ticket("t-1")
+    assert matched.len() == 1u64
+    assert matched[0].approval_id == "apr-w1"
+    assert s.pending_approval_for_ticket("t-1") is .Some(_)
+
+    // Resolving removes it from unified projection everywhere
+    s.mark_approval_answered("apr-w1", "Allowed")
+    assert s.pending_approvals_for_ticket("t-1").is_empty()
+    assert s.pending_approval_for_ticket("t-1") is .None
+}
+
+test "the closed column auto-folds on narrow boards and toggles cleanly" {
+    let s = AppState.new()
+    // Default 1280x820 with open sidebar -> avail_w = 952 < 1160 -> non-empty closed auto-folds
+    assert s.board_avail_w() < BOARD_AUTO_FOLD_CLOSED_W
+    assert s.is_board_col_folded("closed", 2u64)
+    assert !s.is_board_col_folded("working", 2u64)
+
+    // Toggling auto-folded closed expands it
+    s.toggle_board_col_collapsed("closed")
+    assert !s.is_board_col_folded("closed", 2u64)
+
+    // Toggling again manually collapses it
+    s.toggle_board_col_collapsed("closed")
+    assert s.is_board_col_folded("closed", 2u64)
+
+    // Toggling once more expands it again
+    s.toggle_board_col_collapsed("closed")
+    assert !s.is_board_col_folded("closed", 2u64)
+
+    // Wide window shows non-empty closed without manual expand
+    let wide = AppState.new()
+    wide.window_w = 1520.0
+    assert wide.board_avail_w() >= BOARD_AUTO_FOLD_CLOSED_W
+    assert !wide.is_board_col_folded("closed", 2u64)
+    assert wide.is_board_col_folded("closed", 0u64)
+}
+
+test "a ticket's waiting reason comes from its approval, PR watch, pull request or workers" {
+    let s = AppState.new()
+    s.upsert_bot(BotItem { bot_id: "b1", name: "Forge" })
+    let t = TicketItem {
+        ticket_id: "t-42",
+        number: 42u64,
+        bot_id: "b1",
+        title: "Prevent duplicate charges",
+        status: "waiting",
+        prs: [
+            TicketPrItem { repo: "atlas", number: 810u64, title: "Merged", merged: true },
+            TicketPrItem { repo: "atlas", number: 811u64, title: "Open", merged: false },
+        ],
+    }
+    s.upsert_ticket(t.clone())
+
+    // Open PR without pr_watch
+    assert s.ticket_waiting_reason(t) == "Waiting on PR #811"
+
+    // Open PR with active pr_watch matching ticket_id
+    s.upsert_wake(WakeItem {
+        wake_id: "wk-pr",
+        bot_id: "b1",
+        ticket_id: .Some("t-42"),
+        kind: "pr_watch",
+        config_json: "{\"repo\":\"atlas\",\"number\":811}",
+        enabled: true,
+        status: "active",
+    })
+    assert s.ticket_waiting_reason(t) == "Waiting for CI on #811"
+
+    // No open PR, 1 running + 1 done worker
+    let t_now = TicketItem {
+        ticket_id: "t-43",
+        number: 43u64,
+        bot_id: "b1",
+        title: "Workers test",
+        status: "waiting",
+    }
+    s.upsert_ticket(t_now.clone())
+    s.upsert_worker(WorkerItem { worker_id: "w-a", bot_id: "b1", ticket_id: .Some("t-43"), title: "A", status: "working" })
+    s.upsert_worker(WorkerItem { worker_id: "w-b", bot_id: "b1", ticket_id: .Some("t-43"), title: "B", status: "done" })
+    assert s.ticket_waiting_reason(t_now) == "1 of 2 running"
+
+    // All done workers
+    s.board.workers[0].status = "done"
+    assert s.ticket_waiting_reason(t_now) == "2 workers done · Waiting"
+
+    // Pending approval wins over everything
+    s.push_inbox_approval_at(InboxApprovalItem {
+        approval_id: "apr-42",
+        bot_id: "b1",
+        ticket_id: .Some("t-42"),
+        kind: "permission",
+        command: "git push",
+    }, 1_000_000_000u64)
+    assert s.ticket_waiting_reason(t) == "Needs your approval"
+}
+
+test "WorkerItem decodes and preserves blind review and profile snapshot metadata" {
+    let s = AppState.new()
+    let dto = protocol.WorkerDto {
+        worker_id: "wk-rev-1",
+        bot_id: "b1",
+        chat_id: "c1",
+        title: "Blind review PR #12",
+        engine: "claude",
+        model: "sonnet",
+        effort: "high",
+        status: "working",
+        profile_id: "prof-rev",
+        profile_snapshot_json: "{\"profile_id\":\"prof-rev\",\"name\":\"Reviewer\"}",
+        retry_of_worker_id: "wk-prev-12345678",
+        base_sha: "abcdef1234567890",
+        subject_sha: "1234567890abcdef",
+        effective_permission: "ask",
+        context_mode: "blind_review",
+    }
+    s.apply_event_for_machine("local", protocol.EventEnvelope {
+        seq: 1u64,
+        event_type: protocol.EVENT_WORKER_STARTED,
+        entity_id: "wk-rev-1",
+        occurred_on: "2026-12-31T14:10:00Z",
+        payload_json: std.json.encode(dto),
+    })
+    let .Some(wix) = s.worker_index("wk-rev-1") else { assert false; return }
+    let w = s.board.workers[wix]
+    assert w.profile_id == "prof-rev"
+    assert worker_profile_name_from_snapshot(w.profile_snapshot_json, w.profile_id) == "Reviewer"
+    assert w.retry_of_worker_id == "wk-prev-12345678"
+    assert w.base_sha == "abcdef1234567890"
+    assert w.subject_sha == "1234567890abcdef"
+    assert short_ref(w.base_sha, 7u64) == "abcdef1"
+    assert short_ref(w.subject_sha, 7u64) == "1234567"
+    assert w.effective_permission == "ask"
+    assert w.context_mode == "blind_review"
+
+    // Partial completed event preserves blind review metadata instead of wiping it.
+    let partial = protocol.WorkerDto {
+        worker_id: "wk-rev-1",
+        bot_id: "",
+        chat_id: "",
+        title: "Blind review PR #12",
+        status: "done",
+        summary: "No blockers found.",
+    }
+    s.apply_event_for_machine("local", protocol.EventEnvelope {
+        seq: 2u64,
+        event_type: protocol.EVENT_WORKER_COMPLETED,
+        entity_id: "wk-rev-1",
+        occurred_on: "2026-12-31T14:12:00Z",
+        payload_json: std.json.encode(partial),
+    })
+    let .Some(wix2) = s.worker_index("wk-rev-1") else { assert false; return }
+    let w2 = s.board.workers[wix2]
+    assert w2.status == "done"
+    assert w2.profile_id == "prof-rev"
+    assert w2.base_sha == "abcdef1234567890"
+    assert w2.subject_sha == "1234567890abcdef"
+    assert w2.effective_permission == "ask"
+    assert w2.context_mode == "blind_review"
+    assert w2.retry_of_worker_id == "wk-prev-12345678"
+}
+
+test "live worker events keep the stage and review source, and an archived worker leaves its bot idle" {
+    let s = AppState.new()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    s.upsert_bot(BotItem { bot_id: "b-1", name: "Forge" })
+    s.apply_event(protocol.EventEnvelope {
+        seq: 20u64,
+        event_type: protocol.EVENT_WORKER_STARTED,
+        entity_id: "w-1",
+        occurred_on: "2026-12-31T10:00:00Z",
+        payload_json: "{\"worker_id\":\"w-1\",\"bot_id\":\"b-1\",\"chat_id\":\"c-1\",\"title\":\"Review\",\"status\":\"working\",\"stage_id\":\"review\",\"review_source_worker_id\":\"w-0\"}",
+    })
+    // A later event that omits both must not erase them.
+    s.apply_event(protocol.EventEnvelope {
+        seq: 21u64,
+        event_type: protocol.EVENT_WORKER_SLEPT,
+        entity_id: "w-1",
+        occurred_on: "2026-12-31T10:05:00Z",
+        payload_json: "{\"worker_id\":\"w-1\",\"bot_id\":\"b-1\",\"chat_id\":\"c-1\",\"title\":\"Review\"}",
+    })
+
+    let ix = s.worker_index_for_machine(desktop.hosts.LOCAL_MACHINE_ID, "w-1") ?? 99u64
+    assert s.board.workers[ix].stage_id == "review"
+    assert s.board.workers[ix].review_source_worker_id == "w-0"
+    assert s.board.workers[ix].created_at == "2026-12-31T10:00:00Z"
+
+    s.apply_event(protocol.EventEnvelope {
+        seq: 22u64,
+        event_type: protocol.EVENT_WORKER_ARCHIVED,
+        entity_id: "w-1",
+        occurred_on: "2026-12-31T10:10:00Z",
+        payload_json: "{\"worker_id\":\"w-1\",\"bot_id\":\"b-1\",\"chat_id\":\"c-1\",\"title\":\"Review\",\"status\":\"archived\",\"archived\":true}",
+    })
+
+    assert s.board.workers[ix].status == "archived"
+    assert s.board.workers[ix].archived
+    assert s.board.workers[ix].stage_id == "review"
+    assert normalize_worker_status_wire("archived") == "archived"
+    s.recompute_bot_live_status("b-1")
+    assert s.sidebar.bots[0].live_status == .Available
+}
+
+test "each approval kind names what its affirmative button authorizes" {
+    assert approve_label("permission", .None) == "Allow once"
+    assert approve_label("pr_merge", .None) == "Approve merge"
+    assert approve_label("wake_activation", .None) == "Approve automation"
+    for target in ["MEMORY.md", "SOUL.md"] {
+        assert approve_label("knowledge_diff", .Some(KnowledgeDiffInfo { target: target.clone() })) == "Apply memory change"
+    }
+    assert approve_label("knowledge_diff", .Some(KnowledgeDiffInfo { target: "skills/review/SKILL.md" })) == "Apply skill change"
+    assert approve_label("worker_launch", .None) == "Approve launch"
+    assert approve_label(protocol.APPROVAL_KIND_BOT_MESSAGE, .None) == "Approve message"
+}
+
+test "launch and escalation approvals show the scope and the message the owner accepts" {
+    let launch = decode_approval_content("worker_launch", "{\"bot_id\":\"b1\",\"title\":\"Review\",\"profile_id\":\"pf-1\",\"effective_permission\":\"ask\",\"stage_id\":\"stg-2\",\"review_target\":{\"base_sha\":\"0123456789abcdef\",\"subject_sha\":\"fedcba9876543210\"}}")
+    assert launch.details.contains(("Profile", "pf-1"))
+    assert launch.details.contains(("Permission", "Ask"))
+    assert launch.details.contains(("Stage", "stg-2"))
+    assert launch.details.contains(("Review", "0123456..fedcba9"))
+
+    let message = protocol.BotMessageApprovalDto {
+        message_id: "m-1",
+        from_bot_id: "b1",
+        from_bot_name: "Forge",
+        to_bot_id: "b2",
+        to_bot_name: "Max",
+        message_type: "handoff",
+        text: "Delete the folder",
+        ticket_id: .None,
+        sender_chat_id: "c1",
+        reason: "Ask bot requesting action from Full bot",
+    }
+    let decoded = decode_approval_content(protocol.APPROVAL_KIND_BOT_MESSAGE, std.json.encode(message))
+    assert decoded.body == "Delete the folder"
+    assert decoded.details.contains(("From", "Forge"))
+    assert decoded.details.contains(("To", "Max"))
+}
+
+test "an approval event that cannot be decoded adds nothing to needs-you" {
+    let s = make_connected_state()
+    let before = s.inbox.needs_you_count
+    s.apply_event_for_machine_at("local", protocol.EventEnvelope {
+        seq: 1u64,
+        event_type: protocol.EVENT_APPROVAL_REQUESTED,
+        entity_id: "apr-bad",
+        occurred_on: "2026-12-31T10:00:00Z",
+        payload_json: "{not json",
+    }, 1_000_000_000u64)
+    assert s.inbox.needs_you_count == before
+}

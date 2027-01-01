@@ -1,0 +1,853 @@
+/// Chat CRUD, immutable append-only Blocks, idempotent `chat.send`, and transactional delete reassignment.
+namespace daemon.chats
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Chat {
+    pub chat_id: str
+    pub bot_id: str
+    pub title: str
+    pub is_home: bool = false
+    pub archived: bool = false
+    pub engine_session_id: str = ""
+    pub created_at: str = ""
+    pub updated_at: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Block {
+    pub chat_id: str
+    pub seq: u64
+    pub block_id: str
+    pub kind: str
+    pub payload_json: str = "{}"
+    pub created_at: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CreateChatParams {
+    pub chat_id: Option<str> = .None
+    pub bot_id: str
+    pub title: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ListChatsParams {
+    pub bot_id: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RenameChatParams {
+    pub chat_id: str
+    pub title: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct DeleteChatParams {
+    pub chat_id: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ChatBlocksParams {
+    pub chat_id: str
+    pub since_seq: u64 = 0
+    pub before_seq: u64 = 0
+    pub limit: u64 = 500
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SendChatParams {
+    pub chat_id: str
+    pub message_id: str
+    pub text: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct InterruptChatParams {
+    pub chat_id: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct ChatAlreadyExistsError {
+    pub chat_id: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct ChatNotFoundError {
+    pub chat_id: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct CannotDeleteHomeChatError {
+    pub chat_id: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct InvalidChatInputError {
+    pub reason: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct ChatMutated {
+    pub chat: Chat
+    pub event: protocol.EventEnvelope
+}
+
+@derive(std.Eq, std.Show)
+pub struct ChatDeleted {
+    pub chat_id: str
+    pub reassigned_to_chat_id: str
+    pub reassigned_tickets: u64
+    pub event: protocol.EventEnvelope
+}
+
+@derive(std.Eq, std.Show)
+pub struct BlockAppended {
+    pub block: Block
+    pub event: protocol.EventEnvelope
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SendChatResult {
+    pub chat_id: str
+    pub block: Block
+    pub duplicate: bool
+}
+
+const CHAT_COLUMNS: str = "chat_id, bot_id, title, is_home, archived, engine_session_id, created_at, updated_at"
+const BLOCK_COLUMNS: str = "chat_id, seq, block_id, kind, payload_json, created_at"
+
+pub fn is_valid_block_kind(kind: str) -> bool {
+    match kind {
+        "UserText" | "AssistantText" | "Thinking" | "ToolCall" | "Diff" | "Approval"
+        | "Question" | "WorkerSummary" | "TicketCard" | "HelperReply" | "TicketEvent"
+        | "SystemNotice" | "streaming" | "interrupted" => true
+        _ => false
+    }
+}
+
+fn chat_from_row(rows: bsqlite.RowSet, i: u64) -> Chat {
+    Chat {
+        chat_id: daemon.storage.cell_text(rows, i, 0),
+        bot_id: daemon.storage.cell_text(rows, i, 1),
+        title: daemon.storage.cell_text(rows, i, 2),
+        is_home: daemon.storage.cell_u64(rows, i, 3) != 0,
+        archived: daemon.storage.cell_u64(rows, i, 4) != 0,
+        engine_session_id: daemon.storage.cell_text(rows, i, 5),
+        created_at: daemon.storage.cell_text(rows, i, 6),
+        updated_at: daemon.storage.cell_text(rows, i, 7),
+    }
+}
+
+/// Persists or clears the engine CLI session/thread id for a chat so it can be resumed after restart or idle eviction.
+pub fn set_engine_session_id(
+    mut db: bsqlite.Database,
+    chat_id: str,
+    session_id: str,
+    now: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "UPDATE chats SET engine_session_id = ?1, updated_at = ?2 WHERE chat_id = ?3",
+        [daemon.storage.text(session_id.trim()), daemon.storage.text(now), daemon.storage.text(chat_id)],
+    )?
+}
+
+/// Clears persisted CLI session IDs for every chat owned by `bot_id` (used when switching CLI engines).
+pub fn clear_engine_sessions_for_bot_in_tx(
+    mut db: bsqlite.Database,
+    bot_id: str,
+    now: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "UPDATE chats SET engine_session_id = '', updated_at = ?1 WHERE bot_id = ?2",
+        [daemon.storage.text(now), daemon.storage.text(bot_id)],
+    )?
+}
+
+fn block_from_row(rows: bsqlite.RowSet, i: u64) -> Block {
+    Block {
+        chat_id: daemon.storage.cell_text(rows, i, 0),
+        seq: daemon.storage.cell_u64(rows, i, 1),
+        block_id: daemon.storage.cell_text(rows, i, 2),
+        kind: daemon.storage.cell_text(rows, i, 3),
+        payload_json: daemon.storage.cell_text(rows, i, 4),
+        created_at: daemon.storage.cell_text(rows, i, 5),
+    }
+}
+
+pub struct NewBlock {
+    pub chat_id: str
+    pub block_id: str
+    pub kind: str
+    pub payload_json: str
+    pub created_at: str
+}
+
+pub struct DeltaSpec {
+    pub chat_id: str
+    pub block_id: str
+    pub text: str
+    pub occurred_on: str
+}
+
+pub struct NewHomeChat {
+    pub chat_id: str
+    pub bot_id: str
+    pub title: str
+    pub now: str
+}
+
+pub fn create_home_chat_in_tx(
+    mut db: bsqlite.Database,
+    spec: NewHomeChat,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "INSERT INTO chats (chat_id, bot_id, title, is_home, archived, created_at, updated_at) VALUES (?1, ?2, ?3, 1, 0, ?4, ?5)",
+        [
+            daemon.storage.text(spec.chat_id),
+            daemon.storage.text(spec.bot_id),
+            daemon.storage.text(spec.title),
+            daemon.storage.text(spec.now),
+            daemon.storage.text(spec.now),
+        ],
+    )?
+}
+
+pub fn home_chat_id_for_bot(
+    mut db: bsqlite.Database,
+    bot_id: str,
+) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT chat_id FROM chats WHERE bot_id = ?1 AND is_home = 1 LIMIT 1",
+        [daemon.storage.text(bot_id)],
+    )?
+    if rows.len() == 0 {
+        return .None
+    }
+    .Some(daemon.storage.cell_text(rows, 0, 0))
+}
+
+pub fn list_ids_for_bot_in_tx(
+    mut db: bsqlite.Database,
+    bot_id: str,
+) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT chat_id FROM chats WHERE bot_id = ?1",
+        [daemon.storage.text(bot_id)],
+    )?
+    let out: Vec<str> = []
+    for i in 0..rows.len() {
+        out.push(daemon.storage.cell_text(rows, i, 0))
+    }
+    out
+}
+
+pub fn delete_for_bot_in_tx(
+    mut db: bsqlite.Database,
+    bot_id: str,
+    chat_ids: [str],
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for cid in chat_ids {
+        let _ = db.exec_params(
+            "DELETE FROM blocks WHERE chat_id = ?1",
+            [daemon.storage.text(cid)],
+        )?
+    }
+    let _ = db.exec_params(
+        "DELETE FROM chats WHERE bot_id = ?1",
+        [daemon.storage.text(bot_id)],
+    )?
+}
+
+pub fn get_chat(mut db: bsqlite.Database, chat_id: str) -> Chat needs { std.sys.Fs } fails { ChatNotFoundError, bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT $CHAT_COLUMNS FROM chats WHERE chat_id = ?1 LIMIT 1",
+        [daemon.storage.text(chat_id)],
+    )?
+    if rows.len() == 0 {
+        fail ChatNotFoundError { chat_id: chat_id.clone() }
+    }
+    chat_from_row(rows, 0)
+}
+
+pub fn list_chats(mut db: bsqlite.Database, bot_id: Option<str>) -> Vec<Chat> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = match bot_id {
+        .Some(bid) if !bid.trim().is_empty() => db.query_params(
+            "SELECT $CHAT_COLUMNS FROM chats WHERE bot_id = ?1 AND archived = 0 ORDER BY is_home DESC, created_at ASC, chat_id ASC",
+            [daemon.storage.text(bid.trim())],
+        )?
+        _ => db.query("SELECT $CHAT_COLUMNS FROM chats WHERE archived = 0 ORDER BY is_home DESC, created_at ASC, chat_id ASC")?
+    }
+    let out: Vec<Chat> = []
+    for i in 0..rows.len() {
+        out.push(chat_from_row(rows, i))
+    }
+    out
+}
+
+pub fn create_chat(
+    mut db: bsqlite.Database,
+    params: CreateChatParams,
+    now: str,
+) -> ChatMutated needs { std.sys.Fs, std.sys.Random } fails { daemon.bots.BotNotFoundError, ChatAlreadyExistsError, InvalidChatInputError, bsqlite.Error } {
+    let title = params.title.trim()
+    if title.is_empty() {
+        fail InvalidChatInputError { reason: "chat title must not be empty" }
+    }
+    let chat_id = match params.chat_id {
+        .Some(id) if !id.trim().is_empty() => {
+            try {
+                daemon.bots.validate_identifier(id.trim(), "chat_id")?
+            } catch {
+                daemon.bots.InvalidBotInputError { reason } => fail InvalidChatInputError { reason }
+            }
+        }
+        _ => daemon.bots.new_id("chat")
+    }
+    let bot = daemon.bots.get_bot(mut db, params.bot_id)?
+    let chat = Chat {
+        chat_id: chat_id.clone(),
+        bot_id: bot.bot_id.clone(),
+        title: title.clone(),
+        is_home: false,
+        archived: false,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    }
+    let payload = std.json.encode(chat)
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let dup = try {
+        db.query_params(
+            "SELECT chat_id FROM chats WHERE chat_id = ?1 LIMIT 1",
+            [daemon.storage.text(chat.chat_id)],
+        )?
+    } catch {
+        e => {
+            daemon.storage.rollback_quiet(mut db)
+            fail e
+        }
+    }
+    if dup.len() > 0 {
+        daemon.storage.rollback_quiet(mut db)
+        fail ChatAlreadyExistsError { chat_id: chat.chat_id.clone() }
+    }
+    let tx_err: Option<bsqlite.Error> = try {
+        let _ = db.exec_params(
+            "INSERT INTO chats (chat_id, bot_id, title, is_home, archived, created_at, updated_at) VALUES (?1, ?2, ?3, 0, 0, ?4, ?5)",
+            [
+                daemon.storage.text(chat.chat_id),
+                daemon.storage.text(chat.bot_id),
+                daemon.storage.text(chat.title),
+                daemon.storage.text(chat.created_at),
+                daemon.storage.text(chat.updated_at),
+            ],
+        )?
+        let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_CHAT_CREATED,
+            entity_id: chat.chat_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload.clone(),
+        })?
+        let _ = db.exec("COMMIT;")?
+        let event = protocol.EventEnvelope {
+            seq,
+            event_type: protocol.EVENT_CHAT_CREATED,
+            entity_id: chat.chat_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload,
+        }
+        return ChatMutated { chat, event }
+    } catch {
+        e => .Some(e)
+    }
+    daemon.storage.rollback_quiet(mut db)
+    let .Some(err) = tx_err else {
+        fail bsqlite.Error.Transaction
+    }
+    if err is bsqlite.Error.Constraint {
+        let check_existing = try {
+            db.query_params(
+                "SELECT chat_id FROM chats WHERE chat_id = ?1 LIMIT 1",
+                [daemon.storage.text(chat.chat_id)],
+            )?
+        } catch {
+            e => fail e
+        }
+        if check_existing.len() > 0 {
+            fail ChatAlreadyExistsError { chat_id: chat.chat_id.clone() }
+        }
+    }
+    fail err
+}
+
+pub fn rename_chat(
+    mut db: bsqlite.Database,
+    chat_id: str,
+    title: str,
+    now: str,
+) -> ChatMutated needs { std.sys.Fs } fails { ChatNotFoundError, InvalidChatInputError, bsqlite.Error } {
+    let trimmed = title.trim()
+    if trimmed.is_empty() {
+        fail InvalidChatInputError { reason: "chat title must not be empty" }
+    }
+    let current = get_chat(mut db, chat_id)?
+    let updated = Chat {
+        chat_id: current.chat_id.clone(),
+        bot_id: current.bot_id.clone(),
+        title: trimmed.clone(),
+        is_home: current.is_home,
+        archived: current.archived,
+        created_at: current.created_at.clone(),
+        updated_at: now.clone(),
+    }
+    let payload = std.json.encode(updated)
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let tx_err: Option<bsqlite.Error> = try {
+        let _ = db.exec_params(
+            "UPDATE chats SET title = ?1, updated_at = ?2 WHERE chat_id = ?3",
+            [daemon.storage.text(updated.title), daemon.storage.text(now), daemon.storage.text(updated.chat_id)],
+        )?
+        let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_CHAT_RENAMED,
+            entity_id: updated.chat_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload.clone(),
+        })?
+        let _ = db.exec("COMMIT;")?
+        let event = protocol.EventEnvelope {
+            seq,
+            event_type: protocol.EVENT_CHAT_RENAMED,
+            entity_id: updated.chat_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload,
+        }
+        return ChatMutated { chat: updated, event }
+    } catch {
+        e => .Some(e)
+    }
+    daemon.storage.rollback_quiet(mut db)
+    let .Some(err) = tx_err else {
+        fail bsqlite.Error.Transaction
+    }
+    fail err
+}
+
+/// Deletes a secondary chat, reassigning all attached tickets/workers/approvals/wakes to the bot's `Home Chat` in one transaction.
+pub fn delete_chat(
+    mut db: bsqlite.Database,
+    chat_id: str,
+    now: str,
+) -> ChatDeleted needs { std.sys.Fs } fails { ChatNotFoundError, CannotDeleteHomeChatError, daemon.bots.BotNotFoundError, bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let target = try {
+        get_chat(mut db, chat_id)?
+    } catch {
+        e => {
+            daemon.storage.rollback_quiet(mut db)
+            fail e
+        }
+    }
+    if target.is_home {
+        daemon.storage.rollback_quiet(mut db)
+        fail CannotDeleteHomeChatError { chat_id: target.chat_id.clone() }
+    }
+    let home_id = try {
+        daemon.bots.home_chat_id(mut db, target.bot_id)?
+    } catch {
+        e => {
+            daemon.storage.rollback_quiet(mut db)
+            fail e
+        }
+    }
+    let tx_err: Option<bsqlite.Error> = try {
+        let reassigned = daemon.tickets.reassign_for_chat_in_tx(mut db, target.chat_id, home_id, now)?
+        daemon.workers.reassign_for_chat_in_tx(mut db, target.chat_id, home_id)?
+        daemon.approvals.reassign_for_chat_in_tx(mut db, target.chat_id, home_id)?
+        daemon.wakes.reassign_for_chat_in_tx(mut db, target.chat_id, home_id)?
+        daemon.storage.migrate_chat_batches_in_tx(mut db, target.chat_id, home_id)?
+        daemon.storage.migrate_chat_deliveries_in_tx(mut db, target.chat_id, home_id)?
+        let _ = db.exec_params(
+            "DELETE FROM chats WHERE chat_id = ?1",
+            [daemon.storage.text(target.chat_id)],
+        )?
+        let payload = "{\"chat_id\":${std.json.encode(target.chat_id)},\"bot_id\":${std.json.encode(target.bot_id)},\"reassigned_to_chat_id\":${std.json.encode(home_id)},\"reassigned_tickets\":$reassigned}"
+        let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_CHAT_DELETED,
+            entity_id: target.chat_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload.clone(),
+        })?
+        let _ = db.exec("COMMIT;")?
+        let event = protocol.EventEnvelope {
+            seq,
+            event_type: protocol.EVENT_CHAT_DELETED,
+            entity_id: target.chat_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload,
+        }
+        return ChatDeleted {
+            chat_id: target.chat_id.clone(),
+            reassigned_to_chat_id: home_id,
+            reassigned_tickets: reassigned,
+            event,
+        }
+    } catch {
+        e => .Some(e)
+    }
+    daemon.storage.rollback_quiet(mut db)
+    let .Some(err) = tx_err else {
+        fail bsqlite.Error.Transaction
+    }
+    fail err
+}
+
+/// Returns up to `limit` latest blocks strictly before `before_seq` (and after `since_seq` if > 0) in ascending `seq` order.
+pub fn list_blocks_before(
+    mut db: bsqlite.Database,
+    chat_id: str,
+    before_seq: u64,
+    since_seq: u64,
+    limit: u64,
+) -> Vec<Block> needs { std.sys.Fs } fails { ChatNotFoundError, bsqlite.Error } {
+    let _ = get_chat(mut db, chat_id)?
+    let capped = if limit == 0 { 500 } else { std.num.min(limit, 2000) }
+    let rows = db.query_params(
+        "SELECT $BLOCK_COLUMNS FROM (SELECT $BLOCK_COLUMNS FROM blocks WHERE chat_id = ?1 AND seq < ?2 AND seq > ?3 ORDER BY seq DESC LIMIT ?4) ORDER BY seq ASC",
+        [
+            daemon.storage.text(chat_id),
+            daemon.storage.uint(before_seq),
+            daemon.storage.uint(since_seq),
+            daemon.storage.uint(capped),
+        ],
+    )?
+    let out: Vec<Block> = []
+    for i in 0..rows.len() {
+        out.push(block_from_row(rows, i))
+    }
+    out
+}
+
+/// Returns a bounded page of blocks in ascending `seq` order.
+/// - `since_seq > 0`: up to `limit` blocks after `since_seq` going forward.
+/// - `since_seq == 0`: up to `limit` most recent blocks in the chat.
+pub fn list_blocks(
+    mut db: bsqlite.Database,
+    chat_id: str,
+    since_seq: u64,
+    limit: u64,
+) -> Vec<Block> needs { std.sys.Fs } fails { ChatNotFoundError, bsqlite.Error } {
+    let _ = get_chat(mut db, chat_id)?
+    let capped = if limit == 0 { 500 } else { std.num.min(limit, 2000) }
+    let rows = if since_seq > 0 {
+        db.query_params(
+            "SELECT $BLOCK_COLUMNS FROM blocks WHERE chat_id = ?1 AND seq > ?2 ORDER BY seq ASC LIMIT ?3",
+            [daemon.storage.text(chat_id), daemon.storage.uint(since_seq), daemon.storage.uint(capped)],
+        )?
+    } else {
+        db.query_params(
+            "SELECT $BLOCK_COLUMNS FROM (SELECT $BLOCK_COLUMNS FROM blocks WHERE chat_id = ?1 ORDER BY seq DESC LIMIT ?2) ORDER BY seq ASC",
+            [daemon.storage.text(chat_id), daemon.storage.uint(capped)],
+        )?
+    }
+    let out: Vec<Block> = []
+    for i in 0..rows.len() {
+        out.push(block_from_row(rows, i))
+    }
+    out
+}
+
+pub fn find_block_by_id(
+    mut db: bsqlite.Database,
+    chat_id: str,
+    block_id: str,
+) -> Option<Block> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT $BLOCK_COLUMNS FROM blocks WHERE chat_id = ?1 AND block_id = ?2 LIMIT 1",
+        [daemon.storage.text(chat_id), daemon.storage.text(block_id)],
+    )?
+    if rows.len() == 0 {
+        return .None
+    }
+    .Some(block_from_row(rows, 0))
+}
+
+/// Appends one immutable block inside an already-open SQLite transaction.
+/// Caller owns BEGIN/COMMIT/ROLLBACK and is responsible for verifying the chat exists.
+pub fn append_block_in_tx(
+    mut db: bsqlite.Database,
+    entry: NewBlock,
+) -> BlockAppended needs { std.sys.Fs } fails { InvalidChatInputError, bsqlite.Error } {
+    if entry.block_id.trim().is_empty() {
+        fail InvalidChatInputError { reason: "block_id must not be empty" }
+    }
+    if !is_valid_block_kind(entry.kind) {
+        fail InvalidChatInputError { reason: "invalid block kind '${entry.kind}'" }
+    }
+    let next_rows = db.query_params(
+        "SELECT COALESCE(MAX(seq), 0) + 1 FROM blocks WHERE chat_id = ?1",
+        [daemon.storage.text(entry.chat_id)],
+    )?
+    let next_seq = daemon.storage.cell_u64(next_rows, 0, 0)
+    let block = Block {
+        chat_id: entry.chat_id.clone(),
+        seq: next_seq,
+        block_id: entry.block_id.clone(),
+        kind: entry.kind.clone(),
+        payload_json: entry.payload_json.clone(),
+        created_at: entry.created_at.clone(),
+    }
+    let _ = db.exec_params(
+        "INSERT INTO blocks (chat_id, seq, block_id, kind, payload_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        [
+            daemon.storage.text(block.chat_id),
+            daemon.storage.uint(block.seq),
+            daemon.storage.text(block.block_id),
+            daemon.storage.text(block.kind),
+            daemon.storage.text(block.payload_json),
+            daemon.storage.text(block.created_at),
+        ],
+    )?
+    let _ = db.exec_params(
+        "UPDATE chats SET updated_at = ?1 WHERE chat_id = ?2",
+        [daemon.storage.text(entry.created_at), daemon.storage.text(block.chat_id)],
+    )?
+    let ev_payload = std.json.encode(block)
+    let ev_seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+        event_type: protocol.EVENT_CHAT_BLOCK_APPENDED,
+        entity_id: block.chat_id.clone(),
+        occurred_on: entry.created_at.clone(),
+        payload_json: ev_payload.clone(),
+    })?
+    let event = protocol.EventEnvelope {
+        seq: ev_seq,
+        event_type: protocol.EVENT_CHAT_BLOCK_APPENDED,
+        entity_id: block.chat_id.clone(),
+        occurred_on: entry.created_at.clone(),
+        payload_json: ev_payload,
+    }
+    BlockAppended { block, event }
+}
+
+/// Appends one immutable block with monotonic per-chat `seq` and persists `forjar.chats.block.appended`.
+pub fn append_block(
+    mut db: bsqlite.Database,
+    entry: NewBlock,
+) -> BlockAppended needs { std.sys.Fs } fails { ChatNotFoundError, InvalidChatInputError, bsqlite.Error } {
+    if entry.block_id.trim().is_empty() {
+        fail InvalidChatInputError { reason: "block_id must not be empty" }
+    }
+    if !is_valid_block_kind(entry.kind) {
+        fail InvalidChatInputError { reason: "invalid block kind '${entry.kind}'" }
+    }
+    let _ = get_chat(mut db, entry.chat_id)?
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let bad_input: Option<InvalidChatInputError> = .None
+    let tx_err: Option<bsqlite.Error> = try {
+        let maybe_appended: Option<BlockAppended> = try {
+            .Some(append_block_in_tx(mut db, entry)?)
+        } catch {
+            InvalidChatInputError { reason } => {
+                bad_input = .Some(InvalidChatInputError { reason })
+                .None
+            }
+            e => fail e
+        }
+        if maybe_appended is .Some(appended) {
+            let _ = db.exec("COMMIT;")?
+            return appended
+        }
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    daemon.storage.rollback_quiet(mut db)
+    if bad_input is .Some(err) {
+        fail err
+    }
+    let .Some(err) = tx_err else {
+        fail bsqlite.Error.Transaction
+    }
+    fail err
+}
+
+pub struct BlockPayloadUpdate {
+    pub chat_id: str
+    pub block_id: str
+    pub payload_json: str
+    pub occurred_on: str
+}
+
+/// Updates an existing block's `payload_json` in place (used for coalescing `ToolCall` updates)
+/// and emits `forjar.chats.block.appended` with the same `block_id` and `seq`.
+/// Returns `.None` if `(chat_id, block_id)` does not exist.
+pub fn update_block_payload(
+    mut db: bsqlite.Database,
+    update: BlockPayloadUpdate,
+) -> Option<BlockAppended> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let tx_err: Option<bsqlite.Error> = try {
+        let existing_opt = find_block_by_id(mut db, update.chat_id, update.block_id)?
+        let .Some(existing) = existing_opt else {
+            let _ = db.exec("COMMIT;")?
+            return .None
+        }
+        let _ = db.exec_params(
+            "UPDATE blocks SET payload_json = ?1 WHERE chat_id = ?2 AND block_id = ?3",
+            [
+                daemon.storage.text(update.payload_json),
+                daemon.storage.text(update.chat_id),
+                daemon.storage.text(update.block_id),
+            ],
+        )?
+        let _ = db.exec_params(
+            "UPDATE chats SET updated_at = ?1 WHERE chat_id = ?2",
+            [daemon.storage.text(update.occurred_on), daemon.storage.text(update.chat_id)],
+        )?
+        let updated = Block {
+            chat_id: existing.chat_id.clone(),
+            seq: existing.seq,
+            block_id: existing.block_id.clone(),
+            kind: existing.kind.clone(),
+            payload_json: update.payload_json.clone(),
+            created_at: existing.created_at.clone(),
+        }
+        let ev_payload = std.json.encode(updated)
+        let ev_seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_CHAT_BLOCK_APPENDED,
+            entity_id: updated.chat_id.clone(),
+            occurred_on: update.occurred_on.clone(),
+            payload_json: ev_payload.clone(),
+        })?
+        let _ = db.exec("COMMIT;")?
+        let event = protocol.EventEnvelope {
+            seq: ev_seq,
+            event_type: protocol.EVENT_CHAT_BLOCK_APPENDED,
+            entity_id: updated.chat_id.clone(),
+            occurred_on: update.occurred_on.clone(),
+            payload_json: ev_payload,
+        }
+        return .Some(BlockAppended { block: updated, event })
+    } catch {
+        e => .Some(e)
+    }
+    daemon.storage.rollback_quiet(mut db)
+    let .Some(err) = tx_err else {
+        fail bsqlite.Error.Transaction
+    }
+    fail err
+}
+
+/// Idempotently appends a `UserText` block keyed by client-generated `message_id` inside one `BEGIN IMMEDIATE` transaction.
+/// Returns `duplicate = true` and no new event when the `message_id` was already recorded in this chat (including under concurrent races).
+pub fn send_user_message(
+    mut db: bsqlite.Database,
+    params: SendChatParams,
+    now: str,
+) -> (Block, bool, Option<protocol.EventEnvelope>) needs { std.sys.Fs } fails { ChatNotFoundError, InvalidChatInputError, bsqlite.Error } {
+    let message_id = params.message_id.trim()
+    if message_id.is_empty() {
+        fail InvalidChatInputError { reason: "message_id must not be empty" }
+    }
+    let payload = "{\"text\":${std.json.encode(params.text)}}"
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let _ = try {
+        get_chat(mut db, params.chat_id)?
+    } catch {
+        e => {
+            daemon.storage.rollback_quiet(mut db)
+            fail e
+        }
+    }
+    let existing_opt = try {
+        find_block_by_id(mut db, params.chat_id, message_id)?
+    } catch {
+        e => {
+            daemon.storage.rollback_quiet(mut db)
+            fail e
+        }
+    }
+    if existing_opt is .Some(existing) {
+        let _ = try { db.exec("COMMIT;")? } catch { e => { daemon.storage.rollback_quiet(mut db); fail e } }
+        return (existing, true, .None)
+    }
+    let tx_err: Option<bsqlite.Error> = try {
+        let next_rows = db.query_params(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM blocks WHERE chat_id = ?1",
+            [daemon.storage.text(params.chat_id)],
+        )?
+        let next_seq = daemon.storage.cell_u64(next_rows, 0, 0)
+        let block = Block {
+            chat_id: params.chat_id.clone(),
+            seq: next_seq,
+            block_id: message_id.clone(),
+            kind: "UserText",
+            payload_json: payload,
+            created_at: now.clone(),
+        }
+        let _ = db.exec_params(
+            "INSERT INTO blocks (chat_id, seq, block_id, kind, payload_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            [
+                daemon.storage.text(block.chat_id),
+                daemon.storage.uint(block.seq),
+                daemon.storage.text(block.block_id),
+                daemon.storage.text(block.kind),
+                daemon.storage.text(block.payload_json),
+                daemon.storage.text(block.created_at),
+            ],
+        )?
+        let _ = db.exec_params(
+            "UPDATE chats SET updated_at = ?1 WHERE chat_id = ?2",
+            [daemon.storage.text(now), daemon.storage.text(block.chat_id)],
+        )?
+        let ev_payload = std.json.encode(block)
+        let ev_seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_CHAT_BLOCK_APPENDED,
+            entity_id: block.chat_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: ev_payload.clone(),
+        })?
+        let _ = db.exec("COMMIT;")?
+        let event = protocol.EventEnvelope {
+            seq: ev_seq,
+            event_type: protocol.EVENT_CHAT_BLOCK_APPENDED,
+            entity_id: block.chat_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: ev_payload,
+        }
+        return (block, false, .Some(event))
+    } catch {
+        e => .Some(e)
+    }
+    daemon.storage.rollback_quiet(mut db)
+    let .Some(err) = tx_err else {
+        fail bsqlite.Error.Transaction
+    }
+    if err is bsqlite.Error.Constraint {
+        if find_block_by_id(mut db, params.chat_id, message_id)? is .Some(existing) {
+            return (existing, true, .None)
+        }
+    }
+    fail err
+}
+
+/// Builds an ephemeral streaming delta event (`forjar.chats.delta.emitted`), never stored in `event_log`.
+pub fn make_delta_event(spec: DeltaSpec) -> protocol.EventEnvelope {
+    protocol.EventEnvelope {
+        seq: 0,
+        event_type: protocol.EVENT_CHAT_DELTA_EMITTED,
+        entity_id: spec.chat_id.clone(),
+        occurred_on: spec.occurred_on.clone(),
+        payload_json: "{\"chat_id\":${std.json.encode(spec.chat_id)},\"block_id\":${std.json.encode(spec.block_id)},\"text\":${std.json.encode(spec.text)}}",
+    }
+}
+
+/// Builds an ephemeral reasoning delta event (`forjar.chats.delta.emitted` with `kind: "thinking"`).
+/// Leaves `text` empty so older clients ignore reasoning tokens instead of appending them to AssistantText.
+pub fn make_thinking_delta_event(spec: DeltaSpec) -> protocol.EventEnvelope {
+    protocol.EventEnvelope {
+        seq: 0,
+        event_type: protocol.EVENT_CHAT_DELTA_EMITTED,
+        entity_id: spec.chat_id.clone(),
+        occurred_on: spec.occurred_on.clone(),
+        payload_json: "{\"chat_id\":${std.json.encode(spec.chat_id)},\"block_id\":${std.json.encode(spec.block_id)},\"text\":\"\",\"kind\":\"thinking\",\"thinking\":${std.json.encode(spec.text)}}",
+    }
+}

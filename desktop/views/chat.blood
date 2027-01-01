@@ -1,0 +1,505 @@
+namespace desktop.views
+
+pub fn draw_chat_center(
+    s: desktop.state.AppState,
+    guards: desktop.state.CardGuards,
+    now_ns: u64,
+    p: desktop.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let surface_style = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.surface_solid)),
+    })
+    let header_right_style = v.style(ui.Style {
+        pad: ui.Insets { left: 0.0, top: 0.0, right: 16.0, bottom: 0.0, specified: true },
+    })
+    let cap_pill_style = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.surface_solid)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        corners: .Capsule,
+        shadow_blur: 16.0,
+        shadow_dy: 4.0,
+        shadow_alpha: if p.mode == .Dark { 0.35 } else { 0.08 },
+        pad: ui.Insets { left: 8.0, top: 5.0, right: 12.0, bottom: 5.0, specified: true },
+    })
+    let cap_title_style = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(13.5, ui.FACE_SEMIBOLD, 1.2),
+    })
+    let heading_style = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(16.0, ui.FACE_SEMIBOLD, 1.3),
+    })
+    let body_style = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(13.0, ui.FACE_REGULAR, 1.45),
+    })
+    let primary_cta_box_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.text)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(16.0, 8.0),
+    })
+    let primary_cta_lbl_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_on)),
+        font: ui_font(13.0, ui.FACE_MEDIUM, 1.2),
+    })
+    let starter_chip_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        corners: .Capsule,
+        pad: ui.Insets.xy(13.0, 6.0),
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(12.5, ui.FACE_MEDIUM, 1.25),
+    })
+    let attach_chip_box_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        corners: .Capsule,
+        pad: ui.Insets { left: 10.0, top: 3.0, right: 6.0, bottom: 3.0, specified: true },
+    })
+    let queued_pill_box_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        corners: .Capsule,
+        pad: ui.Insets.xy(10.0, 3.0),
+    })
+    let attach_chip_lbl_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(11.5, ui.FACE_MEDIUM, 1.2),
+    })
+    let chip_x_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.transparent)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_3)),
+        corners: .Circle,
+        pad: ui.Insets.xy(4.0, 1.0),
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(11.0, ui.FACE_MEDIUM, 1.0),
+    })
+    let ic_fallback = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.0),
+    })
+    let draft_lines_h = multiline_draft_height(s.chat.composer, 1u64, desktop.text.DRAFT_LINES)
+    let is_multiline = draft_lines_h > desktop.text.LINE_H + 12.0
+    let composer_pill_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.composer_surface)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        corners: if is_multiline { .Rounded } else { .Capsule },
+        radius: 20.0,
+        shadow_blur: 24.0,
+        shadow_dy: 6.0,
+        shadow_alpha: if p.mode == .Dark { 0.35 } else { 0.08 },
+        pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 6.0, specified: true },
+    })
+    let has_draft = !s.chat.composer.text.trim().is_empty() || !s.chat.attachments.is_empty()
+    let send_circle_st = v.style(ui.Style {
+        bg: .Some(if has_draft { desktop.theme.color_of(p.text) } else { desktop.theme.color_of(p.fill_2) }),
+        hover_bg: .Some(if has_draft { desktop.theme.color_of(p.text) } else { desktop.theme.color_of(p.fill_3) }),
+        corners: .Circle,
+    })
+    let stop_circle_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.failed)),
+        corners: .Circle,
+    })
+    let scroll_pill_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.popover)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        corners: .Capsule,
+        shadow_blur: 10.0,
+        shadow_dy: 2.0,
+        shadow_alpha: 0.08,
+        pad: ui.Insets.xy(12.0, 5.0),
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(11.5, ui.FACE_MEDIUM, 1.25),
+    })
+
+    let active_bot_name = if s.sidebar.selected_bot is .Some(_) { s.right_panel.preview_bot_name } else { "Bot" }
+    let perm = desktop.state.normalize_permission_wire(s.right_panel.permission_mode)
+    let is_full = perm == "full"
+    let perm_pill_box_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(if is_full { p.danger_bg } else { p.fill_2 })),
+        hover_bg: .Some(desktop.theme.color_of(if is_full { p.danger_bg_hover } else { p.fill_3 })),
+        corners: .Capsule,
+        pad: ui.Insets.xy(11.0, 5.0),
+    })
+    let perm_pill_lbl_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(if is_full { p.failed_text } else { p.text_2 })),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.25),
+    })
+
+    let has_bot = s.sidebar.selected_bot is .Some(_)
+    let active_offline = has_bot && !s.machine_accepts_rpcs(s.active_bot_machine_id())
+    let active_cid = s.chat.active_chat_id.clone()
+    let active_count: u64 = match active_cid {
+        .Some(cid) => s.chat_block_count(cid)
+        .None => 0u64
+    }
+
+    // Tightened invalidation: chat center depends on chat, right_panel, settings (theme), atlas, and viewport width — NOT board.rev.
+    let prose_w = chat_prose_width(s, v.width())
+    let chat_rev = s.chat.rev * 3u64 + s.right_panel.rev * 7u64 + s.settings.rev * 13u64 + prose_w.to_u64() * 17u64 + (if s.atlas.loaded { 101u64 } else { 0u64 }) + (if p.mode == .Dark { 53u64 } else { 0u64 })
+    v.col_rev("chat_center_col", chat_rev, ui.Box { w: .Fill, h: .Fill, style: surface_style }) { mut v =>
+        // Center header (56 pt, 3-slot flex row so centered bot cap never collides with right pills at 860–1000pt)
+        if has_bot {
+            let hdr_pad = ui.Insets {
+                left: if s.sidebar.collapsed { COLLAPSED_BAR_LEFT_PAD } else { 16.0 },
+                top: 0.0,
+                right: 16.0,
+                bottom: 0.0,
+                specified: true,
+            }
+            v.row("chat_header", ui.Box { w: .Fill, h: .Fixed { pt: 56.0 }, gap: 8.0, align: .Center, pad: hdr_pad }) { mut v =>
+                let pose = desktop.theme.auto_pose(s.right_panel.preview_status)
+                v.row("chat_hdr_left_slot", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .Start }) { mut v =>
+                    v.spacer("chat_hdr_lsp", .Fixed { pt: 1.0 }, .Fixed { pt: 1.0 })
+                }
+
+                v.row("chat_hdr_bot", ui.Box { w: .Hug, h: .Hug, gap: 7.0, align: .Center, style: cap_pill_style }) { mut v =>
+                    v.on_click(.OpenActiveBotSettings { tab: .Profile })
+                    let (hdr_anim, hdr_phase) = match s.sidebar.selected_bot {
+                        .Some(bid) => match s.bot_index(bid) {
+                            .Some(bix) => s.bot_anim_state(s.sidebar.bots[bix], true, now_ns)
+                            .None => (desktop.theme.AnvilAnimState.Static, 0u64)
+                        }
+                        .None => (desktop.theme.AnvilAnimState.Static, 0u64)
+                    }
+                    desktop.theme.draw_anvil_animated(
+                        mut v,
+                        "hdr_anvil_22",
+                        22.0,
+                        pose,
+                        hdr_anim,
+                        s.right_panel.preview_color,
+                        p.mode,
+                        s.atlas,
+                        hdr_phase,
+                        s.motion_pref,
+                        now_ns,
+                    )
+                    v.text("chat_hdr_bot_name", active_bot_name, cap_title_style)
+                    desktop.theme.draw_icon(mut v, "chat_hdr_chev", 12.0, s.atlas.chevron_down, "▾", ic_fallback)
+                }
+
+                v.row("chat_hdr_right_layer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End, style: header_right_style }) { mut v =>
+                    if active_offline {
+                        if s.offline_banner_text() is .Some(off_txt) {
+                            let off_pill_box_st = v.style(ui.Style {
+                                bg: .Some(desktop.theme.color_of(p.fill_2)),
+                                corners: .Capsule,
+                                pad: ui.Insets.xy(10.0, 4.0),
+                            })
+                            let off_pill_lbl_st = v.style(ui.Style {
+                                color: .Some(desktop.theme.color_of(p.text_3)),
+                                font: ui_font(11.5, ui.FACE_MEDIUM, 1.2),
+                            })
+                            v.row("chat_conn_status_wrap", ui.Box { w: .Hug, h: .Hug, align: .Center, style: off_pill_box_st }) { mut v =>
+                                v.text("chat_conn_status", off_txt, off_pill_lbl_st)
+                            }
+                        }
+                    }
+
+                    if active_cid is .Some(cid) {
+                        if s.active_ticket_for_chat(cid) is .Some(at) {
+                            let t_pill_box_st = v.style(ui.Style {
+                                bg: .Some(desktop.theme.color_of(p.fill_2)),
+                                hover_bg: .Some(desktop.theme.color_of(p.fill_3)),
+                                corners: .Capsule,
+                                pad: ui.Insets.xy(10.0, 5.0),
+                            })
+                            let t_pill_lbl_st = v.style(ui.Style {
+                                color: .Some(desktop.theme.color_of(p.text_2)),
+                                font: ui_font(12.0, ui.FACE_MEDIUM, 1.25),
+                            })
+                            v.row("btn_active_ticket_pill", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center, style: t_pill_box_st }) { mut v =>
+                                v.on_click(.OpenTicket { ticket_id: at.ticket_id.clone() })
+                                desktop.theme.draw_icon(mut v, "at_pill_ic", 12.0, s.atlas.board, "▦", ic_fallback)
+                                v.text("at_pill_key", at.key(), t_pill_lbl_st)
+                            }
+                        }
+                    }
+
+                    v.row("btn_perm_pill", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center, style: perm_pill_box_st }) { mut v =>
+                        v.on_click(.ToggleActiveBotPermission)
+                        v.text("perm_pill_lbl", permission_label(perm), perm_pill_lbl_st)
+                        desktop.theme.draw_icon(mut v, "perm_pill_chev", 11.0, s.atlas.chevron_down, "▾", ic_fallback)
+                    }
+
+                    if !s.right_panel.open {
+                        draw_icon_btn_tip(mut v, "btn_panel_toggle", 30.0, 15.0, s.atlas.sidebar_right, "◨", false, p, .ToggleRightPanel)
+                    }
+                }
+            }
+        }
+
+        // Mutation guard error banner
+        if s.chat.error_banner is .Some(err_msg) {
+            let err_bar_box_st = v.style(ui.Style {
+                bg: .Some(desktop.theme.color_of(p.danger_tint)),
+                pad: ui.Insets.xy(20.0, 8.0),
+            })
+            let err_bar_lbl_st = v.style(ui.Style {
+                color: .Some(desktop.theme.color_of(p.failed_text)),
+                font: ui_font(12.0, ui.FACE_MEDIUM, 1.35),
+            })
+            let err_btn_st = v.style(ui.Style {
+                bg: .Some(desktop.theme.color_of(p.fill_2)),
+                hover_bg: .Some(desktop.theme.color_of(p.fill_3)),
+                color: .Some(desktop.theme.color_of(p.text_2)),
+                corners: .Capsule,
+                pad: ui.Insets.xy(10.0, 4.0),
+                font: ui_font(12.0, ui.FACE_MEDIUM, 1.2),
+            })
+            v.row("error_banner_bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: err_bar_box_st }) { mut v =>
+                v.text("error_banner_text", err_msg, err_bar_lbl_st)
+                v.spacer("error_banner_sp", .Fill, .Fixed { pt: 1.0 })
+                v.button_styled("error_banner_dismiss", "×", err_btn_st, .DismissErrorBanner)
+            }
+        }
+
+        // LoadState gate (Loading / Error) before empty/stream branches
+        let stream_mask = ui.InputMask.of(.Wheel).with(.Key)
+        match s.chat.load_state {
+            .Loading => {
+                draw_load_state_loading(mut v, "chat_loading", "Loading conversation…", p, false)
+            }
+            .Error { message } => {
+                let err_msg = if message.is_empty() { "Couldn't load chat." } else { message }
+                let retry_msg: Msg = match active_cid {
+                    .Some(cid) => .SelectChatId { chat_id: cid.clone() }
+                    .None => .SelectChat
+                }
+                draw_load_state_error(mut v, "chat_error", err_msg, p, false, retry_msg)
+            }
+            _ => if s.sidebar.bots.is_empty() {
+            v.col("chat_empty", ui.Box { w: .Fill, h: .Fill, gap: 14.0, align: .Center, justify: .Center }) { mut v =>
+                desktop.theme.draw_anvil_img(mut v, "center_welcome_anvil", 76.0, .Idle, .Ink, p.mode, s.atlas)
+                v.text("center_heading", "No bots yet", heading_style)
+                v.row("btn_create_first_center", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: primary_cta_box_st }) { mut v =>
+                    v.on_click(.OpenCreateBot)
+                    v.text("cfbc_lbl", "+  Create your first bot", primary_cta_lbl_st)
+                }
+            }
+        } else if active_count == 0u64 {
+            v.col("chat_empty", ui.Box { w: .Fill, h: .Fill, gap: 12.0, align: .Center, justify: .Center }) { mut v =>
+                desktop.theme.draw_anvil_img(mut v, "center_welcome_anvil", 68.0, .Idle, s.right_panel.preview_color, p.mode, s.atlas)
+                v.text("center_heading", "What can you do?", heading_style)
+                v.text("center_subtitle", "Ask a question, draft a plan, or delegate work in this chat.", body_style)
+                v.row("starter_chips_row", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.button_styled("starter_what", "What can you do?", starter_chip_st, .SendStarterPrompt { text: "What can you do?" })
+                    v.button_styled("starter_soul", "Set up SOUL.md", starter_chip_st, .SendStarterPrompt { text: "Help me set up SOUL.md for how you should work." })
+                }
+            }
+        } else {
+            // Unified O(1) window borrow + O(log N) Fenwick VList slice for all chat sizes (1..10,000+ blocks).
+            let older_btn_st = v.style(ui.Style {
+                bg: .Some(desktop.theme.color_of(p.fill_1)),
+                hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+                border: .Some(desktop.theme.color_of(p.hairline)),
+                border_w: 1.0,
+                corners: .Capsule,
+                pad: ui.Insets.xy(14.0, 5.0),
+                color: .Some(desktop.theme.color_of(p.text_2)),
+                font: ui_font(12.0, ui.FACE_MEDIUM, 1.25),
+            })
+            v.col("chat_stream_wrap", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                if s.chat.selection.has_range() {
+                    v.key(.Char { ch: 99u32 }, ui.Mods { cmd: true }, .CopyChatSelection)
+                }
+                if s.chat.has_more_older {
+                    v.row("chat_older_row_vl", ui.Box { w: .Fill, h: .Hug, justify: .Center, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+                        v.button_styled("btn_load_older_vl", "Load older messages", older_btn_st, .LoadOlderMessages)
+                    }
+                }
+                if active_cid is .Some(cid) {
+                    if s.chat.windows.get_view_str(cid) is .Some(w) {
+                        let total_rows = w.display_rows.len()
+                        let shown = if w.vlist_ready {
+                            w.vlist.shown()
+                        } else {
+                            let end = std.num.min(total_rows, 24u64)
+                            let first = if w.sticky_bottom && total_rows > 24u64 { total_rows - 24u64 } else { 0u64 }
+                            ui.ListAt { first, end: if w.sticky_bottom { total_rows } else { end }, anchor: first, top: 0.0, sticky: .None, count: total_rows }
+                        }
+                        let list_st = v.style(ui.Style { clip_children: true })
+                        v.list("chat_stream_vlist", ui.Box { w: .Fill, h: .Fill, gap: 0.0, pad: ui.Insets.xy(48.0, 0.0), style: list_st }, shown) { mut v =>
+                            for rix in shown.first..shown.end {
+                                if rix < total_rows {
+                                    match w.display_rows[rix] {
+                                        .Single { block_ix } => {
+                                            if block_ix < w.blocks.len() {
+                                                draw_stream_block(s, guards, now_ns, w.blocks[block_ix], block_ix, prose_w, p, mut v)
+                                            }
+                                        }
+                                        .WorkCluster { cluster_id, first_ix, end_ix } => {
+                                            let is_last = rix + 1u64 == total_rows
+                                            let cid_owned = cluster_id.clone()
+                                            draw_work_cluster_row(s, w.blocks.view_of(), cid_owned, first_ix, end_ix, rix, is_last, p, mut v)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                v.on_input_masked(stream_mask.with(.Down), |move ev| {
+                    match ev.kind {
+                        .Wheel { dy, .. } => ui.Reply.Send(Msg.ChatScrollWheel { dy })
+                        .Down { button: .Left, clicks: 1u32 } => ui.Reply.Send(Msg.ClearChatSelection)
+                        .Key { key: .Char { ch }, .. } if ev.mods.cmd && (ch == 99u32 || ch == 67u32) => {
+                            ui.Reply.Send(Msg.CopyChatSelection)
+                        }
+                        _ => ui.Reply.Pass
+                    }
+                })
+            }
+        }
+        }
+
+        // Streaming indicator: thinking mini-anvil + paint-only Drift.Slide shimmer line
+        if has_bot && s.chat.is_streaming {
+            let think_lbl_st = v.style(ui.Style {
+                color: .Some(desktop.theme.color_of(p.text_3)),
+                font: ui_font(12.0, ui.FACE_MEDIUM, 1.25),
+            })
+            v.row("chat_streaming_bar", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                gap: 8.0,
+                align: .Center,
+                pad: ui.Insets { left: 48.0, top: 4.0, right: 48.0, bottom: 2.0, specified: true },
+            }) { mut v =>
+                desktop.theme.draw_anvil_animated(
+                    mut v,
+                    "stream_mini_anvil",
+                    18.0,
+                    .Idle,
+                    .Thinking,
+                    s.right_panel.preview_color,
+                    p.mode,
+                    s.atlas,
+                    0u64,
+                    s.motion_pref,
+                    now_ns,
+                )
+                v.text("stream_lbl", "Thinking…", think_lbl_st)
+                if s.motion_pref == .Full {
+                    let shimmer_ink = desktop.theme.color_of(p.ember)
+                    v.canvas_static("stream_shimmer", ui.Size { w: 120.0, h: 2.0 }) { mut c =>
+                        let st = ui.canvas.StrokeStyle {
+                            width: 2.0,
+                            ink: shimmer_ink,
+                            s0: 0.0,
+                            s1: 0.35,
+                            tail_feather_px: 20.0,
+                            drift: .Slide { period_ns: 1_400_000_000u64 },
+                        }
+                        c.line(ui.canvas.Pt.new(0.0, 1.0), ui.canvas.Pt.new(120.0, 1.0), st)
+                    }
+                }
+            }
+        }
+
+        // Scroll-to-latest pill when scrolled up (shows unseen message count)
+        if s.chat.show_scroll_pill {
+            let jump_lbl = if s.chat.unseen_count == 1u64 {
+                "1 new message ↓"
+            } else if s.chat.unseen_count > 1u64 {
+                "${s.chat.unseen_count} new messages ↓"
+            } else {
+                "Jump to latest ↓"
+            }
+            v.row("scroll_pill_row", ui.Box { w: .Fill, h: .Hug, justify: .Center, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+                v.button_styled("btn_scroll_bottom", jump_lbl, scroll_pill_st, .ScrollToBottom)
+            }
+        }
+
+        // Floating Multiline Pill Composer — shown when a bot exists (attach menu floats on root_stack)
+        if has_bot {
+            v.col("composer_outer", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets { left: 48.0, top: 8.0, right: 48.0, bottom: 20.0, specified: true } }) { mut v =>
+                // Removable attachment chips & queued messages pill above composer
+                let queued_n = match s.chat.active_chat_id {
+                    .Some(cid) => s.queued_message_count(cid)
+                    .None => 0u64
+                }
+                if !s.chat.attachments.is_empty() || queued_n > 0u64 {
+                    v.row("composer_chips_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        for ai in 0..s.chat.attachments.len() {
+                            let path = s.chat.attachments[ai]
+                            v.row("att_chip_$ai", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center, style: attach_chip_box_st }) { mut v =>
+                                v.text("att_chip_lbl_$ai", path_basename(path), attach_chip_lbl_st)
+                                v.button_styled("att_chip_x_$ai", "×", chip_x_st, .RemoveChatAttachment { path: path.clone() })
+                            }
+                        }
+                        if queued_n > 0u64 {
+                            v.row("queued_pill_wrap", ui.Box { w: .Hug, h: .Hug, align: .Center, style: queued_pill_box_st }) { mut v =>
+                                v.text("queued_pill", "Queued ($queued_n)", attach_chip_lbl_st)
+                            }
+                        }
+                    }
+                }
+
+                let draft_dragging = s.chat.composer.is_dragging()
+                let draft_top = s.chat.composer.top
+                let draft_total_lines = s.chat.composer.layout.lines.len()
+                let base_draft_mask = ui.InputMask.keys().union(ui.InputMask.ime()).union(ui.InputMask.pointer()).union(ui.InputMask.focus_change())
+                let draft_mask = if draft_total_lines > desktop.text.DRAFT_LINES {
+                    base_draft_mask.with(.Wheel)
+                } else {
+                    base_draft_mask
+                }
+                let can_handle_esc = s.chat.is_streaming || !s.chat.selection.is_empty() || !s.chat.composer.composing.is_empty()
+                v.row("composer_box", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: if is_multiline { .End } else { .Center }, style: composer_pill_st }) { mut v =>
+                    draw_circle_icon_btn(mut v, "btn_attach", 32.0, 15.0, s.atlas.plus, "+", false, p, .ToggleAttachMenu)
+                    v.col("composer_draft_host", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        draw_multiline_draft_content(
+                            mut v,
+                            "composer_field",
+                            "Message $active_bot_name",
+                            s.chat.composer,
+                            s.chat.composer_focused,
+                            1u64,
+                            desktop.text.DRAFT_LINES,
+                            p,
+                        )
+                        v.on_input_masked(draft_mask, |move ev| {
+                            if ev.kind is .Key { key: .Escape, .. } && !can_handle_esc {
+                                return ui.Reply.Pass
+                            }
+                            if ev.kind is .Wheel { dy, .. } && should_pass_draft_wheel(dy, draft_top, draft_total_lines, desktop.text.DRAFT_LINES) {
+                                return ui.Reply.Pass
+                            }
+                            if ev.kind is .Move && !draft_dragging {
+                                return ui.Reply.Pass
+                            }
+                            match translate_draft_input(ev) {
+                                .Some(event) => ui.Reply.Send(Msg.ComposerInput { event, rect: ev.rect })
+                                .None => ui.Reply.Pass
+                            }
+                        })
+                    }
+                    if s.chat.is_streaming {
+                        v.row("btn_stop", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, style: stop_circle_st }) { mut v =>
+                            v.on_click(.InterruptChat)
+                            desktop.theme.draw_icon(mut v, "btn_stop_ic", 12.0, s.atlas.stop_on, "■", ic_fallback)
+                        }
+                    } else {
+                        let arrow_id = if has_draft { s.atlas.arrow_up_on } else { s.atlas.arrow_up_muted }
+                        v.row("btn_send", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, style: send_circle_st }) { mut v =>
+                            if has_draft && !active_offline {
+                                v.on_click(.SendChat)
+                            }
+                            desktop.theme.draw_icon(mut v, "btn_send_ic", 15.0, arrow_id, "↑", ic_fallback)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

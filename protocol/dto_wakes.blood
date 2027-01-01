@@ -1,0 +1,235 @@
+namespace protocol
+
+// Wakes
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WakeDto {
+    pub wake_id: str
+    pub bot_id: str
+    pub chat_id: Option<str> = .None
+    pub ticket_id: Option<str> = .None
+    pub name: str
+    pub created_by: str = "owner"
+    pub kind: str
+    pub config_json: str = "{}"
+    pub cursor_json: str = "{}"
+    pub prompt: str = ""
+    pub enabled: bool = true
+    pub status: str = "active"
+    pub last_event: str = ""
+    pub last_note: str = ""
+    pub next_run_at: Option<str> = .None
+    pub created_at: str = ""
+    pub failed_7d_count: i64 = 0
+    pub last_success_at: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WakeRunDto {
+    pub run_id: str
+    pub wake_id: str
+    pub occurrence_key: str
+    /// `running | succeeded | failed | uncertain | skipped`.
+    pub status: str = "running"
+    pub started_at: str = ""
+    pub finished_at: str = ""
+    pub ticket_id: str = ""
+    pub chat_id: str = ""
+    pub summary: str = ""
+    pub failure_reason: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ListWakeRunsParams {
+    pub wake_id: str
+    pub limit: i64 = 20
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WakeRunListResult {
+    pub runs: Vec<WakeRunDto> = []
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CreateWakeParams {
+    pub wake_id: Option<str> = .None
+    pub bot_id: str
+    pub chat_id: Option<str> = .None
+    pub ticket_id: Option<str> = .None
+    pub name: str
+    pub created_by: str = "owner"
+    pub kind: str
+    pub config_json: str = "{}"
+    pub prompt: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ListWakesParams {
+    pub bot_id: Option<str> = .None
+    pub ticket_id: Option<str> = .None
+    pub kind: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct UpdateWakeParams {
+    pub wake_id: str
+    pub name: Option<str> = .None
+    pub config_json: Option<str> = .None
+    pub prompt: Option<str> = .None
+    pub chat_id: Option<str> = .None
+    pub ticket_id: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ToggleWakeParams {
+    pub wake_id: str
+    pub enabled: bool
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WakeIdParams {
+    pub wake_id: str
+}
+
+// Terminals
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TerminalDto {
+    pub terminal_id: str
+    pub shell: str
+    pub cwd: str
+    pub rows: u16
+    pub cols: u16
+    pub pid: u32
+    pub owner_only: bool = true
+    pub alive: bool = true
+    pub exit_code: Option<i32> = .None
+    pub created_at: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct OpenTerminalParams {
+    pub terminal_id: Option<str> = .None
+    pub cwd: str = ""
+    pub rows: u16 = 24
+    pub cols: u16 = 80
+    pub shell: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TerminalAttachParams {
+    pub terminal_id: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ResizeTerminalParams {
+    pub terminal_id: str
+    pub rows: u16
+    pub cols: u16
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TerminalIdParams {
+    pub terminal_id: str
+}
+
+// Skills
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SkillDto {
+    pub bot_id: str
+    pub name: str
+    pub description: str = ""
+    pub source: str = "manual"
+    pub status: str = "pending"
+    pub path: str = ""
+    pub updated_at: str = ""
+    /// Hash of the bytes previewed here; `skills.approve` sends it back as `expected_content_hash`.
+    pub content_hash: str = ""
+    /// The part of `SKILL.md` that reaches a prompt, filled for skills awaiting approval.
+    pub preview: str = ""
+    pub size_bytes: u64 = 0
+    /// Prompts truncate this skill.
+    pub over_budget: bool = false
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct DiscoveredSkillDto {
+    pub name: str
+    pub description: str = ""
+    pub source: str = ""
+    pub source_path: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SkillNameParams {
+    pub bot_id: str
+    pub name: str
+    /// `skills.approve` only: the previewed `content_hash`. A file that changed since is rejected.
+    pub expected_content_hash: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct DiscoverSkillsParams {
+    pub extra_dirs: Vec<str> = []
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SkillImportParams {
+    pub bot_id: str
+    pub name: str
+    pub description: str = ""
+    pub content: str = ""
+    pub source: str = "manual"
+    pub source_path: str = ""
+}
+
+// Connectors
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SecretEntryDto {
+    pub key: str
+    pub value: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ConnectorDto {
+    pub name: str
+    pub command: str = ""
+    pub args: Vec<str> = []
+    pub url: str = ""
+    pub env_refs: Vec<str> = []
+    pub secret_refs: Vec<str> = []
+    pub has_secret: bool = false
+    pub missing_keys: Vec<str> = []
+    pub created_at: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct DiscoveredConnectorDto {
+    pub name: str
+    pub transport: str = "command"
+    pub command: str = ""
+    pub args: Vec<str> = []
+    pub url: str = ""
+    pub env_keys: Vec<str> = []
+    pub source_file: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AddConnectorParams {
+    pub bot_id: str
+    pub name: str
+    pub command: str = ""
+    pub args: Vec<str> = []
+    pub url: str = ""
+    pub env_refs: Vec<str> = []
+    pub secrets: Vec<SecretEntryDto> = []
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ConnectorNameParams {
+    pub bot_id: str
+    pub name: str
+}
+

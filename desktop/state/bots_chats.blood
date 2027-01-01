@@ -1,0 +1,1701 @@
+namespace desktop.state
+
+/// Applies a `bot.create` RPC response DTO and reconciles the daemon-assigned `home_chat_id`.
+pub fn AppState.apply_created_bot_dto(mut s: AppState, machine_id: str, dto: protocol.BotDto, home_chat_id: str) {
+    let bid = dto.bot_id.clone()
+    upsert_bot_from_dto_for_machine(mut s, dto, machine_id)
+    if !home_chat_id.is_empty() && s.chat_index(home_chat_id) is .None {
+        s.sidebar.chats.retain(|c| !(c.bot_id == bid && c.is_home))
+        s.sidebar.chats.push(ChatItem {
+            chat_id: home_chat_id.clone(),
+            bot_id: bid.clone(),
+            title: "Home Chat",
+            is_home: true,
+        })
+        if s.sidebar.selected_bot == .Some(bid) {
+            s.select_chat(home_chat_id)
+        }
+        s.sidebar.rev += 1
+    }
+}
+
+/// Replaces blocks for `chat_id` from a `chat.blocks` RPC response while preserving settle timers.
+pub fn AppState.recompute_bot_live_status(mut s: AppState, bot_id: str) {
+    let .Some(bix) = s.bot_index(bot_id) else { return }
+    let paused = s.sidebar.bots[bix].paused
+    let prev = s.sidebar.bots[bix].live_status
+
+    let has_needs_you = for apr in s.inbox.needs_you {
+        if apr.bot_id == bot_id {
+            break true
+        }
+        if !apr.chat_id.is_empty() {
+            if s.chat_index(apr.chat_id) is .Some(cix) {
+                if s.sidebar.chats[cix].bot_id == bot_id {
+                    break true
+                }
+            }
+        }
+    } else {
+        false
+    }
+
+    let is_working = false
+    if !has_needs_you {
+        for c in s.sidebar.chats {
+            if c.bot_id == bot_id && s.is_chat_streaming(c.chat_id) {
+                is_working = true
+                break
+            }
+        }
+    }
+    if !has_needs_you && !is_working {
+        for w in s.board.workers {
+            if w.bot_id == bot_id && !w.archived {
+                let st = w.status.trim().lower()
+                if st == "working" || st == "starting" || st == "running" || st == "needs_you" {
+                    is_working = true
+                    break
+                }
+            }
+        }
+    }
+
+    let next: desktop.theme.BotLiveStatus = if has_needs_you {
+        .NeedsYou
+    } else if is_working {
+        .Working
+    } else if paused {
+        .Paused
+    } else {
+        .Available
+    }
+
+    if next != prev {
+        s.sidebar.bots[bix].live_status = next
+        s.sidebar.rev += 1u64
+        if s.sidebar.selected_bot == .Some(bot_id.clone()) {
+            s.sync_right_panel_from_selected()
+        }
+    }
+}
+
+pub fn AppState.recompute_all_bot_live_statuses(mut s: AppState) {
+    let ids: Vec<str> = []
+    for b in s.sidebar.bots {
+        ids.push(b.bot_id.clone())
+    }
+    for bid in ids {
+        s.recompute_bot_live_status(bid)
+    }
+}
+
+/// Marks the bot owning `chat_id` as unread when `chat_id` is not currently open in Chat view.
+pub fn AppState.mark_bot_unread_for_chat(mut s: AppState, chat_id: str) {
+    if s.active_view == .Chat && s.sidebar.selected_chat == .Some(chat_id.clone()) {
+        return
+    }
+    let .Some(cix) = s.chat_index(chat_id) else { return }
+    let bid = s.sidebar.chats[cix].bot_id.clone()
+    if s.bot_index(bid) is .Some(bix) {
+        if !s.sidebar.bots[bix].unread {
+            s.sidebar.bots[bix].unread = true
+            s.sidebar.rev += 1u64
+        }
+    }
+}
+
+/// Seeds multiple blocks (grouped by `chat_id`) and ensures their VLists are ready.
+pub fn AppState.load_bot_profile_draft(mut s: AppState, bot_id: str) {
+    let .Some(ix) = s.bot_index(bot_id) else { return }
+    s.settings.bot_profile_draft_bot_id = bot_id.clone()
+    s.settings.bot_profile_name_draft = s.sidebar.bots[ix].name.clone()
+    s.settings.bot_profile_role_draft = s.sidebar.bots[ix].role.clone()
+    s.settings.bot_profile_instructions_draft = s.sidebar.bots[ix].instructions.clone()
+    s.settings.bot_instructions_draft.set_text(s.sidebar.bots[ix].instructions.clone())
+    s.settings.bot_instructions_dirty = false
+    s.settings.bot_profile_dirty = false
+    s.settings.rev += 1
+}
+
+pub fn AppState.commit_bot_profile_draft(mut s: AppState, bot_id: str) -> bool {
+    let .Some(ix) = s.bot_index(bot_id) else { return false }
+    if s.settings.bot_profile_draft_bot_id != bot_id {
+        return false
+    }
+    let clean_name = s.settings.bot_profile_name_draft.trim()
+    if clean_name.is_empty() {
+        return false
+    }
+    s.sidebar.bots[ix].name = clean_name
+    s.sidebar.bots[ix].role = s.settings.bot_profile_role_draft.trim()
+    s.sidebar.bots[ix].instructions = s.settings.bot_profile_instructions_draft.trim()
+    s.settings.bot_profile_name_draft = s.sidebar.bots[ix].name.clone()
+    s.settings.bot_profile_role_draft = s.sidebar.bots[ix].role.clone()
+    s.settings.bot_profile_instructions_draft = s.sidebar.bots[ix].instructions.clone()
+    s.settings.bot_instructions_draft.set_text(s.sidebar.bots[ix].instructions.clone())
+    s.settings.bot_instructions_dirty = false
+    s.settings.bot_profile_dirty = false
+    s.sidebar.rev += 1
+    s.settings.rev += 1
+    s.sync_right_panel_from_selected()
+    true
+}
+
+pub fn AppState.load_bot_memory_draft(mut s: AppState, bot_id: str) {
+    let .Some(ix) = s.bot_index(bot_id) else { return }
+    s.settings.bot_memory_draft_bot_id = bot_id.clone()
+    s.settings.bot_memory_draft.set_text(s.sidebar.bots[ix].memory_md.clone())
+    s.settings.bot_memory_dirty = false
+    s.settings.rev += 1
+}
+
+pub fn AppState.set_bot_memory(mut s: AppState, bot_id: str, content: str) {
+    if s.bot_index(bot_id) is .Some(ix) {
+        s.sidebar.bots[ix].memory_md = content.clone()
+        s.settings.bot_memory_draft_bot_id = bot_id.clone()
+        s.settings.bot_memory_draft.set_text(content)
+        s.settings.rev += 1
+    }
+}
+
+pub fn memory_content_hash(content: str) -> str {
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(content).view_of()))
+}
+
+/// The owner's `MEMORY.md` save: it names the disk content the editor started from, so the daemon refuses
+/// it when the bot changed the file meanwhile.
+pub fn AppState.take_memory_save(mut s: AppState, bot_id: str) -> Option<protocol.MemoryWriteParams> {
+    let ix = s.bot_index(bot_id)?
+    let content = s.sidebar.bots[ix].memory_md.clone()
+    let loaded = s.sidebar.bots[ix].memory_disk_hash.clone()
+    // Never read and nothing typed: saving would only blank the file.
+    if loaded.is_empty() && content.is_empty() {
+        return .None
+    }
+    s.sidebar.bots[ix].memory_disk_hash = memory_content_hash(content)
+    s.settings.bot_memory_dirty = false
+    .Some(protocol.MemoryWriteParams { bot_id: bot_id.clone(), file: "MEMORY.md", content, expected_base_hash: .Some(loaded) })
+}
+
+/// A refused or lost save: the text stays in the editor as unsaved, so no reload can discard it.
+pub fn AppState.restore_memory_save(mut s: AppState, params_json: str) {
+    let params = std.json.decode<protocol.MemoryWriteParams>(params_json) catch {
+        std.json.Bad { .. } => return
+    }
+    let .Some(ix) = s.bot_index(params.bot_id) else { return }
+    if params.expected_base_hash is .Some(loaded) {
+        s.sidebar.bots[ix].memory_disk_hash = loaded.clone()
+    }
+    if s.settings.bot_memory_draft_bot_id == params.bot_id {
+        s.settings.bot_memory_dirty = true
+        s.settings.rev += 1
+    }
+}
+
+/// Applies a background `bot.memory.read` response without clobbering unsaved local edits.
+/// A save refused because the file changed: reads it again so that saving once more replaces the version
+/// just reported, and a later change conflicts again. The owner's text stays in the editor.
+pub fn AppState.reread_after_memory_conflict(mut s: AppState, params_json: str) {
+    let params = std.json.decode<protocol.MemoryWriteParams>(params_json) catch {
+        std.json.Bad { .. } => return
+    }
+    s.settings.memory_conflict_bot_id = params.bot_id.clone()
+    let read = protocol.MemoryReadParams { bot_id: params.bot_id.clone(), file: "MEMORY.md" }
+    s.enqueue_host_rpc(s.bot_machine_id(params.bot_id), protocol.METHOD_BOT_MEMORY_READ, std.json.encode(read))
+}
+
+/// The reread after a refused save failed: a later reload must not move the base under the unsaved text.
+pub fn AppState.abandon_memory_conflict_reread(mut s: AppState, params_json: str) {
+    let params = std.json.decode<protocol.MemoryReadParams>(params_json) catch {
+        std.json.Bad { .. } => return
+    }
+    if s.settings.memory_conflict_bot_id == params.bot_id {
+        s.settings.memory_conflict_bot_id = ""
+    }
+}
+
+pub fn AppState.set_bot_memory_from_reload(mut s: AppState, bot_id: str, content: str) {
+    // After a refused save only the base moves, even if the owner has switched to another bot meanwhile.
+    if s.settings.memory_conflict_bot_id == bot_id {
+        s.settings.memory_conflict_bot_id = ""
+        if s.bot_index(bot_id) is .Some(ix) {
+            s.sidebar.bots[ix].memory_disk_hash = memory_content_hash(content)
+        }
+        return
+    }
+    if s.settings.bot_memory_draft_bot_id == bot_id && s.settings.bot_memory_dirty {
+        return
+    }
+    if s.bot_index(bot_id) is .Some(ix) {
+        s.sidebar.bots[ix].memory_md = content.clone()
+        s.sidebar.bots[ix].memory_disk_hash = memory_content_hash(content)
+        if s.settings.bot_memory_draft_bot_id == bot_id || s.settings.bot_memory_draft_bot_id.is_empty() {
+            s.settings.bot_memory_draft_bot_id = bot_id.clone()
+            s.settings.bot_memory_draft.set_text(content)
+        }
+        s.settings.rev += 1
+    }
+}
+
+pub fn AppState.is_machine_offline(s: AppState, machine_id: str) -> bool {
+    match s.machine_index(machine_id) {
+        .Some(ix) => s.sidebar.machines[ix].status == .Offline
+        .None => false
+    }
+}
+
+pub fn AppState.machine_offline_since(s: AppState, machine_id: str) -> Option<str> {
+    let .Some(ix) = s.machine_index(machine_id) else {
+        return .None
+    }
+    s.sidebar.machines[ix].offline_since.clone()
+}
+
+pub fn AppState.active_bot_machine_id(s: AppState) -> str {
+    let .Some(bix) = s.selected_bot_index() else {
+        return desktop.hosts.LOCAL_MACHINE_ID
+    }
+    s.sidebar.bots[bix].machine_id.clone()
+}
+
+pub fn AppState.bot_machine_id(s: AppState, bot_id: str) -> str {
+    match s.bot_index(bot_id) {
+        .Some(ix) => s.sidebar.bots[ix].machine_id.clone()
+        .None => desktop.hosts.LOCAL_MACHINE_ID
+    }
+}
+
+pub fn AppState.chat_machine_id(s: AppState, chat_id: str) -> str {
+    match s.chat_index(chat_id) {
+        .Some(cix) => s.bot_machine_id(s.sidebar.chats[cix].bot_id)
+        .None => s.active_bot_machine_id()
+    }
+}
+
+pub fn AppState.is_active_bot_offline(s: AppState) -> bool {
+    s.is_machine_offline(s.active_bot_machine_id())
+}
+
+/// Why `machine_id` takes no changes right now, or `.None` when it does.
+pub fn AppState.machine_unavailable_reason(s: AppState, machine_id: str) -> Option<str> {
+    if s.machine_accepts_rpcs(machine_id) {
+        return .None
+    }
+    let status: desktop.hosts.MachineStatus = match s.machine_index(machine_id) {
+        .Some(ix) => s.sidebar.machines[ix].status
+        .None => match s.conn_status {
+            .Offline => .Offline
+            .VersionMismatch => .VersionMismatch
+            .Connected | .Connecting | .Disconnected => .Connecting
+        }
+    }
+    match status {
+        .Offline => match s.machine_offline_since(machine_id) {
+            .Some(ts) if !ts.is_empty() => .Some("Offline since $ts · Read-only cached state")
+            _ => .Some("Offline · Read-only cached state")
+        }
+        .VersionMismatch => .Some("Daemon version mismatch · Read-only cached state")
+        .Connecting | .Connected => .Some("Connecting to machine…")
+    }
+}
+
+pub fn AppState.offline_banner_text(s: AppState) -> Option<str> {
+    s.machine_unavailable_reason(s.active_bot_machine_id())
+}
+
+pub fn AppState.guard_mutation_for_machine(mut s: AppState, machine_id: str, action_label: str) -> bool {
+    let .Some(reason) = s.machine_unavailable_reason(machine_id) else {
+        return true
+    }
+    let name = s.machine_name(machine_id)
+    s.chat.error_banner = .Some("Cannot $action_label on $name · $reason")
+    s.chat.rev += 1
+    // The banner lives in the chat column; the toast is what a modal or another view shows.
+    s.push_toast(reason, true)
+    false
+}
+
+pub fn AppState.dismiss_error_banner(mut s: AppState) {
+    if s.chat.error_banner is .Some(_) {
+        s.chat.error_banner = .None
+        s.chat.rev += 1
+    }
+}
+
+pub fn AppState.toggle_machine_menu(mut s: AppState) {
+    let next = !s.sidebar.machine_menu_open
+    s.close_context_menus()
+    s.sidebar.machine_menu_open = next
+    s.sidebar.rev += 1
+}
+
+pub fn AppState.toggle_add_project_menu(mut s: AppState) {
+    let next = !s.sidebar.add_project_menu_open
+    s.close_context_menus()
+    s.sidebar.add_project_menu_open = next
+    s.sidebar.rev += 1
+}
+
+pub fn AppState.add_saved_project(mut s: AppState, raw_path: str) -> bool {
+    let clean = raw_path.trim()
+    if clean.is_empty() {
+        return false
+    }
+    if s.settings.projects.contains(clean) {
+        return false
+    }
+    s.settings.projects.push(clean)
+    s.settings.prefs_dirty = true
+    s.settings.rev += 1u64
+    true
+}
+
+pub fn AppState.remove_saved_project(mut s: AppState, raw_path: str) -> bool {
+    let clean = raw_path.trim()
+    let prev_len = s.settings.projects.len()
+    s.settings.projects.retain(|p| p != clean)
+    if s.settings.projects.len() != prev_len {
+        s.settings.prefs_dirty = true
+        s.settings.rev += 1u64
+        return true
+    }
+    false
+}
+
+pub fn catalog_key(machine_id: str, engine_id: str) -> str {
+    "${machine_id.trim()}:${normalize_engine_wire(engine_id)}"
+}
+
+pub fn engine_catalog_fallback_hint(cat: protocol.EngineCatalogDto) -> Option<str> {
+    if !cat.installed || cat.auth_status == "not_installed" || cat.auth_status == "sign_in_required" {
+        return .Some("Offline catalog")
+    }
+    if !cat.last_error.trim().is_empty() {
+        return .Some("Fallback list")
+    }
+    .None
+}
+
+pub fn AppState.apply_engine_catalogs_for_machine(mut s: AppState, machine_id: str, list: protocol.EngineCatalogListDto) {
+    let mid = if machine_id.trim().is_empty() { desktop.hosts.LOCAL_MACHINE_ID } else { machine_id.trim() }
+    for cat in list.catalogs {
+        if !cat.engine_id.trim().is_empty() {
+            s.settings.engine_catalogs.insert(catalog_key(mid, cat.engine_id), cat.clone())
+        }
+    }
+    s.settings.rev += 1u64
+    s.right_panel.rev += 1u64
+}
+
+@derive(Copy, std.Eq, std.Show)
+enum CatalogProbeMode {
+    Initial
+    ForceRefresh
+}
+
+fn queue_engine_catalog_probes_impl(mut s: AppState, machine_id: str, mode: CatalogProbeMode) {
+    let mid = machine_id.trim()
+    if mid.is_empty() {
+        return
+    }
+    let force_refresh = mode == .ForceRefresh
+    let preferred = match s.sidebar.selected_bot {
+        .Some(bid) => match s.bot_index(bid) {
+            .Some(ix) => normalize_engine_wire(s.sidebar.bots[ix].engine)
+            .None => ""
+        }
+        .None => if !s.sidebar.bots.is_empty() {
+            normalize_engine_wire(s.sidebar.bots[0].engine)
+        } else {
+            ""
+        }
+    }
+    let known: [str; 6] = ["claude", "codex", "opencode", "cursor-agent", "agy", "copilot"]
+    let ordered: Vec<str> = []
+    if !preferred.is_empty() {
+        for eid in known {
+            if eid == preferred {
+                ordered.push(eid.clone())
+            }
+        }
+    }
+    for eid in known {
+        if !ordered.contains(eid) {
+            ordered.push(eid.clone())
+        }
+    }
+    for eid in ordered {
+        let already = for i in 0..s.pending_catalog_probes.len() {
+            if s.pending_catalog_probes[i].machine_id == mid && s.pending_catalog_probes[i].engine == eid {
+                if force_refresh {
+                    s.pending_catalog_probes[i].force_refresh = true
+                }
+                break true
+            }
+        } else {
+            false
+        }
+        if !already {
+            s.pending_catalog_probes.push(PendingCatalogProbe {
+                machine_id: mid.clone(),
+                engine: eid.clone(),
+                force_refresh,
+            })
+        }
+    }
+}
+
+pub fn AppState.queue_initial_engine_catalog_probes(mut s: AppState, machine_id: str) {
+    queue_engine_catalog_probes_impl(mut s, machine_id, .Initial)
+}
+
+pub fn AppState.queue_refresh_engine_catalog_probes(mut s: AppState, machine_id: str) {
+    queue_engine_catalog_probes_impl(mut s, machine_id, .ForceRefresh)
+}
+
+pub fn AppState.pop_next_catalog_probe(mut s: AppState) -> Option<PendingCatalogProbe> {
+    if s.pending_catalog_probes.is_empty() {
+        return .None
+    }
+    try {
+        .Some(s.pending_catalog_probes.remove(0u64)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+pub fn AppState.engine_catalog_for_machine(s: AppState, machine_id: str, engine_id: str) -> Option<protocol.EngineCatalogDto> {
+    let mid = if machine_id.trim().is_empty() { desktop.hosts.LOCAL_MACHINE_ID } else { machine_id.trim() }
+    let key = catalog_key(mid, engine_id)
+    match s.settings.engine_catalogs.get_view_str(key) {
+        .Some(cat) => .Some(cat.to_owned())
+        .None => .None
+    }
+}
+
+pub fn AppState.engine_catalog_for(s: AppState, engine_id: str) -> Option<protocol.EngineCatalogDto> {
+    s.engine_catalog_for_machine(s.active_bot_machine_id(), engine_id)
+}
+
+pub fn AppState.default_engine_for_machine(s: AppState, machine_id: str) -> str {
+    let known = known_cli_ids()
+    if s.machine_index(machine_id) is .Some(mix) {
+        for raw_cli in s.sidebar.machines[mix].detected_clis {
+            let norm = normalize_engine_wire(raw_cli)
+            if known.contains(norm) {
+                return norm
+            }
+        }
+    }
+    for cid in known {
+        if s.engine_catalog_for_machine(machine_id, cid) is .Some(cat) && cat.installed {
+            return cid.clone()
+        }
+    }
+    "claude"
+}
+
+pub fn AppState.default_model_effort_for_machine_engine(s: AppState, machine_id: str, engine_id: str) -> (str, str) {
+    if s.engine_catalog_for_machine(machine_id, engine_id) is .Some(cat) && !cat.models.is_empty() {
+        let first = cat.models[0]
+        let eff = if !first.default_effort.is_empty() {
+            first.default_effort.clone()
+        } else if !first.efforts.is_empty() {
+            first.efforts[0].clone()
+        } else {
+            ""
+        }
+        return (first.id.clone(), eff)
+    }
+    ("", "default")
+}
+
+pub fn AppState.home_chosen_bot_id(s: AppState) -> Option<str> {
+    if s.home.bot_id is .Some(bid) {
+        if s.bot_index(bid) is .Some(_) {
+            return .Some(bid.clone())
+        }
+    }
+    if s.sidebar.selected_bot is .Some(sbid) {
+        if s.bot_index(sbid) is .Some(_) {
+            return .Some(sbid.clone())
+        }
+    }
+    for b in s.sidebar.bots {
+        if b.pinned && s.bot_matches_machine_filter(b) {
+            return .Some(b.bot_id.clone())
+        }
+    }
+    if !s.sidebar.bots.is_empty() {
+        return .Some(s.sidebar.bots[0].bot_id.clone())
+    }
+    .None
+}
+
+/// Idempotently returns the chat_id that the current Home draft starts for `bot_id`.
+pub fn AppState.home_chat_for(mut s: AppState, bot_id: str) -> str {
+    if s.home.draft_chat is .Some((existing_bot, existing_chat)) {
+        if existing_bot == bot_id && !existing_chat.is_empty() {
+            return existing_chat.clone()
+        }
+    }
+    let cid = s.next_id("chat")
+    s.home.draft_chat = .Some((bot_id.clone(), cid.clone()))
+    cid
+}
+
+pub fn AppState.toggle_bot_expanded(mut s: AppState, bot_id: str) {
+    for i in 0..s.sidebar.bots.len() {
+        if s.sidebar.bots[i].bot_id == bot_id {
+            s.sidebar.bots[i].expanded = !s.sidebar.bots[i].expanded
+            s.sidebar.rev += 1
+            return
+        }
+    }
+}
+
+pub fn AppState.open_bot_menu(mut s: AppState, bot_id: str) {
+    s.sidebar.chat_menu_id = .None
+    s.sidebar.bot_menu_id = if s.sidebar.bot_menu_id == .Some(bot_id.clone()) { .None } else { .Some(bot_id.clone()) }
+    s.sidebar.rev += 1
+}
+
+pub fn AppState.open_chat_menu(mut s: AppState, chat_id: str) {
+    s.sidebar.bot_menu_id = .None
+    s.sidebar.chat_menu_id = if s.sidebar.chat_menu_id == .Some(chat_id.clone()) { .None } else { .Some(chat_id.clone()) }
+    s.sidebar.rev += 1
+}
+
+pub fn AppState.close_context_menus(mut s: AppState) {
+    let changed_sb = false
+    if s.sidebar.bot_menu_id is .Some(_) {
+        s.sidebar.bot_menu_id = .None
+        changed_sb = true
+    }
+    if s.sidebar.chat_menu_id is .Some(_) {
+        s.sidebar.chat_menu_id = .None
+        changed_sb = true
+    }
+    if s.sidebar.add_project_menu_open {
+        s.sidebar.add_project_menu_open = false
+        changed_sb = true
+    }
+    if s.sidebar.machine_menu_open {
+        s.sidebar.machine_menu_open = false
+        changed_sb = true
+    }
+    if changed_sb {
+        s.sidebar.rev += 1
+    }
+    if s.home.bot_picker_open {
+        s.home.bot_picker_open = false
+        s.home.rev += 1u64
+    }
+    if s.board.ticket_options_open {
+        s.board.ticket_options_open = false
+        s.board.rev += 1u64
+    }
+    if s.board.transfer_menu_open {
+        s.board.transfer_menu_open = false
+        s.board.rev += 1u64
+    }
+    if s.chat.model_menu_open {
+        s.chat.model_menu_open = false
+        s.chat.rev += 1u64
+    }
+    if s.chat.attach_menu_open {
+        s.chat.attach_menu_open = false
+        s.chat.rev += 1u64
+    }
+    if s.terminals.picker_open {
+        s.terminals.picker_open = false
+        s.terminals.rev += 1u64
+    }
+}
+
+pub fn AppState.bot_index(s: AppState, bot_id: str) -> Option<u64> {
+    for i in 0..s.sidebar.bots.len() {
+        if s.sidebar.bots[i].bot_id == bot_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn AppState.bot_index_for_machine(s: AppState, machine_id: str, bot_id: str) -> Option<u64> {
+    for i in 0..s.sidebar.bots.len() {
+        if s.sidebar.bots[i].machine_id == machine_id && s.sidebar.bots[i].bot_id == bot_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn AppState.chat_index(s: AppState, chat_id: str) -> Option<u64> {
+    for i in 0..s.sidebar.chats.len() {
+        if s.sidebar.chats[i].chat_id == chat_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn AppState.selected_bot_index(s: AppState) -> Option<u64> {
+    let .Some(id) = s.sidebar.selected_bot else { return .None }
+    s.bot_index(id)
+}
+
+pub fn AppState.sync_right_panel_from_selected(mut s: AppState) {
+    let .Some(ix) = s.selected_bot_index() else {
+        s.right_panel.preview_bot_name = "No bot selected"
+        s.right_panel.preview_status = .Available
+        s.right_panel.preview_color = .Ink
+        s.right_panel.preview_pose = .None
+        s.right_panel.engine_label = "claude"
+        s.right_panel.permission_mode = "ask"
+        s.right_panel.rev += 1
+        return
+    }
+    let bot = s.sidebar.bots[ix]
+    s.right_panel.preview_bot_name = bot.name.clone()
+    s.right_panel.preview_status = if bot.paused { .Paused } else { bot.live_status }
+    s.right_panel.preview_color = bot.avatar_color
+    s.right_panel.preview_pose = bot.pinned_pose
+    s.right_panel.engine_label = bot.engine.clone()
+    s.right_panel.model_label = bot.model.clone()
+    s.right_panel.effort_label = bot.effort.clone()
+    s.right_panel.computer_name = s.machine_name(bot.machine_id)
+    s.right_panel.permission_mode = normalize_permission_wire(bot.permission)
+    s.right_panel.rev += 1
+}
+
+/// Keeps permission wire values strictly lowercase (`"ask"` or `"full"`).
+pub fn normalize_permission_wire(raw: str) -> str {
+    let low = raw.trim().lower()
+    if low == "full" { "full" } else { "ask" }
+}
+
+/// Keeps engine wire values strictly lowercase (`"claude"`, `"codex"`, etc.).
+pub fn normalize_engine_wire(raw: str) -> str {
+    let low = raw.trim().lower()
+    if low.is_empty() || low == "claude code" || low == "claude" {
+        return "claude"
+    }
+    low
+}
+
+priv fn anvil_color_wire(color: desktop.theme.AnvilColor) -> str {
+    match color {
+        .Ink => "ink"
+        .Clay => "clay"
+        .Moss => "moss"
+        .Sky => "sky"
+        .Violet => "violet"
+    }
+}
+
+fn parse_anvil_color(raw: str) -> desktop.theme.AnvilColor {
+    match raw.trim().lower() {
+        "clay" => .Clay
+        "moss" => .Moss
+        "sky" => .Sky
+        "violet" => .Violet
+        _ => .Ink
+    }
+}
+
+priv fn anvil_pose_wire(pose: Option<desktop.theme.AnvilPose>) -> str {
+    match pose {
+        .None => "auto"
+        .Some(.Idle) => "idle"
+        .Some(.Asking) => "asking"
+        .Some(.Working) => "working"
+    }
+}
+
+fn parse_anvil_pose(raw: str) -> Option<desktop.theme.AnvilPose> {
+    match raw.trim().lower() {
+        "idle" => .Some(.Idle)
+        "asking" => .Some(.Asking)
+        "working" => .Some(.Working)
+        _ => .None
+    }
+}
+
+priv fn bot_to_update_params(bot: BotItem) -> protocol.UpdateBotParams {
+    protocol.UpdateBotParams {
+        bot_id: bot.bot_id.clone(),
+        name: .Some(bot.name.clone()),
+        role: .Some(bot.role.clone()),
+        folder: .Some(bot.folder.clone()),
+        instructions: .Some(bot.instructions.clone()),
+        avatar_color: .Some(anvil_color_wire(bot.avatar_color)),
+        avatar_pose: .Some(anvil_pose_wire(bot.pinned_pose)),
+        engine: .Some(normalize_engine_wire(bot.engine)),
+        model: .Some(bot.model.clone()),
+        effort: .Some(bot.effort.clone()),
+        worker_clis_json: .Some(encode_bot_worker_clis_json(bot)),
+        permission: .Some(normalize_permission_wire(bot.permission)),
+        pinned: .Some(bot.pinned),
+        paused: .Some(bot.paused),
+        suggest_next_steps: .Some(bot.suggest_next_steps),
+        nightly_memory_review: .Some(bot.nightly_memory_review),
+        projects_json: .Some(std.json.encode(bot.projects)),
+        folders_json: .Some(std.json.encode(bot.folders)),
+    }
+}
+
+/// Enqueues a `bot.update` RPC with the bot's current settings (engine, worker_clis, projects, folders).
+pub fn AppState.enqueue_bot_update(mut s: AppState, bot_id: str) {
+    let .Some(bix) = s.bot_index(bot_id) else { return }
+    let target_machine = s.sidebar.bots[bix].machine_id.clone()
+    let params = bot_to_update_params(s.sidebar.bots[bix])
+    s.enqueue_host_rpc(target_machine, protocol.METHOD_BOT_UPDATE, std.json.encode(params))
+}
+
+/// Builds a `protocol.CreateBotParams` DTO for a `BotItem`.
+pub fn bot_to_create_params(bot: BotItem) -> protocol.CreateBotParams {
+    protocol.CreateBotParams {
+        bot_id: .Some(bot.bot_id.clone()),
+        name: bot.name.clone(),
+        role: bot.role.clone(),
+        folder: bot.folder.clone(),
+        instructions: bot.instructions.clone(),
+        avatar_color: anvil_color_wire(bot.avatar_color),
+        avatar_pose: anvil_pose_wire(bot.pinned_pose),
+        engine: normalize_engine_wire(bot.engine),
+        model: bot.model.clone(),
+        effort: bot.effort.clone(),
+        worker_clis_json: encode_bot_worker_clis_json(bot),
+        permission: normalize_permission_wire(bot.permission),
+        pinned: bot.pinned,
+        paused: bot.paused,
+        suggest_next_steps: bot.suggest_next_steps,
+        nightly_memory_review: bot.nightly_memory_review,
+        projects_json: std.json.encode(bot.projects),
+        folders_json: std.json.encode(bot.folders),
+    }
+}
+
+/// Saves the active chat's draft text and restores the target chat's persisted draft.
+pub fn AppState.select_chat(mut s: AppState, chat_id: str) {
+    if s.chat.active_chat_id is .Some(prev_id) {
+        let prev_draft = std.mem.replace(mut s.chat.composer, desktop.text.Draft.new())
+        s.chat.drafts.insert(prev_id.clone(), move prev_draft)
+    }
+    if s.chat.drafts.remove(chat_id) is .Some(restored) {
+        s.chat.composer = move restored
+    } else {
+        s.chat.composer = desktop.text.Draft.new()
+    }
+    s.chat.draft = s.chat.composer.text.clone()
+    s.chat.selection.clear()
+    s.chat.active_chat_id = .Some(chat_id.clone())
+    s.chat.is_streaming = s.is_chat_streaming(chat_id)
+    s.ensure_chat_window_vlist(chat_id)
+    if s.chat.windows.get_view_str(chat_id) is .Some(w) {
+        let max_off = if w.vlist_ready {
+            // Re-check actual scroll room on select so short chats never show Jump to latest.
+            let c_len = w.display_rows.len()
+            c_len > 0u64 && !w.sticky_bottom
+        } else {
+            false
+        }
+        s.chat.sticky_bottom = w.sticky_bottom
+        s.chat.auto_scroll_bottom = w.sticky_bottom
+        s.chat.show_scroll_pill = max_off
+    } else {
+        s.chat.sticky_bottom = true
+        s.chat.auto_scroll_bottom = true
+        s.chat.show_scroll_pill = false
+    }
+    s.chat.unseen_count = 0u64
+    s.chat.oldest_seq = 0u64
+    s.chat.has_more_older = false
+    s.warm_active_markdown_cache()
+    s.chat.rev += 1
+
+    s.sidebar.selected_chat = .Some(chat_id.clone())
+    if s.chat_index(chat_id) is .Some(cix) {
+        let bot_id = s.sidebar.chats[cix].bot_id.clone()
+        s.sidebar.selected_bot = .Some(bot_id.clone())
+        if s.bot_index(bot_id) is .Some(bix) {
+            s.sidebar.bots[bix].unread = false
+        }
+    }
+    s.sidebar.bot_menu_id = .None
+    s.sidebar.chat_menu_id = .None
+    s.sidebar.rev += 1
+    s.active_view = .Chat
+    // Observe any unanswered approval/question card in the newly selected chat so the 500 ms settle timer starts fresh.
+    let now_ns = std.perf.now_ns()
+    if s.chat.windows.get_view_str(chat_id) is .Some(w) {
+        for blk in w.blocks {
+            if !blk.answered && (blk.kind == .Permission || blk.kind == .Question) {
+                let aid = match blk.approval_id {
+                    .Some(id) => id.clone()
+                    .None => blk.block_id.clone()
+                }
+                guard_observe_visible(mut s.guards, aid, now_ns)
+                if blk.kind == .Permission && !awaits_knowledge_diff(blk.knowledge) {
+                    guard_init_payload(mut s.guards, aid, estimate_payload_height(blk.text), COMPACT_PREVIEW_H)
+                }
+            }
+        }
+    }
+    s.sync_right_panel_from_selected()
+}
+
+pub fn AppState.select_bot(mut s: AppState, bot_id: str) {
+    if s.sidebar.selected_bot != .Some(bot_id.clone()) {
+        s.end_anvil_blink()
+        s.next_blink_ns = 0u64
+    }
+    s.sidebar.selected_bot = .Some(bot_id.clone())
+    s.sidebar.bot_menu_id = .None
+    s.sidebar.chat_menu_id = .None
+    if s.bot_index(bot_id) is .Some(bix) {
+        s.sidebar.bots[bix].unread = false
+    }
+    let target_chat: Option<str> = .None
+    for c in s.sidebar.chats {
+        if c.bot_id == bot_id && c.is_home {
+            target_chat = .Some(c.chat_id.clone())
+            break
+        }
+    }
+    if target_chat is .Some(cid) {
+        s.select_chat(cid)
+    } else {
+        s.sidebar.rev += 1
+        s.sync_right_panel_from_selected()
+    }
+}
+
+pub fn AppState.upsert_bot(mut s: AppState, move bot: BotItem) {
+    if s.bot_index_for_machine(bot.machine_id, bot.bot_id) is .Some(ix) {
+        s.sidebar.bots[ix] = move bot
+    } else {
+        let bid = bot.bot_id.clone()
+        let home_id = s.next_id("chat-home")
+        s.sidebar.bots.push(move bot)
+        s.sidebar.chats.push(ChatItem {
+            chat_id: home_id.clone(),
+            bot_id: move bid,
+            title: "Home Chat",
+            is_home: true,
+        })
+        s.sidebar.bot_count = s.sidebar.bots.len()
+        if s.sidebar.selected_bot is .None {
+            s.select_chat(home_id)
+            return
+        }
+    }
+    s.sidebar.bot_count = s.sidebar.bots.len()
+    s.sidebar.rev += 1
+    s.sync_right_panel_from_selected()
+}
+
+pub fn AppState.create_chat_for_bot(mut s: AppState, bot_id: str, title: str) -> str {
+    let chat_id = s.next_id("chat")
+    s.sidebar.chats.push(ChatItem {
+        chat_id: chat_id.clone(),
+        bot_id: bot_id.clone(),
+        title: title.clone(),
+        is_home: false,
+    })
+    s.select_chat(chat_id)
+    chat_id
+}
+
+pub fn AppState.rename_chat(mut s: AppState, chat_id: str, new_title: str) {
+    let clean = new_title.trim()
+    if clean.is_empty() {
+        return
+    }
+    if s.chat_index(chat_id) is .Some(ix) {
+        s.sidebar.chats[ix].title = clean.clone()
+        s.sidebar.rev += 1
+    }
+}
+
+/// Call after removing chats: a queued message must not outlive the chat it was written in.
+pub fn AppState.drop_queued_messages_without_chat(mut s: AppState) {
+    let orphans: Vec<str> = []
+    for chat_id in s.chat.queued_messages.keys_view() {
+        if s.chat_index(chat_id).is_none() {
+            orphans.push(chat_id.clone())
+        }
+    }
+    for chat_id in orphans {
+        let _ = s.chat.queued_messages.remove(chat_id)
+    }
+}
+
+pub fn AppState.delete_chat(mut s: AppState, chat_id: str) -> bool {
+    let .Some(ix) = s.chat_index(chat_id) else { return false }
+    if s.sidebar.chats[ix].is_home {
+        return false
+    }
+    let bot_id = s.sidebar.chats[ix].bot_id.clone()
+    let removed = s.sidebar.chats.remove(ix) catch {
+        std.NotFound { .. } => return false
+    }
+    let _ = move removed
+    let _ = s.chat.drafts.remove(chat_id)
+    let _ = s.chat.windows.remove(chat_id)
+    s.drop_queued_messages_without_chat()
+    s.sync_chat_message_count()
+    s.sidebar.chat_menu_id = .None
+    if s.sidebar.selected_chat == .Some(chat_id.clone()) {
+        let home: Option<str> = .None
+        for c in s.sidebar.chats {
+            if c.bot_id == bot_id && c.is_home {
+                home = .Some(c.chat_id.clone())
+                break
+            }
+        }
+        if home is .Some(hid) {
+            s.select_chat(hid)
+            return true
+        }
+    }
+    s.sidebar.rev += 1
+    true
+}
+
+pub fn AppState.toggle_bot_paused(mut s: AppState, bot_id: str) {
+    if s.bot_index(bot_id) is .Some(ix) {
+        s.sidebar.bots[ix].paused = !s.sidebar.bots[ix].paused
+        s.recompute_bot_live_status(bot_id)
+        if s.sidebar.selected_bot == .Some(bot_id.clone()) {
+            s.end_anvil_blink()
+            s.next_blink_ns = 0u64
+        }
+        s.sidebar.rev += 1
+        s.sync_right_panel_from_selected()
+    }
+}
+
+pub fn AppState.delete_bot(mut s: AppState, bot_id: str) {
+    let .Some(ix) = s.bot_index(bot_id) else { return }
+    let removed = s.sidebar.bots.remove(ix) catch {
+        std.NotFound { .. } => return
+    }
+    let _ = move removed
+    s.sidebar.chats.retain(|c| c.bot_id != bot_id)
+    s.drop_queued_messages_without_chat()
+    s.sidebar.bot_count = s.sidebar.bots.len()
+    s.sidebar.bot_menu_id = .None
+    if s.sidebar.selected_bot == .Some(bot_id.clone()) {
+        s.sidebar.selected_bot = .None
+        s.sidebar.selected_chat = .None
+        s.chat.active_chat_id = .None
+        s.chat.rev += 1
+        if !s.sidebar.bots.is_empty() {
+            let first_id = s.sidebar.bots[0].bot_id.clone()
+            s.select_bot(first_id)
+            return
+        }
+    }
+    s.sidebar.rev += 1
+    s.sync_right_panel_from_selected()
+}
+
+pub fn AppState.toggle_bot_permission(mut s: AppState, bot_id: str) {
+    if s.bot_index(bot_id) is .Some(ix) {
+        s.sidebar.bots[ix].permission = if normalize_permission_wire(s.sidebar.bots[ix].permission) == "ask" { "full" } else { "ask" }
+        s.sidebar.rev += 1
+        s.sync_right_panel_from_selected()
+    }
+}
+
+pub fn AppState.set_bot_permission(mut s: AppState, bot_id: str, permission: str) {
+    let norm = normalize_permission_wire(permission)
+    if s.bot_index(bot_id) is .Some(ix) {
+        if s.sidebar.bots[ix].permission == norm {
+            return
+        }
+        s.sidebar.bots[ix].permission = norm
+        s.sidebar.rev += 1
+        s.sync_right_panel_from_selected()
+    }
+}
+
+pub fn AppState.set_bot_model(mut s: AppState, bot_id: str, model: str, effort: str) {
+    if s.bot_index(bot_id) is .Some(ix) {
+        s.sidebar.bots[ix].model = model.clone()
+        s.sidebar.bots[ix].effort = effort.clone()
+        s.sidebar.rev += 1
+        s.sync_right_panel_from_selected()
+    }
+}
+
+pub fn AppState.toggle_bot_pinned(mut s: AppState, bot_id: str) {
+    if s.bot_index(bot_id) is .Some(ix) {
+        s.sidebar.bots[ix].pinned = !s.sidebar.bots[ix].pinned
+        s.sidebar.rev += 1
+    }
+}
+
+pub fn AppState.toggle_attach_menu(mut s: AppState) {
+    s.chat.attach_menu_open = !s.chat.attach_menu_open
+    s.chat.rev += 1
+}
+
+pub fn AppState.toggle_model_menu(mut s: AppState) {
+    s.chat.model_menu_open = !s.chat.model_menu_open
+    s.chat.rev += 1
+}
+
+pub fn AppState.toggle_right_panel(mut s: AppState) {
+    s.right_panel.open = !s.right_panel.open
+    s.right_panel.rev += 1
+}
+
+pub fn AppState.set_board_display_mode(mut s: AppState, mode: BoardDisplayMode) {
+    s.board.display_mode = mode
+    s.board.display_list = mode == .List
+    s.board.rev += 1
+}
+
+pub fn AppState.set_board_filter_tab(mut s: AppState, tab: BoardFilterTab) {
+    s.board.filter_tab = tab
+    s.board.rev += 1
+}
+
+pub fn AppState.toggle_theme(mut s: AppState) {
+    s.settings.theme_mode = s.settings.theme_mode.toggle()
+    s.settings.prefs_dirty = true
+    s.settings.rev += 1
+}
+
+pub fn AppState.set_theme_mode(mut s: AppState, mode: desktop.theme.ThemeMode) {
+    if s.settings.theme_mode != mode {
+        s.settings.theme_mode = mode
+        s.settings.prefs_dirty = true
+        s.settings.rev += 1
+    }
+}
+
+pub fn AppState.set_settings_section(mut s: AppState, section: AppSettingsSection) {
+    s.settings.section = section
+    s.settings.active_section = section.label()
+    s.settings.rev += 1
+}
+
+// Bot Settings helpers (worker_clis, projects, folders, skills, connectors).
+
+pub fn AppState.toggle_app_cli(mut s: AppState, cli_id: str) {
+    let norm = normalize_engine_wire(cli_id)
+    if s.settings.enabled_clis.contains(norm) {
+        s.settings.enabled_clis.retain(|c| c != norm)
+    } else {
+        s.settings.enabled_clis.push(norm)
+    }
+    s.settings.prefs_dirty = true
+    s.settings.rev += 1
+}
+
+pub fn bot_inherits_worker_cli(bot: BotItem) -> bool {
+    !bot.worker_clis_explicit && bot.worker_clis.is_empty()
+}
+
+pub fn bot_worker_cli_enabled(bot: BotItem, cli_id: str) -> bool {
+    let norm = normalize_engine_wire(cli_id)
+    if bot_inherits_worker_cli(bot) {
+        norm == normalize_engine_wire(bot.engine)
+    } else {
+        bot.worker_clis.contains(norm)
+    }
+}
+
+pub fn AppState.toggle_bot_worker_cli(mut s: AppState, bot_id: str, cli_id: str) {
+    let .Some(bix) = s.bot_index(bot_id) else { return }
+    let norm = normalize_engine_wire(cli_id)
+    if bot_inherits_worker_cli(s.sidebar.bots[bix]) {
+        s.sidebar.bots[bix].worker_clis = [normalize_engine_wire(s.sidebar.bots[bix].engine)]
+    }
+    s.sidebar.bots[bix].worker_clis_explicit = true
+    if s.sidebar.bots[bix].worker_clis.contains(norm) {
+        s.sidebar.bots[bix].worker_clis.retain(|c| c != norm)
+    } else {
+        s.sidebar.bots[bix].worker_clis.push(norm)
+    }
+    s.sidebar.rev += 1
+}
+
+pub fn AppState.set_bot_engine(mut s: AppState, bot_id: str, engine: str) {
+    let .Some(bix) = s.bot_index(bot_id) else { return }
+    let bot_mid = s.sidebar.bots[bix].machine_id.clone()
+    let norm = normalize_engine_wire(engine)
+    let changed = s.sidebar.bots[bix].engine != norm
+    s.sidebar.bots[bix].engine = norm.clone()
+    if changed {
+        let cur_model = s.sidebar.bots[bix].model.trim()
+        let keep_model = false
+        let target_cat = s.engine_catalog_for_machine(bot_mid, norm)
+        if target_cat is .Some(cat) && !cat.models.is_empty() {
+            for m in cat.models {
+                if m.id == cur_model {
+                    keep_model = true
+                    break
+                }
+            }
+        }
+        if !keep_model {
+            let cur_low = cur_model.lower()
+            let known_other_alias = cur_low == "opus" || cur_low == "sonnet" || cur_low == "haiku"
+            if known_other_alias || target_cat is .None {
+                s.sidebar.bots[bix].model = ""
+                s.sidebar.bots[bix].effort = "default"
+            } else {
+                let (def_m, def_e) = s.default_model_effort_for_machine_engine(bot_mid, norm)
+                s.sidebar.bots[bix].model = def_m
+                s.sidebar.bots[bix].effort = def_e
+            }
+        }
+    }
+    s.sidebar.rev += 1
+    s.sync_right_panel_from_selected()
+}
+
+pub fn AppState.set_bot_machine(mut s: AppState, bot_id: str, machine_id: str) {
+    let .Some(bix) = s.bot_index(bot_id) else { return }
+    if s.machine_index(machine_id) is .Some(_) {
+        s.sidebar.bots[bix].machine_id = machine_id.clone()
+        s.sidebar.rev += 1
+        s.sync_right_panel_from_selected()
+    }
+}
+
+pub fn AppState.add_bot_project(mut s: AppState, bot_id: str, name: str) {
+    let clean = name.trim()
+    if clean.is_empty() {
+        return
+    }
+    let .Some(bix) = s.bot_index(bot_id) else { return }
+    if !s.sidebar.bots[bix].projects.contains(clean) {
+        s.sidebar.bots[bix].projects.push(clean.clone())
+        s.sidebar.rev += 1
+    }
+}
+
+pub fn AppState.remove_bot_project(mut s: AppState, bot_id: str, name: str) {
+    let .Some(bix) = s.bot_index(bot_id) else { return }
+    s.sidebar.bots[bix].projects.retain(|p| p != name)
+    s.sidebar.rev += 1
+}
+
+pub fn AppState.add_bot_folder(mut s: AppState, bot_id: str, path: str) {
+    let clean = path.trim()
+    if clean.is_empty() {
+        return
+    }
+    let .Some(bix) = s.bot_index(bot_id) else { return }
+    if !s.sidebar.bots[bix].folders.contains(clean) {
+        s.sidebar.bots[bix].folders.push(clean.clone())
+        s.sidebar.rev += 1
+    }
+}
+
+pub fn AppState.remove_bot_folder(mut s: AppState, bot_id: str, path: str) {
+    let .Some(bix) = s.bot_index(bot_id) else { return }
+    s.sidebar.bots[bix].folders.retain(|f| f != path)
+    s.sidebar.rev += 1
+}
+
+pub fn AppState.find_skill_meta(s: AppState, bot_id: str, skill_id: str) -> Option<(str, bool)> {
+    let .Some(bix) = s.bot_index(bot_id) else { return .None }
+    for sk in s.sidebar.bots[bix].skills {
+        if sk.skill_id == skill_id {
+            return .Some((sk.name.clone(), sk.proposed))
+        }
+    }
+    .None
+}
+
+pub fn AppState.schedule_machine_backoff(mut s: AppState, machine_id: str, now_ns: u64, err_msg: Option<str>) {
+    let .Some(ix) = s.machine_index(machine_id) else { return }
+    let delay_ms = desktop.hosts.backoff_delay_ms(s.sidebar.machines[ix].connect_attempts)
+    if s.sidebar.machines[ix].connect_attempts < 10u32 {
+        s.sidebar.machines[ix].connect_attempts += 1u32
+    }
+    s.sidebar.machines[ix].next_connect_at_ns = now_ns + delay_ms * 1_000_000u64
+    s.sidebar.machines[ix].last_connect_error = err_msg.clone()
+    s.settings.rev += 1u64
+}
+
+pub fn AppState.reset_machine_backoff(mut s: AppState, machine_id: str) {
+    let .Some(ix) = s.machine_index(machine_id) else { return }
+    s.sidebar.machines[ix].connect_attempts = 0u32
+    s.sidebar.machines[ix].next_connect_at_ns = 0u64
+    s.sidebar.machines[ix].last_connect_error = .None
+}
+
+/// Returns the earliest `sh.at("ssh_reconnect", ...)` deadline across local daemon and SSH remotes.
+/// Returns `.None` when all machines are `.Connected` / `.VersionMismatch` (or auto-reconnect disabled)
+/// so idle desktop sessions wake zero timers (0.0% CPU).
+pub fn AppState.next_ssh_reconnect_deadline_ns(s: AppState, now_ns: u64) -> Option<u64> {
+    if !s.auto_reconnect_enabled {
+        return .None
+    }
+    let best: Option<u64> = .None
+    for m in s.sidebar.machines {
+        if m.status == .Connected || m.status == .VersionMismatch {
+            continue
+        }
+        let deadline = if m.status == .Connecting {
+            if !s.pending_ssh_reconnect_tick && !m.ssh_connect_in_flight {
+                continue
+            }
+            now_ns + 100_000_000u64
+        } else if m.next_connect_at_ns > 0u64 {
+            m.next_connect_at_ns
+        } else {
+            now_ns
+        }
+        match best {
+            .Some(b) => if deadline < b { best = .Some(deadline) }
+            .None => best = .Some(deadline)
+        }
+    }
+    best
+}
+
+pub fn AppState.due_ssh_reconnect_machines(s: AppState, now_ns: u64) -> Vec<str> {
+    if !s.auto_reconnect_enabled {
+        return []
+    }
+    let due: Vec<str> = []
+    for m in s.sidebar.machines {
+        if m.status == .Connecting {
+            if s.pending_ssh_reconnect_tick || m.ssh_connect_in_flight {
+                due.push(m.machine_id.clone())
+            }
+        } else if m.status == .Offline && (m.next_connect_at_ns == 0u64 || m.next_connect_at_ns <= now_ns) {
+            due.push(m.machine_id.clone())
+        }
+    }
+    due
+}
+
+priv fn notification_bot_label(s: AppState, bot_id: str) -> str {
+    if bot_id.is_empty() {
+        return "Forjar Bots"
+    }
+    match s.bot_index(bot_id) {
+        .Some(ix) => s.sidebar.bots[ix].name.clone()
+        .None => bot_id.clone()
+    }
+}
+
+priv fn truncate_notification_text(raw: str, max_len: u64) -> str {
+    let clean = raw.trim()
+    if clean.len() <= max_len {
+        return clean
+    }
+    let end = clean.floor_char_boundary(max_len)
+    "${clean[0..end]}…"
+}
+
+/// Queues a native desktop notification with a deep-link payload when notifications are enabled.
+/// Dedupes identical identifiers currently in queue and caps burst size at 8.
+pub fn AppState.queue_notification(
+    mut s: AppState,
+    title: str,
+    body: str,
+    subtitle: Option<str>,
+    bot_id: str,
+    chat_id: str,
+    ticket_id: str,
+) {
+    if !s.settings.notifications_enabled {
+        return
+    }
+    if s.pending_notifications.len() >= 8u64 {
+        return
+    }
+    let identifier = desktop.hosts.format_notification_payload(bot_id, chat_id, ticket_id)
+    for existing in s.pending_notifications {
+        if existing.identifier == identifier && existing.title == title {
+            return
+        }
+    }
+    let clean_body = truncate_notification_text(body, 180u64)
+    s.pending_notifications.push(PendingNotification {
+        title: title.clone(),
+        body: if clean_body.is_empty() { "Open Forjar Bots to view details." } else { clean_body },
+        subtitle: subtitle.clone(),
+        identifier,
+    })
+}
+
+/// Routes a clicked notification deep-link payload to its ticket, bot, and/or chat.
+pub fn AppState.apply_notification_deep_link(
+    mut s: AppState,
+    link: desktop.hosts.NotificationDeepLink,
+) -> bool {
+    if !link.ticket_id.is_empty() && s.ticket_index(link.ticket_id) is .Some(_) {
+        if !link.bot_id.is_empty() && s.bot_index(link.bot_id) is .Some(_) {
+            s.select_bot(link.bot_id)
+        }
+        s.open_ticket(link.ticket_id)
+        let params = protocol.GetTicketParams { ticket_id: link.ticket_id.clone(), filter: "all" }
+        s.enqueue_host_rpc(s.ticket_machine_id(link.ticket_id), protocol.METHOD_TICKET_GET, std.json.encode(params))
+        s.pending_window_activate = true
+        return true
+    }
+    if !link.bot_id.is_empty() && s.bot_index(link.bot_id) is .Some(_) {
+        s.active_modal = .None
+        s.select_bot(link.bot_id)
+        s.active_view = .Chat
+        if !link.chat_id.is_empty() && s.chat_index(link.chat_id) is .Some(_) {
+            s.select_chat(link.chat_id)
+        }
+        s.pending_window_activate = true
+        return true
+    }
+    if !link.chat_id.is_empty() && s.chat_index(link.chat_id) is .Some(_) {
+        s.active_modal = .None
+        s.select_chat(link.chat_id)
+        s.active_view = .Chat
+        s.pending_window_activate = true
+        return true
+    }
+    false
+}
+
+pub fn AppState.find_connector_secret_ref(s: AppState, bot_id: str, connector_id: str) -> Option<str> {
+    let .Some(bix) = s.bot_index(bot_id) else { return .None }
+    for c in s.sidebar.bots[bix].connectors {
+        if c.connector_id == connector_id {
+            return if c.secret_ref.trim().is_empty() { .None } else { .Some(c.secret_ref.trim()) }
+        }
+    }
+    .None
+}
+
+pub fn AppState.any_other_connector_uses_secret(
+    s: AppState,
+    bot_id: str,
+    connector_id: str,
+    secret_ref: str,
+) -> bool {
+    let target = secret_ref.trim()
+    if target.is_empty() {
+        return false
+    }
+    for bot in s.sidebar.bots {
+        for c in bot.connectors {
+            if bot.bot_id == bot_id && c.connector_id == connector_id {
+                continue
+            }
+            if c.secret_ref.trim() == target {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn AppState.find_connector_name(s: AppState, bot_id: str, connector_id: str) -> Option<str> {
+    let .Some(bix) = s.bot_index(bot_id) else { return .None }
+    for c in s.sidebar.bots[bix].connectors {
+        if c.connector_id == connector_id {
+            return .Some(c.name.clone())
+        }
+    }
+    .None
+}
+
+pub fn AppState.approve_bot_skill(mut s: AppState, bot_id: str, skill_id: str) {
+    let .Some(bix) = s.bot_index(bot_id) else { return }
+    for i in 0..s.sidebar.bots[bix].skills.len() {
+        if s.sidebar.bots[bix].skills[i].skill_id == skill_id {
+            s.sidebar.bots[bix].skills[i].proposed = false
+            s.sidebar.rev += 1
+            return
+        }
+    }
+}
+
+pub fn AppState.reject_or_remove_bot_skill(mut s: AppState, bot_id: str, skill_id: str) {
+    let .Some(bix) = s.bot_index(bot_id) else { return }
+    s.sidebar.bots[bix].skills.retain(|sk| sk.skill_id != skill_id)
+    s.sidebar.rev += 1
+}
+
+pub fn AppState.import_bot_skill(mut s: AppState, bot_id: str, name: str) {
+    let clean = name.trim()
+    if clean.is_empty() {
+        return
+    }
+    let .Some(bix) = s.bot_index(bot_id) else { return }
+    for sk in s.sidebar.bots[bix].skills {
+        if sk.name == clean {
+            return
+        }
+    }
+    let sid = s.next_id("skill")
+    s.sidebar.bots[bix].skills.push(SkillItem {
+        skill_id: sid,
+        bot_id: bot_id.clone(),
+        name: clean,
+        description: "Imported from This Mac",
+        source: "mac",
+        proposed: true,
+    })
+    s.sidebar.rev += 1
+}
+
+pub fn AppState.add_bot_connector(
+    mut s: AppState,
+    bot_id: str,
+    spec: desktop.hosts.ConnectorSpec,
+) -> Option<str> {
+    if desktop.hosts.validate_connector_spec(spec) is .Some(err) {
+        return .Some(err)
+    }
+    let .Some(bix) = s.bot_index(bot_id) else {
+        return .Some("Bot not found.")
+    }
+    let cid = s.next_id("conn")
+    s.sidebar.bots[bix].connectors.push(ConnectorItem {
+        connector_id: cid,
+        bot_id: bot_id.clone(),
+        name: spec.name.trim(),
+        transport: desktop.hosts.normalize_connector_transport(spec.transport),
+        target: spec.target.trim(),
+        secret_ref: spec.secret_ref.trim(),
+        enabled: true,
+    })
+    s.sidebar.rev += 1
+    .None
+}
+
+pub fn AppState.apply_bot_skills(mut s: AppState, bot_id: str, items: Vec<protocol.SkillDto>) {
+    let .Some(bix) = s.bot_index(bot_id) else { return }
+    let next: Vec<SkillItem> = []
+    for sk in items {
+        if sk.name.trim().is_empty() {
+            continue
+        }
+        next.push(SkillItem {
+            skill_id: sk.name.clone(),
+            bot_id: bot_id.clone(),
+            name: sk.name.clone(),
+            description: sk.description.clone(),
+            source: sk.source.clone(),
+            proposed: sk.status.trim().lower() != "approved",
+            content_hash: sk.content_hash.clone(),
+            preview: sk.preview.clone(),
+            size_bytes: sk.size_bytes,
+            over_budget: sk.over_budget,
+        })
+    }
+    s.sidebar.bots[bix].skills = next
+    s.sidebar.rev += 1u64
+    s.settings.rev += 1u64
+}
+
+pub fn AppState.apply_bot_connectors(mut s: AppState, bot_id: str, items: Vec<protocol.ConnectorDto>) {
+    let .Some(bix) = s.bot_index(bot_id) else { return }
+    let next: Vec<ConnectorItem> = []
+    for c in items {
+        if c.name.trim().is_empty() {
+            continue
+        }
+        let is_url = !c.url.trim().is_empty()
+        let transport = if is_url { "url" } else { "command" }
+        let target = if is_url { c.url.clone() } else { c.command.clone() }
+        let secret_ref = if !c.secret_refs.is_empty() {
+            c.secret_refs[0].clone()
+        } else if !c.env_refs.is_empty() {
+            "{{secret:${c.env_refs[0]}}}"
+        } else {
+            ""
+        }
+        next.push(ConnectorItem {
+            connector_id: c.name.clone(),
+            bot_id: bot_id.clone(),
+            name: c.name.clone(),
+            transport,
+            target,
+            secret_ref,
+            enabled: true,
+            missing_keys: c.missing_keys.clone(),
+        })
+    }
+    s.sidebar.bots[bix].connectors = next
+    s.sidebar.rev += 1u64
+    s.settings.rev += 1u64
+}
+
+pub fn AppState.toggle_chat_ticket_expanded(mut s: AppState, ticket_id: str) {
+    if s.chat.expanded_chat_tickets.contains(ticket_id) {
+        s.chat.expanded_chat_tickets.retain(|id| id != ticket_id)
+    } else {
+        s.chat.expanded_chat_tickets.push(ticket_id.clone())
+    }
+    s.chat.rev += 1u64
+}
+
+pub fn AppState.toggle_right_panel_closed_tickets(mut s: AppState) {
+    s.right_panel.show_closed_tickets = !s.right_panel.show_closed_tickets
+    s.right_panel.rev += 1u64
+}
+
+pub fn AppState.toggle_ticket_archived_workers(mut s: AppState) {
+    s.board.show_archived_workers = !s.board.show_archived_workers
+    s.board.rev += 1u64
+}
+
+pub fn AppState.toggle_bot_settings_dropdown(mut s: AppState, key: str) {
+    s.settings.bot_dropdown_open = if s.settings.bot_dropdown_open == key { "" } else { key.clone() }
+    s.settings.rev += 1u64
+}
+
+pub fn AppState.set_question_text_draft(mut s: AppState, approval_id: str, value: str) {
+    s.question_text_drafts.insert(approval_id.clone(), value.clone())
+    s.chat.rev += 1u64
+    s.inbox.rev += 1u64
+    s.board.rev += 1u64
+}
+
+pub fn AppState.question_text_draft(s: AppState, approval_id: str) -> str {
+    match s.question_text_drafts.get_view_str(approval_id) {
+        .Some(v) => v.to_owned()
+        .None => ""
+    }
+}
+
+pub fn AppState.remove_bot_connector(mut s: AppState, bot_id: str, connector_id: str) {
+    let .Some(bix) = s.bot_index(bot_id) else { return }
+    s.sidebar.bots[bix].connectors.retain(|c| c.connector_id != connector_id)
+    s.sidebar.rev += 1
+}
+
+// Global shortcut helpers (`⌘,`, `Esc` precedence).
+
+pub fn AppState.open_contextual_settings(mut s: AppState) {
+    if (s.active_view == .Chat || s.active_view == .Worker) && s.sidebar.selected_bot is .Some(bid) {
+        let bot_id = bid.clone()
+        s.load_bot_profile_draft(bot_id)
+        s.active_modal = .BotSettings { bot_id, tab: .Profile }
+        return
+    }
+    s.active_modal = .None
+    s.select_view(.Settings)
+}
+
+/// Precedence: Innermost open popover/dropdown → Close modal → Close menus → Close inbox
+/// → Clear chat selection → Close Board search → Close Automation detail → Leave Terminals untouched
+/// → Ticket to Board → Settings back → Home Chat.
+pub fn AppState.handle_escape_shortcut(mut s: AppState) {
+    if s.active_modal != .None {
+        if s.active_modal is .BotSettings { .. } {
+            if !s.settings.bot_dropdown_open.is_empty() {
+                s.settings.bot_dropdown_open = ""
+                s.settings.rev += 1u64
+                return
+            }
+            if s.settings.import_skills_open {
+                s.settings.import_skills_open = false
+                s.settings.rev += 1u64
+                return
+            }
+            if s.settings.connectors_import_open {
+                s.settings.connectors_import_open = false
+                s.settings.rev += 1u64
+                return
+            }
+            if s.settings.add_connector_open {
+                s.settings.add_connector_open = false
+                s.settings.connector_secret_value = ""
+                s.settings.connector_error = .None
+                s.settings.rev += 1u64
+                return
+            }
+        }
+        if s.active_modal is .CommandPalette {
+            s.palette.query = ""
+            s.palette.selected_index = 0u64
+            s.palette.rev += 1
+        }
+        s.active_modal = .None
+        s.settings.import_skills_open = false
+        s.settings.connectors_import_open = false
+        s.settings.bot_dropdown_open = ""
+        s.settings.add_connector_open = false
+        s.settings.connector_secret_value = ""
+        s.settings.connector_error = .None
+        return
+    }
+    if s.chat.attach_menu_open || s.chat.model_menu_open || s.sidebar.bot_menu_id is .Some(_) || s.sidebar.chat_menu_id is .Some(_) || s.sidebar.add_project_menu_open || s.sidebar.machine_menu_open || s.home.bot_picker_open || s.board.ticket_options_open || s.board.transfer_menu_open || s.terminals.picker_open {
+        s.close_context_menus()
+        return
+    }
+    if s.inbox.open {
+        s.inbox.open = false
+        s.inbox.rev += 1
+        return
+    }
+    if !s.chat.selection.is_empty() {
+        s.chat.selection.clear()
+        s.chat.rev += 1u64
+        return
+    }
+    if s.active_view == .Board && s.board.search_open {
+        s.board.search_open = false
+        s.board.rev += 1u64
+        return
+    }
+    if s.active_view == .Automations && s.automations.selected_wake_id is .Some(_) {
+        s.automations.selected_wake_id = .None
+        s.automations.rev += 1u64
+        return
+    }
+    if s.active_view == .Terminals {
+        return
+    }
+    if s.active_view == .Ticket {
+        s.board.ticket_options_open = false
+        s.select_view(.Board)
+        return
+    }
+    if s.active_view == .Settings {
+        s.select_view(.Chat)
+        return
+    }
+    if s.sidebar.selected_bot is .Some(bid) {
+        let home_chat: Option<str> = .None
+        for c in s.sidebar.chats {
+            if c.bot_id == bid && c.is_home {
+                home_chat = .Some(c.chat_id.clone())
+                break
+            }
+        }
+        if home_chat is .Some(hid) {
+            s.select_chat(hid)
+            return
+        }
+    }
+    s.select_view(.Chat)
+}
+
+pub fn AppState.home_chat_for_bot(s: AppState, bot_id: str) -> Option<ChatItem> {
+    for c in s.sidebar.chats {
+        if c.bot_id == bot_id && c.is_home {
+            return .Some(c.clone())
+        }
+    }
+    for c in s.sidebar.chats {
+        if c.bot_id == bot_id {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+

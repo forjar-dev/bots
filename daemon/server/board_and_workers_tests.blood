@@ -1,0 +1,1871 @@
+/// Board and workers: tickets, transfer, workers and worktrees, blind review, PR merge and PR watch.
+namespace daemon.server
+
+test "ticket.start transitions todo to working, delivers user message idempotently, and emits SendMessage" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-srv-tstart-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let paths = daemon.storage.Paths.at("${tmp.path()}/.forjar-bots")
+        daemon.storage.prepare(paths)?
+        let db = daemon.storage.open(paths)?
+        defer bsqlite.Database.close(move db)
+
+        let b = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "1",
+            method: protocol.METHOD_BOT_CREATE,
+            params_json: "{\"bot_id\":\"b-ts\",\"name\":\"Forge\",\"engine\":\"agy\"}",
+        })?
+        assert b.response.ok
+        let tc = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "2",
+            method: protocol.METHOD_TICKET_CREATE,
+            params_json: "{\"ticket_id\":\"tkt-ts1\",\"bot_id\":\"b-ts\",\"title\":\"Wire catalog\",\"brief\":\"Use live probe\"}",
+        })?
+        assert tc.response.ok
+
+        let started = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "3",
+            method: protocol.METHOD_TICKET_START,
+            params_json: "{\"ticket_id\":\"tkt-ts1\",\"request_id\":\"req-99\"}",
+        })?
+        assert started.response.ok
+        assert started.response.result_json.contains("\"status\":\"working\"")
+        let sent_ok = match started.action {
+            .SendMessage { bot_id, text, .. } => bot_id == "b-ts" && text.contains("Wire catalog") && text.contains("Use live probe")
+            _ => false
+        }
+        assert sent_ok
+
+        // Retrying the same request_id is strictly idempotent (no duplicate SendMessage).
+        let dup = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "4",
+            method: protocol.METHOD_TICKET_START,
+            params_json: "{\"ticket_id\":\"tkt-ts1\",\"request_id\":\"req-99\"}",
+        })?
+        assert dup.response.ok
+        assert dup.action is .None
+    }
+}
+
+test "worker strict worktree isolation refuses running code worker without worktree" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-srv-iso-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let paths = daemon.storage.Paths.at("${tmp.path()}/.forjar-bots")
+        daemon.storage.prepare(paths)?
+        let db = daemon.storage.open(paths)?
+        defer bsqlite.Database.close(move db)
+        let poll = std.sys.Poll.open()?
+        defer { let _ = try { std.sys.Poll.close(mut poll)?; true } catch { std.sys.IoError { .. } => false } }
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer children.drain_with { move p => daemon.engines.close_child(move p, mut poll) }
+
+        // Put a fake `agy` executable on effective_path so isolation check is what rejects it.
+        let bin_dir = "${tmp.path()}/bin"
+        daemon.storage.make_private_dir(bin_dir)?
+        let fake_agy = "$bin_dir/agy"
+        daemon.storage.write_private_atomic(fake_agy, "#!/bin/sh\nexit 0\n")?
+        let ch = std.sys.command("chmod")
+        std.sys.arg(mut ch, "+x")
+        std.sys.arg(mut ch, fake_agy)
+        let _ = std.sys.Process.run_status(ch)?
+        state.effective_path = bin_dir
+
+        let bot_res = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-iso"),
+            name: "Forge",
+            engine: "agy",
+            worker_clis_json: "[\"agy\"]",
+        }, "2026-12-30T10:00:00Z")?
+        let repo_dir = "${tmp.path()}/main-repo"
+        daemon.storage.make_private_dir(repo_dir)?
+        let gi = std.sys.command("git")
+        std.sys.arg(mut gi, "-C")
+        std.sys.arg(mut gi, repo_dir)
+        std.sys.arg(mut gi, "init")
+        std.sys.arg(mut gi, "-q")
+        let _ = std.sys.Process.run_status(gi)?
+        let gc1 = std.sys.command("git")
+        std.sys.arg(mut gc1, "-C")
+        std.sys.arg(mut gc1, repo_dir)
+        std.sys.arg(mut gc1, "config")
+        std.sys.arg(mut gc1, "user.email")
+        std.sys.arg(mut gc1, "test@example.com")
+        let _ = std.sys.Process.run_status(gc1)?
+        let gc2 = std.sys.command("git")
+        std.sys.arg(mut gc2, "-C")
+        std.sys.arg(mut gc2, repo_dir)
+        std.sys.arg(mut gc2, "config")
+        std.sys.arg(mut gc2, "user.name")
+        std.sys.arg(mut gc2, "Test")
+        let _ = std.sys.Process.run_status(gc2)?
+        daemon.storage.write_private_atomic("$repo_dir/README.md", "hi\n")?
+        let ga = std.sys.command("git")
+        std.sys.arg(mut ga, "-C")
+        std.sys.arg(mut ga, repo_dir)
+        std.sys.arg(mut ga, "add")
+        std.sys.arg(mut ga, ".")
+        let _ = std.sys.Process.run_status(ga)?
+        let gcm = std.sys.command("git")
+        std.sys.arg(mut gcm, "-C")
+        std.sys.arg(mut gcm, repo_dir)
+        std.sys.arg(mut gcm, "commit")
+        std.sys.arg(mut gcm, "-qm")
+        std.sys.arg(mut gcm, "init")
+        let _ = std.sys.Process.run_status(gcm)?
+        let w_res = daemon.workers.launch_worker(mut db, paths, daemon.workers.LaunchWorkerParams {
+            worker_id: .Some("w-iso-1"),
+            bot_id: bot_res.bot.bot_id.clone(),
+            chat_id: bot_res.home_chat_id.clone(),
+            title: "Should fail without worktree",
+            repo_path: repo_dir,
+            engine: "agy",
+        }, "2026-12-30T10:00:00Z")?
+        let w_bad = w_res.worker.clone()
+        w_bad.worktree_path = ""
+        start_or_send_worker_engine(mut state, mut children, mut db, mut poll, w_bad, "")?
+        let after = daemon.workers.get_worker(mut db, "w-iso-1")?
+        assert after.status == "failed"
+        assert after.summary.contains("Isolated worktree unavailable")
+    }
+}
+
+test "tickets, workers and inbox.list work over RPC, and a concurrent inbox and chat approval has exactly one winner" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-brd-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        // Setup bot.
+        let b = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "b1",
+            method: protocol.METHOD_BOT_CREATE,
+            params_json: "{\"bot_id\":\"bot-brd\",\"name\":\"Forge Board\"}",
+        })?
+        assert b.response.ok
+        let chat_id = daemon.bots.home_chat_id(mut db, "bot-brd")?
+
+        // Create ticket via RPC.
+        let tc = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "t1",
+            method: protocol.METHOD_TICKET_CREATE,
+            params_json: "{\"ticket_id\":\"tkt-brd\",\"key_prefix\":\"FB\",\"bot_id\":\"bot-brd\",\"chat_id\":\"$chat_id\",\"title\":\"Ship board\",\"priority\":\"high\"}",
+        })?
+        assert tc.response.ok
+        assert tc.response.result_json.contains("\"display_key\":\"FB-1\"")
+
+        // Launch worker via RPC.
+        let wl = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "w1",
+            method: protocol.METHOD_WORKER_LAUNCH,
+            params_json: "{\"worker_id\":\"wrk-brd\",\"bot_id\":\"bot-brd\",\"chat_id\":\"$chat_id\",\"ticket_id\":\"tkt-brd\",\"title\":\"Build board\"}",
+        })?
+        assert wl.response.ok
+        assert wl.response.result_json.contains("\"status\":\"working\"")
+
+        // ticket.pending shows active worker.
+        let tp = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "tp1",
+            method: protocol.METHOD_TICKET_PENDING,
+            params_json: "{\"ticket_id\":\"tkt-brd\"}",
+        })?
+        assert tp.response.ok
+        assert tp.response.result_json.contains("\"has_active_workers\":true")
+
+        // ticket.close without stop_workers fails with TicketHasActiveWorkersError.
+        let bad_close = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "tc-bad",
+            method: protocol.METHOD_TICKET_CLOSE,
+            params_json: "{\"ticket_id\":\"tkt-brd\",\"stop_workers\":false}",
+        })?
+        assert !bad_close.response.ok
+        assert bad_close.response.error_code == .Some(protocol.ERR_TICKET_HAS_ACTIVE_WORKERS)
+
+        // ticket.close with stop_workers + seen_map object succeeds cleanly.
+        let ok_close = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "tc-ok",
+            method: protocol.METHOD_TICKET_CLOSE,
+            params_json: "{\"ticket_id\":\"tkt-brd\",\"close_note\":\"Done\",\"stop_workers\":true,\"delete_worktrees\":false,\"seen_map\":{}}",
+        })?
+        assert ok_close.response.ok
+        assert ok_close.response.result_json.contains("\"status\":\"closed\"")
+
+        // Inbox-vs-Chat concurrent approval.resolve race (exact 1 winner!).
+        let _ = daemon.approvals.request_approval(mut db, daemon.approvals.CreateApprovalParams {
+            approval_id: .Some("apr-race"),
+            bot_id: "bot-brd",
+            chat_id: chat_id.clone(),
+            ticket_id: .Some("tkt-brd"),
+            kind: "permission",
+            payload_json: "{\"tool\":\"Bash\"}",
+        }, "2026-12-30T15:00:00Z")?
+
+        let inbox_before = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "inb-1",
+            method: protocol.METHOD_INBOX_LIST,
+            params_json: "{}",
+        })?
+        assert inbox_before.response.ok
+        let parsed_before = std.json.decode<InboxListResult>(inbox_before.response.result_json)?
+        assert parsed_before.needs_you_count == 1
+        assert parsed_before.needs_you[0].approval_id == "apr-race"
+        assert !parsed_before.updates.is_empty()
+
+        // Inbox resolves first -> wins.
+        let win = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "res-inbox",
+            method: protocol.METHOD_APPROVAL_RESOLVE,
+            params_json: "{\"approval_id\":\"apr-race\",\"decision_json\":\"{\\\"decision\\\":\\\"allow\\\"}\"}",
+        })?
+        assert win.response.ok
+
+        // Chat tries to resolve same approval -> MUST fail with ApprovalAlreadyResolvedError.
+        let lose = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "res-chat",
+            method: protocol.METHOD_APPROVAL_RESOLVE,
+            params_json: "{\"approval_id\":\"apr-race\",\"decision_json\":\"{\\\"decision\\\":\\\"deny\\\"}\"}",
+        })?
+        assert !lose.response.ok
+        assert lose.response.error_code == .Some(protocol.ERR_APPROVAL_ALREADY_RESOLVED)
+
+        let inbox_after = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "inb-2",
+            method: protocol.METHOD_INBOX_LIST,
+            params_json: "{}",
+        })?
+        assert inbox_after.response.ok
+        let parsed_after = std.json.decode<InboxListResult>(inbox_after.response.result_json)?
+        assert parsed_after.needs_you_count == 0
+
+        // Live snapshot includes tickets and workers.
+        let snap = build_live_snapshot(mut db)?
+        assert snap.tickets_json.contains("tkt-brd")
+        assert snap.workers_json.contains("wrk-brd")
+    }
+}
+
+test "external worker.launch RPC ignores caller-supplied pid metadata and worker.send enforces chat cap" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-spoof-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let _ = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "b1",
+            method: protocol.METHOD_BOT_CREATE,
+            params_json: "{\"bot_id\":\"bot-sec\",\"name\":\"Sec Bot\"}",
+        })?
+        let chat_id = daemon.bots.home_chat_id(mut db, "bot-sec")?
+
+        // Caller supplies pid/proc_started_at/cmdline on external worker.launch -> MUST be ignored!
+        let wl = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "w-spoof",
+            method: protocol.METHOD_WORKER_LAUNCH,
+            params_json: "{\"worker_id\":\"wrk-spoof\",\"bot_id\":\"bot-sec\",\"chat_id\":\"$chat_id\",\"title\":\"Spoof\",\"pid\":99999,\"proc_started_at\":\"Wed Dec 30 15:00:00 2026\",\"cmdline\":\"sleep 30\"}",
+        })?
+        assert wl.response.ok
+        let decoded = std.json.decode<daemon.workers.Worker>(wl.response.result_json)?
+        assert decoded.pid.is_none()
+        assert decoded.proc_started_at.is_empty()
+        assert decoded.cmdline.is_empty()
+        let stored = daemon.workers.get_worker(mut db, "wrk-spoof")?
+        assert stored.pid.is_none()
+        assert stored.proc_started_at.is_empty()
+        assert stored.cmdline.is_empty()
+
+        // Mark wrk-spoof as sleeping, fill 6 active workers, then worker.send MUST return WorkerLimitReachedError.
+        let _ = db.exec("UPDATE workers SET status = 'sleeping' WHERE worker_id = 'wrk-spoof'")?
+        for i in 1..7 {
+            let r = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+                id: "w-fill-$i",
+                method: protocol.METHOD_WORKER_LAUNCH,
+                params_json: "{\"worker_id\":\"wrk-fill-$i\",\"bot_id\":\"bot-sec\",\"chat_id\":\"$chat_id\",\"title\":\"Fill $i\"}",
+            })?
+            assert r.response.ok
+        }
+        let blocked_send = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "ws-cap",
+            method: protocol.METHOD_WORKER_SEND,
+            params_json: "{\"worker_id\":\"wrk-spoof\",\"message\":\"resume\"}",
+        })?
+        assert !blocked_send.response.ok
+        assert blocked_send.response.error_code == .Some(protocol.ERR_WORKER_LIMIT_REACHED)
+    }
+}
+
+test "worker retry relaunches, a missing CLI fails the worker, paused bots are refused, stale sessions and MCP files are cleared, and sleeping workers stay asleep" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-wrk-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer stop_all_engines(mut state, move children, mut poll)
+        let now = "2026-12-30T18:00:00Z"
+
+        let bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-reg"),
+            name: "RegBot",
+            worker_clis_json: "[\"claude\",\"copilot\"]",
+            permission: "full",
+        }, now)?
+        let chat_id = bot.home_chat_id.clone()
+
+        // 1. worker.retry returns EngineAction.LaunchWorker.
+        let w_orig = daemon.workers.launch_worker(mut db, paths, daemon.workers.LaunchWorkerParams {
+            worker_id: .Some("wrk-orig"),
+            bot_id: "bot-reg",
+            chat_id: chat_id.clone(),
+            title: "Original",
+            engine: "copilot",
+        }, now)?.worker
+        let _ = daemon.workers.complete_worker(mut db, daemon.workers.CompleteWorkerParams {
+            worker_id: "wrk-orig",
+            status: "failed",
+            summary: "boom",
+            now: now.clone(),
+        })?
+        let retried = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "rt-1",
+            method: protocol.METHOD_WORKER_RETRY,
+            params_json: "{\"worker_id\":\"wrk-orig\",\"new_worker_id\":\"wrk-retried\"}",
+        })?
+        assert retried.response.ok
+        assert retried.action is .LaunchWorker { .. }
+
+        // 2. Missing CLI marks worker 'failed' instead of stuck 'working'.
+        let _ = w_orig
+        assert resolve_cli_executable("definitely-missing-forjar-cli").is_none()
+        let empty_env = std.sys.EnvMap.empty()
+        provide { std.sys.Env.Fixed(move empty_env) } {
+            let missing_w = daemon.workers.get_worker(mut db, "wrk-retried")?
+            start_or_send_worker_engine(mut state, mut children, mut db, mut poll, missing_w, "")?
+        }
+        assert daemon.workers.get_worker(mut db, "wrk-retried")?.status == "failed"
+
+        // 3. Stale resumed session cleared when engine exits non-zero before TurnStarted.
+        daemon.chats.set_engine_session_id(mut db, chat_id, "stale-sess-1", now)?
+        let stale_fifo = "${paths.run_dir()}/engine-stale.fifo"
+        let stale_mcp = "${paths.run_dir()}/mcp-chat-stale2.json"
+        daemon.storage.write_private_atomic(stale_mcp, "{}")?
+        let fail_cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut fail_cmd, "-c")
+        std.sys.arg(mut fail_cmd, "exit 1")
+        let fail_proc = daemon.engines.spawn_child(mut poll, chat_id, 100_901, fail_cmd, stale_fifo)?
+        let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+        for _ in 0..40 {
+            if daemon.engines.has_exited(mut fail_proc) {
+                break
+            }
+            let _ = try {
+                let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(25_000_000))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+        children.push_linear(move fail_proc)
+        state.engine_by_token.insert(100_901, chat_id.clone())
+        state.engines.insert(chat_id.clone(), ActiveEngine {
+            chat_id: chat_id.clone(),
+            bot_id: "bot-reg",
+            engine: "claude",
+            permission: "full",
+            poll_token: 100_901,
+            session_id: .Some("stale-sess-1"),
+            turn_active: true,
+            resuming_session: true,
+            turn_started_seen: false,
+            mcp_config_path: stale_mcp.clone(),
+        })
+        reap_engine(mut state, mut children, mut db, mut poll, chat_id)?
+        assert daemon.chats.get_chat(mut db, chat_id)?.engine_session_id == ""
+        assert !std.sys.Fs.exists(stale_mcp)?
+
+        // 4. Reaping an engine for a 'sleeping' worker must NOT regress it to 'done'.
+        let _ = daemon.workers.launch_worker(mut db, paths, daemon.workers.LaunchWorkerParams {
+            worker_id: .Some("wrk-sleep-guard"),
+            bot_id: "bot-reg",
+            chat_id: chat_id.clone(),
+            title: "Sleep Guard",
+        }, now)?
+        let _ = db.exec("UPDATE workers SET status = 'sleeping' WHERE worker_id = 'wrk-sleep-guard'")?
+        let sg_key = worker_engine_key("wrk-sleep-guard")
+        state.engine_by_token.insert(100_902, sg_key.clone())
+        state.engines.insert(sg_key.clone(), ActiveEngine {
+            chat_id: chat_id.clone(),
+            bot_id: "bot-reg",
+            worker_id: .Some("wrk-sleep-guard"),
+            engine: "claude",
+            permission: "full",
+            poll_token: 100_902,
+            turn_active: false,
+        })
+        reap_engine(mut state, mut children, mut db, mut poll, sg_key)?
+        assert daemon.workers.get_worker(mut db, "wrk-sleep-guard")?.status == "sleeping"
+
+        // 5. stop_all_engines unlinks remaining mcp-*.json files.
+        let left_mcp = "${paths.run_dir()}/mcp-chat-shutdown.json"
+        daemon.storage.write_private_atomic(left_mcp, "{}")?
+        let shut_state = ServerState.new(paths, "test-mac")?
+        let shut_children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        shut_state.engines.insert("chat-shutdown", ActiveEngine {
+            chat_id: "chat-shutdown",
+            bot_id: "bot-reg",
+            engine: "claude",
+            permission: "ask",
+            poll_token: 100_903,
+            mcp_config_path: left_mcp.clone(),
+        })
+        stop_all_engines(mut shut_state, move shut_children, mut poll)
+        assert !std.sys.Fs.exists(left_mcp)?
+
+        // 6. bot.paused rejects worker.launch, worker.send, and wake.run_now.
+        let _ = daemon.wakes.create_wake(mut db, daemon.wakes.CreateWakeParams {
+            wake_id: .Some("wk-reg-p"),
+            bot_id: "bot-reg",
+            name: "Paused Run",
+            kind: "once_at",
+            config_json: "{\"at\":\"2026-12-30T19:00:00Z\"}",
+        }, now)?
+        let _ = daemon.bots.set_paused(mut db, "bot-reg", true, now)?
+        let wl_p = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "wl-p",
+            method: protocol.METHOD_WORKER_LAUNCH,
+            params_json: "{\"bot_id\":\"bot-reg\",\"chat_id\":\"$chat_id\",\"title\":\"Blocked\"}",
+        })?
+        assert !wl_p.response.ok
+        let ws_p = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "ws-p",
+            method: protocol.METHOD_WORKER_SEND,
+            params_json: "{\"worker_id\":\"wrk-sleep-guard\",\"message\":\"hi\"}",
+        })?
+        assert !ws_p.response.ok
+        let wr_p = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "wr-p",
+            method: protocol.METHOD_WAKE_RUN_NOW,
+            params_json: "{\"wake_id\":\"wk-reg-p\"}",
+        })?
+        assert !wr_p.response.ok
+    }
+}
+
+test "an empty worker_clis_json rejects worker.launch before any row or worktree" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-nocli-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let repo_dir = "${tmp.path()}/repo-a1"
+        daemon.storage.make_private_dir(repo_dir)?
+        let gi = std.sys.command("git")
+        std.sys.arg(mut gi, "-C"); std.sys.arg(mut gi, repo_dir); std.sys.arg(mut gi, "init"); std.sys.arg(mut gi, "-q")
+        let _ = std.sys.Process.run_status(gi)?
+
+        // Full mode with worker_clis_json == "[]"
+        let bf = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "ba1f",
+            method: protocol.METHOD_BOT_CREATE,
+            params_json: "{\"bot_id\":\"bot-a1-full\",\"name\":\"BlockFull\",\"engine\":\"claude\",\"worker_clis_json\":\"[]\",\"permission\":\"full\"}",
+        })?
+        assert bf.response.ok
+        let cf = daemon.bots.home_chat_id(mut db, "bot-a1-full")?
+        let rej_f = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "wa1f",
+            method: protocol.METHOD_WORKER_LAUNCH,
+            params_json: "{\"worker_id\":\"wrk-a1-f\",\"bot_id\":\"bot-a1-full\",\"chat_id\":\"$cf\",\"title\":\"Blocked\",\"repo_path\":${std.json.encode(repo_dir)}}",
+        })?
+        assert !rej_f.response.ok
+        assert rej_f.response.error_code == .Some(protocol.ERR_INVALID_WORKER_INPUT)
+
+        // Ask mode with worker_clis_json == "[]" must also reject BEFORE creating an approval.
+        let ba = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "ba1a",
+            method: protocol.METHOD_BOT_CREATE,
+            params_json: "{\"bot_id\":\"bot-a1-ask\",\"name\":\"BlockAsk\",\"engine\":\"claude\",\"worker_clis_json\":\"[]\",\"permission\":\"ask\"}",
+        })?
+        assert ba.response.ok
+        let ca = daemon.bots.home_chat_id(mut db, "bot-a1-ask")?
+        let rej_a = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "wa1a",
+            method: protocol.METHOD_WORKER_LAUNCH,
+            params_json: "{\"worker_id\":\"wrk-a1-a\",\"bot_id\":\"bot-a1-ask\",\"chat_id\":\"$ca\",\"title\":\"Blocked\",\"repo_path\":${std.json.encode(repo_dir)}}",
+        })?
+        assert !rej_a.response.ok
+        assert rej_a.response.error_code == .Some(protocol.ERR_INVALID_WORKER_INPUT)
+
+        let w_rows = db.query("SELECT COUNT(*) FROM workers")?
+        assert daemon.storage.cell_u64(w_rows, 0, 0) == 0
+        let a_rows = db.query("SELECT COUNT(*) FROM approvals")?
+        assert daemon.storage.cell_u64(a_rows, 0, 0) == 0
+        assert !std.sys.Fs.exists("${daemon.workers.worktrees_dir(paths)}/wrk-a1-f")?
+        assert !std.sys.Fs.exists("${daemon.workers.worktrees_dir(paths)}/wrk-a1-a")?
+    }
+}
+
+test "worker.launch resolves the git repo from ticket.project and isolates a repo-less scratch dir" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-repo-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let repo_dir = "${tmp.path()}/ticket-repo"
+        daemon.storage.make_private_dir(repo_dir)?
+        let gi = std.sys.command("git")
+        std.sys.arg(mut gi, "-C"); std.sys.arg(mut gi, repo_dir); std.sys.arg(mut gi, "init"); std.sys.arg(mut gi, "-q")
+        let _ = std.sys.Process.run_status(gi)?
+        let gc1 = std.sys.command("git")
+        std.sys.arg(mut gc1, "-C"); std.sys.arg(mut gc1, repo_dir); std.sys.arg(mut gc1, "config"); std.sys.arg(mut gc1, "user.email"); std.sys.arg(mut gc1, "t@e.com")
+        let _ = std.sys.Process.run_status(gc1)?
+        let gc2 = std.sys.command("git")
+        std.sys.arg(mut gc2, "-C"); std.sys.arg(mut gc2, repo_dir); std.sys.arg(mut gc2, "config"); std.sys.arg(mut gc2, "user.name"); std.sys.arg(mut gc2, "T")
+        let _ = std.sys.Process.run_status(gc2)?
+        daemon.storage.write_private_atomic("$repo_dir/README.md", "ok\n")?
+        let ga = std.sys.command("git")
+        std.sys.arg(mut ga, "-C"); std.sys.arg(mut ga, repo_dir); std.sys.arg(mut ga, "add"); std.sys.arg(mut ga, ".")
+        let _ = std.sys.Process.run_status(ga)?
+        let gcm = std.sys.command("git")
+        std.sys.arg(mut gcm, "-C"); std.sys.arg(mut gcm, repo_dir); std.sys.arg(mut gcm, "commit"); std.sys.arg(mut gcm, "-qm"); std.sys.arg(mut gcm, "init")
+        let _ = std.sys.Process.run_status(gcm)?
+
+        let b = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "bh4",
+            method: protocol.METHOD_BOT_CREATE,
+            params_json: "{\"bot_id\":\"bot-h4\",\"name\":\"IsoBot\",\"permission\":\"full\"}",
+        })?
+        assert b.response.ok
+        let chat_id = daemon.bots.home_chat_id(mut db, "bot-h4")?
+        let bot = daemon.bots.get_bot(mut db, "bot-h4")?
+
+        let tc = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "th4",
+            method: protocol.METHOD_TICKET_CREATE,
+            params_json: "{\"ticket_id\":\"tkt-h4\",\"bot_id\":\"bot-h4\",\"chat_id\":\"$chat_id\",\"title\":\"Fix bug\",\"project\":${std.json.encode(repo_dir)}}",
+        })?
+        assert tc.response.ok
+
+        let wl = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "wh4",
+            method: protocol.METHOD_WORKER_LAUNCH,
+            params_json: "{\"worker_id\":\"wrk-h4-tkt\",\"bot_id\":\"bot-h4\",\"chat_id\":\"$chat_id\",\"ticket_id\":\"tkt-h4\",\"title\":\"Auto repo\"}",
+        })?
+        assert wl.response.ok
+        let w = daemon.workers.get_worker(mut db, "wrk-h4-tkt")?
+        assert w.repo_path == repo_dir
+        assert !w.worktree_path.is_empty()
+        assert std.sys.Fs.exists(w.worktree_path)?
+
+        // Repo-less worker scratch directory must be isolated under run_dir/worker-cwd and never bot.home_dir.
+        let scratch = daemon.workers.ensure_isolated_worker_scratch_dir(paths, "wrk-h4-scratch")?
+        assert scratch.contains("/worker-cwd/wrk-h4-scratch")
+        assert scratch != bot.home_dir
+        assert std.sys.Fs.exists(scratch)?
+    }
+}
+
+test "ticket.pr_proof and ticket.pr_merge enforce the Ask/Full gate and strict repo validation" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-pr-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-05-01T10:00:00Z"
+        let b_ask = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-ask-pr"),
+            name: "AskPr",
+            permission: "ask",
+        }, now)?
+        let b_full = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-full-pr"),
+            name: "FullPr",
+            permission: "full",
+        }, now)?
+        let t_ask = daemon.tickets.create_ticket(mut db, daemon.tickets.CreateTicketParams {
+            ticket_id: .Some("tkt-ask-pr"),
+            bot_id: b_ask.bot.bot_id,
+            title: "Ask merge",
+            status: "working",
+        }, now)?
+        let t_full = daemon.tickets.create_ticket(mut db, daemon.tickets.CreateTicketParams {
+            ticket_id: .Some("tkt-full-pr"),
+            bot_id: b_full.bot.bot_id,
+            title: "Full merge",
+            status: "working",
+        }, now)?
+
+        // Strict repo validation rejects flag / shell injection over RPC.
+        let bad_flag = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "p1",
+            method: protocol.METHOD_TICKET_PR_PROOF,
+            params_json: "{\"ticket_id\":\"tkt-full-pr\",\"repo\":\"-flag/x\",\"number\":1}",
+        })?
+        assert !bad_flag.response.ok
+        assert (bad_flag.response.error_code ?? "") == "InvalidTicketInputError"
+
+        let bad_inj = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "p2",
+            method: protocol.METHOD_TICKET_PR_MERGE,
+            params_json: "{\"ticket_id\":\"tkt-full-pr\",\"repo\":\"acme/app;id\",\"number\":1,\"method\":\"squash\"}",
+        })?
+        assert !bad_inj.response.ok
+        assert (bad_inj.response.error_code ?? "") == "InvalidTicketInputError"
+
+        // Deterministic PR proof via injected snapshot.
+        let proof = daemon.tickets.pr_proof_with_snapshot(mut db, daemon.tickets.PrProofParams {
+            ticket_id: t_full.ticket.ticket_id.clone(),
+            repo: "acme/app",
+            number: 11,
+        }, daemon.tickets.PrSnapshot {
+            repo: "acme/app",
+            number: 11,
+            head_sha: "abc123",
+            state: "OPEN",
+            merged: false,
+            checks_passed: 3,
+            checks_total: 3,
+            url: "https://github.com/acme/app/pull/11",
+            summary: "acme/app#11 [OPEN] checks 3/3",
+        })?
+        assert proof.checks_passed == 3
+        assert proof.head_sha == "abc123"
+
+        // Ask mode: creates pending approval, does NOT invoke merge runner.
+        let merged_ask = daemon.tickets.pr_merge_with_runner(mut db, daemon.tickets.PrMergeParams {
+            ticket_id: t_ask.ticket.ticket_id.clone(),
+            repo: "acme/app",
+            number: 12,
+            method: "squash",
+        }, false, { _r, _n, _m => false }, now)?
+        assert !merged_ask.result.merged
+        assert merged_ask.result.approval_required
+        assert merged_ask.result.approval_id.is_some()
+        assert !merged_ask.result.wake_bot
+
+        // Full mode: merges, marks ticket_prs.merged = 1, wakes bot, NEVER auto-closes ticket!
+        let merged_full = daemon.tickets.pr_merge_with_runner(mut db, daemon.tickets.PrMergeParams {
+            ticket_id: t_full.ticket.ticket_id.clone(),
+            repo: "acme/app",
+            number: 11,
+            method: "squash",
+        }, false, { _r, _n, _m => true }, now)?
+        assert merged_full.result.merged
+        assert !merged_full.result.approval_required
+        assert merged_full.result.wake_bot
+        let prs = daemon.tickets.list_ticket_prs(mut db, t_full.ticket.ticket_id)?
+        assert prs.len() == 1
+        assert prs[0].merged
+        let t_after = daemon.tickets.get_ticket(mut db, t_full.ticket.ticket_id)?
+        assert t_after.status == "working"
+    }
+}
+
+test "ticket.transfer moves the ticket, its open workers and wakes atomically" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-xfer-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-05-01T10:00:00Z"
+        let b1 = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-src"),
+            name: "Src",
+            permission: "full",
+        }, now)?
+        let b2 = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-dst"),
+            name: "Dst",
+            permission: "full",
+        }, now)?
+        let _tkt = daemon.tickets.create_ticket(mut db, daemon.tickets.CreateTicketParams {
+            ticket_id: .Some("tkt-xfer"),
+            bot_id: b1.bot.bot_id.clone(),
+            title: "Transfer me",
+            status: "working",
+        }, now)?
+        let _ = daemon.workers.launch_worker(mut db, paths, daemon.workers.LaunchWorkerParams {
+            worker_id: .Some("wrk-open"),
+            bot_id: b1.bot.bot_id.clone(),
+            chat_id: b1.home_chat_id.clone(),
+            ticket_id: .Some("tkt-xfer"),
+            title: "Open worker",
+        }, now)?
+        let _ = daemon.workers.launch_worker(mut db, paths, daemon.workers.LaunchWorkerParams {
+            worker_id: .Some("wrk-done"),
+            bot_id: b1.bot.bot_id.clone(),
+            chat_id: b1.home_chat_id.clone(),
+            ticket_id: .Some("tkt-xfer"),
+            title: "Done worker",
+        }, now)?
+        let _ = daemon.workers.complete_worker(mut db, daemon.workers.CompleteWorkerParams {
+            worker_id: "wrk-done",
+            status: "done",
+            summary: "finished",
+            now: now.clone(),
+        })?
+        let _ = daemon.wakes.create_wake(mut db, daemon.wakes.CreateWakeParams {
+            wake_id: .Some("wk-xfer"),
+            bot_id: b1.bot.bot_id.clone(),
+            ticket_id: .Some("tkt-xfer"),
+            name: "Ticket wake",
+            kind: "cron",
+            config_json: "{\"expr\":\"0 * * * *\"}",
+        }, now)?
+
+        let resp = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "x1",
+            method: protocol.METHOD_TICKET_TRANSFER,
+            params_json: "{\"ticket_id\":\"tkt-xfer\",\"to_bot_id\":\"bot-dst\"}",
+        })?
+        assert resp.response.ok
+        assert resp.broadcasts.len() == 1
+        assert resp.broadcasts[0].event_type == protocol.EVENT_TICKET_TRANSFERRED
+
+        let t_after = daemon.tickets.get_ticket(mut db, "tkt-xfer")?
+        assert t_after.bot_id == "bot-dst"
+        assert t_after.chat_id == b2.home_chat_id
+
+        let w_open = daemon.workers.get_worker(mut db, "wrk-open")?
+        assert w_open.bot_id == "bot-dst"
+        assert w_open.chat_id == b2.home_chat_id
+
+        // Completed worker also transfers with the ticket so deleting the old bot never drops it.
+        let w_done = daemon.workers.get_worker(mut db, "wrk-done")?
+        assert w_done.bot_id == "bot-dst"
+
+        let wk_after = daemon.wakes.get_wake(mut db, "wk-xfer")?
+        assert wk_after.bot_id == "bot-dst"
+        assert wk_after.chat_id == .Some(b2.home_chat_id)
+
+        // Unknown target bot fails cleanly with BotNotFoundError.
+        let bad = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "x2",
+            method: protocol.METHOD_TICKET_TRANSFER,
+            params_json: "{\"ticket_id\":\"tkt-xfer\",\"to_bot_id\":\"no-such-bot\"}",
+        })?
+        assert !bad.response.ok
+        assert (bad.response.error_code ?? "") == protocol.ERR_BOT_NOT_FOUND
+    }
+}
+
+test "ticket.transfer moves pending approvals to the target bot and its Home Chat" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-xfer-apr-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-05-01T10:00:00Z"
+        let b_src = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("ask-src"),
+            name: "AskSrc",
+            permission: "ask",
+        }, now)?
+        let b_dst = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("full-dst"),
+            name: "FullDst",
+            permission: "full",
+        }, now)?
+        let _ = daemon.tickets.create_ticket(mut db, daemon.tickets.CreateTicketParams {
+            ticket_id: .Some("tkt-apr-xfer"),
+            bot_id: b_src.bot.bot_id.clone(),
+            title: "PR approval transfer",
+            status: "working",
+        }, now)?
+        let pending = daemon.approvals.request_approval(mut db, daemon.approvals.CreateApprovalParams {
+            bot_id: b_src.bot.bot_id.clone(),
+            chat_id: b_src.home_chat_id.clone(),
+            ticket_id: .Some("tkt-apr-xfer"),
+            kind: "pr_merge",
+            payload_json: "{\"ticket_id\":\"tkt-apr-xfer\",\"repo\":\"acme/app\",\"number\":9,\"method\":\"squash\"}",
+        }, now)?
+        let resolved = daemon.approvals.request_approval(mut db, daemon.approvals.CreateApprovalParams {
+            bot_id: b_src.bot.bot_id.clone(),
+            chat_id: b_src.home_chat_id.clone(),
+            ticket_id: .Some("tkt-apr-xfer"),
+            kind: "permission",
+            payload_json: "{\"tool\":\"Read\"}",
+        }, now)?
+        let _ = daemon.approvals.resolve_approval_in_tx(mut db, resolved.approval.approval_id, "{\"decision\":\"allow\"}", now)?
+
+        let resp = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "xa-1",
+            method: protocol.METHOD_TICKET_TRANSFER,
+            params_json: "{\"ticket_id\":\"tkt-apr-xfer\",\"to_bot_id\":\"full-dst\"}",
+        })?
+        assert resp.response.ok
+        let ev_payload = resp.broadcasts[0].payload_json
+        assert ev_payload.contains("\"ticket_id\":\"tkt-apr-xfer\"")
+        assert ev_payload.contains("\"from_bot_id\":\"ask-src\"")
+        assert ev_payload.contains("\"from_chat_id\":\"${b_src.home_chat_id}\"")
+        assert ev_payload.contains("\"to_bot_id\":\"full-dst\"")
+        assert ev_payload.contains("\"to_chat_id\":\"${b_dst.home_chat_id}\"")
+        assert ev_payload.contains("\"moved_workers\":0")
+        assert ev_payload.contains("\"moved_wakes\":0")
+
+        let all_aprs = daemon.approvals.list_approvals(mut db, daemon.approvals.ListApprovalsParams {})?
+        let found_pending = false
+        let found_resolved = false
+        for a in all_aprs {
+            if a.approval_id == pending.approval.approval_id {
+                assert a.bot_id == "full-dst"
+                assert a.chat_id == b_dst.home_chat_id
+                found_pending = true
+            }
+            if a.approval_id == resolved.approval.approval_id {
+                // Already-resolved approval stays on original bot & chat.
+                assert a.bot_id == "ask-src"
+                assert a.chat_id == b_src.home_chat_id
+                found_resolved = true
+            }
+        }
+        assert found_pending
+        assert found_resolved
+    }
+}
+
+test "approval.resolve surfaces a pr_merge failure in a SystemNotice and the response JSON" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-merge-err-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-05-01T10:00:00Z"
+        let b = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("ask-merge-fail"),
+            name: "AskMergeFail",
+            permission: "ask",
+        }, now)?
+        let _ = daemon.tickets.create_ticket(mut db, daemon.tickets.CreateTicketParams {
+            ticket_id: .Some("tkt-merge-fail"),
+            bot_id: b.bot.bot_id.clone(),
+            title: "Merge fails",
+            status: "working",
+        }, now)?
+        // Invalid repo slug forces pr_merge to fail deterministically without hitting GitHub.
+        let apr = daemon.approvals.request_approval(mut db, daemon.approvals.CreateApprovalParams {
+            bot_id: b.bot.bot_id.clone(),
+            chat_id: b.home_chat_id.clone(),
+            ticket_id: .Some("tkt-merge-fail"),
+            kind: "pr_merge",
+            payload_json: "{\"ticket_id\":\"tkt-merge-fail\",\"repo\":\"bad;repo\",\"number\":1,\"method\":\"squash\"}",
+        }, now)?
+        let resp = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "mf-1",
+            method: protocol.METHOD_APPROVAL_RESOLVE,
+            params_json: "{\"approval_id\":\"${apr.approval.approval_id}\",\"decision_json\":\"{\\\"decision\\\":\\\"allow\\\"}\"}",
+        })?
+        assert resp.response.ok
+        assert resp.response.result_json.contains("\"delivered\":false")
+        assert resp.response.result_json.contains("\"merge_error\":")
+        let blocks = daemon.chats.list_blocks(mut db, b.home_chat_id, 0, 50)?
+        assert blocks.len() == 1
+        assert blocks[0].kind == "SystemNotice"
+        assert blocks[0].payload_json.contains("\"error\":true")
+        assert blocks[0].payload_json.contains("PR merge failed:")
+    }
+}
+
+test "a paused bot rejects ticket.start and worker.retry, and hello includes terminals" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-paused-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-31T10:00:00Z"
+        let b = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-p"),
+            name: "PausedBot",
+            permission: "ask",
+        }, now)?
+        let _ = daemon.tickets.create_ticket(mut db, daemon.tickets.CreateTicketParams {
+            ticket_id: .Some("tkt-p"),
+            bot_id: b.bot.bot_id.clone(),
+            title: "Paused ticket",
+            status: "todo",
+        }, now)?
+        let _ = daemon.workers.launch_worker(mut db, paths, daemon.workers.LaunchWorkerParams {
+            worker_id: .Some("wrk-p"),
+            bot_id: b.bot.bot_id.clone(),
+            chat_id: b.home_chat_id.clone(),
+            title: "Failed worker",
+        }, now)?
+        let _ = daemon.workers.complete_worker(mut db, daemon.workers.CompleteWorkerParams {
+            worker_id: "wrk-p",
+            status: "failed",
+            summary: "boom",
+            now: now.clone(),
+        })?
+        let _ = daemon.bots.set_paused(mut db, b.bot.bot_id, true, now)?
+
+        let ts = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "ts-1",
+            method: protocol.METHOD_TICKET_START,
+            params_json: "{\"ticket_id\":\"tkt-p\"}",
+        })?
+        assert !ts.response.ok
+        assert (ts.response.error_code ?? "") == protocol.ERR_INVALID_BOT_INPUT
+
+        let wr = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "wr-1",
+            method: protocol.METHOD_WORKER_RETRY,
+            params_json: "{\"worker_id\":\"wrk-p\"}",
+        })?
+        assert !wr.response.ok
+        assert (wr.response.error_code ?? "") == protocol.ERR_INVALID_BOT_INPUT
+
+        // system.hello carries provided live terminals JSON in its Snapshot followup.
+        let hello = dispatch_system_hello_with_terminals(
+            mut db,
+            "test-mac",
+            "/usr/bin:/bin",
+            "[{\"terminal_id\":\"term-1\",\"alive\":true}]",
+            protocol.RpcRequest {
+                id: "h-1",
+                method: protocol.METHOD_SYSTEM_HELLO,
+                params_json: "{\"protocol_version\":${protocol.PROTOCOL_VERSION},\"client_id\":\"desktop-1\",\"since_seq\":0}",
+            },
+        )?
+        assert hello.response.ok
+        assert hello.followups.len() == 1
+        let dec = protocol.FrameDecoder.new()
+        dec.push(hello.followups[0].view_of())
+        let .Some(snap_frame) = dec.next()? else { assert false; return }
+        let decoded = protocol.decode_json_frame<protocol.Snapshot>(snap_frame)?
+        assert decoded.terminals_json.contains("term-1")
+    }
+}
+
+test "a ToolCallBlock coalesces in place and pr_merge forwards expected_head_sha" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-tc-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer stop_all_engines(mut state, move children, mut poll)
+
+        let b = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-tc"),
+            name: "ToolBot",
+            permission: "ask",
+        }, "2026-12-31T10:00:00Z")?
+        let chat_id = b.home_chat_id.clone()
+        state.engines.insert(chat_id.clone(), ActiveEngine {
+            chat_id: chat_id.clone(),
+            bot_id: b.bot.bot_id.clone(),
+            engine: "claude",
+            permission: "ask",
+            poll_token: 100_206,
+            turn_active: true,
+        })
+
+        // Start tool call + Claude tool_result (empty name/detail) -> single updated row, not two!
+        apply_engine_event(mut state, mut children, mut db, mut poll, chat_id, daemon.engines.EngineEvent.ToolCallBlock {
+            id: "tu-42",
+            name: "Read",
+            detail: "src/main.blood",
+            failed: false,
+            finished: false,
+        })?
+        apply_engine_event(mut state, mut children, mut db, mut poll, chat_id, daemon.engines.EngineEvent.ToolCallBlock {
+            id: "tu-42",
+            name: "",
+            detail: "",
+            failed: false,
+            finished: true,
+        })?
+        let blocks = daemon.chats.list_blocks(mut db, chat_id, 0, 50)?
+        assert blocks.len() == 1
+        assert blocks[0].kind == "ToolCall"
+        assert blocks[0].payload_json.contains("\"name\":\"Read\"")
+        assert blocks[0].payload_json.contains("\"detail\":\"src/main.blood\"")
+        assert blocks[0].payload_json.contains("\"finished\":true")
+
+        // TurnDone MUST NOT persist a `turn_done` row in SQLite `blocks`.
+        apply_engine_event(mut state, mut children, mut db, mut poll, chat_id, daemon.engines.EngineEvent.TurnDone {
+            failed: false,
+            interrupted: false,
+            message: "",
+        })?
+        let blocks_after = daemon.chats.list_blocks(mut db, chat_id, 0, 50)?
+        assert blocks_after.len() == 1
+
+        // pr_merge approval payload with expected_head_sha is extracted cleanly.
+        let sha_val = extract_json_str("{\"ticket_id\":\"t1\",\"repo\":\"a/b\",\"number\":1,\"method\":\"squash\",\"expected_head_sha\":\"deadbeef1234\"}", "expected_head_sha")
+        assert sha_val == .Some("deadbeef1234")
+    }
+}
+
+test "ticket.close over handle_frame broadcasts ticket.closed and worker.stopped" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-tclose-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        let terminals: Vec<daemon.terminals.OwnerTerminal> = Vec.new_linear()
+        defer {
+            stop_all_terminals(mut state, move terminals, mut poll)
+            stop_all_engines(mut state, move children, mut poll)
+        }
+
+        let b = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-tc-live"),
+            name: "CloseBot",
+            permission: "ask",
+        }, "2026-12-31T10:00:00Z")?
+        let _ = daemon.tickets.create_ticket(mut db, daemon.tickets.CreateTicketParams {
+            ticket_id: .Some("tkt-tc-live"),
+            bot_id: b.bot.bot_id.clone(),
+            title: "Close broadcast test",
+            status: "working",
+        }, "2026-12-31T10:00:00Z")?
+        let _ = daemon.workers.launch_worker(mut db, paths, daemon.workers.LaunchWorkerParams {
+            worker_id: .Some("wrk-tc-live"),
+            bot_id: b.bot.bot_id.clone(),
+            chat_id: b.home_chat_id.clone(),
+            ticket_id: .Some("tkt-tc-live"),
+            title: "Active close worker",
+        }, "2026-12-31T10:00:01Z")?
+
+        let (sv_a, sv_b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move sv_b)
+        let cli_fd = std.os.into_raw(move sv_a)
+        defer std.sys.Net.close_quiet(std.os.from_raw(cli_fd))
+        let tmp_a = std.os.from_raw(cli_fd)
+        let _ = try { std.sys.Net.set_nonblocking(tmp_a, true)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = std.os.into_raw(move tmp_a)
+        std.sys.Net.set_nonblocking(sv_b, true)?
+        state.clients.insert(cli_fd, Client { fd: cli_fd, greeted: true, client_id: "desktop-test" })
+
+        let req_bytes = protocol.encode_json_frame<protocol.RpcRequest>(protocol.RpcRequest {
+            id: "tc-1",
+            method: protocol.METHOD_TICKET_CLOSE,
+            params_json: "{\"ticket_id\":\"tkt-tc-live\",\"stop_workers\":true,\"delete_worktrees\":false,\"close_note\":\"done\"}",
+        })?
+        let fdec = protocol.FrameDecoder.new()
+        fdec.push(req_bytes.view_of())
+        let .Some(req_frame) = fdec.next()? else { assert false; return }
+
+        let should_stop = handle_frame(mut state, mut children, mut terminals, mut db, mut poll, cli_fd, req_frame)
+        assert !should_stop
+
+        // Drain all frames sent to the client socket.
+        let dec = protocol.FrameDecoder.new()
+        let buf = std.bytes.Bytes.with_capacity(16384)
+        let _ = try {
+            let n = std.sys.Net.recv_upto(sv_b, mut buf, 16384)?
+            if n > 0 { dec.push(buf.view_of()) }
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        let saw_ok = false
+        let saw_worker_stopped = false
+        let saw_ticket_closed = false
+        while true {
+            let f_opt = dec.next() catch { protocol.InvalidFrameError { .. } => .None }
+            let .Some(f) = f_opt else { break }
+            if f.kind != .ControlJson { continue }
+            let text = std.text.from_utf8_lossy(f.payload.view_of())
+            if text.contains("\"id\":\"tc-1\"") && text.contains("\"ok\":true") {
+                saw_ok = true
+            }
+            if text.contains(protocol.EVENT_WORKER_STOPPED) {
+                saw_worker_stopped = true
+            }
+            if text.contains(protocol.EVENT_TICKET_CLOSED) {
+                saw_ticket_closed = true
+            }
+        }
+        let _ = state.clients.remove(cli_fd)
+        assert saw_ok
+        assert saw_worker_stopped
+        assert saw_ticket_closed
+    }
+}
+
+test "chat.delete reassigns an active worker engine to the Home Chat instead of killing it" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-cdel-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer stop_all_engines(mut state, move children, mut poll)
+
+        let b = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-cdel"),
+            name: "ChatDelBot",
+            permission: "ask",
+        }, "2026-12-31T10:00:00Z")?
+        let side = daemon.chats.create_chat(mut db, daemon.chats.CreateChatParams {
+            chat_id: .Some("chat-side"),
+            bot_id: b.bot.bot_id.clone(),
+            title: "Side chat",
+        }, "2026-12-31T10:00:00Z")?
+        let _ = daemon.workers.launch_worker(mut db, paths, daemon.workers.LaunchWorkerParams {
+            worker_id: .Some("wrk-keep-alive"),
+            bot_id: b.bot.bot_id.clone(),
+            chat_id: side.chat.chat_id.clone(),
+            title: "Reassigned worker",
+        }, "2026-12-31T10:00:01Z")?
+
+        state.engine_by_token.insert(100_301, side.chat.chat_id.clone())
+        state.engines.insert(side.chat.chat_id.clone(), ActiveEngine {
+            chat_id: side.chat.chat_id.clone(),
+            bot_id: b.bot.bot_id.clone(),
+            engine: "claude",
+            permission: "ask",
+            poll_token: 100_301,
+        })
+        let wkey = worker_engine_key("wrk-keep-alive")
+        state.engine_by_token.insert(100_302, wkey.clone())
+        state.engines.insert(wkey.clone(), ActiveEngine {
+            chat_id: side.chat.chat_id.clone(),
+            bot_id: b.bot.bot_id.clone(),
+            worker_id: .Some("wrk-keep-alive"),
+            engine: "claude",
+            permission: "ask",
+            poll_token: 100_302,
+            turn_active: true,
+        })
+
+        let del = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "cd-1",
+            method: protocol.METHOD_CHAT_DELETE,
+            params_json: "{\"chat_id\":\"chat-side\"}",
+        })?
+        assert del.response.ok
+        execute_engine_action(mut state, mut children, mut db, mut poll, del.action)?
+
+        // Side chat's own engine is evicted, while the reassigned worker stays alive pointing at Home Chat!
+        assert state.engines.get_view("chat-side").is_none()
+        let .Some(weng) = state.engines.get_view(wkey) else { assert false; return }
+        assert weng.chat_id == b.home_chat_id
+        let wrow = daemon.workers.get_worker(mut db, "wrk-keep-alive")?
+        assert wrow.status == "working"
+        assert wrow.chat_id == b.home_chat_id
+    }
+}
+
+test "a busy worker drains a queued worker.send instruction on TurnDone before closing" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-send-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer stop_all_engines(mut state, move children, mut poll)
+        let now = "2026-12-31T12:05:00Z"
+
+        let b = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-h5"),
+            name: "WorkerQueueBot",
+            permission: "full",
+        }, now)?
+        let w = daemon.workers.launch_worker(mut db, paths, daemon.workers.LaunchWorkerParams {
+            worker_id: .Some("wrk-h5"),
+            bot_id: "bot-h5",
+            chat_id: b.home_chat_id.clone(),
+            title: "Busy worker",
+        }, now)?.worker
+
+        let out_file = "${paths.run_dir()}/worker-h5-stdin.jsonl"
+        let fifo = "${paths.run_dir()}/worker-h5.fifo"
+        let cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "IFS= read -r line; printf '%s\\n' \"$$line\" >> '$out_file'; sleep 0.3")
+        let wkey = worker_engine_key("wrk-h5")
+        let proc = daemon.engines.spawn_child(mut poll, wkey, 100_602, cmd, fifo)?
+        children.push_linear(move proc)
+        state.engine_by_token.insert(100_602, wkey.clone())
+        state.engines.insert(wkey.clone(), ActiveEngine {
+            chat_id: b.home_chat_id.clone(),
+            bot_id: "bot-h5",
+            worker_id: .Some("wrk-h5"),
+            engine: "claude",
+            permission: "full",
+            poll_token: 100_602,
+            turn_active: true,
+        })
+
+        // Queue a follow-up while turn 1 is still active.
+        start_or_send_worker_engine(mut state, mut children, mut db, mut poll, w, "FOLLOW_UP_INSTRUCTION")?
+        match state.engines.get_view(wkey) {
+            .Some(eng) => assert eng.queued_prompts.len() == 1
+            .None => assert false
+        }
+
+        // Turn 1 finishes -> MUST drain FOLLOW_UP_INSTRUCTION and keep worker alive & 'working'!
+        apply_engine_event(mut state, mut children, mut db, mut poll, wkey, daemon.engines.EngineEvent.TurnDone {
+            failed: false,
+            interrupted: false,
+            message: "",
+        })?
+        assert daemon.workers.get_worker(mut db, "wrk-h5")?.status == "working"
+        assert state.engines.get_view(wkey).is_some()
+        match state.engines.get_view(wkey) {
+            .Some(eng) => {
+                assert eng.queued_prompts.is_empty()
+                assert eng.turn_active
+            }
+            .None => assert false
+        }
+
+        // Wait briefly for child to write stdin line.
+        let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+        for _ in 0..20 {
+            if std.sys.Fs.exists(out_file)? {
+                let txt = std.sys.Fs.read_text(out_file)?
+                if txt.contains("FOLLOW_UP_INSTRUCTION") {
+                    break
+                }
+            }
+            let _ = try {
+                let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(25_000_000))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+        assert std.sys.Fs.exists(out_file)?
+        assert std.sys.Fs.read_text(out_file)?.contains("FOLLOW_UP_INSTRUCTION")
+
+        // Turn 2 finishes with empty queue -> NOW worker finalizes to 'done'.
+        apply_engine_event(mut state, mut children, mut db, mut poll, wkey, daemon.engines.EngineEvent.TurnDone {
+            failed: false,
+            interrupted: false,
+            message: "",
+        })?
+        assert daemon.workers.get_worker(mut db, "wrk-h5")?.status == "done"
+        assert state.engines.get_view(wkey).is_none()
+    }
+}
+
+test "a non-blocking pr_watch probe hydrates the cursor, evaluates the poll and cleans up children" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-prob-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer stop_all_engines(mut state, move children, mut poll)
+        let now = "2026-12-31T12:20:00Z"
+
+        let bin_dir = "${tmp.path()}/bin"
+        daemon.storage.make_private_dir(bin_dir)?
+        let fake_gh = "$bin_dir/gh"
+        daemon.storage.write_private_atomic(
+            fake_gh,
+            "#!/bin/sh\nprintf '%s\\n' '{\"headRefOid\":\"sha-111\",\"headRefName\":\"feat/c3\",\"author\":{\"login\":\"octocat\"},\"statusCheckRollup\":[],\"reviews\":[],\"comments\":[],\"state\":\"OPEN\",\"mergedAt\":null,\"url\":\"https://github.com/acme/app/pull/7\"}'\n",
+        )?
+        let ch = std.sys.command("chmod")
+        std.sys.arg(mut ch, "+x"); std.sys.arg(mut ch, fake_gh)
+        let _ = std.sys.Process.run_status(ch)?
+        state.effective_path = "$bin_dir:/usr/bin:/bin"
+
+        let _b = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-c3"),
+            name: "PrWatchBot",
+            permission: "full",
+            paused: false,
+        }, now)?
+        let wk = daemon.wakes.create_wake(mut db, daemon.wakes.CreateWakeParams {
+            wake_id: .Some("wk-c3"),
+            bot_id: "bot-c3",
+            name: "Watch PR 7",
+            kind: "pr_watch",
+            config_json: "{\"repo\":\"acme/app\",\"number\":7}",
+        }, now)?.wake
+        let target = daemon.wakes.parse_pr_watch_target(wk.config_json)?
+
+        let started = start_pr_watch_probe(mut state, mut children, mut db, mut poll, "wk-c3", target, true, now)?
+        assert started
+        assert state.pr_watch_probes.len() == 1
+        assert state.pr_watch_by_token.len() == 1
+
+        let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+        for _ in 0..40 {
+            let _ = try {
+                let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(50_000_000))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            let _ = tick_pr_watch_probes(mut state, mut children, mut db, mut poll)?
+            if state.pr_watch_probes.is_empty() {
+                break
+            }
+        }
+        assert state.pr_watch_probes.is_empty()
+        assert state.pr_watch_by_token.is_empty()
+        assert children.is_empty_linear()
+        let wk_after = daemon.wakes.get_wake(mut db, "wk-c3")?
+        assert wk_after.cursor_json.contains("sha-111")
+        assert wk_after.status == "active"
+        assert wk_after.last_note == "Watching"
+    }
+}
+
+test "a finished pr_watch probe ignores paused and completed wakes without clobbering their status" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-prw-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer stop_all_engines(mut state, move children, mut poll)
+        let now = "2026-12-31T13:12:00Z"
+
+        let _b = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-prw"),
+            name: "PrwBot",
+            permission: "full",
+            paused: false,
+        }, now)?
+        let _wk = daemon.wakes.create_wake(mut db, daemon.wakes.CreateWakeParams {
+            wake_id: .Some("wk-prw-paused"),
+            bot_id: "bot-prw",
+            name: "Paused PR",
+            kind: "pr_watch",
+            config_json: "{\"repo\":\"acme/app\",\"number\":9}",
+        }, now)?.wake
+        daemon.wakes.set_wake_poll_status(mut db, "wk-prw-paused", "paused", "Ticket closed")?
+        let target = daemon.wakes.parse_pr_watch_target("{\"repo\":\"acme/app\",\"number\":9}")?
+
+        let probe = ActivePrWatchProbe {
+            wake_id: "wk-prw-paused",
+            key: "prw:wk-prw-paused",
+            target,
+            poll_token: 300_001,
+            is_initial_hydrate: false,
+            stdout_buf: "{\"headRefOid\":\"sha-new\",\"headRefName\":\"feat\",\"author\":{\"login\":\"octocat\"},\"statusCheckRollup\":[],\"reviews\":[],\"comments\":[],\"state\":\"OPEN\",\"mergedAt\":null,\"url\":\"https://github.com/acme/app/pull/9\"}\n",
+            started_ns: 0,
+            deadline_ns: 1,
+            fifo_path: "",
+        }
+        complete_pr_watch_probe(mut state, mut children, mut db, mut poll, probe, .Some(0), false)?
+        let after = daemon.wakes.get_wake(mut db, "wk-prw-paused")?
+        assert after.status == "paused"
+        assert after.last_note == "Ticket closed"
+        assert daemon.storage.count_events_for_entity(mut db, protocol.EVENT_WAKE_FIRED, "wk-prw-paused")? == 0
+    }
+}
+
+test "a worker whose engine command cannot be built is finalized as failed" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-wcmd-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer stop_all_engines(mut state, move children, mut poll)
+        let now = "2026-12-31T13:13:00Z"
+
+        let bin_dir = "${tmp.path()}/bin"
+        daemon.storage.make_private_dir(bin_dir)?
+        let fake_cli = "$bin_dir/codex"
+        daemon.storage.write_private_atomic(fake_cli, "#!/bin/sh\nexit 0\n")?
+        let ch = std.sys.command("chmod")
+        std.sys.arg(mut ch, "+x"); std.sys.arg(mut ch, fake_cli)
+        let _ = std.sys.Process.run_status(ch)?
+        state.effective_path = "$bin_dir:/usr/bin:/bin"
+
+        let bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-wcmd"),
+            name: "CmdFailBot",
+            engine: "codex",
+            permission: "full",
+            paused: false,
+        }, now)?
+        let launched = daemon.workers.launch_worker(mut db, paths, daemon.workers.LaunchWorkerParams {
+            worker_id: .Some("w-cmd-fail"),
+            bot_id: "bot-wcmd",
+            chat_id: bot.home_chat_id.clone(),
+            title: "CmdFail",
+            engine: "codex",
+        }, now)?
+        // Tamper worker.engine to an unsupported value in memory? No, resolve_worker_engine runs before build_engine_command;
+        // verify start_or_send_worker_engine finalizes via bad worker engine rejection.
+        let bad_worker = launched.worker.clone()
+        bad_worker.engine = "bogus-cli"
+        start_or_send_worker_engine(mut state, mut children, mut db, mut poll, bad_worker, "hello")?
+        let after = daemon.workers.get_worker(mut db, "w-cmd-fail")?
+        assert after.status == "failed"
+    }
+}
+
+test "ticket.transfer withdraws stale pending worker_launch approvals" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-xfer-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let state = ServerState.new(paths, "test-mac")?
+        let now = "2026-12-31T14:15:00Z"
+
+        let b1 = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-xfer-source"),
+            name: "Source",
+            permission: "ask",
+        }, now)?
+        let _b2 = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-xfer-target"),
+            name: "Target",
+            permission: "full",
+        }, now)?
+        let tkt = daemon.tickets.create_ticket(mut db, daemon.tickets.CreateTicketParams {
+            ticket_id: .Some("tkt-xfer"),
+            bot_id: "bot-xfer-source",
+            chat_id: .Some(b1.home_chat_id.clone()),
+            title: "Transfer with pending launch",
+        }, now)?.ticket
+        let _apr = daemon.approvals.request_approval(mut db, daemon.approvals.CreateApprovalParams {
+            approval_id: .Some("apr-xfer-wl"),
+            bot_id: "bot-xfer-source",
+            chat_id: b1.home_chat_id.clone(),
+            ticket_id: .Some(tkt.ticket_id.clone()),
+            kind: "worker_launch",
+            payload_json: "{\"bot_id\":\"bot-xfer-source\",\"chat_id\":\"${b1.home_chat_id}\",\"title\":\"stale\"}",
+        }, now)?
+
+        let xfer = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "r-xfer",
+            method: protocol.METHOD_TICKET_TRANSFER,
+            params_json: "{\"ticket_id\":\"tkt-xfer\",\"to_bot_id\":\"bot-xfer-target\"}",
+        })?
+        assert xfer.response.ok
+        assert daemon.storage.cell_text(db.query("SELECT status FROM approvals WHERE approval_id = 'apr-xfer-wl'")?, 0, 0) == "withdrawn"
+        let saw_resolved = false
+        let prev_seq: u64 = 0
+        for ev in xfer.broadcasts {
+            assert ev.seq > prev_seq
+            prev_seq = ev.seq
+            if ev.event_type == protocol.EVENT_APPROVAL_RESOLVED && ev.entity_id == "apr-xfer-wl" {
+                saw_resolved = true
+            }
+        }
+        assert saw_resolved
+        assert xfer.broadcasts.len() == 2
+        assert xfer.broadcasts[0].event_type == protocol.EVENT_APPROVAL_RESOLVED
+        assert xfer.broadcasts[1].event_type == protocol.EVENT_TICKET_TRANSFERRED
+    }
+}
+
+test "a blind review launch checks out subject_sha, uses the blind prompt and redacts ticket.get" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-br-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let state = ServerState.new(paths, "test-mac")?
+        let now = "2026-12-31T15:15:00Z"
+        let repo = "${tmp.path()}/repo"
+        let (base_sha, subject_sha) = init_repo_with_two_commits(repo)?
+
+        let b1 = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-br1"),
+            name: "ReviewerBot",
+            engine: "claude",
+            permission: "full",
+        }, now)?
+        let _b2 = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-br2"),
+            name: "OtherBot",
+            engine: "claude",
+            permission: "full",
+        }, now)?
+        let _tkt = daemon.tickets.create_ticket(mut db, daemon.tickets.CreateTicketParams {
+            ticket_id: .Some("tkt-br"),
+            bot_id: "bot-br1",
+            chat_id: .Some(b1.home_chat_id.clone()),
+            title: "Fix auth",
+            brief: "Prevent bypass.",
+            project: repo.clone(),
+        }, now)?.ticket
+        let _ = daemon.tickets.update_ticket(mut db, daemon.tickets.UpdateTicketParams {
+            ticket_id: "tkt-br",
+            report: .Some("IMPLEMENTER SECRET CONCLUSION: all good"),
+        }, now)?
+        let _ = daemon.tickets.comment_ticket(mut db, daemon.tickets.CommentTicketParams {
+            ticket_id: "tkt-br",
+            body: "IMPLEMENTER COMMENT: trust me",
+        }, now)?
+
+        // Source implementer worker on same bot/ticket
+        let src = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "br-src",
+            method: protocol.METHOD_WORKER_LAUNCH,
+            params_json: "{\"worker_id\":\"wrk-src\",\"bot_id\":\"bot-br1\",\"chat_id\":\"${b1.home_chat_id}\",\"ticket_id\":\"tkt-br\",\"title\":\"Impl\",\"repo_path\":\"$repo\"}",
+        })?
+        assert src.response.ok
+
+        // Cross-bot source_worker_id rejected
+        let cross_bot = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "br-bad-bot",
+            method: protocol.METHOD_WORKER_LAUNCH,
+            params_json: "{\"worker_id\":\"wrk-bad\",\"bot_id\":\"bot-br2\",\"chat_id\":\"${_b2.home_chat_id}\",\"title\":\"Bad\",\"repo_path\":\"$repo\",\"review_target\":{\"source_worker_id\":\"wrk-src\",\"base_sha\":\"$base_sha\",\"subject_sha\":\"$subject_sha\"}}",
+        })?
+        assert !cross_bot.response.ok
+        assert cross_bot.response.error_code == .Some(protocol.ERR_INVALID_WORKER_INPUT)
+
+        // Valid blind review launch
+        let br_res = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "br-ok",
+            method: protocol.METHOD_WORKER_LAUNCH,
+            params_json: "{\"worker_id\":\"wrk-br\",\"bot_id\":\"bot-br1\",\"chat_id\":\"${b1.home_chat_id}\",\"ticket_id\":\"tkt-br\",\"title\":\"Blind Review\",\"repo_path\":\"$repo\",\"review_target\":{\"source_worker_id\":\"wrk-src\",\"base_sha\":\"$base_sha\",\"subject_sha\":\"$subject_sha\"}}",
+        })?
+        assert br_res.response.ok
+        let br = daemon.workers.get_worker(mut db, "wrk-br")?
+        assert br.context_mode == "blind_review"
+        assert br.base_sha == base_sha
+        assert br.subject_sha == subject_sha
+        let checked_out = git_output(br.worktree_path, ["rev-parse", "HEAD"])?
+        assert checked_out == subject_sha
+
+        // Blind review prompt excludes implementer summary and worktree-edit wording
+        let bot = daemon.bots.get_bot(mut db, "bot-br1")?
+        let prep = prepare_worker_prompt_and_skills(mut db, bot, br)?
+        assert prep.fail_reason.is_none()
+        assert prep.system_prompt.contains("independent blind code review")
+        assert prep.system_prompt.contains("$base_sha..$subject_sha")
+        assert !prep.system_prompt.contains("IMPLEMENTER SECRET CONCLUSION")
+
+        // ticket.get with blind_review_worker_id omits report, comments, workers, history
+        let br_get = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "br-tget",
+            method: protocol.METHOD_TICKET_GET,
+            params_json: "{\"ticket_id\":\"tkt-br\",\"blind_review_worker_id\":\"wrk-br\"}",
+        })?
+        assert br_get.response.ok
+        assert br_get.response.result_json.contains("Fix auth")
+        assert br_get.response.result_json.contains("Prevent bypass.")
+        assert !br_get.response.result_json.contains("IMPLEMENTER SECRET CONCLUSION")
+        assert !br_get.response.result_json.contains("IMPLEMENTER COMMENT")
+        assert br_get.response.result_json.contains("\"comments\":[]")
+        assert br_get.response.result_json.contains("\"workers\":[]")
+        assert br_get.response.result_json.contains("\"history\":[]")
+
+        // Non-blind worker rejected when passed as blind_review_worker_id
+        let bad_get = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "br-tget-bad",
+            method: protocol.METHOD_TICKET_GET,
+            params_json: "{\"ticket_id\":\"tkt-br\",\"blind_review_worker_id\":\"wrk-src\"}",
+        })?
+        assert !bad_get.response.ok
+        assert bad_get.response.error_code == .Some(protocol.ERR_INVALID_TICKET_INPUT)
+    }
+}
+
+test "an Ask-gated blind review keeps profile, stage and review_target, blocks a retry_of_worker_id spoof and clamps on a live downgrade" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-brask-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let state = ServerState.new(paths, "test-mac")?
+        let repo_dir = "${std.r#test.TempDir.path(tmp)}/repo-gap"
+        let (base_sha, _) = init_repo_with_two_commits(repo_dir)?
+        let now = "2026-12-31T15:20:00Z"
+
+        let bot_res = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-gap"),
+            name: "GapBot",
+            engine: "claude",
+            permission: "full",
+        }, now)?
+        let chat_id = bot_res.home_chat_id.clone()
+        let _t = daemon.tickets.create_ticket(mut db, daemon.tickets.CreateTicketParams {
+            ticket_id: .Some("tkt-gap"),
+            bot_id: "bot-gap",
+            chat_id: .Some(chat_id.clone()),
+            title: "Audit gap test",
+            brief: "Verify approval round-trip.",
+            project: repo_dir.clone(),
+        }, now)?
+        let _st = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "gap-st",
+            method: protocol.METHOD_TICKET_STAGES_SET,
+            params_json: "{\"ticket_id\":\"tkt-gap\",\"stages\":[{\"stage_id\":\"rev\",\"name\":\"Review\"}]}",
+        })?
+        assert _st.response.ok
+
+        let _prof = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "gap-prof",
+            method: protocol.METHOD_WORKER_PROFILE_CREATE,
+            params_json: "{\"profile_id\":\"prf-rev-gap\",\"bot_id\":\"bot-gap\",\"name\":\"Reviewer\",\"engine\":\"claude\",\"permission\":\"full\"}",
+        })?
+        assert _prof.response.ok
+
+        // Launch implementer while bot is Full
+        let impl_res = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "gap-impl",
+            method: protocol.METHOD_WORKER_LAUNCH,
+            params_json: "{\"worker_id\":\"wrk-gap-impl\",\"bot_id\":\"bot-gap\",\"chat_id\":\"$chat_id\",\"ticket_id\":\"tkt-gap\",\"title\":\"Impl\",\"repo_path\":\"$repo_dir\",\"profile_id\":\"prf-rev-gap\"}",
+        })?
+        assert impl_res.response.ok
+        let impl_w = daemon.workers.get_worker(mut db, "wrk-gap-impl")?
+        daemon.storage.write_private_atomic("${impl_w.worktree_path}/gap.txt", "ok\n")?
+        let _ = git_output(impl_w.worktree_path, ["add", "gap.txt"])?
+        let _ = git_output(impl_w.worktree_path, ["commit", "-q", "-m", "gap impl"])?
+        let subject_sha = git_output(impl_w.worktree_path, ["rev-parse", "HEAD"])?
+
+        // Live permission downgrade Full -> Ask clamps resolve_live_permission immediately
+        assert resolve_live_permission(mut db, "bot-gap", "wrk-gap-impl")? == "full"
+        let _down = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "gap-down",
+            method: protocol.METHOD_BOT_UPDATE,
+            params_json: "{\"bot_id\":\"bot-gap\",\"permission\":\"ask\"}",
+        })?
+        assert _down.response.ok
+        assert resolve_live_permission(mut db, "bot-gap", "wrk-gap-impl")? == "ask"
+
+        // Under Ask bot, blind review launch with spoofed retry_of_worker_id is gated
+        let gated = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "gap-br-gate",
+            method: protocol.METHOD_WORKER_LAUNCH,
+            params_json: "{\"worker_id\":\"wrk-gap-rev\",\"bot_id\":\"bot-gap\",\"chat_id\":\"$chat_id\",\"ticket_id\":\"tkt-gap\",\"title\":\"Blind Rev\",\"repo_path\":\"$repo_dir\",\"profile_id\":\"prf-rev-gap\",\"stage_id\":\"rev\",\"retry_of_worker_id\":\"wrk-spoof\",\"review_target\":{\"source_worker_id\":\"wrk-gap-impl\",\"base_sha\":\"$base_sha\",\"subject_sha\":\"$subject_sha\"}}",
+        })?
+        assert gated.response.ok
+        assert gated.response.result_json.contains("\"status\":\"needs_approval\"")
+        assert !gated.response.result_json.contains("wrk-spoof")
+        assert !gated.response.result_json.contains("retry_of_worker_id")
+        let apr_id = extract_json_str(gated.response.result_json, "approval_id") ?? ""
+        assert !apr_id.is_empty()
+
+        // Approve launch and verify all fields survived and spoof was dropped
+        let approved = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "gap-br-allow",
+            method: protocol.METHOD_APPROVAL_RESOLVE,
+            params_json: "{\"approval_id\":\"$apr_id\",\"decision_json\":\"{\\\"decision\\\":\\\"allow\\\"}\"}",
+        })?
+        assert approved.response.ok
+        let rev = daemon.workers.get_worker(mut db, "wrk-gap-rev")?
+        assert rev.profile_id == "prf-rev-gap"
+        assert rev.stage_id == "rev"
+        assert rev.context_mode == "blind_review"
+        assert rev.review_source_worker_id == "wrk-gap-impl"
+        assert rev.base_sha == base_sha
+        assert rev.subject_sha == subject_sha
+        assert rev.retry_of_worker_id == ""
+    }
+}
+
+test "worker.list/get/send/archive redact cmdline, worker.launch validates repo_path before approval, paused bot blocks approval allow, and symlinked worktree is rejected" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-srv-red-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let paths = daemon.storage.Paths.at(tmp.path())
+        daemon.storage.prepare(paths)?
+        let db = daemon.storage.open(paths)?
+        defer bsqlite.Database.close(move db)
+        let now = "2026-12-31T12:00:00Z"
+
+        let full_bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-red"),
+            name: "FullRed",
+            permission: "full",
+        }, now)?
+        let ask_bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-ask"),
+            name: "AskGate",
+            permission: "ask",
+        }, now)?
+
+        // 1. Redact cmdline in worker.list, worker.get, worker.send, worker.archive.
+        let wl = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "wl-red",
+            method: protocol.METHOD_WORKER_LAUNCH,
+            params_json: "{\"worker_id\":\"wrk-red\",\"bot_id\":\"bot-red\",\"chat_id\":\"${full_bot.home_chat_id}\",\"title\":\"Redact RPC\"}",
+        })?
+        assert wl.response.ok
+        let _ = daemon.workers.attach_worker_process(mut db, "wrk-red", daemon.workers.ProcIdentity {
+            pid: 5555,
+            proc_started_at: "Wed Dec 31 12:00:00 2026",
+            cmdline: "codex --api-key SECRET_RPC_CMDLINE",
+        }, now)?
+
+        let wlist = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "wlist-red",
+            method: protocol.METHOD_WORKER_LIST,
+            params_json: "{\"bot_id\":\"bot-red\"}",
+        })?
+        assert wlist.response.ok
+        assert !wlist.response.result_json.contains("sha256:")
+        assert !wlist.response.result_json.contains("SECRET_RPC_CMDLINE")
+        assert wlist.response.result_json.contains("\"cmdline\":\"\"")
+
+        let wget = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "wget-red",
+            method: protocol.METHOD_WORKER_GET,
+            params_json: "{\"worker_id\":\"wrk-red\"}",
+        })?
+        assert wget.response.ok
+        assert !wget.response.result_json.contains("sha256:")
+        assert wget.response.result_json.contains("\"cmdline\":\"\"")
+
+        let wsend = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "wsend-red",
+            method: protocol.METHOD_WORKER_SEND,
+            params_json: "{\"worker_id\":\"wrk-red\",\"message\":\"ping\"}",
+        })?
+        assert wsend.response.ok
+        assert !wsend.response.result_json.contains("sha256:")
+        assert wsend.response.result_json.contains("\"cmdline\":\"\"")
+
+        let _ = daemon.workers.complete_worker(mut db, daemon.workers.CompleteWorkerParams {
+            worker_id: "wrk-red",
+            status: "stopped",
+            summary: "done",
+            now: now.clone(),
+        })?
+        // Re-seed a non-empty cmdline directly to verify archive response redacts it too.
+        let _ = db.exec_params(
+            "UPDATE workers SET cmdline = 'sha256:abcdef' WHERE worker_id = 'wrk-red'",
+            [],
+        )?
+        let warch = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "warch-red",
+            method: protocol.METHOD_WORKER_ARCHIVE,
+            params_json: "{\"worker_id\":\"wrk-red\"}",
+        })?
+        assert warch.response.ok
+        assert !warch.response.result_json.contains("sha256:")
+        assert warch.response.result_json.contains("\"cmdline\":\"\"")
+
+        // 2. Ask-mode worker.launch rejects non-git repo_path BEFORE creating any approval row.
+        let non_git = "${tmp.path()}/not-git"
+        daemon.storage.make_private_dir(non_git)?
+        let bad_ask = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "wl-bad-ask",
+            method: protocol.METHOD_WORKER_LAUNCH,
+            params_json: "{\"worker_id\":\"wrk-bad\",\"bot_id\":\"bot-ask\",\"chat_id\":\"${ask_bot.home_chat_id}\",\"title\":\"Bad Repo\",\"repo_path\":\"$non_git\"}",
+        })?
+        assert !bad_ask.response.ok
+        assert bad_ask.response.error_code == .Some(protocol.ERR_INVALID_WORKER_INPUT)
+        assert daemon.approvals.list_approvals(mut db, daemon.approvals.ListApprovalsParams {})?.is_empty()
+
+        // 3. Approving pending worker_launch while bot is paused fails cleanly and keeps approval pending.
+        let ok_ask = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "wl-ok-ask",
+            method: protocol.METHOD_WORKER_LAUNCH,
+            params_json: "{\"worker_id\":\"wrk-gated\",\"bot_id\":\"bot-ask\",\"chat_id\":\"${ask_bot.home_chat_id}\",\"title\":\"Gated Worker\"}",
+        })?
+        assert ok_ask.response.ok
+        let aprs = daemon.approvals.list_approvals(mut db, daemon.approvals.ListApprovalsParams {})?
+        assert aprs.len() == 1
+        let apr_id = aprs[0].approval_id.clone()
+        let _ = daemon.bots.update_bot(mut db, daemon.bots.UpdateBotParams {
+            bot_id: "bot-ask",
+            paused: .Some(true),
+        }, now)?
+        let resolve_paused = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "apr-paused",
+            method: protocol.METHOD_APPROVAL_RESOLVE,
+            params_json: "{\"approval_id\":\"$apr_id\",\"decision_json\":\"{\\\"decision\\\":\\\"allow\\\"}\"}",
+        })?
+        assert !resolve_paused.response.ok
+        assert resolve_paused.response.error_code == .Some(protocol.ERR_INVALID_BOT_INPUT)
+        // Approval stays pending and no worker row was created.
+        assert daemon.approvals.list_approvals(mut db, daemon.approvals.ListApprovalsParams { status: .Some("pending") })?.len() == 1
+        assert daemon.workers.list_workers(mut db, daemon.workers.ListWorkersParams { bot_id: .Some("bot-ask") })?.is_empty()
+
+        // 4. is_safe_worker_worktree rejects symlinked/outside worktrees and accepts real dir under worktrees_dir.
+        let wt_root = daemon.workers.worktrees_dir(paths)
+        daemon.storage.make_private_dir(wt_root)?
+        let real_wt = "$wt_root/w-real"
+        daemon.storage.make_private_dir(real_wt)?
+        assert is_safe_worker_worktree(paths, real_wt)
+
+        let outside = "${tmp.path()}/outside-wt"
+        daemon.storage.make_private_dir(outside)?
+        assert !is_safe_worker_worktree(paths, outside)
+
+        let sym_wt = "$wt_root/w-sym"
+        std.sys.Fs.symlink(outside, sym_wt)?
+        assert !is_safe_worker_worktree(paths, sym_wt)
+        assert !is_safe_worker_worktree(paths, "$wt_root/w-missing")
+        assert !is_safe_worker_worktree(paths, "")
+    }
+}
+
+test "ticket.pr_merge runs the gh found on the daemon's effective PATH" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-ghpath-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let state = ServerState.new(paths, "test-mac")?
+        let _ = kn_bot(mut db, paths, "bot-full", "full", "# Memory\n")?
+        let _ = daemon.tickets.create_ticket(mut db, daemon.tickets.CreateTicketParams {
+            ticket_id: .Some("tkt-gh"),
+            bot_id: "bot-full",
+            chat_id: .Some(daemon.bots.home_chat_id(mut db, "bot-full")?),
+            title: "Merge from Finder",
+        }, KN_NOW)?
+        let bin = "${tmp.path()}/brew"
+        daemon.storage.make_private_dir(bin)?
+        daemon.storage.write_private_atomic("$bin/gh", "#!/bin/sh\necho \"$$2\" >> \"$$(dirname \"$$0\")/calls\"\n")?
+        let chmod = std.sys.command("chmod")
+        std.sys.arg(mut chmod, "700")
+        std.sys.arg(mut chmod, "$bin/gh")
+        let _ = std.sys.Process.run(chmod)?
+        let params = "{\"ticket_id\":\"tkt-gh\",\"repo\":\"acme/app\",\"number\":7,\"method\":\"squash\"}"
+
+        state.effective_path = "/nonexistent"
+        let without = kn_rpc(mut state, mut db, protocol.METHOD_TICKET_PR_MERGE, params)?
+        assert !without.response.ok
+        assert !std.sys.Fs.exists("$bin/calls")?
+
+        state.effective_path = "$bin:/usr/bin:/bin"
+        assert kn_rpc(mut state, mut db, protocol.METHOD_TICKET_PR_MERGE, params)?.response.ok
+        assert std.sys.Fs.read_text("$bin/calls")? == "merge\n"
+    }
+}

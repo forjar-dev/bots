@@ -1,0 +1,296 @@
+/// Live Desktop Brand Book & Component Storybook (`--view storybook`).
+namespace desktop.views
+
+fn draw_swatch_chip(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    hex_val: u32,
+    hex_text: str,
+    p: desktop.theme.Palette,
+) {
+    let sw_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(hex_val)),
+        border: .Some(desktop.theme.color_of(p.separator_strong)),
+        border_w: 1.0,
+        radius: 8.0,
+    })
+    let lbl_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(11.5, ui.FACE_MEDIUM, 1.2),
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(10.5, ui.FACE_MONO, 1.15),
+    })
+    v.col(key, ui.Box { w: .Fixed { pt: 112.0 }, h: .Hug, gap: 5.0 }) { mut v =>
+        v.rect("${key}_box", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, style: sw_st })
+        v.text("${key}_lbl", label, lbl_st)
+        v.text("${key}_hex", hex_text, sub_st)
+    }
+}
+
+fn storybook_knowledge_diff() -> desktop.state.KnowledgeDiffInfo {
+    desktop.state.KnowledgeDiffInfo {
+        change_id: "sb-kc",
+        target: "MEMORY.md",
+        review_kind: "reflect",
+        reason: "Learning from a closed ticket",
+        diff: "--- a/MEMORY.md\n+++ b/MEMORY.md\n@@ -1,3 +1,3 @@\n # Memory\n-- Retry payments blindly\n+- Reuse idempotency keys when retrying payments",
+        base_hash: "1f2e3d4c5b6a",
+        proposed_hash: "9a8b7c6d5e4f",
+        evidence_ticket_ids: ["APP-42"],
+    }
+}
+
+fn storybook_wake_runs() -> Vec<desktop.state.WakeRunItem> {
+    [
+        desktop.state.WakeRunItem { run_id: "sb-r1", wake_id: "sb-w", status: "running", started_at: "2027-01-05T09:00:00Z" },
+        desktop.state.WakeRunItem { run_id: "sb-r2", wake_id: "sb-w", status: "succeeded", started_at: "2027-01-04T09:00:00Z", summary: "Summary posted to the Home chat." },
+        desktop.state.WakeRunItem { run_id: "sb-r3", wake_id: "sb-w", status: "failed", started_at: "2027-01-03T09:00:00Z", failure_reason: "Sign-in required before this automation can run." },
+        desktop.state.WakeRunItem { run_id: "sb-r4", wake_id: "sb-w", status: "uncertain", started_at: "2027-01-02T09:00:00Z", failure_reason: "daemon_restarted_while_running" },
+        desktop.state.WakeRunItem { run_id: "sb-r5", wake_id: "sb-w", status: "skipped", started_at: "2027-01-01T09:00:00Z", summary: "Occurrence already handled." },
+    ]
+}
+
+pub fn draw_storybook_view(s: desktop.state.AppState, p: desktop.theme.Palette, mut v: ui.View<Msg>) {
+    let surface_st = v.style(ui.Style { bg: .Some(desktop.theme.color_of(p.page)) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.surface)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 14.0,
+        pad: ui.Insets.all(20.0),
+    })
+    let h1_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(22.0, ui.FACE_SEMIBOLD, 1.25),
+    })
+    let h2_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(14.0, ui.FACE_SEMIBOLD, 1.3),
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(12.5, ui.FACE_REGULAR, 1.35),
+    })
+    let body_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_body)),
+        font: ui_font(13.5, ui.FACE_REGULAR, 1.45),
+    })
+    let mono_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(12.0, ui.FACE_MONO, 1.4),
+    })
+    let ic_fb = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(13.0, ui.FACE_MEDIUM, 1.0),
+    })
+
+    v.scroll("storybook_root", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(28.0), style: surface_st }) { mut v =>
+        v.col("sb_col", ui.Box { w: .Fill, h: .Hug, gap: 18.0 }) { mut v =>
+            // Header
+            v.row("sb_hdr", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                v.col("sb_hdr_txt", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                    v.text("sb_title", "Forjar Bots — Brand Book & Storybook", h1_st)
+                    v.text("sb_sub", "Warm Craft tokens, dark-mode-safe primitives, floating popovers, Anvil states, and CLI provider icons.", sub_st)
+                }
+                draw_button(mut v, "sb_theme_btn", if p.mode == .Dark { "Switch to Light" } else { "Switch to Dark" }, .Secondary, .Standard, p, .ToggleTheme)
+                draw_button(mut v, "sb_home_btn", "Open Home", .Ghost, .Standard, p, .SelectHome)
+            }
+
+            // 1. Color tokens
+            v.col("sb_swatches_card", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+                v.text("sb_sw_t", "1 · Warm Craft Palette", h2_st)
+                v.row("sb_sw_row1", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                    draw_swatch_chip(mut v, "sw_win", "window_solid", p.window_solid, if p.mode == .Dark { "#191511" } else { "#F6F5F1" }, p)
+                    draw_swatch_chip(mut v, "sw_page", "page", p.page, if p.mode == .Dark { "#27231F" } else { "#FAF9F5" }, p)
+                    draw_swatch_chip(mut v, "sw_surf", "surface", p.surface, if p.mode == .Dark { "#211D19" } else { "#FFFEFA" }, p)
+                    draw_swatch_chip(mut v, "sw_comp", "composer", p.composer_surface, if p.mode == .Dark { "#2E2924" } else { "#FFFFFF" }, p)
+                    draw_swatch_chip(mut v, "sw_pop", "popover", p.popover, if p.mode == .Dark { "#322C26" } else { "#FFFFFF" }, p)
+                    draw_swatch_chip(mut v, "sw_emb", "ember", p.ember, "#FF5A1F", p)
+                }
+                v.row("sb_sw_row2", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                    draw_swatch_chip(mut v, "sw_ok", "success", p.success, if p.mode == .Dark { "#30A46C" } else { "#2B9A66" }, p)
+                    draw_swatch_chip(mut v, "sw_wt", "waiting", p.waiting, if p.mode == .Dark { "#FF8656" } else { "#AC380B" }, p)
+                    draw_swatch_chip(mut v, "sw_fl", "failed", p.failed, if p.mode == .Dark { "#E5484D" } else { "#CD2B31" }, p)
+                    draw_swatch_chip(mut v, "sw_wk", "working", p.working, if p.mode == .Dark { "#F76B15" } else { "#CC4E00" }, p)
+                    draw_swatch_chip(mut v, "sw_mg", "merged", p.merged, if p.mode == .Dark { "#A371F7" } else { "#8250DF" }, p)
+                }
+            }
+
+            // 2. Buttons, pills & keycaps
+            v.col("sb_btn_card", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+                v.text("sb_btn_t", "2 · Buttons, Pills & Keycaps", h2_st)
+                v.row("sb_btn_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                    draw_button(mut v, "sb_b_pri", "Primary", .Primary, .Standard, p, .SelectHome)
+                    draw_button(mut v, "sb_b_sec", "Secondary", .Secondary, .Standard, p, .SelectHome)
+                    draw_button(mut v, "sb_b_gho", "Ghost", .Ghost, .Standard, p, .SelectHome)
+                    draw_button(mut v, "sb_b_emb", "Forge Action", .Ember, .Standard, p, .SelectHome)
+                    draw_button(mut v, "sb_b_dng", "Danger", .Danger, .Standard, p, .SelectHome)
+                    draw_button(mut v, "sb_b_sm", "Small", .Secondary, .Small, p, .SelectHome)
+                }
+                v.row("sb_pill_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    draw_status_pill(mut v, "sb_p_ok", "Connected", p.fill_2, p.success_text)
+                    draw_status_pill(mut v, "sb_p_wt", "Needs you", p.ember_bg, p.ember)
+                    draw_status_pill(mut v, "sb_p_wk", "Working", p.fill_2, p.working)
+                    draw_status_pill(mut v, "sb_p_fl", "Sign in required", p.danger_bg, p.failed_text)
+                    v.spacer("sb_p_sp", .Fixed { pt: 16.0 }, .Fixed { pt: 1.0 })
+                    draw_kbd_chip(mut v, "sb_k_k", "⌘K", p)
+                    draw_kbd_chip(mut v, "sb_k_n", "⌘N", p)
+                    draw_kbd_chip(mut v, "sb_k_q", "⌥Enter", p)
+                    draw_kbd_chip(mut v, "sb_k_e", "Esc", p)
+                }
+            }
+
+            // 3. Popover specimen + Typography
+            v.row("sb_mid_row", ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: .Start }) { mut v =>
+                let pop_st = popover_card_style(mut v, p)
+                v.col("sb_pop_card", ui.Box { w: .Fixed { pt: 240.0 }, h: .Hug, gap: 2.0, style: pop_st }) { mut v =>
+                    draw_menu_row(mut v, "sb_m1", s.atlas.chat, "◦", "New chat", "⌘N", false, false, p, .SelectHome)
+                    draw_menu_row(mut v, "sb_m2", s.atlas.settings, "⚙", "Bot settings", "⌘,", true, false, p, .OpenCreateBot)
+                    draw_menu_divider(mut v, "sb_md", p)
+                    draw_menu_row(mut v, "sb_m3", s.atlas.close, "×", "Delete bot…", "", false, true, p, .SelectHome)
+                }
+                v.col("sb_typo_card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+                    v.text("sb_ty_t", "3 · Typography Scale", h2_st)
+                    v.text("sb_ty_h1", "Display / Semibold 22–26 pt", h1_st)
+                    v.text("sb_ty_body", "Body text stays warm and legible across both parchment and obsidian surfaces.", body_st)
+                    v.text("sb_ty_mono", "forjar-botsd · 3.3 ms ping · 0 lint findings · bsqlite WAL", mono_st)
+                }
+            }
+
+            // 4. Anvil mascot matrix (5 colors × 3 poses)
+            v.col("sb_anvil_card", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+                v.text("sb_av_t", "4 · Anvil Mascot Matrix (5 colors × 3 poses)", h2_st)
+                let colors: [desktop.theme.AnvilColor; 5] = [.Ink, .Clay, .Moss, .Sky, .Violet]
+                let poses: [desktop.theme.AnvilPose; 3] = [.Idle, .Asking, .Working]
+                for pi in 0..poses.len() {
+                    let pose = poses[pi]
+                    let plbl = match pose { .Idle => "Idle", .Asking => "Asking", .Working => "Working" }
+                    v.row("sb_av_r_$pi", ui.Box { w: .Fill, h: .Hug, gap: 18.0, align: .Center }) { mut v =>
+                        v.row("sb_av_lbl_$pi", ui.Box { w: .Fixed { pt: 64.0 }, h: .Hug }) { mut v =>
+                            v.text("sb_av_lt_$pi", plbl, sub_st)
+                        }
+                        for ci in 0..colors.len() {
+                            desktop.theme.draw_anvil_img(mut v, "sb_av_${pi}_${ci}", 44.0, pose, colors[ci], p.mode, s.atlas)
+                        }
+                    }
+                }
+            }
+
+            // 5. CLI Provider SVG icons
+            v.col("sb_cli_card", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+                v.text("sb_cli_t", "5 · Multi-CLI Provider Icons", h2_st)
+                v.row("sb_cli_row", ui.Box { w: .Fill, h: .Hug, gap: 20.0, align: .Center }) { mut v =>
+                    let ids = desktop.state.known_cli_ids()
+                    for i in 0..ids.len() {
+                        let cid = ids[i]
+                        v.row("sb_cli_$cid", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            desktop.theme.draw_icon(mut v, "sb_cli_ic_$cid", 18.0, provider_icon_id(s.atlas, cid), provider_icon_fallback(cid), ic_fb)
+                            v.text("sb_cli_l_$cid", desktop.state.cli_display_name(cid), body_st)
+                        }
+                    }
+                }
+            }
+
+            // 6. Worker Profile Rows (Implementer, Reviewer clamped, Incompatible engine)
+            v.col("sb_wp_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+                v.text("sb_wp_t", "6 · Worker Profile Rows", h2_st)
+                draw_profile_row(
+                    mut v,
+                    "sb_wp_impl",
+                    desktop.state.WorkerProfileItem {
+                        profile_id: "sb-prof-impl",
+                        bot_id: "sb-bot",
+                        name: "Implementer",
+                        engine: "codex",
+                        model: "gpt-5-codex",
+                        effort: "medium",
+                        permission: "full",
+                        skill_refs: ["blood-ui", "testing"],
+                    },
+                    "full",
+                    true,
+                    p,
+                    s.atlas,
+                )
+                draw_profile_row(
+                    mut v,
+                    "sb_wp_rev",
+                    desktop.state.WorkerProfileItem {
+                        profile_id: "sb-prof-rev",
+                        bot_id: "sb-bot",
+                        name: "Reviewer",
+                        engine: "claude",
+                        model: "sonnet",
+                        effort: "high",
+                        permission: "full",
+                        skill_refs: ["blind-review"],
+                    },
+                    "ask",
+                    true,
+                    p,
+                    s.atlas,
+                )
+                draw_profile_row(
+                    mut v,
+                    "sb_wp_incompat",
+                    desktop.state.WorkerProfileItem {
+                        profile_id: "sb-prof-incompat",
+                        bot_id: "sb-bot",
+                        name: "Legacy Runner",
+                        engine: "opencode",
+                        model: "",
+                        effort: "low",
+                        permission: "ask",
+                        skill_refs: [],
+                    },
+                    "full",
+                    false,
+                    p,
+                    s.atlas,
+                )
+            }
+
+            // 7. StageRail (all 6 semantic states)
+            v.col("sb_stage_rail_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+                v.text("sb_sr_t", "7 · Ticket StageRail (6 states)", h2_st)
+                draw_stage_rail_storybook_row(p, mut v)
+            }
+
+            // 8. Team Template Cards
+            v.col("sb_tpl_card_sec", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+                v.text("sb_tpl_t", "8 · Team Template Cards", h2_st)
+                let tpls = desktop.state.fallback_team_templates()
+                if tpls.len() >= 3u64 {
+                    draw_template_card(mut v, "sb_tpl_br", tpls[0], true, p, .CloseContextMenus)
+                    draw_template_card(mut v, "sb_tpl_ff", tpls[2], false, p, .CloseContextMenus)
+                }
+            }
+
+            // 9. KnowledgeDiffCard (unified diff + every change status)
+            v.col("sb_kd_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+                v.text("sb_kd_t", "9 · Knowledge Diff Card", h2_st)
+                draw_knowledge_diff_card(mut v, "sb_kd", KnowledgeDiffCardProps {
+                    info: storybook_knowledge_diff(),
+                    status: "proposed",
+                    show_diff: true,
+                    diff_height: .Hug,
+                }, p)
+                v.row("sb_kd_pills", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    let statuses: [str; 8] = ["proposed", "authorized", "applying", "applied", "reverted", "rejected", "conflict", "failed"]
+                    for i in 0..statuses.len() {
+                        draw_knowledge_status_pill(mut v, "sb_kd_pill_${statuses[i]}", statuses[i], p)
+                    }
+                }
+            }
+
+            // 10. Wake run timeline (every run status)
+            v.col("sb_wr_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+                v.text("sb_wr_t", "10 · Wake Runs Timeline", h2_st)
+                draw_wake_run_timeline(mut v, "sb_wr", storybook_wake_runs(), p)
+            }
+        }
+    }
+}

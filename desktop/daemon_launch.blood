@@ -1,0 +1,212 @@
+namespace desktop
+
+const DAEMON_BIN_NAME: str = "forjar-botsd"
+const LINUX_DAEMON_BIN_NAME: str = "forjar-botsd-linux"
+const FALLBACK_LINUX_DAEMON_BIN: str = "out/forjar-botsd-linux"
+const DAEMON_CONNECT_RETRIES: u64 = 20u64
+const DAEMON_CONNECT_RETRY_NS: i64 = 25_000_000
+
+fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() || !path.starts_with("/") || path.contains("\0") {
+        return false
+    }
+    let st = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    st.kind is .File && (st.mode & 0o111u16) != 0u16
+}
+
+fn join_abs_dir_bin(dir: str, name: str) -> str {
+    let end = dir.len()
+    while end > 1u64 && dir.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    let clean = dir[0..end]
+    if clean == "/" {
+        "/$name"
+    } else {
+        "$clean/$name"
+    }
+}
+
+fn abs_parent_dir(path: str) -> Option<str> {
+    if !path.starts_with("/") || path.contains("\0") {
+        return .None
+    }
+    let slash: Option<u64> = .None
+    let bytes = std.bytes.of_str(path)
+    for i in 0u64..bytes.len() {
+        if bytes[i] == '/' {
+            slash = .Some(i)
+        }
+    }
+    match slash {
+        .Some(0u64) => .Some("/")
+        .Some(at) => .Some("${path[0..at]}")
+        .None => .None
+    }
+}
+
+fn current_argv0_str() -> Option<str> needs { std.sys.Env } {
+    let .Some(b) = std.os.argv0_bytes() else {
+        return .None
+    }
+    match try b.into_str() {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+}
+
+/// Resolves `forjar-botsd` strictly from absolute locations (never CWD-relative):
+/// 1. Sibling of absolute `argv0` (when invoked via absolute path).
+/// 2. `$FORJAR_HOME/bin/forjar-botsd` or `~/.forjar-bots/bin/forjar-botsd` (when absolute).
+/// 3. Explicit absolute entries in `PATH` (skipping empty, `.`, and relative entries).
+fn find_daemon_binary_from(argv0: str, forjar_home: str, path_value: str) -> Option<str> needs { std.sys.Fs } {
+    if abs_parent_dir(argv0) is .Some(dir) {
+        let sibling = join_abs_dir_bin(dir, DAEMON_BIN_NAME)
+        if is_executable_file(sibling) {
+            return .Some(sibling)
+        }
+    }
+    if forjar_home.starts_with("/") && !forjar_home.contains("\0") {
+        let home_bin = join_abs_dir_bin(join_abs_dir_bin(forjar_home, "bin"), DAEMON_BIN_NAME)
+        if is_executable_file(home_bin) {
+            return .Some(home_bin)
+        }
+    }
+    if !path_value.is_empty() {
+        let dirs = std.text.split(path_value, ":")
+        for dir in dirs {
+            if dir.is_empty() || dir == "." || !dir.starts_with("/") || dir.contains("\0") {
+                continue
+            }
+            let candidate = join_abs_dir_bin(dir, DAEMON_BIN_NAME)
+            if is_executable_file(candidate) {
+                return .Some(candidate)
+            }
+        }
+    }
+    .None
+}
+
+fn resolve_linux_daemon_bin_from(argv0: str, forjar_home: str) -> str needs { std.sys.Fs } {
+    if abs_parent_dir(argv0) is .Some(dir) {
+        let sibling = join_abs_dir_bin(dir, LINUX_DAEMON_BIN_NAME)
+        let sibling_exists = std.sys.Fs.exists(sibling) catch {
+            std.sys.IoError { .. } => false
+        }
+        if sibling_exists {
+            return sibling
+        }
+        if abs_parent_dir(dir) is .Some(contents_dir) {
+            let res_dir = join_abs_dir_bin(contents_dir, "Resources")
+            let bundled = join_abs_dir_bin(res_dir, LINUX_DAEMON_BIN_NAME)
+            let bundled_exists = std.sys.Fs.exists(bundled) catch {
+                std.sys.IoError { .. } => false
+            }
+            if bundled_exists {
+                return bundled
+            }
+        }
+    }
+    if forjar_home.starts_with("/") && !forjar_home.contains("\0") {
+        let home_bin = join_abs_dir_bin(join_abs_dir_bin(forjar_home, "bin"), LINUX_DAEMON_BIN_NAME)
+        let home_exists = std.sys.Fs.exists(home_bin) catch {
+            std.sys.IoError { .. } => false
+        }
+        if home_exists {
+            return home_bin
+        }
+    }
+    FALLBACK_LINUX_DAEMON_BIN
+}
+
+fn resolve_linux_daemon_bin() -> str needs { std.sys.Env, std.sys.Fs } {
+    let argv0 = match current_argv0_str() {
+        .Some(s) => s
+        .None => ""
+    }
+    let forjar_home = desktop.hosts.default_home_dir()
+    resolve_linux_daemon_bin_from(argv0, forjar_home)
+}
+
+fn find_daemon_binary() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let argv0 = match current_argv0_str() {
+        .Some(s) => s
+        .None => ""
+    }
+    let forjar_home = desktop.hosts.default_home_dir()
+    let path_value = std.sys.Env.var("PATH") ?? ""
+    find_daemon_binary_from(argv0, forjar_home, path_value)
+}
+
+fn ensure_local_daemon() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(bin) = find_daemon_binary() else {
+        return false
+    }
+    let cmd = std.sys.Command {
+        program: bin,
+        args: ["serve"],
+        cwd: "",
+        env: .None,
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns: 0u64,
+        raw_win_args: .None,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { .. } => return false
+    }
+    match move std.sys.IoChild.detach(move child) {
+        .Ok(_) => true
+        .Err(e) => {
+            let std.sys.IoDetachError { child: c, .. } = move e
+            std.sys.IoChild.abort(move c)
+            false
+        }
+    }
+}
+
+fn connect_local_with_spawn_retry(
+    mut reg: desktop.hosts.HostRegistry,
+) -> std.Result<protocol.Welcome, desktop.hosts.HostError> needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    let first = try reg.connect_machine(desktop.hosts.LOCAL_MACHINE_ID, "forjar-bots-desktop")
+    match first {
+        .Ok(welcome) => .Ok(welcome)
+        .Err(err) => {
+            if !(err is desktop.hosts.HostError.Offline { .. }) {
+                return .Err(err)
+            }
+            if !ensure_local_daemon() {
+                return .Err(err)
+            }
+            let last_err = err
+            for _ in 0u64..DAEMON_CONNECT_RETRIES {
+                std.sys.Clock.sleep(std.time.Duration { ns: DAEMON_CONNECT_RETRY_NS })
+                let attempt = try reg.connect_machine(desktop.hosts.LOCAL_MACHINE_ID, "forjar-bots-desktop")
+                match attempt {
+                    .Ok(welcome) => return .Ok(welcome)
+                    .Err(e) => {
+                        let keep_going = e is desktop.hosts.HostError.Offline { .. }
+                        if !keep_going {
+                            return .Err(e)
+                        }
+                        last_err = e
+                    }
+                }
+            }
+            .Err(last_err)
+        }
+    }
+}
+

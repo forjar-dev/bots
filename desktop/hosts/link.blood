@@ -1,0 +1,758 @@
+namespace desktop.hosts
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ConnectionStatus {
+    Disconnected
+    Connecting
+    Connected
+    Offline
+    VersionMismatch
+}
+
+@derive(std.Eq, std.Show)
+pub enum HostError {
+    Offline { detail: str }
+    Protocol { detail: str }
+    VersionMismatch { expected: u32, received: u32 }
+    RpcFailed { code: str, message: str }
+    Io { detail: str }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct ApprovalDecisionWire {
+    pub decision: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct ApprovalAnswersWire {
+    pub answers: Vec<str>
+}
+
+pub fn approval_decision_json(allow: bool) -> str {
+    let decision = if allow { "allow" } else { "deny" }
+    std.json.encode(ApprovalDecisionWire { decision })
+}
+
+pub fn approval_answers_json(answers: Vec<str>) -> str {
+    std.json.encode(ApprovalAnswersWire { answers: answers.clone() })
+}
+
+pub fn default_socket_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("FORJAR_SOCK") is .Some(explicit) {
+        if !explicit.is_empty() {
+            return explicit
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            return "$home/.forjar-bots/daemon.sock"
+        }
+    }
+    ".forjar-bots/daemon.sock"
+}
+
+const IO_CHUNK_BYTES: u64 = 65536u64
+const RPC_POLL_TIMEOUT_NS: u64 = 15_000_000_000u64
+
+priv fn wait_fd_interest(
+    fd: std.os.Fd,
+    flag: std.sys.InterestFlag,
+    timeout_ns: u64,
+) -> bool needs { std.sys.Poll } {
+    let raw = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(fd))
+    let poll = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => return false
+    }
+    let reg_ok = try {
+        std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(flag))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !reg_ok {
+        let _ = try { std.sys.Poll.close(mut poll)?; true } catch { std.sys.IoError { .. } => false }
+        return false
+    }
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let waited = try {
+        let n = std.sys.Poll.wait(mut poll, mut ready, .Some(timeout_ns))?
+        n > 0u64 || !ready.is_empty()
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = try { std.sys.Poll.deregister(mut poll, raw)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Poll.close(mut poll)?; true } catch { std.sys.IoError { .. } => false }
+    waited
+}
+
+fn write_frame(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Net, std.sys.Poll } fails { HostError } {
+    let buf = std.bytes.Bytes.with_capacity(bytes.len())
+    buf.push_bytes(bytes)
+    let sent: u64 = 0u64
+    let stalls: u32 = 0u32
+    while sent < buf.len() {
+        let step: Option<u64> = try {
+            .Some(std.sys.Net.send_from(fd, buf, sent)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock {
+                    .None
+                } else {
+                    fail HostError.Io { detail: "failed to write frame to daemon socket" }
+                }
+            }
+        }
+        match step {
+            .Some(0u64) => fail HostError.Offline { detail: "daemon closed connection while writing" }
+            .Some(n) => {
+                sent += n
+                stalls = 0u32
+            }
+            .None => {
+                stalls += 1u32
+                if stalls > 3u32 || !wait_fd_interest(fd, .Writable, RPC_POLL_TIMEOUT_NS) {
+                    fail HostError.Io { detail: "timed out writing frame to daemon socket" }
+                }
+            }
+        }
+    }
+}
+
+fn read_next_frame(fd: std.os.Fd, mut decoder: protocol.FrameDecoder) -> protocol.Frame needs { std.sys.Net, std.sys.Poll } fails { HostError } {
+    let chunk = std.bytes.Bytes.with_capacity(IO_CHUNK_BYTES)
+    let stalls: u32 = 0u32
+    loop {
+        let maybe_frame = decoder.next() catch {
+            e => fail HostError.Protocol { detail: e.reason.clone() }
+        }
+        if maybe_frame is .Some(frame) {
+            return frame
+        }
+        chunk.clear()
+        let read_res: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(fd, mut chunk, IO_CHUNK_BYTES)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock {
+                    .None
+                } else {
+                    fail HostError.Io { detail: "failed to read frame from daemon socket" }
+                }
+            }
+        }
+        match read_res {
+            .Some(0u64) => fail HostError.Offline { detail: "daemon closed connection" }
+            .Some(_) => {
+                stalls = 0u32
+                decoder.push(chunk.view_of())
+            }
+            .None => {
+                stalls += 1u32
+                if stalls > 3u32 || !wait_fd_interest(fd, .Readable, RPC_POLL_TIMEOUT_NS) {
+                    fail HostError.Io { detail: "timed out waiting for daemon response" }
+                }
+            }
+        }
+    }
+}
+
+/// Parses the `received` version number from daemon error message text if present.
+priv fn parse_mismatch_received(msg: str) -> u32 {
+    let bytes = std.bytes.of_str(msg)
+    let needle = std.bytes.of_str("received ")
+    if bytes.len() < needle.len() {
+        return 0u32
+    }
+    let limit = bytes.len() - needle.len() + 1u64
+    for i in 0u64..limit {
+        let matched = for j in 0u64..needle.len() {
+            if bytes[i + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            let pos = i + needle.len()
+            let val: u32 = 0u32
+            let saw_digit = false
+            while pos < bytes.len() {
+                let b = bytes[pos]
+                if b < '0' || b > '9' {
+                    break
+                }
+                saw_digit = true
+                val = val * 10u32 + (b - '0').to_u32()
+                pos += 1u64
+            }
+            if saw_digit {
+                return val
+            }
+        }
+    }
+    0u32
+}
+
+/// Buffers a `FrameKind.TerminalBytes` frame without failing the surrounding control loop.
+priv fn buffer_terminal_frame(frame: protocol.Frame, mut out: Vec<protocol.TerminalChunk>) -> bool {
+    let maybe_chunk: Option<protocol.TerminalChunk> = try {
+        .Some(decode_terminal_frame(frame)?)
+    } catch {
+        HostError.Protocol { .. }
+        | HostError.Offline { .. }
+        | HostError.VersionMismatch { .. }
+        | HostError.RpcFailed { .. }
+        | HostError.Io { .. } => .None
+    }
+    if maybe_chunk is .Some(chunk) {
+        out.push(move chunk)
+        return true
+    }
+    false
+}
+
+/// Performs the protocol `system.hello` RPC handshake over an already-connected Unix stream fd,
+/// buffering any interleaved `Snapshot`, push `EventEnvelope`, and `FrameKind.TerminalBytes` frames.
+pub fn handshake_on_fd_buffered(
+    fd: std.os.Fd,
+    mut decoder: protocol.FrameDecoder,
+    mut pending_events: Vec<protocol.EventEnvelope>,
+    mut pending_snapshots: Vec<protocol.Snapshot>,
+    mut pending_terminal_bytes: Vec<protocol.TerminalChunk>,
+    client_id: str,
+    since_seq: u64,
+) -> protocol.Welcome needs { std.sys.Net, std.sys.Poll } fails { HostError } {
+    let hello_id = "hello-1"
+    let hello = protocol.Hello {
+        protocol_version: protocol.PROTOCOL_VERSION,
+        client_id: client_id.clone(),
+        since_seq,
+    }
+    let req = protocol.RpcRequest {
+        id: hello_id.clone(),
+        method: protocol.METHOD_SYSTEM_HELLO,
+        params_json: std.json.encode<protocol.Hello>(hello),
+    }
+    let encoded = protocol.encode_json_frame<protocol.RpcRequest>(req) catch {
+        e => fail HostError.Protocol { detail: e.reason.clone() }
+    }
+    write_frame(fd, encoded)?
+    loop {
+        let frame = read_next_frame(fd, mut decoder)?
+        if frame.kind == .TerminalBytes {
+            let _ = buffer_terminal_frame(frame, mut pending_terminal_bytes)
+            continue
+        }
+        if frame.kind != .ControlJson {
+            continue
+        }
+        let maybe_resp: Option<protocol.RpcResponse> = try {
+            .Some(protocol.decode_control_json<protocol.RpcResponse>(frame.payload)?)
+        } catch {
+            protocol.InvalidFrameError { .. } => .None
+        }
+        if maybe_resp is .Some(resp) {
+            if resp.id == hello_id {
+                if !resp.ok {
+                    let code = match resp.error_code {
+                        .Some(c) => c.clone()
+                        .None => "RpcError"
+                    }
+                    let message = match resp.error_message {
+                        .Some(m) => m.clone()
+                        .None => "daemon hello RPC failed"
+                    }
+                    if code == protocol.ERR_PROTOCOL_VERSION_MISMATCH {
+                        fail HostError.VersionMismatch {
+                            expected: protocol.PROTOCOL_VERSION,
+                            received: parse_mismatch_received(message),
+                        }
+                    }
+                    fail HostError.RpcFailed { code, message }
+                }
+                let welcome = std.json.decode<protocol.Welcome>(resp.result_json) catch {
+                    _ => fail HostError.Protocol { detail: "invalid welcome payload from daemon" }
+                }
+                protocol.check_protocol_version(welcome.protocol_version) catch {
+                    mismatch => fail HostError.VersionMismatch {
+                        expected: mismatch.expected,
+                        received: mismatch.received,
+                    }
+                }
+                return welcome
+            }
+            continue
+        }
+        let maybe_snap: Option<protocol.Snapshot> = try {
+            .Some(protocol.decode_control_json<protocol.Snapshot>(frame.payload)?)
+        } catch {
+            protocol.InvalidFrameError { .. } => .None
+        }
+        if maybe_snap is .Some(snap) {
+            pending_snapshots.push(move snap)
+            continue
+        }
+        let maybe_ev: Option<protocol.EventEnvelope> = try {
+            .Some(protocol.decode_control_json<protocol.EventEnvelope>(frame.payload)?)
+        } catch {
+            protocol.InvalidFrameError { .. } => .None
+        }
+        if maybe_ev is .Some(ev) {
+            pending_events.push(move ev)
+        }
+    }
+}
+
+/// Sends an RPC request and waits for the matching `RpcResponse`, buffering any interleaved
+/// `Snapshot`, push `EventEnvelope`, and `FrameKind.TerminalBytes` frames so no deltas or PTY output are dropped.
+priv fn rpc_on_fd(
+    fd: std.os.Fd,
+    mut decoder: protocol.FrameDecoder,
+    mut pending_events: Vec<protocol.EventEnvelope>,
+    mut pending_snapshots: Vec<protocol.Snapshot>,
+    mut pending_terminal_bytes: Vec<protocol.TerminalChunk>,
+    req_id: str,
+    method: str,
+    params_json: str,
+) -> protocol.RpcResponse needs { std.sys.Net, std.sys.Poll } fails { HostError } {
+    let req = protocol.RpcRequest {
+        id: req_id.clone(),
+        method: method.clone(),
+        params_json: params_json.clone(),
+    }
+    let encoded = protocol.encode_json_frame<protocol.RpcRequest>(req) catch {
+        e => fail HostError.Protocol { detail: e.reason.clone() }
+    }
+    write_frame(fd, encoded)?
+    loop {
+        let frame = read_next_frame(fd, mut decoder)?
+        if frame.kind == .TerminalBytes {
+            let _ = buffer_terminal_frame(frame, mut pending_terminal_bytes)
+            continue
+        }
+        if frame.kind != .ControlJson {
+            continue
+        }
+        let maybe_resp: Option<protocol.RpcResponse> = try {
+            .Some(protocol.decode_control_json<protocol.RpcResponse>(frame.payload)?)
+        } catch {
+            protocol.InvalidFrameError { .. } => .None
+        }
+        if maybe_resp is .Some(resp) {
+            if resp.id == req_id {
+                if !resp.ok {
+                    let code = match resp.error_code {
+                        .Some(c) => c.clone()
+                        .None => "RpcError"
+                    }
+                    let message = match resp.error_message {
+                        .Some(m) => m.clone()
+                        .None => "daemon RPC failed"
+                    }
+                    fail HostError.RpcFailed { code, message }
+                }
+                return resp
+            }
+            continue
+        }
+        let maybe_snap: Option<protocol.Snapshot> = try {
+            .Some(protocol.decode_control_json<protocol.Snapshot>(frame.payload)?)
+        } catch {
+            protocol.InvalidFrameError { .. } => .None
+        }
+        if maybe_snap is .Some(snap) {
+            pending_snapshots.push(move snap)
+            continue
+        }
+        let maybe_ev: Option<protocol.EventEnvelope> = try {
+            .Some(protocol.decode_control_json<protocol.EventEnvelope>(frame.payload)?)
+        } catch {
+            protocol.InvalidFrameError { .. } => .None
+        }
+        if maybe_ev is .Some(ev) {
+            pending_events.push(move ev)
+        }
+    }
+}
+
+/// Drains already-buffered `Snapshot`, `EventEnvelope`, and `TerminalBytes` frames from `decoder` without blocking.
+pub fn drain_buffered_frames(
+    mut decoder: protocol.FrameDecoder,
+    mut out_events: Vec<protocol.EventEnvelope>,
+    mut out_snapshots: Vec<protocol.Snapshot>,
+    mut out_terminal_bytes: Vec<protocol.TerminalChunk>,
+) -> u64 {
+    let drained: u64 = 0
+    loop {
+        let maybe_frame = decoder.next() catch {
+            protocol.InvalidFrameError { .. } => break
+        }
+        let .Some(frame) = maybe_frame else { break }
+        if frame.kind == .TerminalBytes {
+            if buffer_terminal_frame(frame, mut out_terminal_bytes) {
+                drained += 1
+            }
+            continue
+        }
+        if frame.kind != .ControlJson {
+            continue
+        }
+        let maybe_snap: Option<protocol.Snapshot> = try {
+            .Some(protocol.decode_control_json<protocol.Snapshot>(frame.payload)?)
+        } catch {
+            protocol.InvalidFrameError { .. } => .None
+        }
+        if maybe_snap is .Some(snap) {
+            out_snapshots.push(move snap)
+            drained += 1
+            continue
+        }
+        let ev = protocol.decode_control_json<protocol.EventEnvelope>(frame.payload) catch {
+            protocol.InvalidFrameError { .. } => continue
+        }
+        out_events.push(move ev)
+        drained += 1
+    }
+    drained
+}
+
+pub struct LocalSocketLink {
+    pub socket_path: str
+    pub conn_status: ConnectionStatus
+    pub next_req_id: u64
+    pub last_seq: u64
+    pub announced_seq: u64
+    priv fd: Option<std.os.Fd>
+    priv decoder: protocol.FrameDecoder
+    priv pending_events: Vec<protocol.EventEnvelope>
+    priv pending_snapshots: Vec<protocol.Snapshot>
+    priv pending_terminal_bytes: Vec<protocol.TerminalChunk>
+}
+
+pub fn LocalSocketLink.new(socket_path: str) -> LocalSocketLink {
+    LocalSocketLink {
+        socket_path: socket_path.clone(),
+        conn_status: .Disconnected,
+        next_req_id: 1u64,
+        last_seq: 0u64,
+        announced_seq: 0u64,
+        fd: .None,
+        decoder: protocol.FrameDecoder.new(),
+        pending_events: [],
+        pending_snapshots: [],
+        pending_terminal_bytes: [],
+    }
+}
+
+pub fn LocalSocketLink.status(link: LocalSocketLink) -> ConnectionStatus {
+    link.conn_status
+}
+
+/// Returns the raw Unix stream descriptor only while connected and open (never a closed fd).
+pub fn LocalSocketLink.raw_fd(link: LocalSocketLink) -> Option<i32> {
+    if link.conn_status != .Connected {
+        return .None
+    }
+    match link.fd {
+        .Some(f) => .Some(std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(f)))
+        .None => .None
+    }
+}
+
+pub fn LocalSocketLink.disconnect(mut link: LocalSocketLink) needs { std.sys.Net } {
+    if std.mem.take(mut link.fd) is .Some(fd) {
+        std.sys.Net.close_quiet(move fd)
+    }
+    link.decoder.clear()
+    link.pending_events = []
+    link.pending_snapshots = []
+    link.pending_terminal_bytes = []
+    link.conn_status = .Disconnected
+}
+
+pub fn LocalSocketLink.close(move link: LocalSocketLink) needs { std.sys.Net } {
+    let LocalSocketLink { socket_path: _, conn_status: _, next_req_id: _, last_seq: _, announced_seq: _, fd, decoder: _, pending_events: _, pending_snapshots: _, pending_terminal_bytes: _ } = move link
+    match move fd {
+        .Some(open_fd) => std.sys.Net.close_quiet(move open_fd)
+        .None => {}
+    }
+}
+
+pub fn LocalSocketLink.connect(
+    mut link: LocalSocketLink,
+    client_id: str,
+    since_seq: u64,
+) -> protocol.Welcome needs { std.sys.Unix, std.sys.Net, std.sys.Poll } fails { HostError } {
+    link.disconnect()
+    link.conn_status = .Connecting
+    let fd = std.sys.Unix.connect(link.socket_path) catch {
+        _ => {
+            link.conn_status = .Offline
+            fail HostError.Offline { detail: "could not connect to local daemon socket" }
+        }
+    }
+    let welcome = handshake_on_fd_buffered(
+        fd,
+        mut link.decoder,
+        mut link.pending_events,
+        mut link.pending_snapshots,
+        mut link.pending_terminal_bytes,
+        client_id,
+        since_seq,
+    ) catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            match e {
+                HostError.VersionMismatch { .. } => { link.conn_status = .VersionMismatch }
+                _ => { link.conn_status = .Offline }
+            }
+            fail e
+        }
+    }
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            link.conn_status = .Offline
+            fail HostError.Io { detail: "failed to switch daemon socket to non-blocking mode" }
+        }
+    }
+    if std.mem.replace(mut link.fd, .Some(move fd)) is .Some(old_fd) {
+        std.sys.Net.close_quiet(move old_fd)
+    }
+    if welcome.current_seq > link.announced_seq {
+        link.announced_seq = welcome.current_seq
+    }
+    link.conn_status = .Connected
+    let _ = drain_buffered_frames(mut link.decoder, mut link.pending_events, mut link.pending_snapshots, mut link.pending_terminal_bytes)
+    welcome
+}
+
+/// Non-blockingly drains all immediately readable bytes and complete frames from the socket.
+/// Returns `false` if EOF or a fatal read error occurred (disconnecting and marking Offline).
+pub fn LocalSocketLink.read_available(mut link: LocalSocketLink) -> bool needs { std.sys.Net } {
+    if link.conn_status != .Connected {
+        return false
+    }
+    let .Some(fd_view) = link.fd else {
+        link.conn_status = .Offline
+        return false
+    }
+    let chunk = std.bytes.Bytes.with_capacity(IO_CHUNK_BYTES)
+    let fatal = false
+    loop {
+        chunk.clear()
+        let read_res: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(fd_view, mut chunk, IO_CHUNK_BYTES)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock {
+                    .None
+                } else {
+                    fatal = true
+                    .None
+                }
+            }
+        }
+        if fatal {
+            break
+        }
+        match read_res {
+            .Some(0u64) => {
+                fatal = true
+                break
+            }
+            .Some(_) => {
+                link.decoder.push(chunk.view_of())
+            }
+            .None => break
+        }
+    }
+    let _ = drain_buffered_frames(mut link.decoder, mut link.pending_events, mut link.pending_snapshots, mut link.pending_terminal_bytes)
+    if fatal {
+        if std.mem.take(mut link.fd) is .Some(open_fd) {
+            std.sys.Net.close_quiet(move open_fd)
+        }
+        link.decoder.clear()
+        link.conn_status = .Offline
+        return false
+    }
+    true
+}
+
+/// Takes all buffered/replayed push events without blocking when idle.
+/// Does NOT advance `last_seq` — caller must call `record_applied_seq` only after applying each event.
+pub fn LocalSocketLink.take_events(mut link: LocalSocketLink) -> Vec<protocol.EventEnvelope> {
+    let _ = drain_buffered_frames(mut link.decoder, mut link.pending_events, mut link.pending_snapshots, mut link.pending_terminal_bytes)
+    std.mem.take(mut link.pending_events)
+}
+
+/// Takes all buffered `protocol.Snapshot` frames without blocking when idle.
+/// Does NOT advance `last_seq` — caller must call `record_applied_seq` only after applying the snapshot.
+pub fn LocalSocketLink.take_snapshots(mut link: LocalSocketLink) -> Vec<protocol.Snapshot> {
+    let _ = drain_buffered_frames(mut link.decoder, mut link.pending_events, mut link.pending_snapshots, mut link.pending_terminal_bytes)
+    std.mem.take(mut link.pending_snapshots)
+}
+
+pub fn LocalSocketLink.record_applied_seq(mut link: LocalSocketLink, seq: u64) {
+    if seq > link.last_seq {
+        link.last_seq = seq
+    }
+}
+
+/// Resets `last_seq` unconditionally after applying a full daemon `Snapshot` (handles DB reset).
+pub fn LocalSocketLink.reset_applied_seq(mut link: LocalSocketLink, seq: u64) {
+    link.last_seq = seq
+}
+
+/// Takes all buffered binary `FrameKind.TerminalBytes (2)` chunks without blocking when idle.
+pub fn LocalSocketLink.take_terminal_bytes(mut link: LocalSocketLink) -> Vec<protocol.TerminalChunk> {
+    let _ = drain_buffered_frames(mut link.decoder, mut link.pending_events, mut link.pending_snapshots, mut link.pending_terminal_bytes)
+    std.mem.take(mut link.pending_terminal_bytes)
+}
+
+fn next_id(mut link: LocalSocketLink) -> str {
+    let id = link.next_req_id
+    link.next_req_id += 1
+    "req-$id"
+}
+
+pub fn LocalSocketLink.rpc(
+    mut link: LocalSocketLink,
+    method: str,
+    params_json: str,
+) -> protocol.RpcResponse needs { std.sys.Net, std.sys.Poll } fails { HostError } {
+    let req_id = next_id(mut link)
+    let .Some(fd_view) = link.fd else {
+        link.conn_status = .Offline
+        fail HostError.Offline { detail: "not connected to local daemon" }
+    }
+    let res = try rpc_on_fd(
+        fd_view,
+        mut link.decoder,
+        mut link.pending_events,
+        mut link.pending_snapshots,
+        mut link.pending_terminal_bytes,
+        req_id,
+        method,
+        params_json,
+    )
+    match res {
+        .Ok(resp) => resp
+        .Err(err) => {
+            match err {
+                HostError.Offline { .. } | HostError.Io { .. } | HostError.Protocol { .. } => {
+                    if std.mem.take(mut link.fd) is .Some(open_fd) {
+                        std.sys.Net.close_quiet(move open_fd)
+                    }
+                    link.decoder.clear()
+                    link.pending_events = []
+                    link.pending_snapshots = []
+                    link.pending_terminal_bytes = []
+                    link.conn_status = .Offline
+                }
+                HostError.VersionMismatch { .. } => {
+                    if std.mem.take(mut link.fd) is .Some(open_fd) {
+                        std.sys.Net.close_quiet(move open_fd)
+                    }
+                    link.decoder.clear()
+                    link.conn_status = .VersionMismatch
+                }
+                HostError.RpcFailed { .. } => {}
+            }
+            fail err
+        }
+    }
+}
+
+// Binary `FrameKind.TerminalBytes (2)` helpers.
+
+const TERMINAL_ID_PREFIX_HI: u64 = 0x666f726a6172746du64
+
+/// Formats a prefix `hi` and monotonic counter into a valid 32-lowercase-hex terminal id (`[0-9a-f]{32}`).
+pub fn format_terminal_id_hex_with_hi(hi: u64, counter: u64) -> str {
+    let buf = std.bytes.Bytes.with_capacity(protocol.TERMINAL_ID_LEN)
+    buf.push_u64_be(hi)
+    buf.push_u64_be(counter)
+    let view = buf.view_of()
+    let id: [u8; 16] = [0u8; 16]
+    for i in 0..protocol.TERMINAL_ID_LEN {
+        id[i] = view[i]
+    }
+    protocol.format_terminal_id(id)
+}
+
+/// Formats a monotonic counter into a valid 32-lowercase-hex terminal id (`[0-9a-f]{32}`).
+pub fn format_terminal_id_hex(counter: u64) -> str {
+    format_terminal_id_hex_with_hi(TERMINAL_ID_PREFIX_HI, counter)
+}
+
+/// Encodes and writes raw PTY stdin bytes as a `FrameKind.TerminalBytes (2)` frame over `fd`.
+pub fn send_terminal_bytes_on_fd(
+    fd: std.os.Fd,
+    terminal_id: [u8; 16],
+    data: [u8],
+) needs { std.sys.Net, std.sys.Poll } fails { HostError } {
+    if data.is_empty() {
+        return
+    }
+    let encoded = protocol.encode_terminal_bytes(terminal_id, data) catch {
+        e => fail HostError.Protocol { detail: e.reason.clone() }
+    }
+    write_frame(fd, encoded)?
+}
+
+/// Sends raw PTY input bytes as a binary `FrameKind.TerminalBytes (2)` frame
+/// over the non-blocking socket using `write_frame` (`send_from` + bounded poll).
+pub fn LocalSocketLink.send_terminal_bytes(
+    mut link: LocalSocketLink,
+    terminal_id: [u8; 16],
+    data: [u8],
+) needs { std.sys.Net, std.sys.Poll } fails { HostError } {
+    if data.is_empty() {
+        return
+    }
+    if link.conn_status != .Connected {
+        fail HostError.Offline { detail: "not connected to local daemon" }
+    }
+    let .Some(fd_view) = link.fd else {
+        link.conn_status = .Offline
+        fail HostError.Offline { detail: "not connected to local daemon" }
+    }
+    let res = try send_terminal_bytes_on_fd(fd_view, terminal_id, data)
+    match res {
+        .Ok(_) => {}
+        .Err(err) => {
+            match err {
+                HostError.Offline { .. } | HostError.Io { .. } | HostError.Protocol { .. } => {
+                    if std.mem.take(mut link.fd) is .Some(open_fd) {
+                        std.sys.Net.close_quiet(move open_fd)
+                    }
+                    link.decoder.clear()
+                    link.pending_events = []
+                    link.pending_snapshots = []
+                    link.pending_terminal_bytes = []
+                    link.conn_status = .Offline
+                }
+                HostError.VersionMismatch { .. } => {
+                    if std.mem.take(mut link.fd) is .Some(open_fd) {
+                        std.sys.Net.close_quiet(move open_fd)
+                    }
+                    link.decoder.clear()
+                    link.conn_status = .VersionMismatch
+                }
+                HostError.RpcFailed { .. } => {}
+            }
+            fail err
+        }
+    }
+}
+
+/// Decodes a `FrameKind.TerminalBytes (2)` frame into its 16-byte `terminal_id` and raw byte slice.
+pub fn decode_terminal_frame(frame: protocol.Frame) -> protocol.TerminalChunk fails { HostError } {
+    if frame.kind != .TerminalBytes {
+        fail HostError.Protocol { detail: "expected TerminalBytes frame kind (2)" }
+    }
+    protocol.decode_terminal_bytes(frame.payload) catch {
+        e => fail HostError.Protocol { detail: e.reason.clone() }
+    }
+}

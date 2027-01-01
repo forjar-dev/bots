@@ -1,0 +1,809 @@
+namespace desktop.views
+
+/// Complete Bot Settings inside Center Pane.
+/// Strictly omits `Bot identity` / GitHub App under `Projects & GitHub`.
+pub fn draw_bot_settings_pane(
+    s: desktop.state.AppState,
+    bot_id: str,
+    tab: desktop.state.BotSettingsTab,
+    p: desktop.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let .Some(bix) = s.bot_index(bot_id) else {
+        return
+    }
+    let bot = s.sidebar.bots[bix]
+    let surface_st = v.style(ui.Style { bg: .Some(desktop.theme.color_of(p.surface)) })
+    let tab_bar_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        corners: .Capsule,
+        pad: ui.Insets.all(3.0),
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(22.0, ui.FACE_SEMIBOLD, 1.25),
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(12.5, ui.FACE_REGULAR, 1.35),
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.surface)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 12.0,
+        clip_children: true,
+    })
+    let sep_st = sep_st(mut v, p)
+    let sec_title_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(13.0, ui.FACE_SEMIBOLD, 1.3),
+    })
+    let row_lbl_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(12.5, ui.FACE_REGULAR, 1.35),
+    })
+    let row_val_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(13.0, ui.FACE_MEDIUM, 1.35),
+    })
+    let err_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.failed_text)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.35),
+    })
+    let btn_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        corners: .Capsule,
+        pad: ui.Insets.xy(12.0, 5.0),
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.25),
+    })
+    let primary_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.text)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(14.0, 6.0),
+        color: .Some(desktop.theme.color_of(p.text_on)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.25),
+    })
+    let danger_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.failed)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(12.0, 6.0),
+        color: .Some(desktop.theme.color_of(p.ember_text_on)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.25),
+    })
+    let proj_field_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        pressed_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+        color: .Some(desktop.theme.color_of(if s.settings.add_project_draft.is_empty() { p.text_3 } else { p.text })),
+        font: ui_font(12.5, ui.FACE_REGULAR, 1.25),
+    })
+    let fold_field_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        pressed_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+        color: .Some(desktop.theme.color_of(if s.settings.add_folder_draft.is_empty() { p.text_3 } else { p.text })),
+        font: ui_font(12.5, ui.FACE_REGULAR, 1.25),
+    })
+    let ic_fb = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(12.0, ui.FACE_REGULAR, 1.0),
+    })
+    let top_hdr_st = v.style(ui.Style {
+        pad: ui.Insets {
+            left: if s.sidebar.collapsed { COLLAPSED_BAR_LEFT_PAD } else { 24.0 },
+            top: 10.0,
+            right: 24.0,
+            bottom: 8.0,
+            specified: true,
+        },
+    })
+
+    v.col("bot_settings_pane", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: surface_st }) { mut v =>
+        // Top header: Bot avatar + name pill
+        v.row("bs_top_row", ui.Box { w: .Fill, h: .Fixed { pt: 46.0 }, align: .Center, justify: .Center, style: top_hdr_st }) { mut v =>
+            v.row("bs_bot_pill", ui.Box { w: .Hug, h: .Hug, gap: 7.0, align: .Center, pad: ui.Insets.xy(10.0, 4.0), style: v.style(ui.Style {
+                bg: .Some(desktop.theme.color_of(p.card)),
+                border: .Some(desktop.theme.color_of(p.hairline)),
+                border_w: 1.0,
+                corners: .Capsule,
+            }) }) { mut v =>
+                desktop.theme.draw_anvil_img(mut v, "bs_top_av", 18.0, desktop.theme.auto_pose(bot.live_status), bot.avatar_color, p.mode, s.atlas)
+                v.text("bs_top_name", bot.name, row_val_st)
+            }
+        }
+
+        v.scroll("bs_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(32.0, 8.0) }) { mut v =>
+            v.col("bs_center_col", ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: .Center }) { mut v =>
+                // '← Chat' + 6-tab segmented bar (w: .Hug so zero tab label ellipsis)
+                v.row("bs_tabs_row", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                    v.row("bs_back_chat", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center, pad: ui.Insets.xy(6.0, 4.0), style: v.style(ui.Style {
+                        hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+                        radius: 7.0,
+                    }) }) { mut v =>
+                        v.on_click(.CloseModal)
+                        desktop.theme.draw_icon(mut v, "bs_back_ic", 13.0, s.atlas.chevron_left, "‹", ic_fb)
+                        v.text("bs_back_lbl", "Chat", row_val_st)
+                    }
+                    v.row("bs_tabs", ui.Box { w: .Hug, h: .Hug, gap: 2.0, style: tab_bar_st }) { mut v =>
+                        bot_tab_chip(mut v, "tab_profile", "Profile", tab == .Profile, p, .SetBotSettingsTab { bot_id: bot.bot_id.clone(), tab: .Profile })
+                        bot_tab_chip(mut v, "tab_how", "How it works", tab == .HowItWorks, p, .SetBotSettingsTab { bot_id: bot.bot_id.clone(), tab: .HowItWorks })
+                        bot_tab_chip(mut v, "tab_proj", "Projects & GitHub", tab == .ProjectsAndGitHub, p, .SetBotSettingsTab { bot_id: bot.bot_id.clone(), tab: .ProjectsAndGitHub })
+                        bot_tab_chip(mut v, "tab_skills", "Skills & connectors", tab == .SkillsAndConnectors, p, .SetBotSettingsTab { bot_id: bot.bot_id.clone(), tab: .SkillsAndConnectors })
+                        bot_tab_chip(mut v, "tab_mem", "Memory", tab == .Memory, p, .SetBotSettingsTab { bot_id: bot.bot_id.clone(), tab: .Memory })
+                        bot_tab_chip(mut v, "tab_auto", "Automations", tab == .Automations, p, .SetBotSettingsTab { bot_id: bot.bot_id.clone(), tab: .Automations })
+                    }
+                }
+
+                // Tab body (max-width 640 pt)
+                v.col("bs_body_col", ui.Box { w: .Fixed { pt: 640.0 }, h: .Hug, gap: 14.0 }) { mut v =>
+                    match tab {
+                        .Profile => {
+                            let use_draft = s.settings.bot_profile_draft_bot_id == bot.bot_id
+                            let prof_name = if use_draft { s.settings.bot_profile_name_draft.clone() } else { bot.name.clone() }
+                            let prof_role = if use_draft { s.settings.bot_profile_role_draft.clone() } else { bot.role.clone() }
+                            let prof_instr = if use_draft { s.settings.bot_profile_instructions_draft.clone() } else { bot.instructions.clone() }
+                            let prof_instr_draft = if use_draft && (!s.settings.bot_instructions_draft.text.is_empty() || s.settings.bot_instructions_dirty) {
+                                s.settings.bot_instructions_draft.clone()
+                            } else {
+                                let d = desktop.text.Draft.new()
+                                d.set_text(prof_instr)
+                                d
+                            }
+                            let prof_name_st = input_field_st(mut v, p, prof_name.is_empty())
+                            let prof_role_st = input_field_st(mut v, p, prof_role.is_empty())
+                            let instr_box_st = v.style(ui.Style {
+                                bg: .Some(desktop.theme.color_of(p.fill_1)),
+                                border: .Some(desktop.theme.color_of(p.hairline)),
+                                border_w: 1.0,
+                                radius: 8.0,
+                                pad: ui.Insets.xy(8.0, 6.0),
+                            })
+                            let instr_dragging = prof_instr_draft.is_dragging()
+                            let instr_top = prof_instr_draft.top
+                            let instr_total_lines = prof_instr_draft.layout.lines.len()
+                            let base_instr_mask = ui.InputMask.keys().union(ui.InputMask.ime()).union(ui.InputMask.pointer()).union(ui.InputMask.focus_change())
+                            let instr_mask = if instr_total_lines > 10u64 {
+                                base_instr_mask.with(.Wheel)
+                            } else {
+                                base_instr_mask
+                            }
+                            v.text("bs_p_h", "Profile", title_st)
+                            v.text("bs_p_sub", "${bot.name} · Edit details and save.", sub_st)
+                            v.col("bs_profile_card", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: card_st }) { mut v =>
+                                v.row("bs_p_r1", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, pad: ui.Insets.xy(18.0, 14.0) }) { mut v =>
+                                    desktop.theme.draw_anvil_img(mut v, "bs_p_av", 48.0, desktop.theme.auto_pose(bot.live_status), bot.avatar_color, p.mode, s.atlas)
+                                    v.col("bs_p_nm", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                                        let bid_n = bot.bot_id.clone()
+                                        let bid_r = bot.bot_id.clone()
+                                        v.field("bs_p_name", "Bot name", prof_name, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: prof_name_st }, |move value| Msg.SetBotProfileName { bot_id: bid_n.clone(), value })
+                                        v.on_key(.Enter, ui.Mods {}, .SaveBotProfile { bot_id: bot.bot_id.clone() })
+                                        v.field("bs_p_role", "Role (e.g. Engineering)", prof_role, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, style: prof_role_st }, |move value| Msg.SetBotProfileRole { bot_id: bid_r.clone(), value })
+                                        v.on_key(.Enter, ui.Mods {}, .SaveBotProfile { bot_id: bot.bot_id.clone() })
+                                    }
+                                    v.button_styled("bs_edit_av", "Edit avatar…", btn_st, .OpenEditAvatar { bot_id: bot.bot_id.clone() })
+                                }
+                                v.rect("bs_p_s1", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                                v.col("bs_p_instr_c", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets.xy(18.0, 14.0) }) { mut v =>
+                                    v.row("bs_p_ih", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                        v.text("bs_p_il", "Instructions", sec_title_st)
+                                        v.spacer("bs_p_isp", .Fill, .Fixed { pt: 1.0 })
+                                        v.button_styled("bs_p_save", "Save profile", primary_st, .SaveBotProfile { bot_id: bot.bot_id.clone() })
+                                    }
+                                    let bid_i = bot.bot_id.clone()
+                                    v.col("bs_p_instr_box", ui.Box { w: .Fill, h: .Hug, style: instr_box_st }) { mut v =>
+                                        v.col("bs_p_instr_host", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                            draw_multiline_draft_content(mut v, "bs_p_instr", "No instructions yet.", prof_instr_draft, prof_instr_draft.focused, 3u64, 10u64, p)
+                                            v.on_input_masked(instr_mask, |move ev| {
+                                                if ev.kind is .Wheel { dy, .. } && should_pass_draft_wheel(dy, instr_top, instr_total_lines, 10u64) {
+                                                    return ui.Reply.Pass
+                                                }
+                                                if ev.kind is .Move && !instr_dragging {
+                                                    return ui.Reply.Pass
+                                                }
+                                                match translate_draft_input(ev) {
+                                                    .Some(event) => ui.Reply.Send(Msg.BotInstructionsInput { bot_id: bid_i.clone(), event, rect: ev.rect })
+                                                    .None => ui.Reply.Pass
+                                                }
+                                            })
+                                        }
+                                    }
+                                }
+                                v.rect("bs_p_s2", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                                v.row("bs_p_pin_r", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: ui.Insets.xy(18.0, 12.0) }) { mut v =>
+                                    v.text("bs_p_pin_l", "Pin to top", row_val_st)
+                                    v.spacer("bs_p_pin_sp", .Fill, .Fixed { pt: 1.0 })
+                                    draw_toggle_btn(mut v, "bs_pin_sw", bot.pinned, p, .ToggleBotPinned { bot_id: bot.bot_id.clone() })
+                                }
+                                v.rect("bs_p_s4", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                                v.row("bs_p_danger", ui.Box { w: .Fill, h: .Hug, justify: .End, pad: ui.Insets.xy(18.0, 12.0) }) { mut v =>
+                                    v.button_styled("bs_delete", "Delete bot…", danger_st, .OpenDeleteBot { bot_id: bot.bot_id.clone() })
+                                }
+                            }
+                        }
+                        .HowItWorks => {
+                            v.text("bs_h_h", "How it works", title_st)
+                            v.text("bs_h_sub", "Where ${bot.name} works and which CLIs its workers can use.", sub_st)
+                            v.col("bs_how_card", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: card_st }) { mut v =>
+                                // Where it works
+                                v.col("bs_hw_top", ui.Box { w: .Fill, h: .Hug, gap: 12.0, pad: ui.Insets.all(18.0) }) { mut v =>
+                                    v.row("bs_hw_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                        v.text("bs_hw_t", "Where it works", sec_title_st)
+                                        v.spacer("bs_hw_hsp", .Fill, .Fixed { pt: 1.0 })
+                                        let eng_key = desktop.state.normalize_engine_wire(bot.engine)
+                                        if s.engine_catalog_for_machine(bot.machine_id, eng_key) is .Some(cat) {
+                                            let (badge_lbl, b_bg, b_fg) = match cat.auth_status {
+                                                "connected" => ("Connected", p.fill_2, p.success_text)
+                                                "sign_in_required" => ("Sign in required", p.danger_bg, p.failed_text)
+                                                "not_installed" => ("Not installed", p.danger_bg, p.failed_text)
+                                                _ => ("Installed", p.fill_2, p.text_2)
+                                            }
+                                            draw_status_pill(mut v, "bs_cli_auth_pill", badge_lbl, b_bg, b_fg)
+                                        }
+                                        draw_button(mut v, "bs_cli_refresh", "Refresh", .Secondary, .Small, p, .RefreshEngineCatalogs)
+                                    }
+                                    let dd_trigger_st = v.style(ui.Style {
+                                        bg: .Some(desktop.theme.color_of(p.fill_1)),
+                                        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+                                        border: .Some(desktop.theme.color_of(p.hairline)),
+                                        border_w: 1.0,
+                                        corners: .Capsule,
+                                        pad: ui.Insets.xy(12.0, 5.0),
+                                    })
+                                    let eng_key = desktop.state.normalize_engine_wire(bot.engine)
+                                    let active_cat = s.engine_catalog_for_machine(bot.machine_id, bot.engine)
+                                    v.row("bs_h_cli_r", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                        v.text("bs_h_cli_l", "CLI", row_lbl_st)
+                                        v.spacer("bs_h_cli_sp", .Fill, .Fixed { pt: 1.0 })
+                                        v.row("bs_cli_dd_btn", ui.Box { w: .Hug, h: .Hug, gap: 7.0, align: .Center, style: dd_trigger_st }) { mut v =>
+                                            v.on_click(.ToggleBotSettingsDropdown { key: "cli" })
+                                            desktop.theme.draw_icon(mut v, "bs_cli_dd_ic", 14.0, provider_icon_id(s.atlas, eng_key), provider_icon_fallback(eng_key), ic_fb)
+                                            v.text("bs_cli_dd_lbl", desktop.state.cli_display_name(eng_key), row_val_st)
+                                            desktop.theme.draw_icon(mut v, "bs_cli_dd_chev", 11.0, s.atlas.chevron_down, "▾", ic_fb)
+                                        }
+                                    }
+                                    if active_cat is .Some(cat_note) {
+                                        if desktop.state.engine_catalog_fallback_hint(cat_note) is .Some(fb_hint) {
+                                            v.text("bs_h_cli_fb_hint", fb_hint, sub_st)
+                                        }
+                                        if !cat_note.last_error.is_empty() {
+                                            v.text("bs_h_cli_err", cat_note.last_error, err_st)
+                                        }
+                                    }
+                                    v.text("bs_h_cli_note", "Changing the CLI starts the next chat there. Memory, skills and connectors come along.", sub_st)
+                                    v.row("bs_h_pc_r", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                        v.text("bs_h_pc_l", "Computer", row_lbl_st)
+                                        v.spacer("bs_h_pc_sp", .Fill, .Fixed { pt: 1.0 })
+                                        v.text("bs_h_pc_ro", "${s.machine_name(bot.machine_id)} · Assigned machine", row_val_st)
+                                    }
+                                    let m_cur = bot.model.trim()
+                                    let active_model_label = match active_cat {
+                                        .Some(cat_m) => {
+                                            let lbl = ""
+                                            for md in cat_m.models {
+                                                if md.id == m_cur {
+                                                    lbl = md.label.clone()
+                                                    break
+                                                }
+                                            }
+                                            if !lbl.is_empty() { lbl } else if !m_cur.is_empty() { display_model_label(m_cur) } else { "Default" }
+                                        }
+                                        .None => if !m_cur.is_empty() { display_model_label(m_cur) } else { "Default" }
+                                    }
+                                    v.row("bs_h_model_r", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                        v.text("bs_h_model_l", "Model", row_lbl_st)
+                                        v.spacer("bs_h_model_sp", .Fill, .Fixed { pt: 1.0 })
+                                        v.row("bs_mod_dd_btn", ui.Box { w: .Hug, h: .Hug, gap: 7.0, align: .Center, style: dd_trigger_st }) { mut v =>
+                                            v.on_click(.ToggleBotSettingsDropdown { key: "model" })
+                                            v.text("bs_mod_dd_lbl", active_model_label, row_val_st)
+                                            desktop.theme.draw_icon(mut v, "bs_mod_dd_chev", 11.0, s.atlas.chevron_down, "▾", ic_fb)
+                                        }
+                                    }
+                                    v.row("bs_h_eff_r", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                        v.text("bs_h_eff_l", "Effort", row_lbl_st)
+                                        v.spacer("bs_h_eff_sp", .Fill, .Fixed { pt: 1.0 })
+                                        v.row("bs_eff_dd_btn", ui.Box { w: .Hug, h: .Hug, gap: 7.0, align: .Center, style: dd_trigger_st }) { mut v =>
+                                            v.on_click(.ToggleBotSettingsDropdown { key: "effort" })
+                                            v.text("bs_eff_dd_lbl", display_effort_label(bot.effort), row_val_st)
+                                            desktop.theme.draw_icon(mut v, "bs_eff_dd_chev", 11.0, s.atlas.chevron_down, "▾", ic_fb)
+                                        }
+                                    }
+                                    let is_full_perm = bot.permission == "full"
+                                    let full_chip_st = v.style(ui.Style {
+                                        bg: .Some(desktop.theme.color_of(if is_full_perm { p.danger_bg } else { p.fill_1 })),
+                                        hover_bg: .Some(desktop.theme.color_of(if is_full_perm { p.danger_bg_hover } else { p.fill_2 })),
+                                        border: .Some(desktop.theme.color_of(if is_full_perm { p.failed_text } else { p.hairline })),
+                                        border_w: 1.0,
+                                        corners: .Capsule,
+                                        pad: ui.Insets.xy(11.0, 5.0),
+                                        color: .Some(desktop.theme.color_of(if is_full_perm { p.failed_text } else { p.text_2 })),
+                                        font: ui_font(12.0, if is_full_perm { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, 1.25),
+                                    })
+                                    v.row("bs_h_perm_r", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                        v.text("bs_h_perm_l", "Permissions", row_lbl_st)
+                                        v.spacer("bs_h_perm_sp", .Fill, .Fixed { pt: 1.0 })
+                                        choice_chip_btn(mut v, "bs_perm_ask", "Ask", !is_full_perm, p, .SetBotPermission { bot_id: bot.bot_id.clone(), permission: "ask" })
+                                        v.button_styled("bs_perm_full", "Full", full_chip_st, .SetBotPermission { bot_id: bot.bot_id.clone(), permission: "full" })
+                                    }
+                                    if is_full_perm {
+                                        draw_full_trust_note(mut v, "bs_perm_note", p)
+                                    }
+                                }
+                                v.rect("bs_hw_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                                // CLIs for workers with official CLI SVGs
+                                v.col("bs_wcli_sec", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets.all(18.0) }) { mut v =>
+                                    let wcli_inherit = desktop.state.bot_inherits_worker_cli(bot)
+                                    let eng_norm = desktop.state.normalize_engine_wire(bot.engine)
+                                    let wcli_extra: Vec<str> = if wcli_inherit { [eng_norm] } else { bot.worker_clis.clone() }
+                                    let wclis = desktop.state.visible_cli_ids(s.settings.enabled_clis, wcli_extra)
+                                    v.row("bs_wcli_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                        v.text("bs_wcli_t", "CLIs for workers", sec_title_st)
+                                        v.spacer("bs_wcli_hsp", .Fill, .Fixed { pt: 1.0 })
+                                        if wcli_inherit {
+                                            v.text("bs_wcli_mode", "Inherited from primary CLI", sub_st)
+                                        }
+                                    }
+                                    for i in 0..wclis.len() {
+                                        let cid = wclis[i]
+                                        let on = desktop.state.bot_worker_cli_enabled(bot, cid)
+                                        v.row("bs_wcli_$cid", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                                            desktop.theme.draw_icon(mut v, "bs_wcli_ic_$cid", 15.0, provider_icon_id(s.atlas, cid), provider_icon_fallback(cid), ic_fb)
+                                            v.text("bs_wcli_l_$cid", desktop.state.cli_display_name(cid), row_val_st)
+                                            v.spacer("bs_wcli_sp_$cid", .Fill, .Fixed { pt: 1.0 })
+                                            draw_toggle_btn(
+                                                mut v,
+                                                "bs_wcli_sw_$cid",
+                                                on,
+                                                p,
+                                                .ToggleBotWorkerCli { bot_id: bot.bot_id.clone(), cli_id: cid.clone() },
+                                            )
+                                        }
+                                    }
+                                }
+                                v.rect("bs_wp_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                                draw_worker_profiles_section(s, bot, p, mut v)
+                            }
+                        }
+                        .ProjectsAndGitHub => {
+                            // STRICTLY NO `Bot identity` / GitHub App section!
+                            v.text("bs_pr_h", "Projects & GitHub", title_st)
+                            v.text("bs_pr_sub", "${bot.name} · Changes are saved automatically.", sub_st)
+                            v.col("bs_pr_main_card", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: card_st }) { mut v =>
+                                v.col("bs_proj_sec", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets.all(18.0) }) { mut v =>
+                                    v.row("bs_proj_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                        v.text("bs_proj_lbl", "Projects", row_lbl_st)
+                                        v.spacer("bs_proj_sp", .Fill, .Fixed { pt: 1.0 })
+                                        v.field("bs_proj_in", "Project name", s.settings.add_project_draft, ui.FieldSpec { w: .Fixed { pt: 160.0 }, h: .Fixed { pt: 30.0 }, style: proj_field_st }, |move value| Msg.SetAddProjectDraft { value })
+                                        v.button_styled("bs_proj_add", "+ Add project", btn_st, .AddBotProject { bot_id: bot.bot_id.clone() })
+                                    }
+                                    if !s.settings.projects.is_empty() {
+                                        v.row("bs_proj_saved", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                            let limit = if s.settings.projects.len() > 4u64 { 4u64 } else { s.settings.projects.len() }
+                                            for pi in 0..limit {
+                                                let sp = s.settings.projects[pi]
+                                                if !bot.projects.contains(sp) {
+                                                    choice_chip_btn(mut v, "bs_ps_$pi", "+ $sp", false, p, .AddSavedProjectChip { bot_id: bot.bot_id.clone(), path: sp.clone() })
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if bot.projects.is_empty() {
+                                        v.text("bs_proj_empty", "No projects attached", sub_st)
+                                    } else {
+                                        for i in 0..bot.projects.len() {
+                                            let pname = bot.projects[i]
+                                            v.row("bs_proj_r_$i", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                                desktop.theme.draw_icon(mut v, "bs_proj_ic_$i", 14.0, s.atlas.folder, "□", ic_fb)
+                                                v.text("bs_proj_n_$i", pname, row_val_st)
+                                                v.spacer("bs_proj_rsp_$i", .Fill, .Fixed { pt: 1.0 })
+                                                v.button_styled("bs_proj_rm_$i", "−", btn_st, .RemoveBotProject { bot_id: bot.bot_id.clone(), name: pname.clone() })
+                                            }
+                                        }
+                                    }
+                                }
+                                v.rect("bs_pr_s1", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                                v.col("bs_fold_sec", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets.all(18.0) }) { mut v =>
+                                    v.row("bs_fold_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                        v.text("bs_fold_lbl", "Folders", row_lbl_st)
+                                        v.spacer("bs_fold_sp", .Fill, .Fixed { pt: 1.0 })
+                                        v.field("bs_fold_in", "~/repos/atlas", s.settings.add_folder_draft, ui.FieldSpec { w: .Fixed { pt: 160.0 }, h: .Fixed { pt: 30.0 }, style: fold_field_st }, |move value| Msg.SetAddFolderDraft { value })
+                                        v.button_styled("bs_fold_add", "+ Add folder", btn_st, .AddBotFolder { bot_id: bot.bot_id.clone() })
+                                    }
+                                    if bot.folders.is_empty() {
+                                        v.text("bs_fold_empty", "No additional folders", sub_st)
+                                    } else {
+                                        for i in 0..bot.folders.len() {
+                                            let fpath = bot.folders[i]
+                                            v.row("bs_fold_r_$i", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                                desktop.theme.draw_icon(mut v, "bs_fold_ic_$i", 14.0, s.atlas.folder, "□", ic_fb)
+                                                v.text("bs_fold_n_$i", fpath, row_val_st)
+                                                v.spacer("bs_fold_rsp_$i", .Fill, .Fixed { pt: 1.0 })
+                                                v.button_styled("bs_fold_rm_$i", "−", btn_st, .RemoveBotFolder { bot_id: bot.bot_id.clone(), path: fpath.clone() })
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            // GitHub card — strictly owner's gh account ONLY (no Bot identity!)
+                            v.col("bs_gh_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets.all(18.0), style: card_st }) { mut v =>
+                                v.text("bs_gh_t", "GitHub", sec_title_st)
+                                v.row("bs_gh_row", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                    v.text("bs_gh_l", "Account", row_lbl_st)
+                                    v.spacer("bs_gh_sp", .Fill, .Fixed { pt: 1.0 })
+                                    v.text("bs_gh_v", "Your account (gh)", row_val_st)
+                                }
+                                v.text("bs_gh_note", "Pushes and pull requests use your GitHub account on ${s.machine_name(bot.machine_id)}.", sub_st)
+                            }
+                        }
+                        .SkillsAndConnectors => {
+                            // Skills
+                            v.text("bs_sk_h", "Skills & connectors", title_st)
+                            v.text("bs_sk_sub", "${bot.name} · Changes are saved automatically.", sub_st)
+
+                            // Skills card
+                            v.col("bs_skills_card", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: card_st }) { mut v =>
+                                v.row("bs_sk_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: ui.Insets.all(18.0) }) { mut v =>
+                                    v.text("bs_sk_t", "Skills", row_lbl_st)
+                                    v.spacer("bs_sk_sp", .Fill, .Fixed { pt: 1.0 })
+                                    v.button_styled("bs_sk_import", "Import from Mac…", btn_st, .ToggleImportSkillsSheet)
+                                }
+                                for i in 0..bot.skills.len() {
+                                    let sk = bot.skills[i]
+                                    if !sk.proposed {
+                                        v.rect("bs_sk_s_$i", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                                        v.row("bs_sk_r_$i", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, pad: ui.Insets.xy(18.0, 13.0) }) { mut v =>
+                                            desktop.theme.draw_icon(mut v, "bs_sk_ic_$i", 14.0, s.atlas.bolt, "⚡", ic_fb)
+                                            v.text("bs_sk_n_$i", sk.name, row_val_st)
+                                            v.spacer("bs_sk_rsp_$i", .Fill, .Fixed { pt: 1.0 })
+                                            v.button_styled("bs_sk_rm_$i", "−", btn_st, .RejectOrRemoveSkill { bot_id: bot.bot_id.clone(), skill_id: sk.skill_id.clone() })
+                                        }
+                                        if sk.over_budget {
+                                            v.col("bs_sk_w_$i", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 18.0, top: 0.0, right: 18.0, bottom: 13.0, specified: true } }) { mut v =>
+                                                v.text("bs_sk_wt_$i", SKILL_OVER_BUDGET_NOTE, sub_st)
+                                            }
+                                        }
+                                    }
+                                }
+                                for i in 0..bot.skills.len() {
+                                    let sk = bot.skills[i]
+                                    if sk.proposed {
+                                        v.rect("bs_skp_s_$i", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                                        v.row("bs_skp_r_$i", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(18.0, 13.0) }) { mut v =>
+                                            v.text("bs_skp_l_$i", "Proposed · ${sk.name}", row_lbl_st)
+                                            v.spacer("bs_skp_sp_$i", .Fill, .Fixed { pt: 1.0 })
+                                            v.button_styled("bs_skp_rej_$i", "Reject", btn_st, .RejectOrRemoveSkill { bot_id: bot.bot_id.clone(), skill_id: sk.skill_id.clone() })
+                                            if !sk.content_hash.is_empty() {
+                                                v.button_styled("bs_skp_app_$i", "Approve", primary_st, .ApproveSkill { bot_id: bot.bot_id.clone(), skill_id: sk.skill_id.clone(), content_hash: sk.content_hash.clone() })
+                                            }
+                                        }
+                                        draw_skill_review(mut v, "bs_skp_b_$i", sk, p)
+                                    }
+                                }
+                                if s.settings.import_skills_open {
+                                    v.rect("bs_ski_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                                    v.col("bs_ski_sheet", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets.all(16.0) }) { mut v =>
+                                        v.text("bs_ski_title", "Import skill from This Mac", sec_title_st)
+                                        if s.settings.discovered_mac_skills.is_empty() {
+                                            v.text("bs_ski_empty", "No skills discovered on This Mac yet.", sub_st)
+                                        } else {
+                                            for ci in 0..s.settings.discovered_mac_skills.len() {
+                                                let cname = s.settings.discovered_mac_skills[ci]
+                                                v.row("bs_ski_c_$ci", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                                    v.text("bs_ski_cn_$ci", cname, row_val_st)
+                                                    v.spacer("bs_ski_sp_$ci", .Fill, .Fixed { pt: 1.0 })
+                                                    v.button_styled("bs_ski_add_$ci", "Import", btn_st, .ImportBotSkill { bot_id: bot.bot_id.clone(), name: cname.clone() })
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Connectors / MCP card
+                            v.col("bs_conn_card", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: card_st }) { mut v =>
+                                v.row("bs_cn_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: ui.Insets.all(18.0) }) { mut v =>
+                                    v.text("bs_cn_t", "Connectors", row_lbl_st)
+                                    v.spacer("bs_cn_sp", .Fill, .Fixed { pt: 1.0 })
+                                    v.button_styled("bs_cn_import", "Import from Mac…", btn_st, .ToggleImportConnectorsSheet)
+                                }
+                                if s.settings.connectors_import_open {
+                                    v.rect("bs_cni_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                                    v.col("bs_cni_sheet", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets.all(16.0) }) { mut v =>
+                                        v.text("bs_cni_title", "Import connector from This Mac", sec_title_st)
+                                        if s.settings.discovered_connectors.is_empty() {
+                                            v.text("bs_cni_empty", "No MCP connectors discovered on This Mac yet.", sub_st)
+                                        } else {
+                                            for ci in 0..s.settings.discovered_connectors.len() {
+                                                let dc = s.settings.discovered_connectors[ci]
+                                                v.row("bs_cni_c_$ci", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                                    desktop.theme.draw_icon(mut v, "bs_cni_ic_$ci", 13.0, s.atlas.branch, "⎇", ic_fb)
+                                                    v.col("bs_cni_meta_$ci", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                                                        v.text("bs_cni_cn_$ci", dc.name, row_val_st)
+                                                        if !dc.source_file.is_empty() {
+                                                            v.text("bs_cni_src_$ci", dc.source_file, sub_st)
+                                                        }
+                                                    }
+                                                    v.button_styled("bs_cni_add_$ci", "Import", btn_st, .ImportBotConnector { bot_id: bot.bot_id.clone(), name: dc.name.clone() })
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                for i in 0..bot.connectors.len() {
+                                    let c = bot.connectors[i]
+                                    v.rect("bs_cn_s_$i", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                                    let sref_trim = c.secret_ref.trim()
+                                    let kc_status: Option<bool> = if sref_trim.is_empty() {
+                                        .None
+                                    } else {
+                                        try {
+                                            .Some(s.settings.connector_secret_statuses.get(sref_trim)?)
+                                        } catch {
+                                            std.NotFound { .. } => .None
+                                        }
+                                    }
+                                    v.row("bs_cn_r_$i", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, pad: ui.Insets.xy(18.0, 13.0) }) { mut v =>
+                                        desktop.theme.draw_icon(mut v, "bs_cn_ic_$i", 14.0, s.atlas.branch, "⎇", ic_fb)
+                                        v.col("bs_cn_meta_$i", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                                            v.row("bs_cn_nh_$i", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                                v.text("bs_cn_n_$i", c.name, row_val_st)
+                                                if !c.missing_keys.is_empty() {
+                                                    draw_status_pill(mut v, "bs_cn_miss_$i", "Missing ${c.missing_keys.len()} key(s)", p.danger_bg, p.failed_text)
+                                                }
+                                            }
+                                            let sec_info = if c.secret_ref.is_empty() { "" } else { " · ${c.secret_ref}" }
+                                            v.text("bs_cn_d_$i", "${c.transport} · ${c.target}$sec_info", sub_st)
+                                            if !c.missing_keys.is_empty() {
+                                                let keys_txt = join_strs(c.missing_keys, ", ")
+                                                v.text("bs_cn_mk_$i", "Missing keys: $keys_txt", err_st)
+                                            }
+                                            if !sref_trim.is_empty() {
+                                                let (kc_lbl, kc_rgba) = match kc_status {
+                                                    .Some(true) => (desktop.hosts.connector_secret_status_label(true), p.success_text)
+                                                    .Some(false) => (desktop.hosts.connector_secret_status_label(false), p.waiting_text)
+                                                    .None => ("Mac Keychain: Not checked", p.text_3)
+                                                }
+                                                let kc_st = v.style(ui.Style {
+                                                    color: .Some(desktop.theme.color_of(kc_rgba)),
+                                                    font: ui_font(11.0, ui.FACE_MEDIUM, 1.25),
+                                                })
+                                                let is_local = bot.machine_id == desktop.hosts.LOCAL_MACHINE_ID
+                                                let mach_lbl = s.machine_name(bot.machine_id)
+                                                let (tgt_lbl, tgt_rgba) = if !c.missing_keys.is_empty() {
+                                                    ("Target machine ($mach_lbl): Sync required", p.waiting_text)
+                                                } else if is_local {
+                                                    ("Target machine ($mach_lbl): Local daemon · Synced", p.success_text)
+                                                } else {
+                                                    ("Target machine ($mach_lbl): Synced", p.success_text)
+                                                }
+                                                let tgt_st = v.style(ui.Style {
+                                                    color: .Some(desktop.theme.color_of(tgt_rgba)),
+                                                    font: ui_font(11.0, ui.FACE_MEDIUM, 1.25),
+                                                })
+                                                v.text("bs_cn_kc_$i", kc_lbl, kc_st)
+                                                v.text("bs_cn_tgt_$i", tgt_lbl, tgt_st)
+                                            }
+                                        }
+                                        if !sref_trim.is_empty() {
+                                            v.button_styled("bs_cn_chk_$i", "Check Keychain", btn_st, .CheckConnectorSecret { secret_ref: sref_trim.clone() })
+                                            if kc_status == .Some(true) && !c.missing_keys.is_empty() {
+                                                v.button_styled("bs_cn_sync_$i", "Sync to machine", primary_st, .SyncConnectorSecret { bot_id: bot.bot_id.clone(), secret_ref: sref_trim.clone() })
+                                            }
+                                            if kc_status == .Some(true) {
+                                                v.button_styled("bs_cn_dels_$i", "Remove secret", btn_st, .DeleteConnectorSecret { secret_ref: sref_trim })
+                                            }
+                                        }
+                                        v.button_styled("bs_cn_rm_$i", "−", btn_st, .RemoveBotConnector { bot_id: bot.bot_id.clone(), connector_id: c.connector_id.clone() })
+                                    }
+                                }
+                                if s.settings.last_secret_status is .Some(sec_msg) {
+                                    v.rect("bs_cn_st_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                                    v.row("bs_cn_st_row", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(18.0, 8.0) }) { mut v =>
+                                        v.text("bs_cn_st_lbl", sec_msg, sub_st)
+                                    }
+                                }
+                                v.rect("bs_cn_add_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                                v.row("bs_cn_add_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(18.0, 12.0) }) { mut v =>
+                                    v.button_styled("bs_cn_add_btn", "+ Add connector", btn_st, .ToggleAddConnectorSheet)
+                                }
+                                if s.settings.add_connector_open {
+                                    v.rect("bs_cna_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                                    v.col("bs_cna_sheet", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets.all(18.0) }) { mut v =>
+                                        v.text("bs_cna_t", "Add connector (MCP)", sec_title_st)
+                                        v.row("bs_cna_tr", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                                            choice_chip_btn(mut v, "bs_cna_url", "URL", s.settings.connector_transport == "url", p, .SetConnectorTransport { transport: "url" })
+                                            choice_chip_btn(mut v, "bs_cna_cmd", "Command", s.settings.connector_transport == "command", p, .SetConnectorTransport { transport: "command" })
+                                        }
+                                        v.field("bs_cna_name", "Name (e.g. Linear)", s.settings.connector_name, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: v.style(ui.Style {
+                                            bg: .Some(desktop.theme.color_of(p.fill_1)),
+                                            hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+                                            pressed_bg: .Some(desktop.theme.color_of(p.fill_2)),
+                                            border: .Some(desktop.theme.color_of(p.hairline)),
+                                            border_w: 1.0,
+                                            radius: 8.0,
+                                            pad: ui.Insets.xy(10.0, 6.0),
+                                            color: .Some(desktop.theme.color_of(if s.settings.connector_name.is_empty() { p.text_3 } else { p.text })),
+                                            font: ui_font(12.5, ui.FACE_REGULAR, 1.25),
+                                        }) }, |move value| Msg.SetConnectorName { value })
+                                        let target_ph = if s.settings.connector_transport == "url" { "https://mcp.example.com" } else { "npx -y @modelcontextprotocol/server" }
+                                        v.field("bs_cna_tgt", target_ph, s.settings.connector_target, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: v.style(ui.Style {
+                                            bg: .Some(desktop.theme.color_of(p.fill_1)),
+                                            hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+                                            pressed_bg: .Some(desktop.theme.color_of(p.fill_2)),
+                                            border: .Some(desktop.theme.color_of(p.hairline)),
+                                            border_w: 1.0,
+                                            radius: 8.0,
+                                            pad: ui.Insets.xy(10.0, 6.0),
+                                            color: .Some(desktop.theme.color_of(if s.settings.connector_target.is_empty() { p.text_3 } else { p.text })),
+                                            font: ui_font(12.5, ui.FACE_REGULAR, 1.25),
+                                        }) }, |move value| Msg.SetConnectorTarget { value })
+                                        v.field("bs_cna_sec", "Keychain ref e.g. {{secret:LINEAR_API_KEY}}", s.settings.connector_secret_ref, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: v.style(ui.Style {
+                                            bg: .Some(desktop.theme.color_of(p.fill_1)),
+                                            hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+                                            pressed_bg: .Some(desktop.theme.color_of(p.fill_2)),
+                                            border: .Some(desktop.theme.color_of(p.hairline)),
+                                            border_w: 1.0,
+                                            radius: 8.0,
+                                            pad: ui.Insets.xy(10.0, 6.0),
+                                            color: .Some(desktop.theme.color_of(if s.settings.connector_secret_ref.is_empty() { p.text_3 } else { p.text })),
+                                            font: ui_font(12.5, ui.FACE_REGULAR, 1.25),
+                                        }) }, |move value| Msg.SetConnectorSecretRef { value })
+                                        v.field("bs_cna_sec_val", "Secret value (optional — saved to Mac Keychain & synced)", s.settings.connector_secret_value, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: v.style(ui.Style {
+                                            bg: .Some(desktop.theme.color_of(p.fill_1)),
+                                            hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+                                            pressed_bg: .Some(desktop.theme.color_of(p.fill_2)),
+                                            border: .Some(desktop.theme.color_of(p.hairline)),
+                                            border_w: 1.0,
+                                            radius: 8.0,
+                                            pad: ui.Insets.xy(10.0, 6.0),
+                                            color: .Some(desktop.theme.color_of(if s.settings.connector_secret_value.is_empty() { p.text_3 } else { p.text })),
+                                            font: ui_font(12.5, ui.FACE_REGULAR, 1.25),
+                                        }) }, |move value| Msg.SetConnectorSecretValue { value })
+                                        v.text("bs_cna_sec_note", "Raw secret values are stored in Mac Keychain and synced explicitly to the target machine's daemon (never ui-prefs.json or connectors.json).", sub_st)
+                                        if s.settings.connector_error is .Some(err) {
+                                            v.text("bs_cna_err", err, err_st)
+                                        }
+                                        v.row("bs_cna_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+                                            v.button_styled("bs_cna_cancel", "Cancel", btn_st, .ToggleAddConnectorSheet)
+                                            v.button_styled("bs_cna_save", "Save connector", primary_st, .SubmitAddConnector { bot_id: bot.bot_id.clone() })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .Memory => {
+                            let use_mem_draft = s.settings.bot_memory_draft_bot_id == bot.bot_id
+                            let mem_draft = if use_mem_draft && (!s.settings.bot_memory_draft.text.is_empty() || s.settings.bot_memory_dirty) {
+                                s.settings.bot_memory_draft.clone()
+                            } else {
+                                let d = desktop.text.Draft.new()
+                                d.set_text(bot.memory_md.clone())
+                                d
+                            }
+                            let mem_box_st = v.style(ui.Style {
+                                bg: .Some(desktop.theme.color_of(p.fill_1)),
+                                border: .Some(desktop.theme.color_of(p.hairline)),
+                                border_w: 1.0,
+                                radius: 8.0,
+                                pad: ui.Insets.xy(8.0, 6.0),
+                            })
+                            let mem_dragging = mem_draft.is_dragging()
+                            let mem_top = mem_draft.top
+                            let mem_total_lines = mem_draft.layout.lines.len()
+                            let base_mem_mask = ui.InputMask.keys().union(ui.InputMask.ime()).union(ui.InputMask.pointer()).union(ui.InputMask.focus_change())
+                            let mem_mask = if mem_total_lines > 16u64 {
+                                base_mem_mask.with(.Wheel)
+                            } else {
+                                base_mem_mask
+                            }
+                            v.text("bs_m_h", "Memory", title_st)
+                            v.text("bs_m_sub", "${bot.name} · Persistent notes stored in MEMORY.md.", sub_st)
+                            v.col("bs_mem_card", ui.Box { w: .Fill, h: .Hug, gap: 12.0, pad: ui.Insets.all(18.0), style: card_st }) { mut v =>
+                                v.row("bs_m_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                    v.text("bs_m_lbl", "MEMORY.md", row_lbl_st)
+                                    v.spacer("bs_m_hsp", .Fill, .Fixed { pt: 1.0 })
+                                    v.button_styled("bs_m_save", "Save", primary_st, .SaveBotMemory { bot_id: bot.bot_id.clone() })
+                                }
+                                let bid_m = bot.bot_id.clone()
+                                v.col("bs_m_body_box", ui.Box { w: .Fill, h: .Hug, style: mem_box_st }) { mut v =>
+                                    v.col("bs_m_body_host", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                        draw_multiline_draft_content(mut v, "bs_m_body", "# Memory\n\nNo notes saved yet.", mem_draft, mem_draft.focused, 6u64, 16u64, p)
+                                        v.on_input_masked(mem_mask, |move ev| {
+                                            if ev.kind is .Wheel { dy, .. } && should_pass_draft_wheel(dy, mem_top, mem_total_lines, 16u64) {
+                                                return ui.Reply.Pass
+                                            }
+                                            if ev.kind is .Move && !mem_dragging {
+                                                return ui.Reply.Pass
+                                            }
+                                            match translate_draft_input(ev) {
+                                                .Some(event) => ui.Reply.Send(Msg.BotMemoryInput { bot_id: bid_m.clone(), event, rect: ev.rect })
+                                                .None => ui.Reply.Pass
+                                            }
+                                        })
+                                    }
+                                }
+                            }
+                            draw_memory_review_sections(s, bot, p, mut v)
+                        }
+                        .Automations => {
+                            v.text("bs_a_h", "Automations", title_st)
+                            v.text("bs_a_sub", "${bot.name} · Scheduled wakes and PR watches.", sub_st)
+                            v.col("bs_auto_card", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: card_st }) { mut v =>
+                                let bot_wakes = s.wakes_for_bot(bot.bot_id)
+                                for i in 0..bot_wakes.len() {
+                                    let w = bot_wakes[i]
+                                    if i > 0u64 {
+                                        v.rect("bs_a_sep_$i", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                                    }
+                                    let trig_sub = if !w.trigger_label.is_empty() {
+                                        w.trigger_label.clone()
+                                    } else {
+                                        desktop.state.format_wake_trigger(w.kind, w.config_json)
+                                    }
+                                    v.row("bs_a_r_${w.wake_id}", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, pad: ui.Insets.xy(18.0, 13.0) }) { mut v =>
+                                        v.on_click(.OpenWakeDetail { wake_id: w.wake_id.clone() })
+                                        desktop.theme.draw_icon(mut v, "bs_a_ic_$i", 14.0, s.atlas.clock, "◷", ic_fb)
+                                        v.col("bs_a_m_$i", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                                            v.text("bs_a_t_$i", w.name, row_val_st)
+                                            v.text("bs_a_s_$i", trig_sub, sub_st)
+                                        }
+                                        draw_toggle_btn(mut v, "bs_a_sw_${w.wake_id}", w.enabled, p, .ToggleWake { wake_id: w.wake_id.clone() })
+                                    }
+                                }
+                                if bot_wakes.is_empty() {
+                                    v.row("bs_a_empty", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(18.0) }) { mut v =>
+                                        v.text("bs_a_empty_l", "No automations configured for ${bot.name}.", sub_st)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+const SKILL_OVER_BUDGET_NOTE: str = "Over the 8 KiB prompt budget: only the first 8 KiB are shown and reach prompts. Approve covers the whole file, which the bot can read."
+
+/// What the owner approves: the `SKILL.md` text that reaches prompts, its size and its hash.
+fn draw_skill_review(mut v: ui.View<Msg>, key: str, sk: desktop.state.SkillItem, p: desktop.theme.Palette) {
+    let box_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_2)),
+        radius: 8.0,
+        pad: ui.Insets.xy(11.0, 9.0),
+    })
+    let mono_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_body)),
+        font: ui_font(11.5, ui.FACE_MONO, 1.4),
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(11.5, ui.FACE_REGULAR, 1.35),
+    })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets { left: 18.0, top: 0.0, right: 18.0, bottom: 13.0, specified: true } }) { mut v =>
+        if sk.content_hash.is_empty() {
+            v.text("${key}_unread", "SKILL.md can't be read safely, so it can't be approved.", muted_st)
+        } else {
+            v.scroll("${key}_scroll", ui.Box { w: .Fill, h: .Hug, max_h: 160.0, style: box_st }) { mut v =>
+                v.text("${key}_text", desktop.text.visible(sk.preview).text, mono_st)
+            }
+            v.text("${key}_meta", "${sk.size_bytes} bytes · ${desktop.state.short_content_hash(sk.content_hash)}", muted_st)
+        }
+        if sk.over_budget {
+            v.text("${key}_budget", SKILL_OVER_BUDGET_NOTE, muted_st)
+        }
+    }
+}

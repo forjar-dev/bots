@@ -1,0 +1,445 @@
+/// Codex `app-server` JSON-RPC 2.0 driver: command builder, request encoders, and line parser.
+namespace daemon.engines
+
+pub const CODEX_PROGRAM: str = "codex"
+const CODEX_DETAIL_BYTES: u64 = 160
+
+@derive(std.Json)
+struct CodexMessage {
+    @std.Json(raw) id: str = ""
+    method: str = ""
+    @std.Json(raw) params: str = ""
+    @std.Json(raw) result: str = ""
+    error: Option<CodexRpcError> = .None
+}
+
+@derive(std.Json)
+struct CodexRpcError {
+    code: i64 = 0
+    message: str = ""
+}
+
+@derive(std.Json)
+struct CodexResult {
+    thread: Option<CodexThread> = .None
+    turn: Option<CodexTurn> = .None
+}
+
+@derive(std.Json)
+struct CodexThread {
+    id: str = ""
+}
+
+@derive(std.Json)
+struct CodexTurn {
+    id: str = ""
+    status: str = ""
+    error: Option<CodexTurnError> = .None
+}
+
+@derive(std.Json)
+struct CodexTurnError {
+    message: str = ""
+}
+
+@derive(std.Json)
+struct CodexParams {
+    @std.Json(rename: "threadId") thread_id: str = ""
+    @std.Json(rename: "turnId") turn_id: str = ""
+    @std.Json(rename: "itemId") item_id: str = ""
+    delta: str = ""
+    text: str = ""
+    command: str = ""
+    reason: str = ""
+    item: Option<CodexItem> = .None
+    turn: Option<CodexTurn> = .None
+}
+
+@derive(std.Json)
+struct CodexItem {
+    id: str = ""
+    @std.Json(rename: "type") kind: str = ""
+    text: str = ""
+    command: str = ""
+    status: str = ""
+    server: str = ""
+    tool: str = ""
+    @std.Json(raw) arguments: str = ""
+    @std.Json(rename: "exitCode") exit_code: Option<i64> = .None
+    changes: Vec<CodexFileChange> = []
+}
+
+@derive(std.Json)
+struct CodexFileChange {
+    path: str = ""
+}
+
+/// Builds the `codex app-server` command with sanitized host env (strips Claude nesting guards)
+/// and optional MCP server override pointing to `forjar-botsd mcp` with explicit `FORJAR_*` env.
+pub fn build_codex_command(config: EngineConfig) -> std.sys.Command needs { std.sys.Env } {
+    let program = if config.program.trim().is_empty() { CODEX_PROGRAM } else { config.program.trim() }
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, "app-server")
+    if config.forjar_mcp_exe is .Some(exe) && !exe.trim().is_empty() && config.forjar_mcp_sock is .Some(sock) && !sock.trim().is_empty() {
+        let role = if config.forjar_role.trim().is_empty() { "worker" } else { config.forjar_role.trim() }
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "mcp_servers.forjar_bots.command=${std.json.encode(exe.trim())}")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "mcp_servers.forjar_bots.args=[\"mcp\",\"--sock\",${std.json.encode(sock.trim())}]")
+        let env_pairs: Vec<str> = [
+            "FORJAR_ROLE=${std.json.encode(role)}",
+            "FORJAR_SOCK=${std.json.encode(sock.trim())}",
+        ]
+        if !config.forjar_bot_id.trim().is_empty() {
+            env_pairs.push("FORJAR_BOT_ID=${std.json.encode(config.forjar_bot_id.trim())}")
+        }
+        if !config.forjar_chat_id.trim().is_empty() {
+            env_pairs.push("FORJAR_CHAT_ID=${std.json.encode(config.forjar_chat_id.trim())}")
+        }
+        if !config.forjar_worker_id.trim().is_empty() {
+            env_pairs.push("FORJAR_WORKER_ID=${std.json.encode(config.forjar_worker_id.trim())}")
+        }
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "mcp_servers.forjar_bots.env={${std.text.join(env_pairs, ",")}}")
+    }
+    for flag in config.codex_mcp_flags {
+        std.sys.arg(mut cmd, flag)
+    }
+    cmd.cwd = config.cwd.clone()
+    cmd.env = .Some(engine_env_from_host(config.extra_env.view_of()))
+    cmd
+}
+
+/// Encodes the JSON-RPC `initialize` request for `codex app-server`.
+pub fn codex_initialize_line(id: u64) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"forjar-bots\",\"version\":\"0.1.0\"}}}"
+}
+
+/// Encodes the JSON-RPC `initialized` notification required by Codex App Server after `initialize`.
+pub fn codex_initialized_notification() -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}"
+}
+
+fn codex_thread_params(config: EngineConfig, thread_id: Option<str>) -> str {
+    let approval_policy = if config.permission == "full" { "never" } else { "untrusted" }
+    let sandbox = if config.permission == "full" { "danger-full-access" } else { "workspace-write" }
+    let body = "\"approvalPolicy\":${std.json.encode(approval_policy)},\"sandbox\":${std.json.encode(sandbox)}"
+    if thread_id is .Some(tid) && !tid.trim().is_empty() {
+        body.push(",\"threadId\":${std.json.encode(tid.trim())}")
+    }
+    if !config.cwd.trim().is_empty() {
+        body.push(",\"cwd\":${std.json.encode(config.cwd.trim())}")
+    }
+    let model = effective_model_for(CODEX_PROGRAM, config.model)
+    if !model.is_empty() {
+        body.push(",\"model\":${std.json.encode(model)}")
+    }
+    let full_prompt = combine_system_prompt(config.system_prompt, config.skills_prompt)
+    if !full_prompt.is_empty() {
+        body.push(",\"baseInstructions\":${std.json.encode(full_prompt)}")
+    }
+    body
+}
+
+/// Encodes the JSON-RPC `thread/start` request for `codex app-server`.
+pub fn codex_thread_start_line(id: u64, config: EngineConfig) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"thread/start\",\"params\":{${codex_thread_params(config, .None)}}}"
+}
+
+/// Encodes the JSON-RPC `thread/resume` request for `codex app-server`.
+pub fn codex_thread_resume_line(id: u64, thread_id: str, config: EngineConfig) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"thread/resume\",\"params\":{${codex_thread_params(config, .Some(thread_id.clone()))}}}"
+}
+
+/// Encodes the JSON-RPC `turn/start` request for `codex app-server` with optional reasoning `effort`.
+pub fn codex_turn_start_line_with_effort(id: u64, thread_id: str, text: str, effort: str) -> str {
+    let eff = effort.trim().lower()
+    let eff_field = if !eff.is_empty() && eff != "default" {
+        ",\"effort\":${std.json.encode(eff)}"
+    } else {
+        ""
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"turn/start\",\"params\":{\"threadId\":${std.json.encode(thread_id)},\"input\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}]$eff_field}}"
+}
+
+/// Encodes the JSON-RPC `turn/interrupt` request for `codex app-server`.
+pub fn codex_turn_interrupt_line(id: u64, thread_id: str, turn_id: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"turn/interrupt\",\"params\":{\"threadId\":${std.json.encode(thread_id)},\"turnId\":${std.json.encode(turn_id)}}}"
+}
+
+/// Encodes a JSON-RPC refusal error response (fail-closed default for malformed or unsupported requests).
+pub fn codex_refusal_line(request_id: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${jsonrpc_id_literal(request_id)},\"error\":{\"code\":-32600,\"message\":\"Unsupported request\"}}"
+}
+
+/// Encodes a JSON-RPC `-32601` Method Not Found error response so servers never deadlock on unknown requests.
+pub fn codex_method_not_found_line(request_id: str, method: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${jsonrpc_id_literal(request_id)},\"error\":{\"code\":-32601,\"message\":${std.json.encode("Method not found: $method")}}}"
+}
+
+/// Encodes a JSON-RPC approval response for `item/commandExecution/requestApproval` or `item/fileChange/requestApproval`.
+/// Fails closed if `request.request_id` is empty or `request.input_json` is not a valid JSON object.
+pub fn codex_decision_line(request: PendingRequest, decision: Decision) -> str {
+    if request.request_id.trim().is_empty() || !is_valid_json_object(request.input_json) {
+        return codex_refusal_line(request.request_id)
+    }
+    let choice = match decision {
+        .Allow => "accept"
+        .Deny => "decline"
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":${jsonrpc_id_literal(request.request_id)},\"result\":{\"decision\":\"$choice\"}}"
+}
+
+/// Translates a normalized `ApprovalDecision` into the JSON-RPC line written to Codex stdin.
+pub fn codex_encode_decision(request: PendingRequest, decision: ApprovalDecision) -> str {
+    match decision {
+        .Allow => codex_decision_line(request, .Allow)
+        .Deny => codex_decision_line(request, .Deny)
+        .Answer { .. } => codex_refusal_line(request.request_id)
+    }
+}
+
+/// Parses one JSON-RPC 2.0 line from `codex app-server` into normalized `EngineEvent`s.
+pub fn parse_codex_line(line: str) -> Vec<EngineEvent> {
+    let msg = std.json.decode<CodexMessage>(line) catch {
+        std.json.Bad { .. } => return codex_unread_approval(line)
+    }
+    if msg.error is .Some(err) {
+        let text = if err.message.is_empty() { "codex rpc error ${err.code}" } else { err.message.clone() }
+        return [EngineEvent.EngineError { message: text }]
+    }
+    if msg.method.is_empty() {
+        return parse_codex_result(msg)
+    }
+    match msg.method.clone() {
+        "item/commandExecution/requestApproval" => parse_codex_approval(msg, "commandExecution")
+        "item/fileChange/requestApproval" => parse_codex_approval(msg, "fileChange")
+        "item/agentMessage/delta" => parse_codex_delta(msg.params)
+        "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => parse_codex_thinking_delta(msg.params)
+        "item/started" => parse_codex_item(msg.params, false)
+        "item/completed" => parse_codex_item(msg.params, true)
+        "turn/started" => parse_codex_turn_started(msg.params)
+        "turn/completed" => parse_codex_turn_completed(msg.params)
+        _ => {
+            let req_id = jsonrpc_id_string(msg.id)
+            if !req_id.is_empty() {
+                [EngineEvent.Unsupported { request_id: req_id }]
+            } else {
+                []
+            }
+        }
+    }
+}
+
+fn codex_unread_approval(line: str) -> Vec<EngineEvent> {
+    if !line.contains("requestApproval") {
+        return []
+    }
+    let id = extract_raw_scalar_id(line)
+    if id.is_empty() {
+        return [EngineEvent.EngineError { message: "unreadable approval request from codex" }]
+    }
+    [EngineEvent.Unsupported { request_id: id }]
+}
+
+fn extract_raw_scalar_id(line: str) -> str {
+    let pos = line.find("\"id\"") catch { std.NotFound => return "" }
+    let i = pos + 4
+    while i < line.len() && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+        i += 1
+    }
+    if i >= line.len() || line.byte(i) != ':' {
+        return ""
+    }
+    i += 1
+    while i < line.len() && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+        i += 1
+    }
+    if i >= line.len() {
+        return ""
+    }
+    if line.byte(i) == '"' {
+        let start = i + 1
+        let tail = line[start..line.len()]
+        let end = tail.find("\"") catch { std.NotFound => return "" }
+        let val = tail[0..end].clone()
+        if val.contains("\\") {
+            return ""
+        }
+        return val
+    }
+    let start = i
+    if line.byte(i) == '-' {
+        i += 1
+    }
+    let digits: u64 = 0
+    while i < line.len() && line.byte(i) >= '0' && line.byte(i) <= '9' {
+        digits += 1
+        i += 1
+    }
+    if digits == 0 {
+        return ""
+    }
+    line[start..i].clone()
+}
+
+fn parse_codex_result(msg: CodexMessage) -> Vec<EngineEvent> {
+    if msg.result.trim().is_empty() {
+        return []
+    }
+    let res = std.json.decode<CodexResult>(msg.result) catch {
+        std.json.Bad { .. } => return []
+    }
+    let out: Vec<EngineEvent> = []
+    if res.thread is .Some(thread) && !thread.id.is_empty() {
+        out.push(EngineEvent.TurnStarted { session_id: thread.id.clone() })
+    }
+    if res.turn is .Some(turn) && !turn.id.is_empty() {
+        out.push(EngineEvent.TurnActive { turn_id: turn.id.clone() })
+    }
+    out
+}
+
+fn parse_codex_approval(msg: CodexMessage, tool: str) -> Vec<EngineEvent> {
+    let req_id = jsonrpc_id_string(msg.id)
+    if req_id.is_empty() {
+        return [EngineEvent.EngineError { message: "codex $tool approval request missing id" }]
+    }
+    if !is_valid_json_object(msg.params) {
+        return [EngineEvent.Unsupported { request_id: req_id }]
+    }
+    let p = std.json.decode<CodexParams>(msg.params) catch {
+        std.json.Bad { .. } => return [EngineEvent.Unsupported { request_id: req_id }]
+    }
+    let tool_use_id = if !p.item_id.is_empty() { p.item_id.clone() } else { req_id.clone() }
+    [EngineEvent.PermissionRequest {
+        request: PendingRequest {
+            request_id: req_id,
+            tool_use_id,
+            tool: tool.clone(),
+            input_json: msg.params.clone(),
+            is_question: false,
+        },
+    }]
+}
+
+fn parse_codex_delta(params_raw: str) -> Vec<EngineEvent> {
+    let p = std.json.decode<CodexParams>(params_raw) catch {
+        std.json.Bad { .. } => return []
+    }
+    let text = if !p.delta.is_empty() { p.delta.clone() } else { p.text.clone() }
+    if text.is_empty() { [] } else { [EngineEvent.Delta { text }] }
+}
+
+fn parse_codex_thinking_delta(params_raw: str) -> Vec<EngineEvent> {
+    let p = std.json.decode<CodexParams>(params_raw) catch {
+        std.json.Bad { .. } => return []
+    }
+    let text = if !p.delta.is_empty() { p.delta.clone() } else { p.text.clone() }
+    if text.is_empty() { [] } else { [EngineEvent.ThinkingDelta { text }] }
+}
+
+fn parse_codex_item(params_raw: str, finished: bool) -> Vec<EngineEvent> {
+    let p = std.json.decode<CodexParams>(params_raw) catch {
+        std.json.Bad { .. } => return []
+    }
+    let .Some(item) = p.item else { return [] }
+    match item.kind.clone() {
+        "agentMessage" => {
+            if finished && !item.text.is_empty() {
+                [EngineEvent.AssistantBlock { text: item.text.clone() }]
+            } else {
+                []
+            }
+        }
+        "reasoning" => {
+            if finished && !item.text.is_empty() {
+                [EngineEvent.ThinkingBlock { text: item.text.clone() }]
+            } else {
+                []
+            }
+        }
+        "commandExecution" => {
+            let failed = item.status == "failed" || item.status == "declined" || (item.exit_code is .Some(c) && c != 0)
+            [EngineEvent.ToolCallBlock {
+                id: item.id.clone(),
+                name: "commandExecution",
+                detail: truncate_engine_detail(item.command, CODEX_DETAIL_BYTES),
+                failed,
+                finished,
+            }]
+        }
+        "fileChange" => {
+            let paths: Vec<str> = []
+            for ch in item.changes {
+                if !ch.path.is_empty() {
+                    paths.push(ch.path.clone())
+                }
+            }
+            let detail = truncate_engine_detail(std.text.join(paths, ", "), CODEX_DETAIL_BYTES)
+            let failed = item.status == "failed" || item.status == "declined"
+            [EngineEvent.ToolCallBlock {
+                id: item.id.clone(),
+                name: "fileChange",
+                detail,
+                failed,
+                finished,
+            }]
+        }
+        "mcpToolCall" => {
+            let srv = item.server.trim()
+            let tl = item.tool.trim()
+            let name = if !srv.is_empty() && !tl.is_empty() {
+                "$srv · $tl"
+            } else if !tl.is_empty() {
+                tl
+            } else if !srv.is_empty() {
+                srv
+            } else {
+                "mcpToolCall"
+            }
+            let sent = item.arguments.trim()
+            let args_trim = if is_memory_write_tool(tl) { memory_write_record(sent) } else { sent.clone() }
+            let detail = if args_trim.is_empty() || args_trim == "{}" || args_trim == "null" {
+                ""
+            } else {
+                truncate_engine_detail(args_trim, CODEX_DETAIL_BYTES)
+            }
+            let failed = item.status == "failed" || item.status == "declined" || item.status == "error"
+            [EngineEvent.ToolCallBlock {
+                id: item.id.clone(),
+                name,
+                detail,
+                failed,
+                finished,
+            }]
+        }
+        _ => []
+    }
+}
+
+fn parse_codex_turn_started(params_raw: str) -> Vec<EngineEvent> {
+    let p = std.json.decode<CodexParams>(params_raw) catch {
+        std.json.Bad { .. } => return []
+    }
+    if p.turn is .Some(t) && !t.id.is_empty() {
+        return [EngineEvent.TurnActive { turn_id: t.id.clone() }]
+    }
+    []
+}
+
+fn parse_codex_turn_completed(params_raw: str) -> Vec<EngineEvent> {
+    let p = std.json.decode<CodexParams>(params_raw) catch {
+        std.json.Bad { .. } => return []
+    }
+    let .Some(turn) = p.turn else {
+        return [EngineEvent.TurnDone { failed: false, interrupted: false, message: "" }]
+    }
+    let interrupted = turn.status == "interrupted" || turn.status == "cancelled"
+    let failed = turn.status == "failed"
+    let message = match turn.error {
+        .Some(err) => err.message.clone()
+        .None => ""
+    }
+    [EngineEvent.TurnDone { failed, interrupted, message }]
+}

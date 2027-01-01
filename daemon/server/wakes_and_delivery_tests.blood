@@ -1,0 +1,1742 @@
+/// Wakes and their runs, ordered broadcast and durable delivery: nothing queued is lost, duplicated or
+/// re-addressed across busy engines, rate limits, storage errors and restarts.
+namespace daemon.server
+
+const WR_NOW: str = "2026-12-31T10:00:00Z"
+const WR_PAST: str = "2020-01-01T00:00:00Z"
+const RT_PAST: str = "2020-01-01T00:00:00Z"
+
+fn wr_rpc(mut state: ServerState, mut db: bsqlite.Database, method: str, params_json: str) -> DispatchResult needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
+    let res = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest { id: "wr", method: method.clone(), params_json: params_json.clone() })?
+    assert res.response.ok
+    res
+}
+
+fn wr_run_updates(mut db: bsqlite.Database, wake_id: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    daemon.storage.count_events_for_entity(mut db, protocol.EVENT_WAKE_RUN_UPDATED, wake_id)?
+}
+
+fn wr_runs(mut state: ServerState, mut db: bsqlite.Database, wake_id: str) -> Vec<protocol.WakeRunDto> needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.json.Bad, bsqlite.Error } {
+    let res = wr_rpc(mut state, mut db, protocol.METHOD_WAKE_RUNS_LIST, "{\"wake_id\":\"$wake_id\"}")?
+    std.json.decode<protocol.WakeRunListResult>(res.response.result_json)?.runs
+}
+
+/// A warm engine for `chat_id` that only copies what it is sent into `log_path`.
+fn rt_warm_engine(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut poll: std.sys.Poller,
+    chat_id: str,
+    bot_id: str,
+    token: u64,
+    log_path: str,
+    turn_active: bool,
+) needs { std.sys.Fs, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.write_text(log_path, "")?
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "exec cat >> '$log_path'")
+    try {
+        let proc = daemon.engines.spawn_child(mut poll, chat_id, token, cmd, "${state.paths.run_dir()}/rt-$token.fifo")?
+        children.push_linear(move proc)
+    } catch {
+        _ => { assert false }
+    }
+    state.engine_by_token.insert(token, chat_id.clone())
+    state.engines.insert(chat_id.clone(), ActiveEngine {
+        chat_id: chat_id.clone(),
+        bot_id: bot_id.clone(),
+        permission: "full",
+        poll_token: token,
+        turn_active,
+    })
+}
+
+fn rt_events_in(frames: [Vec<u8>]) -> Vec<protocol.EventEnvelope> fails { std.json.Bad, protocol.InvalidFrameError } {
+    let decoder = protocol.FrameDecoder.new()
+    for frame in frames {
+        decoder.push(frame.view_of())
+    }
+    let out: Vec<protocol.EventEnvelope> = []
+    while decoder.next()? is .Some(frame) {
+        let text = std.text.from_utf8_lossy(frame.payload.view_of())
+        if text.contains("\"event_type\"") {
+            out.push(std.json.decode<protocol.EventEnvelope>(text)?)
+        }
+    }
+    out
+}
+
+fn rt_send(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    message: OutboundMessage,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+    assert start_or_send_engine(mut state, mut children, mut db, mut poll, message)? is .QueuedInMemory
+}
+
+fn rt_system_delivery(mut db: bsqlite.Database, delivery_id: str, chat_id: str, text: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    daemon.storage.enqueue_pending_delivery_in_tx(mut db, daemon.storage.PendingDelivery {
+        delivery_id: delivery_id.clone(),
+        bot_id: "bot-hold",
+        chat_id: chat_id.clone(),
+        kind: "batch_completion",
+        payload_json: "{\"text\":${std.json.encode(text)}}",
+        created_at: RT_NOW,
+    })?
+}
+
+/// Fake CLI that keeps its stdin open, so a spawned engine stays alive until the test closes it.
+fn write_idle_cli(bin_dir: str, name: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    daemon.storage.make_private_dir(bin_dir)?
+    let cli = "$bin_dir/$name"
+    daemon.storage.write_private_atomic(cli, "#!/bin/sh\ncat >/dev/null\n")?
+    let ch = std.sys.command("chmod")
+    std.sys.arg(mut ch, "+x")
+    std.sys.arg(mut ch, cli)
+    let _ = std.sys.Process.run_status(ch)?
+}
+
+test "a schedule wake run closes as failed or succeeded and every outgoing wake carries its stats" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-wr-sched-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        // An empty effective PATH means no real engine CLI can ever be spawned.
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer stop_all_engines(mut state, move children, mut poll)
+
+        let bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-wr"),
+            name: "WakeBot",
+            permission: "full",
+        }, WR_NOW)?
+        let _ = daemon.wakes.create_wake(mut db, daemon.wakes.CreateWakeParams {
+            wake_id: .Some("wk-wr"),
+            bot_id: "bot-wr",
+            name: "Hourly",
+            kind: "cron",
+            config_json: "{\"expr\":\"0 * * * *\"}",
+        }, WR_PAST)?
+
+        let _ = sweep_wakes_and_next_deadline_ns(mut state, mut children, mut db, mut poll, false)?
+        let failed = wr_runs(mut state, mut db, "wk-wr")?
+        assert failed.len() == 1
+        assert failed[0].status == "failed"
+        assert failed[0].failure_reason.contains("not found on PATH")
+        assert !failed[0].finished_at.is_empty()
+        assert wr_run_updates(mut db, "wk-wr")? == 2
+
+        // With a warm engine busy on a turn the prompt is queued, which counts as delivered.
+        let chat_id = bot.home_chat_id.clone()
+        let cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "sleep 5")
+        let proc = daemon.engines.spawn_child(mut poll, chat_id, 100_301, cmd, "${paths.run_dir()}/wr.fifo")?
+        children.push_linear(move proc)
+        state.engine_by_token.insert(100_301, chat_id.clone())
+        state.engines.insert(chat_id.clone(), ActiveEngine {
+            chat_id: chat_id.clone(),
+            bot_id: "bot-wr",
+            permission: "full",
+            poll_token: 100_301,
+            turn_active: true,
+        })
+
+        let now_run = wr_rpc(mut state, mut db, protocol.METHOD_WAKE_RUN_NOW, "{\"wake_id\":\"wk-wr\"}")?
+        assert !now_run.wake_run_id.is_empty()
+        assert now_run.action is .SendMessage { .. }
+        assert wr_runs(mut state, mut db, "wk-wr")?.len() == 2
+        if now_run.action is .SendMessage { chat_id: target, bot_id, message_id, text } {
+            deliver_wake_run(mut state, mut children, mut db, mut poll, now_run.wake_run_id, OutboundMessage {
+                chat_id: target.clone(),
+                bot_id: bot_id.clone(),
+                message_id: message_id.clone(),
+                text: text.clone(),
+            })?
+        }
+
+        let runs = wr_runs(mut state, mut db, "wk-wr")?
+        assert runs.len() == 2
+        let succeeded: u64 = 0
+        for run in runs {
+            assert run.status != "running"
+            if run.status == "succeeded" {
+                succeeded += 1
+            }
+        }
+        assert succeeded == 1
+        assert wr_run_updates(mut db, "wk-wr")? == 4
+
+        let listed = wr_rpc(mut state, mut db, protocol.METHOD_WAKE_LIST, "")?
+        let wakes = std.json.decode<Vec<protocol.WakeDto>>(listed.response.result_json)?
+        assert wakes[0].failed_7d_count == 1
+        assert !wakes[0].last_success_at.is_empty()
+
+        let snapshot = build_live_snapshot(mut db)?
+        assert snapshot.wakes_json.contains("\"failed_7d_count\":1")
+        assert snapshot.wakes_json.contains(wakes[0].last_success_at)
+
+        let toggled = wr_rpc(mut state, mut db, protocol.METHOD_WAKE_TOGGLE, "{\"wake_id\":\"wk-wr\",\"enabled\":false}")?
+        assert toggled.response.result_json.contains("\"failed_7d_count\":1")
+        assert toggled.broadcasts.len() == 1
+        let dto = std.json.decode<protocol.WakeDto>(toggled.broadcasts[0].payload_json)?
+        assert dto.failed_7d_count == 1
+        assert dto.last_success_at == wakes[0].last_success_at
+    }
+}
+
+test "every pr_watch transition records its own run, a repeated one included, and an unchanged snapshot fires nothing" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-wr-pr-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer stop_all_engines(mut state, move children, mut poll)
+
+        let _ = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-pr"),
+            name: "PrBot",
+            permission: "full",
+        }, WR_NOW)?
+        let _ = daemon.wakes.create_wake(mut db, daemon.wakes.CreateWakeParams {
+            wake_id: .Some("wk-pr"),
+            bot_id: "bot-pr",
+            name: "Watch PR",
+            kind: "pr_watch",
+            config_json: "{\"repo\":\"acme/app\",\"number\":9}",
+        }, WR_NOW)?
+        let target = daemon.wakes.parse_pr_watch_target("{\"repo\":\"acme/app\",\"number\":9}")?
+        let old_json = "{\"headRefOid\":\"sha-old\",\"headRefName\":\"feat\",\"author\":{\"login\":\"octocat\"},\"statusCheckRollup\":[],\"reviews\":[],\"comments\":[],\"state\":\"OPEN\",\"mergedAt\":null,\"url\":\"https://github.com/acme/app/pull/9\"}"
+        let new_json = old_json.replace("sha-old", "sha-new")
+
+        // The same `old -> new` transition twice (CI re-run on one SHA), then `new` again with nothing changed.
+        for round in 0..3 {
+            if round < 2 {
+                let _ = daemon.wakes.hydrate_pr_cursor(mut db, "wk-pr", daemon.wakes.parse_pr_snapshot_json(target, old_json)?)?
+            }
+            complete_pr_watch_probe(mut state, mut children, mut db, mut poll, ActivePrWatchProbe {
+                wake_id: "wk-pr",
+                key: "prw:wk-pr",
+                target: daemon.wakes.parse_pr_watch_target("{\"repo\":\"acme/app\",\"number\":9}")?,
+                poll_token: 300_002,
+                is_initial_hydrate: false,
+                stdout_buf: new_json.clone(),
+                started_ns: 0,
+                deadline_ns: 1,
+                fifo_path: "",
+            }, .Some(0), false)?
+        }
+
+        let runs = daemon.wakes.list_wake_runs(mut db, "wk-pr", 0)?
+        assert runs.len() == 2
+        assert runs[0].occurrence_key.starts_with("pr:") && runs[1].occurrence_key.starts_with("pr:")
+        assert runs[0].occurrence_key != runs[1].occurrence_key
+        assert runs[0].status == "failed" && runs[1].status == "failed"
+        assert wr_run_updates(mut db, "wk-pr")? == 4
+        assert daemon.storage.count_events_for_entity(mut db, protocol.EVENT_WAKE_FIRED, "wk-pr")? == 2
+    }
+}
+
+test "two due wakes reach a client in ascending seq, and live, replay and snapshot agree on their run stats" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-rt-order-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        // An empty effective PATH means no real engine CLI can ever be spawned.
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer stop_all_engines(mut state, move children, mut poll)
+
+        let _ = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-rt"),
+            name: "OrderBot",
+            permission: "full",
+        }, RT_NOW)?
+        for wake_id in ["wk-rt-1", "wk-rt-2"] {
+            let _ = daemon.wakes.create_wake(mut db, daemon.wakes.CreateWakeParams {
+                wake_id: .Some(wake_id.clone()),
+                bot_id: "bot-rt",
+                name: wake_id.clone(),
+                kind: "cron",
+                config_json: "{\"expr\":\"0 * * * *\"}",
+            }, RT_PAST)?
+        }
+        let seq_before = daemon.storage.current_seq(mut db)?
+
+        let (near, far) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move far)
+        let cli_fd = std.os.into_raw(move near)
+        defer std.sys.Net.close_quiet(std.os.from_raw(cli_fd))
+        state.clients.insert(cli_fd, Client { fd: cli_fd, greeted: true, client_id: "desktop-test" })
+
+        let _ = sweep_wakes_and_next_deadline_ns(mut state, mut children, mut db, mut poll, false)?
+        flush_events(mut state, mut poll)
+
+        let received: Vec<Vec<u8>> = []
+        while true {
+            let buf = std.bytes.Bytes.with_capacity(65536)
+            let n = try {
+                std.sys.Net.recv_upto(far, mut buf, 65536)?
+            } catch {
+                std.sys.IoError { .. } => 0
+            }
+            if n == 0 {
+                break
+            }
+            received.push(buf.view_of().to_vec())
+        }
+        let _ = state.clients.remove(cli_fd)
+        let live = rt_events_in(received.view_of())?
+
+        let last_seq: u64 = 0
+        let fired: u64 = 0
+        for ev in live {
+            if ev.seq == 0 {
+                continue
+            }
+            assert ev.seq > last_seq
+            last_seq = ev.seq
+            if ev.event_type == protocol.EVENT_WAKE_FIRED {
+                fired += 1
+            }
+        }
+        assert fired == 2
+        assert last_seq == daemon.storage.current_seq(mut db)?
+
+        let snapshot = build_live_snapshot(mut db)?
+        let wakes = std.json.decode<Vec<protocol.WakeDto>>(snapshot.wakes_json)?
+        let replay = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "rt-hello",
+            method: protocol.METHOD_SYSTEM_HELLO,
+            params_json: std.json.encode(protocol.Hello {
+                protocol_version: protocol.PROTOCOL_VERSION,
+                client_id: "desktop-test",
+                since_seq: seq_before,
+            }),
+        })?
+        let replayed = rt_events_in(replay.followups.view_of())?
+        assert wakes.len() == 2
+        for wake in wakes {
+            assert wake.failed_7d_count == 1
+            let next_run = (wake.next_run_at ?? "").clone()
+            assert !next_run.is_empty()
+            let live_count = ""
+            let live_next = ""
+            for ev in live {
+                if ev.entity_id != wake.wake_id {
+                    continue
+                }
+                if ev.event_type == protocol.EVENT_WAKE_RUN_UPDATED {
+                    live_count = extract_json_str(ev.payload_json, "status") ?? ""
+                    assert ev.payload_json.contains("\"failed_7d_count\":")
+                    if live_count == "failed" {
+                        assert ev.payload_json.contains("\"failed_7d_count\":1")
+                    }
+                } else if ev.event_type == protocol.EVENT_WAKE_FIRED {
+                    live_next = extract_json_str(ev.payload_json, "next_run_at") ?? ""
+                }
+            }
+            assert live_count == "failed"
+            assert live_next == next_run
+            let replayed_stats: u64 = 0
+            for ev in replayed {
+                if ev.entity_id == wake.wake_id && (ev.event_type == protocol.EVENT_WAKE_RUN_UPDATED || ev.event_type == protocol.EVENT_WAKE_FIRED) {
+                    assert ev.payload_json.contains("\"failed_7d_count\":1")
+                    if ev.event_type == protocol.EVENT_WAKE_FIRED {
+                        assert (extract_json_str(ev.payload_json, "next_run_at") ?? "") == next_run
+                    }
+                    replayed_stats += 1
+                }
+            }
+            assert replayed_stats == 3
+        }
+    }
+}
+
+test "a restart tells the parent of a closed single-turn batch that its worker was interrupted" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-rt-restart-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-restart"),
+            name: "RestartBot",
+            permission: "full",
+        }, RT_NOW)?
+        let chat_id = bot.home_chat_id.clone()
+        let _ = daemon.workers.launch_worker(mut db, paths, daemon.workers.LaunchWorkerParams {
+            worker_id: .Some("wrk-restart"),
+            bot_id: "bot-restart",
+            chat_id: chat_id.clone(),
+            batch_id: "batch-restart",
+            title: "Migrate invoices",
+        }, RT_NOW)?
+        // The parent's turn ended, so the batch is closed while its worker is still running.
+        assert daemon.workers.close_batch(mut db, "batch-restart", RT_NOW)?.is_none()
+
+        let report = recover_after_restart(mut db, paths, RT_NOW)?
+        assert report.stopped_workers == 1
+        assert daemon.workers.get_worker(mut db, "wrk-restart")?.status == "stopped"
+
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer stop_all_engines(mut state, move children, mut poll)
+        let log_path = "${tmp.path()}/parent.log"
+        rt_warm_engine(mut state, mut children, mut poll, chat_id, "bot-restart", 410_001, log_path, false)?
+
+        let _ = sweep_wakes_and_next_deadline_ns(mut state, mut children, mut db, mut poll, false)?
+        rt_pump_until_read(mut state, mut children, mut db, mut poll, log_path, "Migrate invoices")?
+        let read = received(log_path)?
+        assert read.contains("daemon restart")
+        assert read.contains("Migrate invoices")
+        rt_turn_done(mut state, mut children, mut db, mut poll, chat_id, false, false)?
+        assert rt_delivery_status(mut db, "dlv-batch-batch-restart")? == "delivered"
+    }
+}
+
+test "an approved bot_message waits out a busy and then paused target and is delivered on resume" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-rt-botmsg-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer stop_all_engines(mut state, move children, mut poll)
+
+        let _ = kn_bot(mut db, paths, "ask-a", "ask", "# Memory\n")?
+        let target = kn_bot(mut db, paths, "full-b", "full", "# Memory\n")?
+        let chat_id = daemon.bots.home_chat_id(mut db, target.bot_id)?
+        let log_path = "${tmp.path()}/target.log"
+        rt_warm_engine(mut state, mut children, mut poll, chat_id, "full-b", 410_002, log_path, true)?
+
+        let _ = send_question(mut state, mut db, "ask-a", "full-b", "Run the report")?
+        let approval_id = pending_approvals(mut db)?[0].approval_id.clone()
+        let approved = kn_resolve(mut state, mut db, approval_id, ALLOW)?
+        assert approved.action is .SendMessage { .. }
+        let delivery_id = ""
+        if approved.action is .SendMessage { message_id, .. } {
+            delivery_id = chat_delivery_id(chat_id, message_id)
+        }
+        execute_engine_action(mut state, mut children, mut db, mut poll, approved.action)?
+        assert rt_delivery_status(mut db, delivery_id)? == "pending"
+
+        assert kn_rpc(mut state, mut db, protocol.METHOD_BOT_PAUSE, "{\"bot_id\":\"full-b\"}")?.response.ok
+        rt_turn_done(mut state, mut children, mut db, mut poll, chat_id, false, false)?
+        assert rt_delivery_status(mut db, delivery_id)? == "pending"
+        assert !received(log_path)?.contains("Run the report")
+
+        // Approved while the target is already paused: nothing is sent, and nothing is lost.
+        let _ = send_question(mut state, mut db, "ask-a", "full-b", "Check the totals")?
+        let second_id = pending_approvals(mut db)?[0].approval_id.clone()
+        let parked = kn_resolve(mut state, mut db, second_id, ALLOW)?
+        assert parked.response.ok
+        assert parked.action is .None
+
+        assert kn_rpc(mut state, mut db, protocol.METHOD_BOT_RESUME, "{\"bot_id\":\"full-b\"}")?.response.ok
+        let _ = sweep_wakes_and_next_deadline_ns(mut state, mut children, mut db, mut poll, false)?
+        rt_turn_done(mut state, mut children, mut db, mut poll, chat_id, false, false)?
+        rt_pump_until_read(mut state, mut children, mut db, mut poll, log_path, "Run the report")?
+        rt_pump_until_read(mut state, mut children, mut db, mut poll, log_path, "Check the totals")?
+        assert received(log_path)?.contains("Run the report")
+        assert received(log_path)?.contains("Check the totals")
+        assert rt_delivery_status(mut db, delivery_id)? == "delivered"
+    }
+}
+
+test "an interrupted turn sends the next queued message and a dead engine leaves the rest durable" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-rt-queue-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer stop_all_engines(mut state, move children, mut poll)
+
+        let bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-queue"),
+            name: "QueueBot",
+            permission: "full",
+        }, RT_NOW)?
+        let chat_id = bot.home_chat_id.clone()
+        let log_path = "${tmp.path()}/queue.log"
+        rt_warm_engine(mut state, mut children, mut poll, chat_id, "bot-queue", 410_003, log_path, true)?
+        for (message_id, text) in [("m-a", "queued first"), ("m-b", "queued second")] {
+            let outcome = start_or_send_engine(mut state, mut children, mut db, mut poll, rt_message(chat_id, "bot-queue", message_id, text))?
+            assert outcome is .QueuedInMemory
+        }
+
+        rt_turn_done(mut state, mut children, mut db, mut poll, chat_id, false, true)?
+        rt_pump_until_read(mut state, mut children, mut db, mut poll, log_path, "queued first")?
+        assert received(log_path)?.contains("queued first")
+        assert !received(log_path)?.contains("queued second")
+        apply_engine_event(mut state, mut children, mut db, mut poll, chat_id, daemon.engines.EngineEvent.Delta { text: "on it" })?
+        assert rt_delivery_status(mut db, chat_delivery_id(chat_id, "m-a"))? == "delivered"
+
+        evict_engine_quiet(mut state, mut children, mut db, mut poll, chat_id, "test_engine_died")
+        match daemon.storage.get_pending_delivery(mut db, chat_delivery_id(chat_id, "m-b"))? {
+            .Some(delivery) => {
+                assert delivery.status == "pending"
+                assert delivery.attempts == 1
+                assert delivery.payload_json.contains("queued second")
+            }
+            .None => { assert false }
+        }
+    }
+}
+
+test "a message queued for a chat or a bot that is then deleted is dropped, never re-addressed" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-rt-deleted-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer stop_all_engines(mut state, move children, mut poll)
+
+        let gone = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams { bot_id: .Some("bot-gone"), name: "Gone", permission: "ask" }, RT_NOW)?
+        let heir = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams { bot_id: .Some("bot-heir"), name: "Heir", permission: "full" }, RT_NOW)?
+        let _ = kn_rpc(mut state, mut db, protocol.METHOD_CHAT_CREATE, "{\"chat_id\":\"side\",\"bot_id\":\"bot-gone\",\"title\":\"Side\"}")?
+        rt_warm_engine(mut state, mut children, mut poll, "side", "bot-gone", 410_004, "${tmp.path()}/side.log", true)?
+        rt_warm_engine(mut state, mut children, mut poll, gone.home_chat_id, "bot-gone", 410_005, "${tmp.path()}/gone.log", true)?
+        rt_send(mut state, mut children, mut db, mut poll, rt_message("side", "bot-gone", "m-side", "for the side chat"))?
+        rt_send(mut state, mut children, mut db, mut poll, rt_message(gone.home_chat_id, "bot-gone", "m-bot", "for this bot only"))?
+
+        assert kn_rpc(mut state, mut db, protocol.METHOD_CHAT_DELETE, "{\"chat_id\":\"side\"}")?.response.ok
+        assert rt_delivery_status(mut db, chat_delivery_id("side", "m-side"))? == ""
+        assert rt_delivery_status(mut db, chat_delivery_id(gone.home_chat_id, "m-bot"))? == "pending"
+
+        assert kn_rpc(mut state, mut db, protocol.METHOD_BOT_DELETE, "{\"bot_id\":\"bot-gone\",\"transfer_to_bot_id\":\"${heir.bot.bot_id}\"}")?.response.ok
+        assert rt_delivery_status(mut db, chat_delivery_id(gone.home_chat_id, "m-bot"))? == ""
+    }
+}
+
+test "messages held by a rate limit wait for its reset instead of being spent against it" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-rt-limit-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer stop_all_engines(mut state, move children, mut poll)
+
+        let bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams { bot_id: .Some("bot-limit"), name: "LimitBot", permission: "full" }, RT_NOW)?
+        let chat_id = bot.home_chat_id.clone()
+        let log_path = "${tmp.path()}/limit.log"
+        rt_warm_engine(mut state, mut children, mut poll, chat_id, "bot-limit", 410_006, log_path, true)?
+        rt_send(mut state, mut children, mut db, mut poll, rt_message(chat_id, "bot-limit", "m-held", "held until reset"))?
+
+        let reset_ns = std.sys.Clock.wall().ns + 14_400_000_000_000i64
+        apply_engine_event(mut state, mut children, mut db, mut poll, chat_id, daemon.engines.EngineEvent.RateLimit { resets_at_epoch_s: (reset_ns / 1_000_000_000i64).to_u64() })?
+        rt_turn_done(mut state, mut children, mut db, mut poll, chat_id, true, false)?
+
+        let .Some(held) = daemon.storage.get_pending_delivery(mut db, chat_delivery_id(chat_id, "m-held"))? else { assert false; return }
+        assert held.status == "pending"
+        assert held.next_attempt_at > std.time.format_rfc3339(std.time.Timestamp { ns: reset_ns - 60_000_000_000i64 })
+        let _ = sweep_wakes_and_next_deadline_ns(mut state, mut children, mut db, mut poll, false)?
+        assert !received(log_path)?.contains("held until reset")
+    }
+}
+
+test "a batch summary and a restart alert refused by a rate limit are kept and held until it resets" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-rt-hold-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer stop_all_engines(mut state, move children, mut poll)
+
+        let bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams { bot_id: .Some("bot-hold"), name: "HoldBot", permission: "full" }, RT_NOW)?
+        let chat_id = bot.home_chat_id.clone()
+        let log_path = "${tmp.path()}/hold.log"
+        rt_warm_engine(mut state, mut children, mut poll, chat_id, "bot-hold", 410_007, log_path, false)?
+        rt_system_delivery(mut db, "dlv-batch", chat_id, "BATCH_SUMMARY")?
+        rt_system_delivery(mut db, "dlv-restart", chat_id, "RESTART_ALERT")?
+
+        let _ = sweep_wakes_and_next_deadline_ns(mut state, mut children, mut db, mut poll, false)?
+        assert rt_delivery_status(mut db, "dlv-batch")? == "in_flight"
+        assert rt_delivery_status(mut db, "dlv-restart")? == "pending"
+        rt_pump_until_read(mut state, mut children, mut db, mut poll, log_path, "BATCH_SUMMARY")?
+
+        let reset_ns = std.sys.Clock.wall().ns + 14_400_000_000_000i64
+        apply_engine_event(mut state, mut children, mut db, mut poll, chat_id, daemon.engines.EngineEvent.RateLimit { resets_at_epoch_s: (reset_ns / 1_000_000_000i64).to_u64() })?
+        rt_turn_done(mut state, mut children, mut db, mut poll, chat_id, true, false)?
+
+        // One that arrives after the refusal waits too.
+        rt_system_delivery(mut db, "dlv-late", chat_id, "LATE_SUMMARY")?
+        let _ = sweep_wakes_and_next_deadline_ns(mut state, mut children, mut db, mut poll, false)?
+
+        let not_before = std.time.format_rfc3339(std.time.Timestamp { ns: reset_ns - 60_000_000_000i64 })
+        for delivery_id in ["dlv-batch", "dlv-restart", "dlv-late"] {
+            let .Some(held) = daemon.storage.get_pending_delivery(mut db, delivery_id)? else { assert false; return }
+            assert held.status == "pending"
+            assert held.next_attempt_at > not_before
+        }
+        let sent = received(log_path)?
+        assert !sent.contains("RESTART_ALERT")
+        assert !sent.contains("LATE_SUMMARY")
+
+        // After the reset the summary is sent again, and delivered once the engine answers.
+        let _ = state.rate_limit_holds.remove(chat_id)
+        let _ = daemon.storage.reset_pending_deliveries_for_bot(mut db, "bot-hold")?
+        let _ = sweep_wakes_and_next_deadline_ns(mut state, mut children, mut db, mut poll, false)?
+        assert rt_delivery_status(mut db, "dlv-batch")? == "in_flight"
+        apply_engine_event(mut state, mut children, mut db, mut poll, chat_id, daemon.engines.EngineEvent.Delta { text: "on it" })?
+        assert rt_delivery_status(mut db, "dlv-batch")? == "delivered"
+    }
+}
+
+test "a prompt answered with a rate limit error is kept, though no turn end follows" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-rt-refused-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer stop_all_engines(mut state, move children, mut poll)
+
+        let bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams { bot_id: .Some("bot-hold"), name: "HoldBot", engine: "opencode", permission: "full" }, RT_NOW)?
+        let chat_id = bot.home_chat_id.clone()
+        rt_warm_engine(mut state, mut children, mut poll, chat_id, "bot-hold", 410_008, "${tmp.path()}/refused.log", false)?
+        if state.engines.remove(chat_id) is .Some(eng) {
+            eng.engine = "opencode"
+            eng.session_id = .Some("acp-1")
+            state.engines.insert(chat_id.clone(), eng)
+        }
+        rt_system_delivery(mut db, "dlv-batch", chat_id, "BATCH_SUMMARY")?
+        let _ = sweep_wakes_and_next_deadline_ns(mut state, mut children, mut db, mut poll, false)?
+
+        apply_engine_event(mut state, mut children, mut db, mut poll, chat_id, daemon.engines.EngineEvent.EngineError { message: "usage limit reached" })?
+
+        let .Some(held) = daemon.storage.get_pending_delivery(mut db, "dlv-batch")? else { assert false; return }
+        assert held.status == "pending"
+        assert held.next_attempt_at > std.time.format_rfc3339(std.sys.Clock.wall())
+
+        // The turn is over, so the same engine takes it once the limit resets.
+        let _ = state.rate_limit_holds.remove(chat_id)
+        let _ = daemon.storage.reset_pending_deliveries_for_bot(mut db, "bot-hold")?
+        let _ = sweep_wakes_and_next_deadline_ns(mut state, mut children, mut db, mut poll, false)?
+        assert rt_delivery_status(mut db, "dlv-batch")? == "in_flight"
+    }
+}
+
+test "a restart still tells the parent about a resumed worker whose batch was already summarized" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-rt-notice-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams { bot_id: .Some("bot-notice"), name: "NoticeBot", permission: "full" }, RT_NOW)?
+        let chat_id = bot.home_chat_id.clone()
+        let _ = daemon.workers.launch_worker(mut db, paths, daemon.workers.LaunchWorkerParams {
+            worker_id: .Some("wrk-notice"),
+            bot_id: "bot-notice",
+            chat_id: chat_id.clone(),
+            batch_id: "batch-notice",
+            title: "Reindex search",
+        }, RT_NOW)?
+        assert daemon.workers.close_batch(mut db, "batch-notice", RT_NOW)?.is_none()
+        assert daemon.workers.complete_worker(mut db, daemon.workers.CompleteWorkerParams { worker_id: "wrk-notice", status: "done", summary: "ok", now: RT_NOW })?.batch_completed
+        // Resumed by a follow-up instruction: working again, in a batch that already reported.
+        let _ = db.exec("UPDATE workers SET status = 'working' WHERE worker_id = 'wrk-notice';")?
+
+        let _ = recover_after_restart(mut db, paths, RT_NOW)?
+
+        let .Some(notice) = daemon.storage.get_pending_delivery(mut db, "dlv-restart-wrk-notice-$RT_NOW")? else { assert false; return }
+        assert notice.chat_id == chat_id
+        assert notice.payload_json.contains("Reindex search")
+    }
+}
+
+test "wake run_now for a pr_watch asks the gh found on the daemon's effective PATH" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-rt-gh-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let state = ServerState.new(paths, "test-mac")?
+        let bin_dir = "${tmp.path()}/bin"
+        let called = "${tmp.path()}/gh.called"
+        daemon.storage.make_private_dir(bin_dir)?
+        let fake = "$bin_dir/gh"
+        daemon.storage.write_private_atomic(fake, "#!/bin/sh\necho \"$$@\" >> '$called'\nexit 1\n")?
+        let chmod = std.sys.command("chmod")
+        std.sys.arg(mut chmod, "+x")
+        std.sys.arg(mut chmod, fake)
+        let _ = std.sys.Process.run_status(chmod)?
+        state.effective_path = "$bin_dir:/usr/bin:/bin"
+
+        let _ = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams { bot_id: .Some("bot-gh"), name: "GhBot", permission: "full" }, RT_NOW)?
+        let _ = daemon.wakes.create_wake(mut db, daemon.wakes.CreateWakeParams {
+            wake_id: .Some("wk-gh"),
+            bot_id: "bot-gh",
+            name: "Watch",
+            kind: "pr_watch",
+            config_json: "{\"repo\":\"acme/app\",\"number\":9}",
+        }, RT_NOW)?
+
+        let _ = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest { id: "rt-run", method: protocol.METHOD_WAKE_RUN_NOW, params_json: "{\"wake_id\":\"wk-gh\"}" })?
+
+        assert received(called)?.contains("acme/app")
+    }
+}
+
+test "an approved bot_message is queued with its approval even if the daemon never settles it" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-rt-botcrash-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let state = ServerState.new(paths, "test-mac")?
+        let _ = kn_bot(mut db, paths, "ask-a", "ask", "# Memory\n")?
+        let _ = kn_bot(mut db, paths, "full-b", "full", "# Memory\n")?
+        let _ = send_question(mut state, mut db, "ask-a", "full-b", "Run the report")?
+        let approval_id = pending_approvals(mut db)?[0].approval_id.clone()
+
+        // Stands for dying right after the commit: the cards that settling adds cannot be written.
+        let _ = db.exec("CREATE TRIGGER die_after_commit BEFORE INSERT ON blocks WHEN NEW.kind = 'HelperReply' BEGIN SELECT RAISE(ABORT, 'died'); END;")?
+        let settled = try {
+            kn_resolve(mut state, mut db, approval_id, ALLOW)?.response.ok
+        } catch {
+            bsqlite.Error.Constraint | bsqlite.Error.Sql { .. } => false
+            err => fail err
+        }
+        assert !settled
+
+        assert pending_approvals(mut db)?.is_empty()
+        let queued = db.query("SELECT payload_json FROM pending_deliveries WHERE status = 'pending'")?
+        assert queued.len() == 1u64
+        assert daemon.storage.cell_text(queued, 0, 0).contains("Run the report")
+    }
+}
+
+test "a rejected block write still closes the turn, and the text is stored once storage accepts it" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-defer-blk-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer stop_all_engines(mut state, move children, mut poll)
+
+        let bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams { bot_id: .Some("bot-defer"), name: "Forge" }, "2026-12-31T10:00:00Z")?
+        let chat_id = bot.home_chat_id.clone()
+        state.engine_by_token.insert(100_501, chat_id.clone())
+        state.engines.insert(chat_id.clone(), ActiveEngine {
+            chat_id: chat_id.clone(),
+            bot_id: "bot-defer",
+            permission: "full",
+            poll_token: 100_501,
+            turn_active: true,
+            stream_block_id: "blk-kept",
+            assistant_buf: "kept answer",
+        })
+        let _ = db.exec("CREATE TRIGGER refuse_block BEFORE INSERT ON blocks BEGIN SELECT RAISE(ABORT, 'refused'); END;")?
+
+        apply_engine_event_isolated(mut state, mut children, mut db, mut poll, chat_id, daemon.engines.EngineEvent.TurnDone { failed: false, interrupted: false, message: "" })
+
+        assert state.engines.get_view(chat_id) is .Some(eng) && !eng.turn_active
+        assert state.deferred.len() == 1
+        assert state.storage_retry
+        retry_deferred_writes(mut state, mut children, mut db, mut poll)
+        assert state.deferred.len() == 1
+
+        let _ = db.exec("DROP TRIGGER refuse_block;")?
+        retry_deferred_writes(mut state, mut children, mut db, mut poll)
+        assert state.deferred.is_empty()
+        let blocks = daemon.chats.list_blocks(mut db, chat_id, 0, 50)?
+        assert blocks.len() == 1
+        assert blocks[0].block_id == "blk-kept"
+        assert blocks[0].payload_json.contains("kept answer")
+    }
+}
+
+test "later notices wait behind queued text, and a block already stored never holds the chat" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-defer-order-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer stop_all_engines(mut state, move children, mut poll)
+
+        let bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams { bot_id: .Some("bot-order"), name: "Forge" }, "2026-12-31T10:00:00Z")?
+        let chat_id = bot.home_chat_id.clone()
+        let first = notice_block(chat_id, "first")
+        let _ = db.exec("CREATE TRIGGER refuse_block BEFORE INSERT ON blocks BEGIN SELECT RAISE(ABORT, 'refused'); END;")?
+        record_block(mut state, mut db, first)
+        let _ = db.exec("DROP TRIGGER refuse_block;")?
+
+        emit_system_notice(mut state, mut db, chat_id, "second")?
+        assert state.deferred.len() == 2
+        state.deferred.push(DeferredWrite.Block { entry: first.clone() })
+        retry_deferred_writes(mut state, mut children, mut db, mut poll)
+
+        assert state.deferred.is_empty()
+        let blocks = daemon.chats.list_blocks(mut db, chat_id, 0, 50)?
+        assert blocks.len() == 2
+        assert blocks[0].payload_json.contains("first")
+        assert blocks[1].payload_json.contains("second")
+    }
+}
+
+test "a rejected worker completion stops the engine and completes the worker later" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-defer-wrk-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer stop_all_engines(mut state, move children, mut poll)
+
+        let now = "2026-12-31T10:00:00Z"
+        let bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams { bot_id: .Some("bot-stuck"), name: "Forge", paused: true }, now)?
+        let _ = daemon.workers.launch_worker(mut db, paths, daemon.workers.LaunchWorkerParams {
+            worker_id: .Some("w-stuck"),
+            bot_id: "bot-stuck",
+            chat_id: bot.home_chat_id.clone(),
+            title: "Stuck",
+        }, now)?
+        let key = worker_engine_key("w-stuck")
+        state.engine_by_token.insert(100_502, key.clone())
+        state.engines.insert(key.clone(), ActiveEngine {
+            chat_id: bot.home_chat_id.clone(),
+            bot_id: "bot-stuck",
+            worker_id: .Some("w-stuck"),
+            permission: "full",
+            poll_token: 100_502,
+        })
+        let before = daemon.workers.get_worker(mut db, "w-stuck")?.status
+        let _ = db.exec("CREATE TRIGGER refuse_worker BEFORE UPDATE ON workers BEGIN SELECT RAISE(ABORT, 'refused'); END;")?
+
+        finalize_worker(mut state, mut children, mut db, mut poll, "w-stuck", "done", "all green")
+
+        assert state.engines.get_view(key).is_none()
+        assert state.deferred.len() == 1
+        assert daemon.workers.get_worker(mut db, "w-stuck")?.status == before
+
+        let _ = db.exec("DROP TRIGGER refuse_worker;")?
+        retry_deferred_writes(mut state, mut children, mut db, mut poll)
+        assert state.deferred.is_empty()
+        let after = daemon.workers.get_worker(mut db, "w-stuck")?
+        assert after.status == "done"
+        assert after.summary == "all green"
+    }
+}
+
+test "failed note reads and writes never drop or orphan an engine" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-notes-fail-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer stop_all_engines(mut state, move children, mut poll)
+        let bin_dir = "${tmp.path()}/bin"
+        write_idle_cli(bin_dir, "claude")?
+        state.effective_path = "$bin_dir:/usr/bin:/bin"
+
+        let now = "2026-12-31T10:00:00Z"
+        let bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams { bot_id: .Some("bot-notes"), name: "Forge", permission: "full" }, now)?
+        let chat_id = bot.home_chat_id.clone()
+        daemon.storage.append_bot_turn_note(mut db, daemon.storage.BotTurnNote {
+            note_id: "note-1",
+            bot_id: "bot-notes",
+            chat_id: chat_id.clone(),
+            kind: "owner_stop",
+            body: "[System note]",
+            created_at: now.clone(),
+        })?
+
+        // Spawn: the child is registered although its notes cannot be marked consumed.
+        let _ = db.exec("CREATE TRIGGER refuse_note BEFORE UPDATE ON bot_turn_notes BEGIN SELECT RAISE(ABORT, 'refused'); END;")?
+        let outcome = start_or_send_engine(mut state, mut children, mut db, mut poll, OutboundMessage {
+            chat_id: chat_id.clone(),
+            bot_id: "bot-notes",
+            message_id: "msg-1",
+            text: "hi",
+        })?
+        assert outcome is .Accepted
+        assert state.engines.get_view(chat_id).is_some()
+        assert children.len_linear() == 1
+
+        // TurnStarted: unreadable notes keep the engine in the map and still send the queued prompt.
+        if state.engines.remove(chat_id) is .Some(eng) {
+            eng.handshake_stage = HANDSHAKE_WAITING_SESSION
+            eng.queued_prompts.push(OutboundMessage { chat_id: chat_id.clone(), bot_id: "bot-notes", message_id: "msg-2", text: "next" })
+            state.engines.insert(chat_id.clone(), eng)
+        }
+        let _ = db.exec("DROP TABLE bot_turn_notes;")?
+        apply_engine_event_isolated(mut state, mut children, mut db, mut poll, chat_id, daemon.engines.EngineEvent.TurnStarted { session_id: "sess-1" })
+        assert state.engines.get_view(chat_id) is .Some(after) && after.queued_prompts.is_empty() && after.handshake_stage == HANDSHAKE_READY
+    }
+}
+
+test "a worker spawned while its row cannot be updated stays registered" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-spawn-fail-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer stop_all_engines(mut state, move children, mut poll)
+        let bin_dir = "${tmp.path()}/bin"
+        write_idle_cli(bin_dir, "claude")?
+        state.effective_path = "$bin_dir:/usr/bin:/bin"
+
+        let now = "2026-12-31T10:00:00Z"
+        let bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams { bot_id: .Some("bot-spawn"), name: "Forge", permission: "full" }, now)?
+        let launched = daemon.workers.launch_worker(mut db, paths, daemon.workers.LaunchWorkerParams {
+            worker_id: .Some("w-spawn"),
+            bot_id: "bot-spawn",
+            chat_id: bot.home_chat_id.clone(),
+            title: "Spawn",
+        }, now)?
+        let _ = db.exec("CREATE TRIGGER refuse_worker BEFORE UPDATE ON workers BEGIN SELECT RAISE(ABORT, 'refused'); END;")?
+
+        start_or_send_worker_engine(mut state, mut children, mut db, mut poll, launched.worker, "go")?
+
+        assert state.engines.get_view(worker_engine_key("w-spawn")).is_some()
+        assert children.len_linear() == 1
+    }
+}
+
+test "after a storage error the loop retries in five seconds, whatever the next timer is" {
+    assert loop_poll_timeout_ns(.Some(86_400_000_000_000), true) == .Some(STORAGE_RETRY_NS)
+    assert loop_poll_timeout_ns(.Some(0), true) == .Some(STORAGE_RETRY_NS)
+    assert loop_poll_timeout_ns(.None, true) == .Some(STORAGE_RETRY_NS)
+    assert loop_poll_timeout_ns(.Some(86_400_000_000_000), false) == .Some(86_400_000_000_000)
+}
+
+test "a daemon-assigned batch emits one WorkerSummary and one delivery in either completion order" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-sum-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer stop_all_engines(mut state, move children, mut poll)
+        let now = "2026-12-31T12:00:00Z"
+
+        let b = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-h6"),
+            name: "BatchOrderBot",
+            permission: "full",
+            paused: false,
+        }, now)?
+        let cid = b.home_chat_id.clone()
+
+        // Order 1: A finishes before B while parent turn is active -> closes on parent TurnDone.
+        state.engines.insert(cid.clone(), ActiveEngine {
+            chat_id: cid.clone(),
+            bot_id: "bot-h6",
+            engine: "claude",
+            permission: "full",
+            poll_token: 100_601,
+            turn_active: true,
+            active_turn_id: .Some("turn-ab"),
+        })
+        let la = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "la1",
+            method: protocol.METHOD_WORKER_LAUNCH,
+            params_json: "{\"worker_id\":\"w-h6-a1\",\"bot_id\":\"bot-h6\",\"chat_id\":\"$cid\",\"title\":\"A1\"}",
+        })?
+        let lb = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "lb1",
+            method: protocol.METHOD_WORKER_LAUNCH,
+            params_json: "{\"worker_id\":\"w-h6-b1\",\"bot_id\":\"bot-h6\",\"chat_id\":\"$cid\",\"title\":\"B1\"}",
+        })?
+        assert la.response.ok && lb.response.ok
+        let wa1 = daemon.workers.get_worker(mut db, "w-h6-a1")?
+        let wb1 = daemon.workers.get_worker(mut db, "w-h6-b1")?
+        assert wa1.batch_id == "batch-turn-ab"
+        assert wb1.batch_id == "batch-turn-ab"
+
+        // Pause before finalizing so delivery stays pending instead of spawning a live CLI.
+        let _ = daemon.bots.set_paused(mut db, "bot-h6", true, now)?
+        finalize_worker(mut state, mut children, mut db, mut poll, "w-h6-a1", "done", "done A1")
+        finalize_worker(mut state, mut children, mut db, mut poll, "w-h6-b1", "done", "done B1")
+        // Still open until parent bot TurnDone closes the batch!
+        assert daemon.storage.count_events_for_entity(mut db, protocol.EVENT_WORKER_BATCH_COMPLETED, "batch-turn-ab")? == 0
+        apply_engine_event(mut state, mut children, mut db, mut poll, cid, daemon.engines.EngineEvent.TurnDone {
+            failed: false,
+            interrupted: false,
+            message: "",
+        })?
+        assert daemon.storage.count_events_for_entity(mut db, protocol.EVENT_WORKER_BATCH_COMPLETED, "batch-turn-ab")? == 1
+        let dlv_ab = db.query("SELECT COUNT(*) FROM pending_deliveries WHERE batch_id = 'batch-turn-ab'")?
+        assert daemon.storage.cell_u64(dlv_ab, 0, 0) == 1
+
+        // Order 2: B finishes before A, parent TurnDone closes BEFORE A finishes -> finalizes when A finishes.
+        let _ = daemon.bots.set_paused(mut db, "bot-h6", false, now)?
+        if state.engines.remove(cid) is .Some(e) {
+            e.turn_active = true
+            e.active_turn_id = .Some("turn-ba")
+            state.engines.insert(cid.clone(), e)
+        }
+        let lb2 = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "lb2",
+            method: protocol.METHOD_WORKER_LAUNCH,
+            params_json: "{\"worker_id\":\"w-h6-b2\",\"bot_id\":\"bot-h6\",\"chat_id\":\"$cid\",\"title\":\"B2\"}",
+        })?
+        let la2 = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "la2",
+            method: protocol.METHOD_WORKER_LAUNCH,
+            params_json: "{\"worker_id\":\"w-h6-a2\",\"bot_id\":\"bot-h6\",\"chat_id\":\"$cid\",\"title\":\"A2\"}",
+        })?
+        assert lb2.response.ok && la2.response.ok
+        let _ = daemon.bots.set_paused(mut db, "bot-h6", true, now)?
+        finalize_worker(mut state, mut children, mut db, mut poll, "w-h6-b2", "done", "done B2")
+        apply_engine_event(mut state, mut children, mut db, mut poll, cid, daemon.engines.EngineEvent.TurnDone {
+            failed: false,
+            interrupted: false,
+            message: "",
+        })?
+        assert daemon.storage.count_events_for_entity(mut db, protocol.EVENT_WORKER_BATCH_COMPLETED, "batch-turn-ba")? == 0
+        finalize_worker(mut state, mut children, mut db, mut poll, "w-h6-a2", "done", "done A2")
+        assert daemon.storage.count_events_for_entity(mut db, protocol.EVENT_WORKER_BATCH_COMPLETED, "batch-turn-ba")? == 1
+        let dlv_ba = db.query("SELECT COUNT(*) FROM pending_deliveries WHERE batch_id = 'batch-turn-ba'")?
+        assert daemon.storage.cell_u64(dlv_ba, 0, 0) == 1
+
+        let sum_blks = db.query("SELECT COUNT(*) FROM blocks WHERE chat_id = '${cid}' AND kind = 'WorkerSummary'")?
+        assert daemon.storage.cell_u64(sum_blks, 0, 0) == 2
+    }
+}
+
+test "a paused parent bot defers batch delivery until bot.resume delivers it once" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-psd-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer stop_all_engines(mut state, move children, mut poll)
+        let now = "2026-12-31T12:10:00Z"
+
+        let bin_dir = "${tmp.path()}/bin"
+        let recv_log = "${paths.run_dir()}/claude-recv.log"
+        daemon.storage.make_private_dir(bin_dir)?
+        let fake_claude = "$bin_dir/claude"
+        daemon.storage.write_private_atomic(fake_claude, "#!/bin/sh\nIFS= read -r line\nprintf '%s\\n' \"$$line\" >> '$recv_log'\nsleep 0.2\n")?
+        let ch = std.sys.command("chmod")
+        std.sys.arg(mut ch, "+x"); std.sys.arg(mut ch, fake_claude)
+        let _ = std.sys.Process.run_status(ch)?
+        state.effective_path = "$bin_dir:/usr/bin:/bin"
+
+        let b = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-h7p"),
+            name: "PausedParent",
+            engine: "claude",
+            permission: "full",
+            paused: true,
+        }, now)?
+        let _ = daemon.workers.launch_worker(mut db, paths, daemon.workers.LaunchWorkerParams {
+            worker_id: .Some("wrk-h7p"),
+            bot_id: "bot-h7p",
+            chat_id: b.home_chat_id.clone(),
+            title: "Solo worker",
+        }, now)?
+
+        // Complete while paused -> 0 engines spawned, 1 pending delivery.
+        finalize_worker(mut state, mut children, mut db, mut poll, "wrk-h7p", "done", "all green")
+        assert state.engines.len() == 0
+        let _ = sweep_wakes_and_next_deadline_ns(mut state, mut children, mut db, mut poll, false)?
+        assert state.engines.len() == 0
+        let dlvs_before = db.query("SELECT status FROM pending_deliveries")?
+        assert dlvs_before.len() == 1
+        assert daemon.storage.cell_text(dlvs_before, 0, 0) == "pending"
+
+        // Resume bot -> clears backoff and delivers exactly once.
+        let res = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "res-1",
+            method: protocol.METHOD_BOT_RESUME,
+            params_json: "{\"bot_id\":\"bot-h7p\"}",
+        })?
+        assert res.response.ok
+        let _ = sweep_wakes_and_next_deadline_ns(mut state, mut children, mut db, mut poll, false)?
+        let dlvs_after = db.query("SELECT status FROM pending_deliveries")?
+        assert dlvs_after.len() == 1
+        // Sent, and confirmed only once the engine answers.
+        assert daemon.storage.cell_text(dlvs_after, 0, 0) == "in_flight"
+        assert state.engines.len() == 1
+
+        // Subsequent sweep sends zero duplicate deliveries.
+        let _ = sweep_wakes_and_next_deadline_ns(mut state, mut children, mut db, mut poll, false)?
+        let dlvs_final = db.query("SELECT COUNT(*) FROM pending_deliveries")?
+        assert daemon.storage.cell_u64(dlvs_final, 0, 0) == 1
+    }
+}
+
+test "the recipient columns win over the payload, a corrupt payload marks the delivery failed and a failed spawn keeps the turn notes" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-rcpt-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer stop_all_engines(mut state, move children, mut poll)
+        let now = "2026-12-31T12:15:00Z"
+
+        let b_old = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-old"),
+            name: "OldBot",
+            engine: "claude",
+            permission: "full",
+        }, now)?
+        let b_new = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-new"),
+            name: "NewBot",
+            engine: "claude",
+            permission: "full",
+        }, now)?
+
+        // 1. Corrupt payload_json marks 'failed', NEVER 'delivered'.
+        daemon.storage.enqueue_pending_delivery_in_tx(mut db, daemon.storage.PendingDelivery {
+            delivery_id: "dlv-corrupt",
+            bot_id: "bot-new",
+            chat_id: b_new.home_chat_id.clone(),
+            kind: "worker_batch",
+            payload_json: "{NOT JSON",
+            created_at: now.clone(),
+        })?
+        let _ = sweep_wakes_and_next_deadline_ns(mut state, mut children, mut db, mut poll, false)?
+        let c_row = db.query("SELECT status FROM pending_deliveries WHERE delivery_id = 'dlv-corrupt'")?
+        assert daemon.storage.cell_text(c_row, 0, 0) == "failed"
+
+        // 2. Column-authoritative recipient overrides stale payload_json bot_id/chat_id.
+        let decoded_opt = decode_delivery_outbound_message(daemon.storage.PendingDelivery {
+            delivery_id: "dlv-xfer",
+            bot_id: b_new.bot.bot_id.clone(),
+            chat_id: b_new.home_chat_id.clone(),
+            kind: "worker_batch",
+            payload_json: "{\"bot_id\":\"${b_old.bot.bot_id}\",\"chat_id\":\"${b_old.home_chat_id}\",\"message_id\":\"m-x\",\"text\":\"hello new owner\"}",
+        })
+        assert decoded_opt is .Some(m) && m.bot_id == "bot-new" && m.chat_id == b_new.home_chat_id && m.text == "hello new owner" && m.delivery_id == "dlv-xfer"
+
+        // 3. Failed engine spawn (empty PATH) preserves pending_deliveries and bot_turn_notes unconsumed!
+        state.effective_path = ""
+        daemon.storage.append_bot_turn_note(mut db, daemon.storage.BotTurnNote {
+            note_id: "note-keep",
+            bot_id: "bot-new",
+            chat_id: b_new.home_chat_id.clone(),
+            kind: "owner_stop",
+            body: "[System note: keep me until accepted.]",
+            created_at: now.clone(),
+        })?
+        daemon.storage.enqueue_pending_delivery_in_tx(mut db, daemon.storage.PendingDelivery {
+            delivery_id: "dlv-retry",
+            bot_id: "bot-new",
+            chat_id: b_new.home_chat_id.clone(),
+            kind: "worker_batch",
+            payload_json: "{\"bot_id\":\"bot-old\",\"chat_id\":\"${b_old.home_chat_id}\",\"message_id\":\"m-r\",\"text\":\"retry me\"}",
+            created_at: now.clone(),
+        })?
+        let _ = sweep_wakes_and_next_deadline_ns(mut state, mut children, mut db, mut poll, false)?
+        let r_row = db.query("SELECT status, attempts FROM pending_deliveries WHERE delivery_id = 'dlv-retry'")?
+        assert daemon.storage.cell_text(r_row, 0, 0) == "pending"
+        assert daemon.storage.cell_u64(r_row, 0, 1) == 1
+        let notes_left = daemon.storage.peek_bot_turn_notes(mut db, b_new.home_chat_id)?
+        assert notes_left.len() == 1
+        assert notes_left[0].note_id == "note-keep"
+    }
+}
+
+test "an explicit batch_id binds to the active turn and closes on TurnDone, and closes immediately outside a turn" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-btrn-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer stop_all_engines(mut state, move children, mut poll)
+        let now = "2026-12-31T13:10:00Z"
+
+        let bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-b1"),
+            name: "BatchLive",
+            permission: "full",
+            paused: false,
+        }, now)?
+        let chat_id = bot.home_chat_id.clone()
+
+        // Outside active turn -> explicit batch_id closes immediately on insert.
+        let r_out = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "wl-out",
+            method: protocol.METHOD_WORKER_LAUNCH,
+            params_json: "{\"worker_id\":\"w-out\",\"bot_id\":\"bot-b1\",\"chat_id\":\"$chat_id\",\"batch_id\":\"ext-no-turn\",\"title\":\"Outside\"}",
+        })?
+        assert r_out.response.ok
+        let .Some(b_out) = daemon.storage.get_worker_batch(mut db, "ext-no-turn")? else { assert false; return }
+        assert b_out.closed
+        let _ = daemon.workers.complete_worker(mut db, daemon.workers.CompleteWorkerParams { worker_id: "w-out", status: "done", summary: "ok", now: now.clone() })?
+        assert daemon.storage.count_events_for_entity(mut db, protocol.EVENT_WORKER_BATCH_COMPLETED, "ext-no-turn")? == 1
+
+        // Inside active turn -> explicit batch_id stays open with turn_id set until TurnDone closes it.
+        state.engines.insert(chat_id.clone(), ActiveEngine {
+            chat_id: chat_id.clone(),
+            bot_id: "bot-b1",
+            engine: "codex",
+            permission: "full",
+            poll_token: 200_001,
+            turn_active: true,
+            active_turn_id: .Some("trn-exp-1"),
+        })
+        let r_in = dispatch_rpc_live(mut state, mut db, protocol.RpcRequest {
+            id: "wl-in",
+            method: protocol.METHOD_WORKER_LAUNCH,
+            params_json: "{\"worker_id\":\"w-in\",\"bot_id\":\"bot-b1\",\"chat_id\":\"$chat_id\",\"batch_id\":\"ext-in-turn\",\"title\":\"Inside\"}",
+        })?
+        assert r_in.response.ok
+        let .Some(b_in) = daemon.storage.get_worker_batch(mut db, "ext-in-turn")? else { assert false; return }
+        assert !b_in.closed
+        assert b_in.turn_id == "trn-exp-1"
+
+        let _ = daemon.workers.complete_worker(mut db, daemon.workers.CompleteWorkerParams { worker_id: "w-in", status: "done", summary: "done", now })?
+        assert daemon.storage.count_events_for_entity(mut db, protocol.EVENT_WORKER_BATCH_COMPLETED, "ext-in-turn")? == 0
+
+        apply_engine_event(mut state, mut children, mut db, mut poll, chat_id, daemon.engines.EngineEvent.TurnDone {
+            failed: false,
+            interrupted: false,
+            message: "",
+        })?
+        let .Some(b_after) = daemon.storage.get_worker_batch(mut db, "ext-in-turn")? else { assert false; return }
+        assert b_after.closed
+        assert b_after.summary_emitted
+        assert daemon.storage.count_events_for_entity(mut db, protocol.EVENT_WORKER_BATCH_COMPLETED, "ext-in-turn")? == 1
+    }
+}
+
+test "queued deliveries are deduplicated on direct send and failed turns, keep real attempts and survive a cold Claude TurnStarted" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-dedup-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer stop_all_engines(mut state, move children, mut poll)
+        let now = "2026-12-31T13:11:00Z"
+
+        let bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-d34"),
+            name: "DeliveryBot",
+            engine: "claude",
+            permission: "full",
+            paused: false,
+        }, now)?
+        let chat_id = bot.home_chat_id.clone()
+
+        let fifo = "${paths.run_dir()}/d34.fifo"
+        let cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "sleep 5")
+        let proc = daemon.engines.spawn_child(mut poll, chat_id, 200_002, cmd, fifo)?
+        children.push_linear(move proc)
+        state.engine_by_token.insert(200_002, chat_id.clone())
+        state.engines.insert(chat_id.clone(), ActiveEngine {
+            chat_id: chat_id.clone(),
+            bot_id: "bot-d34",
+            engine: "claude",
+            permission: "full",
+            poll_token: 200_002,
+            handshake_stage: HANDSHAKE_READY,
+            turn_active: true,
+            queued_prompts: [
+                OutboundMessage {
+                    chat_id: chat_id.clone(),
+                    bot_id: "bot-d34",
+                    message_id: "m-dlv-1",
+                    text: "delivery payload",
+                    delivery_id: "dlv-1",
+                },
+                OutboundMessage {
+                    chat_id: chat_id.clone(),
+                    bot_id: "bot-d34",
+                    message_id: "m-user-1",
+                    text: "user followup",
+                    delivery_id: "",
+                },
+            ],
+        })
+
+        // Cold Claude TurnStarted (HANDSHAKE_READY) must NOT pop queued_prompts mid-Turn-1.
+        apply_engine_event(mut state, mut children, mut db, mut poll, chat_id, daemon.engines.EngineEvent.TurnStarted {
+            session_id: "sess-claude-1",
+        })?
+        if state.engines.get_view(chat_id) is .Some(eng) {
+            assert eng.queued_prompts.len() == 2
+        } else {
+            assert false
+        }
+
+        // Failed TurnDone drops system delivery entries and sends the waiting user prompt.
+        apply_engine_event(mut state, mut children, mut db, mut poll, chat_id, daemon.engines.EngineEvent.TurnDone {
+            failed: true,
+            interrupted: false,
+            message: "boom",
+        })?
+        if state.engines.get_view(chat_id) is .Some(eng) {
+            assert eng.queued_prompts.is_empty()
+            assert eng.turn_active
+        } else {
+            assert false
+        }
+
+        // Direct send via start_or_send_engine removes matching delivery_id from queued_prompts.
+        let _ = db.exec("BEGIN IMMEDIATE;")?
+        daemon.storage.enqueue_pending_delivery_in_tx(mut db, daemon.storage.PendingDelivery {
+            delivery_id: "dlv-direct",
+            bot_id: "bot-d34",
+            chat_id: chat_id.clone(),
+            kind: "worker_batch",
+            payload_json: "{\"message\":\"direct\"}",
+            attempts: 2,
+            created_at: now.clone(),
+        })?
+        let _ = db.exec("COMMIT;")?
+        if state.engines.remove(chat_id) is .Some(mut_eng) {
+            mut_eng.turn_active = false
+            mut_eng.queued_prompts.push(OutboundMessage {
+                chat_id: chat_id.clone(),
+                bot_id: "bot-d34",
+                message_id: "m-dlv-direct",
+                text: "direct",
+                delivery_id: "dlv-direct",
+            })
+            state.engines.insert(chat_id.clone(), mut_eng)
+        }
+        let outcome = start_or_send_engine(mut state, mut children, mut db, mut poll, OutboundMessage {
+            chat_id: chat_id.clone(),
+            bot_id: "bot-d34",
+            message_id: "m-dlv-direct",
+            text: "direct",
+            delivery_id: "dlv-direct",
+        })?
+        assert outcome is .Accepted
+        if state.engines.get_view(chat_id) is .Some(eng) {
+            assert !queue_has_delivery_id(eng.queued_prompts.view_of(), "dlv-direct")
+            assert eng.queued_prompts.is_empty()
+        } else {
+            assert false
+        }
+
+        // Already-delivered pending_delivery in queued_prompts is skipped on TurnDone,
+        // and attempts count helper preserves real attempts.
+        assert remove_queued_delivery_id([
+            OutboundMessage { chat_id: chat_id.clone(), bot_id: "bot-d34", message_id: "a", text: "a", delivery_id: "d-a" },
+            OutboundMessage { chat_id: chat_id.clone(), bot_id: "bot-d34", message_id: "b", text: "b", delivery_id: "d-b" },
+        ], "d-a").len() == 1
+        assert daemon.storage.get_pending_delivery(mut db, "dlv-direct")?.map { move d => d.attempts } == .Some(2)
+    }
+}
+
+test "three workers in one batch produce exactly one consolidated wakeup summary and one delivery" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-batch3-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-12-31T14:00:00Z"
+        let bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-4a"),
+            name: "Batch3Bot",
+            permission: "full",
+        }, now)?
+        let chat_id = bot.home_chat_id.clone()
+        for wid in ["w3-1", "w3-2", "w3-3"] {
+            let wid_s = wid.clone()
+            let _ = daemon.workers.launch_worker(mut db, paths, daemon.workers.LaunchWorkerParams {
+                worker_id: .Some(wid_s.clone()),
+                bot_id: "bot-4a",
+                chat_id: chat_id.clone(),
+                batch_id: "batch-3",
+                title: "Task $wid_s",
+            }, now)?
+        }
+        assert daemon.workers.close_batch(mut db, "batch-3", now)?.is_none()
+
+        let c1 = daemon.workers.complete_worker(mut db, daemon.workers.CompleteWorkerParams { worker_id: "w3-1", status: "done", summary: "ok 1", now: now.clone() })?
+        assert !c1.batch_completed
+        let c2 = daemon.workers.complete_worker(mut db, daemon.workers.CompleteWorkerParams { worker_id: "w3-2", status: "done", summary: "ok 2", now: now.clone() })?
+        assert !c2.batch_completed
+        let c3 = daemon.workers.complete_worker(mut db, daemon.workers.CompleteWorkerParams { worker_id: "w3-3", status: "done", summary: "ok 3", now })?
+        assert c3.batch_completed
+        assert c3.delivery_id == "dlv-batch-batch-3"
+
+        assert daemon.storage.count_events_for_entity(mut db, protocol.EVENT_WORKER_BATCH_COMPLETED, "batch-3")? == 1
+        assert daemon.storage.cell_u64(db.query("SELECT COUNT(*) FROM blocks WHERE block_id = 'wsum-batch-3' AND kind = 'WorkerSummary'")?, 0, 0) == 1
+        assert daemon.storage.cell_u64(db.query("SELECT COUNT(*) FROM pending_deliveries WHERE batch_id = 'batch-3'")?, 0, 0) == 1
+    }
+}
+
+test "wake RPCs enforce Ask/Full gating, approve activation, update, toggle, run_now and delete" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-wake-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let b_ask = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "b1",
+            method: protocol.METHOD_BOT_CREATE,
+            params_json: "{\"bot_id\":\"bot-ask\",\"name\":\"AskBot\",\"permission\":\"ask\"}",
+        })?
+        assert b_ask.response.ok
+
+        let wc = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "w1",
+            method: protocol.METHOD_WAKE_CREATE,
+            params_json: "{\"wake_id\":\"wk-1\",\"bot_id\":\"bot-ask\",\"name\":\"Daily\",\"kind\":\"cron\",\"config_json\":\"{\\\"expr\\\":\\\"0 9 * * *\\\"}\",\"prompt\":\"morning check\"}",
+        })?
+        assert wc.response.ok
+        assert wc.response.result_json.contains("\"status\":\"needs_approval\"")
+        assert wc.response.result_json.contains("\"kind\":\"wake_activation\"")
+
+        // Extract pending approval id and approve it -> wake becomes active!
+        let aprs = daemon.approvals.list_approvals(mut db, daemon.approvals.ListApprovalsParams { status: .Some("pending") })?
+        assert aprs.len() == 1
+        let apr_id = aprs[0].approval_id.clone()
+        let res = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "a1",
+            method: protocol.METHOD_APPROVAL_RESOLVE,
+            params_json: "{\"approval_id\":\"$apr_id\",\"decision_json\":\"{\\\"decision\\\":\\\"allow\\\"}\"}",
+        })?
+        assert res.response.ok
+        let woke_row = daemon.wakes.get_wake(mut db, "wk-1")?
+        assert woke_row.enabled
+        assert woke_row.status == "active"
+
+        // Update config_json on Ask-mode bot -> re-gates to needs_approval with fresh approval.
+        let wu = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "w2",
+            method: protocol.METHOD_WAKE_UPDATE,
+            params_json: "{\"wake_id\":\"wk-1\",\"name\":\"Daily 10\",\"config_json\":\"{\\\"expr\\\":\\\"0 10 * * *\\\"}\"}",
+        })?
+        assert wu.response.ok
+        assert wu.response.result_json.contains("Daily 10")
+        assert wu.response.result_json.contains("\"status\":\"needs_approval\"")
+        let aprs2 = daemon.approvals.list_approvals(mut db, daemon.approvals.ListApprovalsParams { status: .Some("pending") })?
+        assert aprs2.len() == 1
+        let apr2_id = aprs2[0].approval_id.clone()
+        let res2 = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "a2",
+            method: protocol.METHOD_APPROVAL_RESOLVE,
+            params_json: "{\"approval_id\":\"$apr2_id\",\"decision_json\":\"{\\\"decision\\\":\\\"allow\\\"}\"}",
+        })?
+        assert res2.response.ok
+
+        let wt_off = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "w3",
+            method: protocol.METHOD_WAKE_TOGGLE,
+            params_json: "{\"wake_id\":\"wk-1\",\"enabled\":false}",
+        })?
+        assert wt_off.response.ok
+        assert wt_off.response.result_json.contains("\"status\":\"paused\"")
+
+        let wl = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "w4",
+            method: protocol.METHOD_WAKE_LIST,
+            params_json: "{\"bot_id\":\"bot-ask\"}",
+        })?
+        assert wl.response.ok
+        assert wl.response.result_json.contains("wk-1")
+
+        let wr = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "w5",
+            method: protocol.METHOD_WAKE_RUN_NOW,
+            params_json: "{\"wake_id\":\"wk-1\"}",
+        })?
+        assert wr.response.ok
+        assert wr.response.result_json.contains("\"fired\":true")
+        assert wr.action is .SendMessage { .. }
+
+        let wd = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "w6",
+            method: protocol.METHOD_WAKE_DELETE,
+            params_json: "{\"wake_id\":\"wk-1\"}",
+        })?
+        assert wd.response.ok
+
+        let missing = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "w7",
+            method: protocol.METHOD_WAKE_DELETE,
+            params_json: "{\"wake_id\":\"wk-1\"}",
+        })?
+        assert !missing.response.ok
+        assert (missing.response.error_code ?? "") == protocol.ERR_WAKE_NOT_FOUND
+    }
+}
+
+test "bot.message wakes the target on question and handoff with HelperReply and never on status" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-msg-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let now = "2026-05-01T10:00:00Z"
+        let b1 = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-alpha"),
+            name: "Alpha",
+        }, now)?
+        let b2 = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-beta"),
+            name: "Beta",
+        }, now)?
+
+        // 1. status -> NEVER wakes target.
+        let m_status = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "m1",
+            method: protocol.METHOD_BOT_MESSAGE,
+            params_json: "{\"from_bot_id\":\"bot-alpha\",\"to_bot_id\":\"bot-beta\",\"message_type\":\"status\",\"text\":\"50% done\"}",
+        })?
+        assert m_status.response.ok
+        assert m_status.response.result_json.contains("\"woke_target\":false")
+        assert m_status.action is .None
+
+        // 2. question -> appends HelperReply in sender chat and wakes target.
+        let m_q = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "m2",
+            method: protocol.METHOD_BOT_MESSAGE,
+            params_json: "{\"from_bot_id\":\"bot-alpha\",\"to_bot_id\":\"bot-beta\",\"message_type\":\"question\",\"text\":\"Can you verify schema?\"}",
+        })?
+        assert m_q.response.ok
+        assert m_q.response.result_json.contains("\"woke_target\":true")
+        assert m_q.action is .SendMessage { .. }
+        let sender_blocks = daemon.chats.list_blocks(mut db, b1.home_chat_id, 0, 50)?
+        assert sender_blocks.len() == 1
+        assert sender_blocks[0].kind == "HelperReply"
+
+        // 3. handoff -> appends HelperReply and wakes target.
+        let m_h = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "m3",
+            method: protocol.METHOD_BOT_MESSAGE,
+            params_json: "{\"from_bot_id\":\"bot-alpha\",\"to_bot_id\":\"bot-beta\",\"message_type\":\"handoff\",\"text\":\"Take over PR #12\"}",
+        })?
+        assert m_h.response.ok
+        assert m_h.response.result_json.contains("\"woke_target\":true")
+        assert m_h.action is .SendMessage { .. }
+        let target_blocks = daemon.chats.list_blocks(mut db, b2.home_chat_id, 0, 50)?
+        assert target_blocks.len() == 3
+        assert target_blocks[0].kind == "SystemNotice"
+        assert target_blocks[1].kind == "HelperReply"
+        assert target_blocks[2].kind == "HelperReply"
+        assert target_blocks[1].payload_json.contains("\"from_bot_id\":\"bot-alpha\"")
+        assert target_blocks[1].payload_json.contains("\"from_bot_name\":\"Alpha\"")
+        assert target_blocks[1].payload_json.contains("\"to_bot_id\":\"bot-beta\"")
+        assert target_blocks[1].payload_json.contains("\"to_bot_name\":\"Beta\"")
+        assert target_blocks[1].payload_json.contains("\"message_type\":\"question\"")
+        assert target_blocks[1].payload_json.contains("\"ticket_id\":")
+
+        // 4. Cross-bot chat_id injection MUST be rejected cleanly.
+        let spoof = dispatch_rpc_at(mut db, paths, "test-mac", protocol.RpcRequest {
+            id: "m4",
+            method: protocol.METHOD_BOT_MESSAGE,
+            params_json: "{\"from_bot_id\":\"bot-alpha\",\"to_bot_id\":\"bot-alpha\",\"chat_id\":\"${b2.home_chat_id}\",\"message_type\":\"question\",\"text\":\"spoofed\"}",
+        })?
+        assert !spoof.response.ok
+        assert (spoof.response.error_code ?? "") == "InvalidBotInputError"
+        assert (daemon.chats.list_blocks(mut db, b2.home_chat_id, 0, 50)?).len() == 3
+    }
+}
+
+test "a completed worker batch wakes the parent bot once and respects bot.paused" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-srv-batch-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let poll = std.sys.Poll.open()?
+        defer { let _ = close_poller_quiet(mut poll) }
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer stop_all_engines(mut state, move children, mut poll)
+
+        let now = "2026-12-30T17:10:00Z"
+        let bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+            bot_id: .Some("bot-batch"),
+            name: "BatchBot",
+            paused: true,
+        }, now)?
+        let _ = daemon.workers.launch_worker(mut db, paths, daemon.workers.LaunchWorkerParams {
+            worker_id: .Some("wb-1"),
+            bot_id: "bot-batch",
+            chat_id: bot.home_chat_id.clone(),
+            batch_id: "batch-wake",
+            title: "W1",
+        }, now)?
+        let _ = daemon.workers.launch_worker(mut db, paths, daemon.workers.LaunchWorkerParams {
+            worker_id: .Some("wb-2"),
+            bot_id: "bot-batch",
+            chat_id: bot.home_chat_id.clone(),
+            batch_id: "batch-wake",
+            title: "W2",
+        }, now)?
+
+        // Complete both workers via live helper while bot is paused -> explicit batch remains open until close_batch.
+        finalize_worker(mut state, mut children, mut db, mut poll, "wb-1", "done", "ok 1")
+        assert daemon.storage.count_events_for_entity(mut db, protocol.EVENT_WORKER_BATCH_COMPLETED, "batch-wake")? == 0
+        finalize_worker(mut state, mut children, mut db, mut poll, "wb-2", "done", "ok 2")
+        assert daemon.storage.count_events_for_entity(mut db, protocol.EVENT_WORKER_BATCH_COMPLETED, "batch-wake")? == 0
+        let bc_opt = daemon.workers.close_batch(mut db, "batch-wake", now)?
+        assert bc_opt.is_some()
+        if bc_opt is .Some(bc) {
+            dispatch_batch_completion(mut state, mut children, mut db, mut poll, bc)?
+        }
+        assert daemon.storage.count_events_for_entity(mut db, protocol.EVENT_WORKER_BATCH_COMPLETED, "batch-wake")? == 1
+        assert state.engines.len() == 0
+    }
+}
+
+test "a delivery already written to the engine is not sent again while its status cannot be recorded" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-srv-redeliver-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let paths = daemon.storage.Paths.at("${tmp.path()}/.forjar-bots")
+        daemon.storage.prepare(paths)?
+        let db = daemon.storage.open(paths)?
+        defer bsqlite.Database.close(move db)
+        let poll = std.sys.Poll.open()?
+        defer { let _ = try { std.sys.Poll.close(mut poll)?; true } catch { std.sys.IoError { .. } => false } }
+        let state = ServerState.new(paths, "test-mac")?
+        let children: Vec<daemon.engines.ChildProcess> = Vec.new_linear()
+        defer children.drain_with { move p => daemon.engines.close_child(move p, mut poll) }
+
+        let bin_dir = "${tmp.path()}/bin"
+        let log_file = "${tmp.path()}/claude-stdin.log"
+        daemon.storage.make_private_dir(bin_dir)?
+        let fake_claude = "$bin_dir/claude"
+        daemon.storage.write_private_atomic(fake_claude, "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$$line\" >> \"$log_file\"\ndone\n")?
+        let ch = std.sys.command("chmod")
+        std.sys.arg(mut ch, "+x")
+        std.sys.arg(mut ch, fake_claude)
+        let _ = std.sys.Process.run_status(ch)?
+        state.effective_path = "$bin_dir:/usr/bin:/bin"
+
+        let bot = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams { bot_id: .Some("bot-redeliver"), name: "Forge", permission: "full" }, "2026-12-31T10:00:00Z")?
+        let _ = db.exec("BEGIN IMMEDIATE;")?
+        daemon.storage.enqueue_pending_delivery_in_tx(mut db, daemon.storage.PendingDelivery {
+            delivery_id: "dlv-once",
+            bot_id: "bot-redeliver",
+            chat_id: bot.home_chat_id.clone(),
+            kind: "batch_completion",
+            payload_json: "{\"text\":\"DELIVER_ONCE\"}",
+            created_at: "2026-12-31T10:00:00Z",
+        })?
+        let _ = db.exec("COMMIT;")?
+        let _ = db.exec("CREATE TRIGGER block_delivery BEFORE UPDATE ON pending_deliveries BEGIN SELECT RAISE(ABORT, 'blocked'); END;")?
+
+        for _ in 0..3 {
+            let _ = sweep_wakes_and_next_deadline_ns(mut state, mut children, mut db, mut poll, false)?
+        }
+
+        // Wait for the first line, then give a resent one time to show up.
+        let deadline = std.sys.Clock.now() + 5_000_000_000u64
+        let logged = ""
+        while std.sys.Clock.now() < deadline && !logged.contains("DELIVER_ONCE") {
+            let ready: Vec<std.sys.PollEvent> = []
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(50_000_000))?
+            if std.sys.Fs.exists(log_file)? {
+                logged = std.sys.Fs.read_text(log_file)?
+            }
+        }
+        let quiet: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut poll, mut quiet, .Some(300_000_000))?
+        logged = std.sys.Fs.read_text(log_file)?
+        assert std.text.split(logged, "DELIVER_ONCE").len() == 2u64
+
+        let _ = db.exec("DROP TRIGGER block_delivery;")?
+        let _ = sweep_wakes_and_next_deadline_ns(mut state, mut children, mut db, mut poll, false)?
+        assert !daemon.storage.has_due_pending_deliveries(mut db, "2027-12-31T00:00:00Z")?
+        assert !state.handed_off.contains("dlv-once")
+    }
+}

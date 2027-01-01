@@ -1,0 +1,1486 @@
+/// Per-machine SQLite storage (`bsqlite`), schema init, event log, backup, and startup recovery.
+namespace daemon.storage
+
+pub const DAEMON_VERSION: str = "0.1.0"
+pub const EVENT_LOG_MAX_ROWS: u64 = 10_000
+pub const BACKUP_INTERVAL_NS: u64 = 86_400_000_000_000
+pub const LOG_MAX_BYTES: u64 = 2_097_152
+const MAX_SAFE_I64: u64 = 9_000_000_000_000_000_000
+const BACKUP_CHUNK_BYTES: u64 = 65536
+
+/// Kept verbatim in sync with `daemon/storage/schema.sql` (verified by storage_tests.blood).
+pub const SCHEMA_SQL: str = """
+CREATE TABLE IF NOT EXISTS bots (
+    bot_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT '',
+    folder TEXT NOT NULL DEFAULT '',
+    instructions TEXT NOT NULL DEFAULT '',
+    avatar_color TEXT NOT NULL DEFAULT 'ink',
+    avatar_pose TEXT NOT NULL DEFAULT 'idle',
+    engine TEXT NOT NULL DEFAULT 'claude',
+    model TEXT NOT NULL DEFAULT '',
+    effort TEXT NOT NULL DEFAULT 'medium',
+    worker_clis_json TEXT NOT NULL DEFAULT '',
+    permission TEXT NOT NULL DEFAULT 'full',
+    pinned INTEGER NOT NULL DEFAULT 0,
+    paused INTEGER NOT NULL DEFAULT 0,
+    suggest_next_steps INTEGER NOT NULL DEFAULT 1,
+    nightly_memory_review INTEGER NOT NULL DEFAULT 0,
+    projects_json TEXT NOT NULL DEFAULT '[]',
+    folders_json TEXT NOT NULL DEFAULT '[]',
+    home_dir TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chats (
+    chat_id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL REFERENCES bots(bot_id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    is_home INTEGER NOT NULL DEFAULT 0,
+    archived INTEGER NOT NULL DEFAULT 0,
+    engine_session_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_chats_bot_id ON chats(bot_id);
+
+CREATE TABLE IF NOT EXISTS blocks (
+    chat_id TEXT NOT NULL REFERENCES chats(chat_id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    block_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    UNIQUE (chat_id, seq),
+    UNIQUE (chat_id, block_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_blocks_chat_seq ON blocks(chat_id, seq);
+CREATE INDEX IF NOT EXISTS idx_blocks_kind ON blocks(kind);
+
+CREATE TABLE IF NOT EXISTS tickets (
+    ticket_id TEXT PRIMARY KEY,
+    number INTEGER NOT NULL,
+    key_prefix TEXT NOT NULL DEFAULT 'FB',
+    bot_id TEXT NOT NULL REFERENCES bots(bot_id),
+    chat_id TEXT NOT NULL REFERENCES chats(chat_id),
+    title TEXT NOT NULL,
+    brief TEXT NOT NULL DEFAULT '',
+    report TEXT NOT NULL DEFAULT '',
+    close_note TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'todo' CHECK (status IN ('todo','working','waiting','needs_you','closed')),
+    priority TEXT NOT NULL DEFAULT 'none' CHECK (priority IN ('none','high','medium','low')),
+    project TEXT NOT NULL DEFAULT '',
+    created_by_kind TEXT NOT NULL DEFAULT 'owner',
+    created_by_name TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tickets_bot_status ON tickets(bot_id, status);
+CREATE INDEX IF NOT EXISTS idx_tickets_chat_id ON tickets(chat_id);
+
+CREATE TABLE IF NOT EXISTS ticket_prs (
+    ticket_id TEXT NOT NULL REFERENCES tickets(ticket_id) ON DELETE CASCADE,
+    repo TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    worker_id TEXT,
+    merged INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    merge_state TEXT NOT NULL DEFAULT '',
+    merge_method TEXT NOT NULL DEFAULT '',
+    UNIQUE (ticket_id, repo, number)
+);
+
+CREATE TABLE IF NOT EXISTS ticket_comments (
+    comment_id TEXT PRIMARY KEY,
+    ticket_id TEXT NOT NULL REFERENCES tickets(ticket_id) ON DELETE CASCADE,
+    author_kind TEXT NOT NULL,
+    author_name TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ticket_comments_ticket_id ON ticket_comments(ticket_id);
+
+CREATE TABLE IF NOT EXISTS workers (
+    worker_id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL REFERENCES bots(bot_id),
+    chat_id TEXT NOT NULL REFERENCES chats(chat_id),
+    ticket_id TEXT REFERENCES tickets(ticket_id),
+    batch_id TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    repo_path TEXT NOT NULL DEFAULT '',
+    worktree_path TEXT NOT NULL DEFAULT '',
+    worktree_mark TEXT NOT NULL DEFAULT '',
+    branch TEXT NOT NULL DEFAULT '',
+    engine TEXT NOT NULL DEFAULT 'claude',
+    engine_session_id TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    effort TEXT NOT NULL DEFAULT 'medium',
+    brief TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'starting',
+    pid INTEGER,
+    proc_started_at TEXT NOT NULL DEFAULT '',
+    cmdline TEXT NOT NULL DEFAULT '',
+    last_active_at TEXT NOT NULL,
+    archived INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    profile_id TEXT NOT NULL DEFAULT '',
+    profile_snapshot_json TEXT NOT NULL DEFAULT '',
+    retry_of_worker_id TEXT NOT NULL DEFAULT '',
+    base_sha TEXT NOT NULL DEFAULT '',
+    subject_sha TEXT NOT NULL DEFAULT '',
+    effective_permission TEXT NOT NULL DEFAULT '',
+    context_mode TEXT NOT NULL DEFAULT 'standard',
+    review_source_worker_id TEXT NOT NULL DEFAULT '',
+    stage_id TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_workers_bot_status ON workers(bot_id, status);
+CREATE INDEX IF NOT EXISTS idx_workers_chat_id ON workers(chat_id);
+CREATE INDEX IF NOT EXISTS idx_workers_ticket_id ON workers(ticket_id);
+CREATE INDEX IF NOT EXISTS idx_workers_batch_id ON workers(batch_id);
+
+CREATE TABLE IF NOT EXISTS approvals (
+    approval_id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL REFERENCES bots(bot_id),
+    chat_id TEXT NOT NULL REFERENCES chats(chat_id),
+    ticket_id TEXT REFERENCES tickets(ticket_id),
+    worker_id TEXT REFERENCES workers(worker_id),
+    kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'pending',
+    decision_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status);
+CREATE INDEX IF NOT EXISTS idx_approvals_bot_id ON approvals(bot_id);
+
+CREATE TABLE IF NOT EXISTS wakes (
+    wake_id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL REFERENCES bots(bot_id),
+    chat_id TEXT REFERENCES chats(chat_id),
+    ticket_id TEXT REFERENCES tickets(ticket_id),
+    name TEXT NOT NULL,
+    created_by TEXT NOT NULL DEFAULT 'owner',
+    kind TEXT NOT NULL,
+    config_json TEXT NOT NULL DEFAULT '{}',
+    cursor_json TEXT NOT NULL DEFAULT '{}',
+    prompt TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'idle',
+    last_event TEXT NOT NULL DEFAULT '',
+    last_note TEXT NOT NULL DEFAULT '',
+    next_run_at TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_wakes_bot_enabled ON wakes(bot_id, enabled);
+
+CREATE TABLE IF NOT EXISTS event_log (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    occurred_on TEXT NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS idx_event_log_entity_id ON event_log(entity_id);
+
+CREATE TABLE IF NOT EXISTS pending_deliveries (
+    delivery_id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL REFERENCES bots(bot_id) ON DELETE CASCADE,
+    chat_id TEXT NOT NULL REFERENCES chats(chat_id) ON DELETE CASCADE,
+    ticket_id TEXT,
+    worker_id TEXT,
+    batch_id TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    last_error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    delivered_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_pending_deliveries_status ON pending_deliveries(status, next_attempt_at);
+
+CREATE TABLE IF NOT EXISTS bot_turn_notes (
+    note_id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL REFERENCES bots(bot_id) ON DELETE CASCADE,
+    chat_id TEXT NOT NULL REFERENCES chats(chat_id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    consumed_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_bot_turn_notes_chat ON bot_turn_notes(chat_id, consumed_at);
+
+CREATE TABLE IF NOT EXISTS worker_batches (
+    batch_id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL REFERENCES bots(bot_id) ON DELETE CASCADE,
+    chat_id TEXT NOT NULL REFERENCES chats(chat_id) ON DELETE CASCADE,
+    ticket_id TEXT,
+    turn_id TEXT NOT NULL DEFAULT '',
+    closed INTEGER NOT NULL DEFAULT 0,
+    summary_emitted INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS worker_profiles (
+    profile_id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL REFERENCES bots(bot_id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    role_prompt TEXT NOT NULL DEFAULT '',
+    engine TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    effort TEXT NOT NULL DEFAULT '',
+    permission TEXT NOT NULL DEFAULT 'ask' CHECK (permission IN ('ask','full')),
+    skill_refs_json TEXT NOT NULL DEFAULT '[]',
+    revision INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (bot_id, name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_worker_profiles_bot_id ON worker_profiles(bot_id);
+
+CREATE TABLE IF NOT EXISTS ticket_stages (
+    stage_id TEXT PRIMARY KEY,
+    ticket_id TEXT NOT NULL REFERENCES tickets(ticket_id) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+    name TEXT NOT NULL,
+    profile_id TEXT REFERENCES worker_profiles(profile_id) ON DELETE SET NULL,
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'active', 'needs_you', 'passed', 'failed', 'skipped')),
+    summary TEXT NOT NULL DEFAULT '',
+    outcome_reason TEXT NOT NULL DEFAULT '',
+    revision INTEGER NOT NULL DEFAULT 1,
+    started_at TEXT,
+    finished_at TEXT,
+    UNIQUE (ticket_id, ordinal)
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_changes (
+    change_id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL REFERENCES bots(bot_id) ON DELETE CASCADE,
+    approval_id TEXT NOT NULL DEFAULT '',
+    target TEXT NOT NULL,
+    base_hash TEXT NOT NULL,
+    proposed_hash TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'proposed'
+        CHECK (status IN ('proposed', 'authorized', 'applying', 'applied', 'reverted', 'rejected', 'conflict', 'failed')),
+    snapshot_ref TEXT NOT NULL,
+    evidence_json TEXT NOT NULL DEFAULT '[]',
+    reason TEXT NOT NULL DEFAULT '',
+    review_kind TEXT NOT NULL CHECK (review_kind IN ('reflect', 'meditate', 'ruminate')),
+    dedup_key TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    applied_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_knowledge_changes_bot_id ON knowledge_changes(bot_id);
+CREATE INDEX IF NOT EXISTS idx_knowledge_changes_status ON knowledge_changes(status);
+
+CREATE TABLE IF NOT EXISTS wake_runs (
+    run_id TEXT PRIMARY KEY,
+    wake_id TEXT NOT NULL REFERENCES wakes(wake_id) ON DELETE CASCADE,
+    occurrence_key TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'running'
+        CHECK (status IN ('running', 'succeeded', 'failed', 'uncertain', 'skipped')),
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    ticket_id TEXT NOT NULL DEFAULT '',
+    chat_id TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    failure_reason TEXT NOT NULL DEFAULT '',
+    UNIQUE (wake_id, occurrence_key)
+);
+CREATE INDEX IF NOT EXISTS idx_wake_runs_wake_id ON wake_runs(wake_id);
+CREATE INDEX IF NOT EXISTS idx_wake_runs_started_at ON wake_runs(started_at);
+"""
+
+/// Every filesystem path belonging to one machine's daemon instance.
+pub struct Paths {
+    pub root: str
+    pub socket_override: Option<str>
+}
+
+pub fn Paths.at(root: str) -> Paths {
+    Paths { root: root.clone(), socket_override: .None }
+}
+
+pub fn Paths.with_socket(root: str, sock: str) -> Paths {
+    Paths { root: root.clone(), socket_override: .Some(sock.clone()) }
+}
+
+pub fn Paths.database(p: Paths) -> str { "${p.root}/data.db" }
+pub fn Paths.backup(p: Paths) -> str { "${p.root}/data.db.bak" }
+/// The database as it was before this startup's migrations; `.1` keeps the generation before a schema change.
+pub fn Paths.pre_migrate_backup(p: Paths) -> str { "${p.root}/data.db.pre-migrate.bak" }
+/// Schema fingerprint of `pre_migrate_backup`.
+pub fn Paths.pre_migrate_schema(p: Paths) -> str { "${p.root}/data.db.pre-migrate.schema" }
+/// Present while migrations run; finding it at startup means the last ones never finished.
+pub fn Paths.migration_marker(p: Paths) -> str { "${p.root}/data.db.migrating" }
+pub fn Paths.pid_file(p: Paths) -> str { "${p.root}/daemon.pid" }
+pub fn Paths.log_file(p: Paths) -> str { "${p.root}/daemon.log" }
+pub fn Paths.run_dir(p: Paths) -> str { "${p.root}/run" }
+pub fn Paths.bots_dir(p: Paths) -> str { "${p.root}/bots" }
+
+pub fn Paths.socket(p: Paths) -> str {
+    match p.socket_override {
+        .Some(s) => s.clone()
+        .None => "${p.root}/daemon.sock"
+    }
+}
+
+/// Resolves `FORJAR_HOME` (default `~/.forjar-bots`) and `FORJAR_SOCK` (default `<root>/daemon.sock`).
+pub fn resolve_paths(home_flag: Option<str>, sock_flag: Option<str>) -> Paths needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let raw_home = match home_flag {
+        .Some(h) if !h.is_empty() => h.clone()
+        _ => {
+            let env_home = std.sys.Env.var("FORJAR_HOME") ?? ""
+            if !env_home.is_empty() {
+                env_home
+            } else {
+                "${std.sys.Env.var("HOME") ?? "."}/.forjar-bots"
+            }
+        }
+    }
+    let root = make_absolute(raw_home)?
+    let raw_sock = match sock_flag {
+        .Some(s) if !s.is_empty() => s.clone()
+        _ => std.sys.Env.var("FORJAR_SOCK") ?? ""
+    }
+    if raw_sock.is_empty() {
+        Paths.at(root)
+    } else {
+        Paths.with_socket(root, make_absolute(raw_sock)?)
+    }
+}
+
+pub fn resolve_socket_only(sock_flag: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let paths = resolve_paths(.None, sock_flag)?
+    paths.socket()
+}
+
+fn make_absolute(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.starts_with("/") {
+        return path.clone()
+    }
+    "${std.sys.Fs.resolve(".")?}/$path"
+}
+
+/// Creates private (`0700`) daemon directories and initializes an empty `0600` database file if absent.
+pub fn prepare(p: Paths) needs { std.sys.Fs } fails { std.sys.IoError } {
+    make_private_dir(p.root)?
+    make_private_dir(p.run_dir())?
+    make_private_dir(p.bots_dir())?
+    if std.path.parent_view_in(std.path.host_flavor(), p.socket()) is .Some(parent) {
+        let sock_parent = parent.to_owned()
+        if !sock_parent.is_empty() && sock_parent != p.root {
+            make_private_dir(sock_parent)?
+        }
+    }
+    if !std.sys.Fs.exists(p.database())? {
+        create_private_file(p.database())?
+    }
+}
+
+pub fn make_private_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? {
+        return
+    }
+    if std.path.parent_view_in(std.path.host_flavor(), path) is .Some(parent) {
+        let owned = parent.to_owned()
+        if !owned.is_empty() && owned != path && !std.sys.Fs.exists(owned)? {
+            make_private_dir(owned)?
+        }
+    }
+    std.sys.Fs.create_dir_mode(path, 0o700)?
+}
+
+fn create_private_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, 0o600)?
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Writes `contents` atomically with mode `0600`.
+pub fn write_private_atomic(path: str, contents: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(path, 0o600)?
+    let write_err: Option<std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(f, std.bytes.of_str(contents).view_of())?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if write_err is .Some(e) {
+        std.sys.AtomicFile.abort(move f)
+        fail e
+    }
+    std.sys.AtomicFile.commit(move f)?
+}
+
+/// Opens the database with WAL, FULL durability, and foreign keys enforced, and ensures all 17 tables exist.
+pub fn open(p: Paths) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let db = bsqlite.Database.open_rw(p.database())?
+    errdefer bsqlite.Database.close(move db)
+    bsqlite.Database.set_busy_timeout(mut db, std.time.seconds(5))
+    let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?
+    backup_before_migration(mut db, p)?
+    write_private_atomic(p.migration_marker(), "")?
+    init_schema(mut db)?
+    let _ = remove_quiet(p.migration_marker())
+    move db
+}
+
+/// Empty for a brand-new database.
+fn schema_fingerprint(mut db: bsqlite.Database) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT name, sql FROM sqlite_master ORDER BY type, name;")?
+    if rows.len() == 0 {
+        return ""
+    }
+    let version = db.query("PRAGMA user_version;")?
+    let schema = "${cell_u64(version, 0, 0)}"
+    for i in 0..rows.len() {
+        schema.push("\n${cell_text(rows, i, 0)} ${cell_text(rows, i, 1)}")
+    }
+    sha256_hex(schema)
+}
+
+/// Snapshots an existing database before migrations touch it, without ever losing the last good copy:
+/// after an unfinished migration the backup stays frozen and the current data goes to `.latest`
+/// (an older build may have written to it since), and a schema change rotates the backup to `.1` first.
+fn backup_before_migration(mut db: bsqlite.Database, p: Paths) needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let fingerprint = schema_fingerprint(mut db)?
+    if fingerprint.is_empty() {
+        return
+    }
+    let backup = p.pre_migrate_backup()
+    if std.sys.Fs.exists(backup)? {
+        if std.sys.Fs.exists(p.migration_marker())? {
+            let _ = copy_database(mut db, p, "$backup.latest")?
+            return
+        }
+        let previous = if std.sys.Fs.exists(p.pre_migrate_schema())? {
+            std.sys.Fs.read(p.pre_migrate_schema())?
+        } else {
+            []
+        }
+        if previous != std.bytes.of_str(fingerprint) {
+            std.sys.Fs.rename(backup, "$backup.1")?
+        }
+    }
+    let _ = copy_database(mut db, p, backup)?
+    write_private_atomic(p.pre_migrate_schema(), fingerprint)?
+}
+
+pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(SCHEMA_SQL)?
+    if !table_has_column(mut db, "chats", "engine_session_id")? {
+        let _ = db.exec("ALTER TABLE chats ADD COLUMN engine_session_id TEXT NOT NULL DEFAULT '';")?
+    }
+    if !table_has_column(mut db, "workers", "engine_session_id")? {
+        let _ = db.exec("ALTER TABLE workers ADD COLUMN engine_session_id TEXT NOT NULL DEFAULT '';")?
+    }
+    if !table_has_column(mut db, "workers", "worktree_mark")? {
+        let _ = db.exec("ALTER TABLE workers ADD COLUMN worktree_mark TEXT NOT NULL DEFAULT '';")?
+    }
+    if !table_has_column(mut db, "workers", "profile_id")? {
+        let _ = db.exec("ALTER TABLE workers ADD COLUMN profile_id TEXT NOT NULL DEFAULT '';")?
+    }
+    if !table_has_column(mut db, "workers", "profile_snapshot_json")? {
+        let _ = db.exec("ALTER TABLE workers ADD COLUMN profile_snapshot_json TEXT NOT NULL DEFAULT '';")?
+    }
+    if !table_has_column(mut db, "workers", "retry_of_worker_id")? {
+        let _ = db.exec("ALTER TABLE workers ADD COLUMN retry_of_worker_id TEXT NOT NULL DEFAULT '';")?
+    }
+    if !table_has_column(mut db, "workers", "base_sha")? {
+        let _ = db.exec("ALTER TABLE workers ADD COLUMN base_sha TEXT NOT NULL DEFAULT '';")?
+    }
+    if !table_has_column(mut db, "workers", "subject_sha")? {
+        let _ = db.exec("ALTER TABLE workers ADD COLUMN subject_sha TEXT NOT NULL DEFAULT '';")?
+    }
+    if !table_has_column(mut db, "workers", "effective_permission")? {
+        let _ = db.exec("ALTER TABLE workers ADD COLUMN effective_permission TEXT NOT NULL DEFAULT '';")?
+    }
+    if !table_has_column(mut db, "workers", "context_mode")? {
+        let _ = db.exec("ALTER TABLE workers ADD COLUMN context_mode TEXT NOT NULL DEFAULT 'standard';")?
+    }
+    if !table_has_column(mut db, "workers", "review_source_worker_id")? {
+        let _ = db.exec("ALTER TABLE workers ADD COLUMN review_source_worker_id TEXT NOT NULL DEFAULT '';")?
+    }
+    if !table_has_column(mut db, "workers", "stage_id")? {
+        let _ = db.exec("ALTER TABLE workers ADD COLUMN stage_id TEXT NOT NULL DEFAULT '';")?
+    }
+    if !table_has_column(mut db, "ticket_prs", "merge_state")? {
+        let _ = db.exec("ALTER TABLE ticket_prs ADD COLUMN merge_state TEXT NOT NULL DEFAULT '';")?
+    }
+    if !table_has_column(mut db, "ticket_prs", "merge_method")? {
+        let _ = db.exec("ALTER TABLE ticket_prs ADD COLUMN merge_method TEXT NOT NULL DEFAULT '';")?
+    }
+    // Created after the ALTERs so databases that predate `workers.stage_id` migrate cleanly.
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_workers_stage_id ON workers(stage_id);")?
+    if table_has_column(mut db, "bots", "worker_clis_json")? {
+        let uv_rows = db.query("PRAGMA user_version;")?
+        if cell_u64(uv_rows, 0, 0) < 1 {
+            let _ = db.exec("UPDATE bots SET worker_clis_json = '' WHERE worker_clis_json = '[]';")?
+            let _ = db.exec("PRAGMA user_version = 1;")?
+        }
+    }
+}
+
+fn table_has_column(mut db: bsqlite.Database, table: str, column: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("PRAGMA table_info($table);")?
+    for i in 0..rows.len() {
+        if cell_text(rows, i, 1) == column {
+            return true
+        }
+    }
+    false
+}
+
+pub fn text(value: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Text(std.bytes.of_str(value))
+}
+
+pub fn uint(value: u64) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Int(std.num.min(value, MAX_SAFE_I64).to_i64())
+}
+
+pub fn int(value: i64) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Int(value)
+}
+
+pub fn null_val() -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Null
+}
+
+pub fn opt_str_param(value: Option<str>) -> bsqlite.OwnedVal {
+    match value {
+        .Some(v) if !v.is_empty() => text(v)
+        _ => null_val()
+    }
+}
+
+pub fn opt_text(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    let .Some(value) = rows.cell(row, col) else { return .None }
+    match value {
+        .Text(bytes) => .Some(std.text.from_utf8_lossy(bytes.view_of()))
+        _ => .None
+    }
+}
+
+pub fn rollback_quiet(mut db: bsqlite.Database) needs { std.sys.Fs } {
+    if !db.is_in_transaction() {
+        return
+    }
+    let _ = try {
+        let _ = db.exec("ROLLBACK;")?
+        true
+    } catch {
+        bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader
+        | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage
+        | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full
+        | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch
+        | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => false
+    }
+}
+
+pub fn sha256_hex(input: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(input).view_of())
+    std.enc.hex_str(digest)
+}
+
+pub fn trim_trailing_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == path.len() { path.clone() } else { path[0..end].clone() }
+}
+
+pub fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn deregister_quiet(mut poll: std.sys.Poller, fd: i32) -> bool needs { std.sys.Poll } {
+    if fd < 0 {
+        return true
+    }
+    try {
+        std.sys.Poll.deregister(mut poll, fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn cell_text(rows: bsqlite.RowSet, row: u64, column: u64) -> str {
+    let .Some(value) = rows.cell(row, column) else { return "" }
+    match value {
+        .Text(bytes) => std.text.from_utf8_lossy(bytes.view_of())
+        _ => ""
+    }
+}
+
+pub fn cell_u64(rows: bsqlite.RowSet, row: u64, column: u64) -> u64 {
+    let .Some(value) = rows.cell(row, column) else { return 0 }
+    match value {
+        .Int(n) => std.num.max(n, 0).to_u64()
+        _ => 0
+    }
+}
+
+/// Fields describing one durable fact appended to `event_log`.
+pub struct NewEvent {
+    pub event_type: str
+    pub entity_id: str
+    pub occurred_on: str
+    pub payload_json: str
+}
+
+pub fn append_event(
+    mut db: bsqlite.Database,
+    event: NewEvent,
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "INSERT INTO event_log (event_type, entity_id, occurred_on, payload_json) VALUES (?1, ?2, ?3, ?4)",
+        [text(event.event_type), text(event.entity_id), text(event.occurred_on), text(event.payload_json)],
+    )?
+    std.num.max(db.last_insert_rowid(), 0).to_u64()
+}
+
+pub fn current_seq(mut db: bsqlite.Database) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT COALESCE(MAX(seq), 0) FROM event_log")?
+    cell_u64(rows, 0, 0)
+}
+
+pub fn earliest_seq(mut db: bsqlite.Database) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT COALESCE(MIN(seq), 0) FROM event_log")?
+    cell_u64(rows, 0, 0)
+}
+
+pub fn events_since(
+    mut db: bsqlite.Database,
+    since_seq: u64,
+) -> Vec<protocol.EventEnvelope> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT seq, event_type, entity_id, occurred_on, payload_json FROM event_log WHERE seq > ?1 ORDER BY seq ASC",
+        [uint(since_seq)],
+    )?
+    rows_to_envelopes(rows)
+}
+
+fn rows_to_envelopes(rows: bsqlite.RowSet) -> Vec<protocol.EventEnvelope> {
+    let out: Vec<protocol.EventEnvelope> = []
+    for i in 0..rows.len() {
+        out.push(protocol.EventEnvelope {
+            seq: cell_u64(rows, i, 0),
+            event_type: cell_text(rows, i, 1),
+            entity_id: cell_text(rows, i, 2),
+            occurred_on: cell_text(rows, i, 3),
+            payload_json: cell_text(rows, i, 4),
+        })
+    }
+    out
+}
+
+pub fn list_events_for_entity(
+    mut db: bsqlite.Database,
+    entity_id: str,
+) -> Vec<protocol.EventEnvelope> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT seq, event_type, entity_id, occurred_on, payload_json FROM event_log WHERE entity_id = ?1 ORDER BY seq ASC",
+        [text(entity_id)],
+    )?
+    rows_to_envelopes(rows)
+}
+
+pub fn count_events_for_entity(
+    mut db: bsqlite.Database,
+    event_type: str,
+    entity_id: str,
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT COUNT(*) FROM event_log WHERE event_type = ?1 AND entity_id = ?2",
+        [text(event_type), text(entity_id)],
+    )?
+    cell_u64(rows, 0, 0)
+}
+
+pub fn replay_events_since(
+    mut db: bsqlite.Database,
+    limit: u64,
+) -> Vec<protocol.EventEnvelope> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT seq, event_type, entity_id, occurred_on, payload_json FROM event_log WHERE event_type LIKE 'forjar.tickets.%' OR event_type LIKE 'forjar.workers.%' OR event_type LIKE 'forjar.approvals.%' ORDER BY seq DESC LIMIT ?1",
+        [uint(limit)],
+    )?
+    rows_to_envelopes(rows)
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SnapshotCounts {
+    pub current_seq: u64
+    pub bots: u64
+    pub chats: u64
+    pub blocks: u64
+    pub tickets: u64
+    pub workers: u64
+    pub approvals: u64
+    pub wakes: u64
+    pub events: u64
+}
+
+fn count_table(mut db: bsqlite.Database, sql: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query(sql)?
+    cell_u64(rows, 0, 0)
+}
+
+pub fn snapshot_counts(mut db: bsqlite.Database) -> SnapshotCounts needs { std.sys.Fs } fails { bsqlite.Error } {
+    SnapshotCounts {
+        current_seq: current_seq(mut db)?,
+        bots: count_table(mut db, "SELECT COUNT(*) FROM bots")?,
+        chats: count_table(mut db, "SELECT COUNT(*) FROM chats")?,
+        blocks: count_table(mut db, "SELECT COUNT(*) FROM blocks")?,
+        tickets: count_table(mut db, "SELECT COUNT(*) FROM tickets")?,
+        workers: count_table(mut db, "SELECT COUNT(*) FROM workers")?,
+        approvals: count_table(mut db, "SELECT COUNT(*) FROM approvals")?,
+        wakes: count_table(mut db, "SELECT COUNT(*) FROM wakes")?,
+        events: count_table(mut db, "SELECT COUNT(*) FROM event_log")?,
+    }
+}
+
+pub fn machine_counts_with_terminals(mut db: bsqlite.Database, active_terminals: u64) -> protocol.MachineCounts needs { std.sys.Fs } fails { bsqlite.Error } {
+    protocol.MachineCounts {
+        bots: count_table(mut db, "SELECT COUNT(*) FROM bots")?,
+        open_tickets: count_table(mut db, "SELECT COUNT(*) FROM tickets WHERE status != 'closed'")?,
+        active_workers: count_table(mut db, "SELECT COUNT(*) FROM workers WHERE status IN ('starting', 'running', 'working', 'needs_you')")?,
+        active_terminals,
+        pending_approvals: count_table(mut db, "SELECT COUNT(*) FROM approvals WHERE status = 'pending'")?,
+    }
+}
+
+/// Checkpoints the WAL and atomically copies `data.db` to `data.db.bak` (`0600`).
+pub fn backup_database(mut db: bsqlite.Database, p: Paths) -> u64 needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    copy_database(mut db, p, p.backup())?
+}
+
+/// Folds the whole WAL into the main file, then copies it atomically (`0600`). A checkpoint that
+/// could not finish would leave committed rows out of the copy, so it fails instead.
+fn copy_database(mut db: bsqlite.Database, p: Paths, dest: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let checkpoint = db.query("PRAGMA wal_checkpoint(TRUNCATE);")?
+    if cell_u64(checkpoint, 0, 0) != 0 {
+        fail bsqlite.Error.Busy
+    }
+    let src = std.sys.Fs.open(p.database(), std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move src)
+    let dst = std.sys.AtomicFile.create(dest, 0o600)?
+    let buf = std.bytes.Bytes.with_capacity(BACKUP_CHUNK_BYTES)
+    let copied: u64 = 0
+    let copy_err: Option<std.sys.IoError> = try {
+        while true {
+            buf.clear()
+            let read = std.sys.Fs.read_at(src, copied, BACKUP_CHUNK_BYTES, mut buf)?
+            if read == 0 {
+                break
+            }
+            std.sys.AtomicFile.write_all(dst, buf.view_of())?
+            copied += read
+        }
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if copy_err is .Some(e) {
+        std.sys.AtomicFile.abort(move dst)
+        fail e
+    }
+    std.sys.AtomicFile.commit(move dst)?
+    copied
+}
+
+/// Deletes oldest `event_log` rows beyond `keep_last`, preserving monotonic `AUTOINCREMENT` sequence.
+pub fn prune_event_log(mut db: bsqlite.Database, keep_last: u64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let deleted: i64 = if keep_last == 0 {
+        db.exec_params("DELETE FROM event_log", [])?
+    } else {
+        db.exec_params(
+            "DELETE FROM event_log WHERE seq <= COALESCE((SELECT seq FROM event_log ORDER BY seq DESC LIMIT 1 OFFSET ?1), -1)",
+            [uint(keep_last)],
+        )?
+    }
+    std.num.max(deleted, 0).to_u64()
+}
+
+/// Safely removes a file, symlink, or directory tree without following a top-level symlink.
+pub fn remove_tree_quiet(path: str) -> bool needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(st) = st_opt else { return false }
+    if st.kind is .Dir {
+        try {
+            std.sys.Fs.remove_tree(path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    } else {
+        remove_quiet(path)
+    }
+}
+
+/// Removes stale `engine-*.fifo`, `engine-*.fifo.err`, `fb-prw-*.fifo`, `fb-prw-*.fifo.err`, `mcp-*.json`, and `opencode-*` entries from `paths.run_dir()`.
+pub fn sweep_stale_engine_fifos(p: Paths) -> u64 needs { std.sys.Fs } {
+    let run_dir = p.run_dir()
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(run_dir)?
+    } catch {
+        std.sys.IoError { .. } => return 0
+    }
+    let removed: u64 = 0
+    for entry in entries {
+        let is_stale_fifo = entry.name.starts_with("engine-") && entry.name.contains(".fifo")
+        let is_stale_prw = entry.name.starts_with("fb-prw-") && entry.name.contains(".fifo")
+        let is_stale_mcp = entry.name.starts_with("mcp-") && entry.name.ends_with(".json")
+        let is_stale_opencode = entry.name.starts_with("opencode-")
+        if is_stale_fifo || is_stale_prw || is_stale_mcp || is_stale_opencode {
+            if remove_tree_quiet("$run_dir/${entry.name}") {
+                removed += 1
+            }
+        }
+    }
+    removed
+}
+
+/// Appends one timestamped line to `paths.log_file()` with size-capped rotation (`LOG_MAX_BYTES`).
+/// Best-effort: refuses symlinks and never panics or fails the daemon loop on log I/O errors.
+pub fn append_log(p: Paths, message: str) needs { std.sys.Fs, std.sys.Clock } {
+    let log_path = p.log_file()
+    let rotated_path = "$log_path.1"
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(log_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if st_opt is .Some(st) {
+        if st.kind == .Symlink || st.kind != .File {
+            return
+        }
+        if st.len >= LOG_MAX_BYTES {
+            let _ = remove_quiet(rotated_path)
+            let _ = try {
+                std.sys.Fs.rename(log_path, rotated_path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+    }
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(log_path), std.sys.OpenHow.Append, 0o600)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(fd) = move fd_opt else { return }
+    defer std.sys.Fs.close_quiet(move fd)
+    let clean = message.replace("\n", " ").replace("\r", " ")
+    let clipped = if clean.len() > 2048 {
+        "${clean[0..clean.floor_char_boundary(2048)]}…"
+    } else {
+        clean
+    }
+    let line = "${now_rfc3339()} $clipped\n"
+    let _ = try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(line).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct RecoveryReport {
+    pub interrupted_blocks: u64
+    pub stopped_workers: u64
+    pub withdrawn_approvals: u64
+}
+
+/// Idempotently closes any persisted `streaming` blocks, marks orphaned running workers `'stopped'`,
+/// and marks orphaned `'pending'` approvals `'withdrawn'` (emitting `forjar.approvals.approval.resolved`) on restart.
+pub fn recover_on_startup(
+    mut db: bsqlite.Database,
+    recovered_at: str,
+) -> RecoveryReport needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    let tx_err: Option<bsqlite.Error> = try {
+        let interrupted = db.exec_params(
+            "UPDATE blocks SET kind = 'interrupted' WHERE kind = 'streaming'",
+            [],
+        )?
+        // The turn may have run, so it is not blindly repeated.
+        let _ = db.exec_params(
+            "UPDATE pending_deliveries SET status = 'uncertain', last_error = 'daemon restarted before the engine answered' WHERE status = 'in_flight'",
+            [],
+        )?
+        let stopped = db.exec_params(
+            "UPDATE workers SET status = 'stopped', pid = NULL, proc_started_at = '', cmdline = '', last_active_at = ?1 WHERE status IN ('running', 'starting', 'working', 'needs_you')",
+            [text(recovered_at)],
+        )?
+        let pending_rows = db.query(
+            "SELECT approval_id, bot_id, chat_id, ticket_id, worker_id, kind FROM approvals WHERE status = 'pending' AND kind NOT IN ('wake_activation', 'pr_merge', 'worker_launch', 'knowledge_diff', 'bot_message')",
+        )?
+        let withdrawn_count: u64 = 0
+        if pending_rows.len() > 0 {
+            let w_aff = db.exec_params(
+                "UPDATE approvals SET status = 'withdrawn', resolved_at = ?1 WHERE status = 'pending' AND kind NOT IN ('wake_activation', 'pr_merge', 'worker_launch', 'knowledge_diff', 'bot_message')",
+                [text(recovered_at)],
+            )?
+            withdrawn_count = std.num.max(w_aff, 0).to_u64()
+            for i in 0..pending_rows.len() {
+                let aid = cell_text(pending_rows, i, 0)
+                let bot_id = cell_text(pending_rows, i, 1)
+                let chat_id = cell_text(pending_rows, i, 2)
+                let kind = cell_text(pending_rows, i, 5)
+                let payload = "{\"approval_id\":${std.json.encode(aid)},\"bot_id\":${std.json.encode(bot_id)},\"chat_id\":${std.json.encode(chat_id)},\"kind\":${std.json.encode(kind)},\"status\":\"withdrawn\",\"resolved_at\":${std.json.encode(recovered_at)}}"
+                let _ = append_event(mut db, NewEvent {
+                    event_type: protocol.EVENT_APPROVAL_RESOLVED,
+                    entity_id: aid,
+                    occurred_on: recovered_at.clone(),
+                    payload_json: payload,
+                })?
+            }
+        }
+        let _ = db.exec("COMMIT;")?
+        return RecoveryReport {
+            interrupted_blocks: std.num.max(interrupted, 0).to_u64(),
+            stopped_workers: std.num.max(stopped, 0).to_u64(),
+            withdrawn_approvals: withdrawn_count,
+        }
+    } catch {
+        e => .Some(e)
+    }
+    rollback_quiet(mut db)
+    let .Some(err) = tx_err else { fail bsqlite.Error.Transaction }
+    fail err
+}
+
+pub fn now_rfc3339() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+// Durable delivery queue & quiet bot turn notes.
+
+pub struct PendingDelivery {
+    pub delivery_id: str
+    pub bot_id: str
+    pub chat_id: str
+    pub ticket_id: Option<str> = .None
+    pub worker_id: Option<str> = .None
+    pub batch_id: str = ""
+    pub kind: str
+    pub payload_json: str = "{}"
+    pub attempts: u64 = 0
+    pub next_attempt_at: str = ""
+    pub status: str = "pending"
+    pub last_error: str = ""
+    pub created_at: str = ""
+}
+
+pub struct BotTurnNote {
+    pub note_id: str
+    pub bot_id: str
+    pub chat_id: str
+    pub kind: str
+    pub body: str
+    pub created_at: str
+}
+
+/// Computes exponential backoff seconds (5s base, capped at 600s = 10m).
+pub fn delivery_backoff_secs(attempts: u64) -> u64 {
+    if attempts == 0 {
+        return 5
+    }
+    let shift = if attempts > 7 { 7 } else { attempts }
+    let secs = 5u64 << shift
+    if secs > 600u64 { 600u64 } else { secs }
+}
+
+pub fn enqueue_pending_delivery_in_tx(
+    mut db: bsqlite.Database,
+    d: PendingDelivery,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let tid_param = opt_str_param(d.ticket_id)
+    let wid_param = opt_str_param(d.worker_id)
+    let _ = db.exec_params(
+        "INSERT OR IGNORE INTO pending_deliveries (delivery_id, bot_id, chat_id, ticket_id, worker_id, batch_id, kind, payload_json, attempts, next_attempt_at, status, last_error, created_at, delivered_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', '', ?11, NULL)",
+        [
+            text(d.delivery_id),
+            text(d.bot_id),
+            text(d.chat_id),
+            tid_param,
+            wid_param,
+            text(d.batch_id),
+            text(d.kind),
+            text(d.payload_json),
+            uint(d.attempts),
+            text(d.next_attempt_at),
+            text(d.created_at),
+        ],
+    )?
+}
+
+pub fn list_due_pending_deliveries(
+    mut db: bsqlite.Database,
+    now_rfc3339: str,
+) -> Vec<PendingDelivery> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT delivery_id, bot_id, chat_id, ticket_id, worker_id, batch_id, kind, payload_json, attempts, next_attempt_at, status, last_error, created_at FROM pending_deliveries WHERE status = 'pending' AND (next_attempt_at = '' OR next_attempt_at <= ?1) ORDER BY created_at ASC LIMIT 20",
+        [text(now_rfc3339)],
+    )?
+    let out: Vec<PendingDelivery> = []
+    for i in 0..rows.len() {
+        let tid_raw = cell_text(rows, i, 3)
+        let wid_raw = cell_text(rows, i, 4)
+        out.push(PendingDelivery {
+            delivery_id: cell_text(rows, i, 0),
+            bot_id: cell_text(rows, i, 1),
+            chat_id: cell_text(rows, i, 2),
+            ticket_id: if tid_raw.is_empty() { .None } else { .Some(tid_raw) },
+            worker_id: if wid_raw.is_empty() { .None } else { .Some(wid_raw) },
+            batch_id: cell_text(rows, i, 5),
+            kind: cell_text(rows, i, 6),
+            payload_json: cell_text(rows, i, 7),
+            attempts: cell_u64(rows, i, 8),
+            next_attempt_at: cell_text(rows, i, 9),
+            status: cell_text(rows, i, 10),
+            last_error: cell_text(rows, i, 11),
+            created_at: cell_text(rows, i, 12),
+        })
+    }
+    out
+}
+
+pub fn mark_delivery_delivered(
+    mut db: bsqlite.Database,
+    delivery_id: str,
+    delivered_at: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "UPDATE pending_deliveries SET status = 'delivered', delivered_at = ?1, last_error = '' WHERE delivery_id = ?2",
+        [text(delivered_at), text(delivery_id)],
+    )?
+}
+
+/// Handed to an engine that has not answered yet: the sweep leaves it alone until the turn says whether
+/// the prompt was taken.
+pub fn mark_delivery_in_flight(
+    mut db: bsqlite.Database,
+    delivery_id: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "UPDATE pending_deliveries SET status = 'in_flight', last_error = '' WHERE delivery_id = ?1",
+        [text(delivery_id)],
+    )?
+}
+
+/// Puts back a delivery whose turn was refused before doing anything, to be retried at `next_attempt_at`.
+pub fn requeue_delivery(
+    mut db: bsqlite.Database,
+    delivery_id: str,
+    next_attempt_at: str,
+    reason: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "UPDATE pending_deliveries SET status = 'pending', next_attempt_at = ?1, last_error = ?2 WHERE delivery_id = ?3",
+        [text(next_attempt_at), text(reason), text(delivery_id)],
+    )?
+}
+
+/// Marks a delivery permanently failed without marking it `'delivered'` (e.g. corrupt payload JSON).
+pub fn mark_delivery_failed_permanent(
+    mut db: bsqlite.Database,
+    delivery_id: str,
+    failed_at: str,
+    err_msg: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "UPDATE pending_deliveries SET status = 'failed', delivered_at = NULL, next_attempt_at = ?1, last_error = ?2 WHERE delivery_id = ?3",
+        [text(failed_at), text(err_msg), text(delivery_id)],
+    )?
+}
+
+/// Marks a delivery `'uncertain'` when a turn may have started, preventing blind duplicate retry.
+pub fn mark_delivery_uncertain(
+    mut db: bsqlite.Database,
+    delivery_id: str,
+    err_msg: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "UPDATE pending_deliveries SET status = 'uncertain', last_error = ?1 WHERE delivery_id = ?2",
+        [text(err_msg), text(delivery_id)],
+    )?
+}
+
+pub fn reschedule_delivery_backoff(
+    mut db: bsqlite.Database,
+    delivery_id: str,
+    attempts: u64,
+    next_attempt_at: str,
+    err_msg: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "UPDATE pending_deliveries SET attempts = ?1, next_attempt_at = ?2, last_error = ?3 WHERE delivery_id = ?4",
+        [uint(attempts), text(next_attempt_at), text(err_msg), text(delivery_id)],
+    )?
+}
+
+/// Returns the earliest `next_attempt_at` (empty string means due immediately) across pending
+/// deliveries for non-paused bots, or `.None` when no eligible pending deliveries exist.
+pub fn next_pending_delivery_due_at(
+    mut db: bsqlite.Database,
+) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query(
+        "SELECT next_attempt_at FROM pending_deliveries WHERE status = 'pending' AND bot_id IN (SELECT bot_id FROM bots WHERE paused = 0) ORDER BY next_attempt_at ASC LIMIT 1",
+    )?
+    if rows.len() == 0 {
+        return .None
+    }
+    .Some(cell_text(rows, 0, 0))
+}
+
+/// Returns `true` if at least one pending delivery for a non-paused bot is due at `now_rfc3339`.
+pub fn has_due_pending_deliveries(
+    mut db: bsqlite.Database,
+    now_rfc3339: str,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT 1 FROM pending_deliveries WHERE status = 'pending' AND (next_attempt_at = '' OR next_attempt_at <= ?1) AND bot_id IN (SELECT bot_id FROM bots WHERE paused = 0) LIMIT 1",
+        [text(now_rfc3339)],
+    )?
+    rows.len() > 0
+}
+
+/// Clears backoff on all pending deliveries for `bot_id` so they fire immediately on resume.
+pub fn reset_pending_deliveries_for_bot(
+    mut db: bsqlite.Database,
+    bot_id: str,
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let updated = db.exec_params(
+        "UPDATE pending_deliveries SET next_attempt_at = '' WHERE bot_id = ?1 AND status = 'pending'",
+        [text(bot_id)],
+    )?
+    std.num.max(updated, 0).to_u64()
+}
+
+pub fn get_pending_delivery(
+    mut db: bsqlite.Database,
+    delivery_id: str,
+) -> Option<PendingDelivery> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT delivery_id, bot_id, chat_id, ticket_id, worker_id, batch_id, kind, payload_json, attempts, next_attempt_at, status, last_error, created_at FROM pending_deliveries WHERE delivery_id = ?1 LIMIT 1",
+        [text(delivery_id)],
+    )?
+    if rows.len() == 0 {
+        return .None
+    }
+    let tid_raw = cell_text(rows, 0, 3)
+    let wid_raw = cell_text(rows, 0, 4)
+    .Some(PendingDelivery {
+        delivery_id: cell_text(rows, 0, 0),
+        bot_id: cell_text(rows, 0, 1),
+        chat_id: cell_text(rows, 0, 2),
+        ticket_id: if tid_raw.is_empty() { .None } else { .Some(tid_raw) },
+        worker_id: if wid_raw.is_empty() { .None } else { .Some(wid_raw) },
+        batch_id: cell_text(rows, 0, 5),
+        kind: cell_text(rows, 0, 6),
+        payload_json: cell_text(rows, 0, 7),
+        attempts: cell_u64(rows, 0, 8),
+        next_attempt_at: cell_text(rows, 0, 9),
+        status: cell_text(rows, 0, 10),
+        last_error: cell_text(rows, 0, 11),
+        created_at: cell_text(rows, 0, 12),
+    })
+}
+
+pub fn migrate_ticket_deliveries_in_tx(
+    mut db: bsqlite.Database,
+    ticket_id: str,
+    to_bot_id: str,
+    to_chat_id: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "UPDATE pending_deliveries SET bot_id = ?1, chat_id = ?2 WHERE ticket_id = ?3 AND status IN ('pending', 'in_flight')",
+        [text(to_bot_id), text(to_chat_id), text(ticket_id)],
+    )?
+}
+
+/// Moves a deleted chat's pending deliveries. A message written for that chat stays behind, so the cascade
+/// drops it: it is never re-addressed to another one.
+pub fn migrate_chat_deliveries_in_tx(
+    mut db: bsqlite.Database,
+    from_chat_id: str,
+    to_chat_id: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "UPDATE pending_deliveries SET chat_id = ?1 WHERE chat_id = ?2 AND kind <> 'chat_message' AND status IN ('pending', 'in_flight')",
+        [text(to_chat_id), text(from_chat_id)],
+    )?
+}
+
+/// Hands a deleted bot's pending deliveries to the bot taking over. Messages written for the deleted bot stay
+/// behind for the cascade to drop: the heir may hold broader permissions than the one they were sent to.
+pub fn migrate_bot_deliveries_in_tx(
+    mut db: bsqlite.Database,
+    from_bot_id: str,
+    to_bot_id: str,
+    to_chat_id: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "UPDATE pending_deliveries SET bot_id = ?1, chat_id = ?2 WHERE bot_id = ?3 AND kind <> 'chat_message' AND status IN ('pending', 'in_flight')",
+        [text(to_bot_id), text(to_chat_id), text(from_bot_id)],
+    )?
+}
+
+pub fn append_bot_turn_note(
+    mut db: bsqlite.Database,
+    note: BotTurnNote,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "INSERT OR IGNORE INTO bot_turn_notes (note_id, bot_id, chat_id, kind, body, created_at, consumed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+        [
+            text(note.note_id),
+            text(note.bot_id),
+            text(note.chat_id),
+            text(note.kind),
+            text(note.body),
+            text(note.created_at),
+        ],
+    )?
+}
+
+/// Reads unconsumed turn notes for `chat_id` without marking them consumed.
+pub fn peek_bot_turn_notes(
+    mut db: bsqlite.Database,
+    chat_id: str,
+) -> Vec<BotTurnNote> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT note_id, bot_id, chat_id, kind, body, created_at FROM bot_turn_notes WHERE chat_id = ?1 AND consumed_at IS NULL ORDER BY created_at ASC",
+        [text(chat_id)],
+    )?
+    let out: Vec<BotTurnNote> = []
+    for i in 0..rows.len() {
+        out.push(BotTurnNote {
+            note_id: cell_text(rows, i, 0),
+            bot_id: cell_text(rows, i, 1),
+            chat_id: cell_text(rows, i, 2),
+            kind: cell_text(rows, i, 3),
+            body: cell_text(rows, i, 4),
+            created_at: cell_text(rows, i, 5),
+        })
+    }
+    out
+}
+
+/// Marks only the given `note_ids` as consumed.
+pub fn mark_bot_turn_notes_consumed(
+    mut db: bsqlite.Database,
+    note_ids: [str],
+    consumed_at: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for nid in note_ids {
+        let _ = db.exec_params(
+            "UPDATE bot_turn_notes SET consumed_at = ?1 WHERE note_id = ?2 AND consumed_at IS NULL",
+            [text(consumed_at), text(nid)],
+        )?
+    }
+}
+
+// Daemon-managed worker batches.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkerBatch {
+    pub batch_id: str
+    pub bot_id: str
+    pub chat_id: str
+    pub ticket_id: Option<str> = .None
+    pub turn_id: str = ""
+    pub closed: bool = false
+    pub summary_emitted: bool = false
+    pub created_at: str = ""
+}
+
+const WORKER_BATCH_COLUMNS: str = "batch_id, bot_id, chat_id, ticket_id, turn_id, closed, summary_emitted, created_at"
+
+fn worker_batch_from_row(rows: bsqlite.RowSet, i: u64) -> WorkerBatch {
+    WorkerBatch {
+        batch_id: cell_text(rows, i, 0),
+        bot_id: cell_text(rows, i, 1),
+        chat_id: cell_text(rows, i, 2),
+        ticket_id: opt_text(rows, i, 3),
+        turn_id: cell_text(rows, i, 4),
+        closed: cell_u64(rows, i, 5) != 0,
+        summary_emitted: cell_u64(rows, i, 6) != 0,
+        created_at: cell_text(rows, i, 7),
+    }
+}
+
+/// Inserts a new `worker_batches` row if absent, then returns the authoritative row.
+/// Joining an existing batch preserves its existing `bot_id`, `chat_id`, `ticket_id`, `closed`, and `summary_emitted`.
+pub fn register_or_join_worker_batch_in_tx(
+    mut db: bsqlite.Database,
+    batch: WorkerBatch,
+) -> WorkerBatch needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "INSERT OR IGNORE INTO worker_batches ($WORKER_BATCH_COLUMNS) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        [
+            text(batch.batch_id),
+            text(batch.bot_id),
+            text(batch.chat_id),
+            opt_str_param(batch.ticket_id),
+            text(batch.turn_id),
+            int(if batch.closed { 1 } else { 0 }),
+            int(if batch.summary_emitted { 1 } else { 0 }),
+            text(batch.created_at),
+        ],
+    )?
+    if !batch.turn_id.trim().is_empty() {
+        let _ = db.exec_params(
+            "UPDATE worker_batches SET turn_id = ?1 WHERE batch_id = ?2 AND closed = 0 AND turn_id = ''",
+            [text(batch.turn_id.trim()), text(batch.batch_id)],
+        )?
+    }
+    let .Some(found) = get_worker_batch(mut db, batch.batch_id)? else {
+        fail bsqlite.Error.NotFound
+    }
+    found
+}
+
+pub fn list_open_worker_batches(
+    mut db: bsqlite.Database,
+) -> Vec<WorkerBatch> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query(
+        "SELECT $WORKER_BATCH_COLUMNS FROM worker_batches WHERE closed = 0 ORDER BY created_at ASC, batch_id ASC",
+    )?
+    let out: Vec<WorkerBatch> = []
+    for i in 0..rows.len() {
+        out.push(worker_batch_from_row(rows, i))
+    }
+    out
+}
+
+pub fn list_open_worker_batches_for_turn(
+    mut db: bsqlite.Database,
+    chat_id: str,
+    batch_id: str,
+    turn_id: str,
+) -> Vec<WorkerBatch> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT $WORKER_BATCH_COLUMNS FROM worker_batches WHERE closed = 0 AND chat_id = ?1 AND ((?2 != '' AND batch_id = ?2) OR (?2 != '' AND turn_id = ?2) OR (?3 != '' AND turn_id = ?3)) ORDER BY created_at ASC, batch_id ASC",
+        [text(chat_id), text(batch_id), text(turn_id)],
+    )?
+    let out: Vec<WorkerBatch> = []
+    for i in 0..rows.len() {
+        out.push(worker_batch_from_row(rows, i))
+    }
+    out
+}
+
+pub fn get_worker_batch(
+    mut db: bsqlite.Database,
+    batch_id: str,
+) -> Option<WorkerBatch> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT $WORKER_BATCH_COLUMNS FROM worker_batches WHERE batch_id = ?1 LIMIT 1",
+        [text(batch_id)],
+    )?
+    if rows.len() == 0 {
+        return .None
+    }
+    .Some(worker_batch_from_row(rows, 0))
+}
+
+pub fn close_worker_batch_in_tx(
+    mut db: bsqlite.Database,
+    batch_id: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "UPDATE worker_batches SET closed = 1 WHERE batch_id = ?1",
+        [text(batch_id)],
+    )?
+}
+
+/// Atomically claims summary emission for `batch_id`. Returns `true` only for the single caller that flips `0 -> 1`.
+pub fn mark_worker_batch_summary_emitted_in_tx(
+    mut db: bsqlite.Database,
+    batch_id: str,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let affected = db.exec_params(
+        "UPDATE worker_batches SET summary_emitted = 1 WHERE batch_id = ?1 AND summary_emitted = 0",
+        [text(batch_id)],
+    )?
+    affected == 1
+}
+
+pub fn migrate_ticket_batches_in_tx(
+    mut db: bsqlite.Database,
+    ticket_id: str,
+    to_bot_id: str,
+    to_chat_id: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "UPDATE worker_batches SET bot_id = ?1, chat_id = ?2 WHERE ticket_id = ?3 AND summary_emitted = 0",
+        [text(to_bot_id), text(to_chat_id), text(ticket_id)],
+    )?
+}
+
+pub fn migrate_chat_batches_in_tx(
+    mut db: bsqlite.Database,
+    from_chat_id: str,
+    to_chat_id: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "UPDATE worker_batches SET chat_id = ?1 WHERE chat_id = ?2 AND summary_emitted = 0",
+        [text(to_chat_id), text(from_chat_id)],
+    )?
+}
+
+pub fn migrate_bot_batches_in_tx(
+    mut db: bsqlite.Database,
+    from_bot_id: str,
+    to_bot_id: str,
+    to_chat_id: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "UPDATE worker_batches SET bot_id = ?1, chat_id = ?2 WHERE bot_id = ?3 AND summary_emitted = 0",
+        [text(to_bot_id), text(to_chat_id), text(from_bot_id)],
+    )?
+}
+
+pub fn delete_worker_batches_for_bot_in_tx(
+    mut db: bsqlite.Database,
+    bot_id: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "DELETE FROM worker_batches WHERE bot_id = ?1",
+        [text(bot_id)],
+    )?
+}

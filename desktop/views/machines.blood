@@ -1,0 +1,203 @@
+/// App Settings → Machines screen: lists `This Mac` and configured SSH remotes with status badge,
+/// daemon version, detected CLIs, active counts, `Check now`, `Remove`, safe `Deploy Linux daemon (scp)`
+/// preview trigger, and `Add SSH machine` form.
+namespace desktop.views
+
+pub fn machine_status_dot_rgba(status: desktop.hosts.MachineStatus, p: desktop.theme.Palette) -> u32 {
+    match status {
+        .Connected => p.success
+        .Connecting => p.waiting
+        .Offline => p.text_4
+        .VersionMismatch => p.failed
+    }
+}
+
+pub fn machine_status_text_rgba(status: desktop.hosts.MachineStatus, p: desktop.theme.Palette) -> u32 {
+    match status {
+        .Connected => p.success_text
+        .Connecting => p.waiting_text
+        .Offline => p.text_3
+        .VersionMismatch => p.failed_text
+    }
+}
+
+pub fn draw_machines_settings_content(
+    s: desktop.state.AppState,
+    p: desktop.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.card)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets.all(14.0),
+    })
+    let name_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(14.0, ui.FACE_SEMIBOLD, 1.3),
+    })
+    let body_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_body)),
+        font: ui_font(12.5, ui.FACE_REGULAR, 1.4),
+    })
+    let label_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(11.0, ui.FACE_MEDIUM, 1.3),
+    })
+    let name_val_st = input_field_st(mut v, p, s.settings.add_machine_name.is_empty())
+    let tgt_val_st = input_field_st(mut v, p, s.settings.add_machine_target.is_empty())
+    let sock_val_st = input_field_st(mut v, p, s.settings.add_machine_remote_sock.is_empty())
+    let code_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.markdown_code_bg)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 6.0,
+        pad: ui.Insets.all(10.0),
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(11.5, ui.FACE_MONO, 1.4),
+    })
+    let err_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.failed_text)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.35),
+    })
+    let btn_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        radius: 6.0,
+        pad: ui.Insets.xy(10.0, 5.0),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.3),
+    })
+    let danger_btn_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        color: .Some(desktop.theme.color_of(p.failed_text)),
+        radius: 6.0,
+        pad: ui.Insets.xy(10.0, 5.0),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.3),
+    })
+    let primary_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.text)),
+        color: .Some(desktop.theme.color_of(p.text_on)),
+        radius: 6.0,
+        pad: ui.Insets.xy(12.0, 6.0),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.3),
+    })
+
+    v.col("machines_settings_col", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+        if s.settings.last_check_message is .Some(msg) {
+            v.text("machines_last_check", msg, body_st)
+        }
+
+        // Configured machines list (This Mac + SSH remotes)
+        for i in 0..s.sidebar.machines.len() {
+            let m = s.sidebar.machines[i]
+            let mkey = "mach_${m.machine_id}"
+            let dot_st = v.style(ui.Style {
+                bg: .Some(desktop.theme.color_of(machine_status_dot_rgba(m.status, p))),
+                radius: 99.0,
+            })
+            let badge_box_st = v.style(ui.Style {
+                bg: .Some(desktop.theme.color_of(p.fill_1)),
+                corners: .Capsule,
+                pad: ui.Insets.xy(8.0, 2.0),
+            })
+            let badge_lbl_st = v.style(ui.Style {
+                color: .Some(desktop.theme.color_of(machine_status_text_rgba(m.status, p))),
+                font: ui_font(11.0, ui.FACE_MEDIUM, 1.3),
+            })
+
+            v.col(mkey, ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+                v.row("${mkey}_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.rect("${mkey}_dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot_st })
+                    v.text("${mkey}_name", m.name, name_st)
+                    v.row("${mkey}_badge_wrap", ui.Box { w: .Hug, h: .Hug, align: .Center, style: badge_box_st }) { mut v =>
+                        v.text("${mkey}_badge", m.status.label(), badge_lbl_st)
+                    }
+                    v.spacer("${mkey}_sp", .Fill, .Fixed { pt: 1.0 })
+                    v.button_styled("${mkey}_check", "Check now", btn_st, .CheckMachine { machine_id: m.machine_id.clone() })
+                    if m.kind == "ssh" {
+                        v.button_styled("${mkey}_deploy", "Deploy Linux daemon", btn_st, .DeployMachine { machine_id: m.machine_id.clone() })
+                        v.button_styled("${mkey}_rm", "Remove", danger_btn_st, .RemoveMachine { machine_id: m.machine_id.clone() })
+                    }
+                }
+
+                if m.kind == "ssh" && !m.ssh_target.is_empty() {
+                    v.text("${mkey}_target", "SSH target: ${m.ssh_target} · Remote sock: ${if m.remote_sock.is_empty() { "resolve via $$HOME" } else { m.remote_sock }}", label_st)
+                }
+                if m.status == .Offline {
+                    let off_txt = match m.offline_since {
+                        .Some(ts) if !ts.is_empty() => "Offline since $ts · Read-only cached state"
+                        _ => "Offline · Read-only cached state"
+                    }
+                    v.text("${mkey}_offline", off_txt, label_st)
+                    if m.last_connect_error is .Some(err) {
+                        v.text("${mkey}_err", err, err_st)
+                    }
+                }
+
+                let ver = if m.daemon_version.is_empty() { "unknown" } else { m.daemon_version }
+                let clis = if m.detected_clis.is_empty() { "none detected" } else { join_strs(m.detected_clis, ", ") }
+                v.text("${mkey}_meta", "Daemon v$ver · CLIs: $clis", body_st)
+                v.text(
+                    "${mkey}_counts",
+                    "Bots: ${m.counts.bots} · Open tickets: ${m.counts.open_tickets} · Workers: ${m.counts.active_workers} · Terminals: ${m.counts.active_terminals} · Pending approvals: ${m.counts.pending_approvals}",
+                    label_st,
+                )
+                if m.daemon_pid > 0u32 || !m.socket_path.is_empty() || !m.home_dir.is_empty() {
+                    v.text(
+                        "${mkey}_diag",
+                        "PID: ${m.daemon_pid} · Socket: ${m.socket_path} · Home: ${m.home_dir}",
+                        label_st,
+                    )
+                }
+            }
+        }
+
+        // Safe scp deploy command preview
+        if s.settings.deploy_preview is .Some(cmd_text) {
+            v.col("mach_deploy_preview", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+                v.text("mach_deploy_lbl", "DEPLOY LINUX DAEMON (SCP)", label_st)
+                v.text("mach_deploy_cmd", cmd_text, code_st)
+            }
+        }
+
+        // Add SSH machine form
+        v.col("mach_add_form", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+            v.text("mach_add_title", "Add SSH machine", name_st)
+            v.row("mach_add_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                v.col("mach_add_name_c", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                    v.text("mach_add_name_l", "NAME", label_st)
+                    v.field("mach_add_name_v", "Linux VM", s.settings.add_machine_name, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: name_val_st }, |move value| Msg.SetAddMachineName { value })
+                }
+                v.col("mach_add_tgt_c", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                    v.text("mach_add_tgt_l", "SSH TARGET", label_st)
+                    v.field("mach_add_tgt_v", "user@vm-1.local", s.settings.add_machine_target, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: tgt_val_st }, |move value| Msg.SetAddMachineTarget { value })
+                }
+            }
+            v.col("mach_add_sock_c", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                v.text("mach_add_sock_l", "REMOTE SOCKET", label_st)
+                v.field("mach_add_sock_v", "/home/user/.forjar-bots/daemon.sock (optional)", s.settings.add_machine_remote_sock, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: sock_val_st }, |move value| Msg.SetAddMachineRemoteSock { value })
+                v.on_key(.Enter, ui.Mods {}, .SubmitAddMachine)
+            }
+            if s.settings.machine_form_error is .Some(err) {
+                v.text("mach_add_err", err, err_st)
+            }
+            v.row("mach_add_actions", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
+                v.button_styled("mach_add_submit", "Add SSH machine", primary_st, .SubmitAddMachine)
+            }
+        }
+    }
+}
+
+priv fn join_strs(items: Vec<str>, sep: str) -> str {
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0u64 {
+            out.push(sep)
+        }
+        out.push(items[i])
+    }
+    out
+}

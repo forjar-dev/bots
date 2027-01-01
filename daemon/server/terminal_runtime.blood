@@ -1,0 +1,535 @@
+/// Owner terminal PTY runtime, terminal RPC handlers, and event/byte broadcast helpers.
+namespace daemon.server
+
+fn pop_terminal(
+    mut terminals: Vec<daemon.terminals.OwnerTerminal>,
+    terminal_id: str,
+) -> Option<daemon.terminals.OwnerTerminal> needs { pty.PtySys, std.os.Libc } {
+    let keep: Vec<daemon.terminals.OwnerTerminal> = Vec.new_linear()
+    let found: Option<daemon.terminals.OwnerTerminal> = .None
+    while !terminals.is_empty_linear() {
+        let t = terminals.pop_linear() catch { std.NotFound => break }
+        if t.info.terminal_id == terminal_id && found is .None {
+            if move std.mem.replace(mut found, .Some(move t)) is .Some(old) {
+                daemon.terminals.abort_owner_terminal(move old)
+            }
+        } else {
+            keep.push_linear(move t)
+        }
+    }
+    while !keep.is_empty_linear() {
+        let t = keep.pop_linear() catch { std.NotFound => break }
+        terminals.push_linear(move t)
+    }
+    keep.drain_with { move t =>
+        daemon.terminals.abort_owner_terminal(move t)
+    }
+    move found
+}
+
+fn stop_all_terminals(
+    mut state: ServerState,
+    move terminals: Vec<daemon.terminals.OwnerTerminal>,
+    mut poll: std.sys.Poller,
+) needs { pty.PtySys, std.os.Libc, std.sys.Poll } {
+    terminals.drain_with { move t =>
+        let _ = daemon.terminals.close_owner_terminal(move t, mut poll)
+    }
+    state.terminal_info.clear()
+    state.terminal_by_token.clear()
+}
+
+fn list_terminal_infos(state: ServerState) -> Vec<daemon.terminals.TerminalInfo> {
+    let out: Vec<daemon.terminals.TerminalInfo> = []
+    for k in state.terminal_info.keys_view() {
+        if state.terminal_info.get_cloned(k) is .Some(info) {
+            out.push(info)
+        }
+    }
+    out
+}
+
+struct TerminalEventSpec {
+    event_type: str
+    entity_id: str
+    payload_json: str
+    now: str
+}
+
+fn record_terminal_event(
+    mut state: ServerState,
+    mut db: bsqlite.Database,
+    spec: TerminalEventSpec,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+        event_type: spec.event_type.clone(),
+        entity_id: spec.entity_id.clone(),
+        occurred_on: spec.now.clone(),
+        payload_json: spec.payload_json.clone(),
+    })?
+    broadcast_event(mut state, protocol.EventEnvelope {
+        seq,
+        event_type: spec.event_type.clone(),
+        entity_id: spec.entity_id.clone(),
+        occurred_on: spec.now.clone(),
+        payload_json: spec.payload_json.clone(),
+    })
+}
+
+fn handle_terminal_bytes_frame(
+    mut state: ServerState,
+    mut terminals: Vec<daemon.terminals.OwnerTerminal>,
+    mut poll: std.sys.Poller,
+    fd: i32,
+    payload: [u8],
+) needs { pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Net } {
+    let chunk = try {
+        protocol.decode_terminal_bytes(payload)?
+    } catch {
+        protocol.InvalidFrameError { reason } => {
+            if state.clients.remove(fd) is .Some(c) {
+                queue_response(mut c, mut poll, protocol.RpcResponse.failure("", protocol.ERR_INVALID_FRAME, reason))
+                state.clients.insert(fd, move c)
+            }
+            return
+        }
+    }
+    let term_id = protocol.format_terminal_id(chunk.terminal_id)
+    let .Some(term) = move pop_terminal(mut terminals, term_id) else {
+        if state.clients.remove(fd) is .Some(c) {
+            queue_response(mut c, mut poll, protocol.RpcResponse.failure("", protocol.ERR_TERMINAL_NOT_FOUND, "terminal not found: $term_id"))
+            state.clients.insert(fd, move c)
+        }
+        return
+    }
+    let _ok = daemon.terminals.write_pty_bytes(mut term, chunk.data.view_of())
+    let interest = std.sys.Interest.of(.Readable)
+    let next_interest = if term.has_pending_write() { interest.with(.Writable) } else { interest }
+    let _ = try {
+        std.sys.Poll.modify(mut poll, term.master_fd, std.sys.Token { raw: term.poll_token }, next_interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    terminals.push_linear(move term)
+}
+
+fn remove_term_more_pending(mut state: ServerState, term_id: str) {
+    if state.term_more_pending.is_empty() {
+        return
+    }
+    let keep: Vec<str> = []
+    for id in state.term_more_pending {
+        if id != term_id {
+            keep.push(id.clone())
+        }
+    }
+    state.term_more_pending = keep
+}
+
+fn mark_term_more_pending(mut state: ServerState, term_id: str) {
+    for id in state.term_more_pending {
+        if id == term_id {
+            return
+        }
+    }
+    state.term_more_pending.push(term_id.clone())
+}
+
+fn drain_pending_terminals(
+    mut state: ServerState,
+    mut terminals: Vec<daemon.terminals.OwnerTerminal>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Clock } fails { bsqlite.Error } {
+    if state.term_more_pending.is_empty() {
+        return
+    }
+    let pending = std.mem.take(mut state.term_more_pending)
+    for term_id in pending {
+        let .Some(term) = move pop_terminal(mut terminals, term_id) else { continue }
+        let token = term.poll_token
+        let (outcome, more_pending) = daemon.terminals.read_pty_bytes_chunk(mut term)
+        let id_bytes = term.id_bytes
+        if !outcome.bytes.is_empty() {
+            let frame_opt: Option<Vec<u8>> = try {
+                .Some(protocol.encode_terminal_bytes(id_bytes, outcome.bytes.view_of())?)
+            } catch {
+                protocol.InvalidFrameError { .. } => .None
+            }
+            if frame_opt is .Some(frame_bytes) {
+                broadcast_terminal_bytes(mut state, mut poll, frame_bytes.view_of())
+            }
+        }
+        if outcome.eof {
+            let status = daemon.terminals.close_owner_terminal(move term, mut poll)
+            let _ = state.terminal_by_token.remove(token)
+            let _ = state.terminal_info.remove(term_id)
+            let code_json = match daemon.terminals.exit_status_code(status) {
+                .Some(code) => "$code"
+                .None => "null"
+            }
+            let payload = "{\"terminal_id\":${std.json.encode(term_id)},\"exit_code\":$code_json}"
+            record_terminal_event(mut state, mut db, TerminalEventSpec {
+                event_type: protocol.EVENT_TERMINAL_EXITED,
+                entity_id: term_id.clone(),
+                payload_json: payload,
+                now: daemon.storage.now_rfc3339(),
+            })?
+        } else {
+            if more_pending {
+                mark_term_more_pending(mut state, term_id)
+            }
+            let interest = std.sys.Interest.of(.Readable)
+            let next_interest = if term.has_pending_write() { interest.with(.Writable) } else { interest }
+            let _ = try {
+                std.sys.Poll.modify(mut poll, term.master_fd, std.sys.Token { raw: token }, next_interest)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            terminals.push_linear(move term)
+        }
+    }
+}
+
+fn serve_terminal(
+    mut state: ServerState,
+    mut terminals: Vec<daemon.terminals.OwnerTerminal>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    ev: std.sys.PollEvent,
+) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Clock } fails { bsqlite.Error } {
+    let token = ev.token.raw
+    let .Some(term_id) = state.terminal_by_token.get_cloned(token) else { return }
+    let .Some(term) = move pop_terminal(mut terminals, term_id) else { return }
+    if ev.writable && term.has_pending_write() {
+        let _ = daemon.terminals.flush_pty_outbox(mut term)
+    }
+    let (outcome, more_pending) = daemon.terminals.read_pty_bytes_chunk(mut term)
+    let id_bytes = term.id_bytes
+    if !outcome.bytes.is_empty() {
+        let frame_opt: Option<Vec<u8>> = try {
+            .Some(protocol.encode_terminal_bytes(id_bytes, outcome.bytes.view_of())?)
+        } catch {
+            protocol.InvalidFrameError { .. } => .None
+        }
+        if frame_opt is .Some(frame_bytes) {
+            broadcast_terminal_bytes(mut state, mut poll, frame_bytes.view_of())
+        }
+    }
+    if outcome.eof {
+        remove_term_more_pending(mut state, term_id)
+        let status = daemon.terminals.close_owner_terminal(move term, mut poll)
+        let _ = state.terminal_by_token.remove(token)
+        let _ = state.terminal_info.remove(term_id)
+        let code_json = match daemon.terminals.exit_status_code(status) {
+            .Some(code) => "$code"
+            .None => "null"
+        }
+        let payload = "{\"terminal_id\":${std.json.encode(term_id)},\"exit_code\":$code_json}"
+        record_terminal_event(mut state, mut db, TerminalEventSpec {
+            event_type: protocol.EVENT_TERMINAL_EXITED,
+            entity_id: term_id,
+            payload_json: payload,
+            now: daemon.storage.now_rfc3339(),
+        })?
+    } else {
+        if more_pending {
+            mark_term_more_pending(mut state, term_id)
+        } else {
+            remove_term_more_pending(mut state, term_id)
+        }
+        let interest = std.sys.Interest.of(.Readable)
+        let next_interest = if term.has_pending_write() { interest.with(.Writable) } else { interest }
+        let _ = try {
+            std.sys.Poll.modify(mut poll, term.master_fd, std.sys.Token { raw: token }, next_interest)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        terminals.push_linear(move term)
+    }
+}
+
+fn handle_terminal_rpc(
+    mut state: ServerState,
+    mut terminals: Vec<daemon.terminals.OwnerTerminal>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    req: protocol.RpcRequest,
+) -> DispatchResult needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let now = daemon.storage.now_rfc3339()
+    if req.method == protocol.METHOD_TERMINAL_OPEN {
+        let params = if req.params_json.trim().is_empty() {
+            daemon.terminals.OpenTerminalParams {}
+        } else {
+            std.json.decode<daemon.terminals.OpenTerminalParams>(req.params_json) catch {
+                std.json.Bad { .. } => return plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid terminal.open params JSON"))
+            }
+        }
+        if params.terminal_id is .Some(raw_id) && !raw_id.is_empty() {
+            let parsed_ok: Option<str> = try {
+                .Some(protocol.format_terminal_id(daemon.terminals.parse_terminal_id(raw_id)?))
+            } catch {
+                daemon.terminals.InvalidTerminalInputError { reason } => {
+                    return plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_TERMINAL_INPUT, reason))
+                }
+            }
+            if parsed_ok is .Some(tid) {
+                try {
+                    daemon.terminals.check_open_admission(state.terminal_info.len(), state.terminal_info.get_view(tid).is_some(), tid)?
+                } catch {
+                    daemon.terminals.TerminalAlreadyExistsError { terminal_id } =>
+                        return plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TERMINAL_ALREADY_EXISTS, "terminal already exists: $terminal_id"))
+                    daemon.terminals.TerminalLimitReachedError { active, limit } =>
+                        return plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TERMINAL_LIMIT_REACHED, "terminal limit reached ($active/$limit)"))
+                }
+            }
+        }
+        try {
+            daemon.terminals.check_open_admission(state.terminal_info.len(), false, "")?
+        } catch {
+            daemon.terminals.TerminalAlreadyExistsError { terminal_id } =>
+                return plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TERMINAL_ALREADY_EXISTS, "terminal already exists: $terminal_id"))
+            daemon.terminals.TerminalLimitReachedError { active, limit } =>
+                return plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TERMINAL_LIMIT_REACHED, "terminal limit reached ($active/$limit)"))
+        }
+        let token = state.next_terminal_token
+        state.next_terminal_token += 1
+        if params.effective_path.trim().is_empty() {
+            params.effective_path = state.effective_path.clone()
+        }
+        let spawned = try {
+            daemon.terminals.spawn_owner_terminal(mut poll, token, params, now)?
+        } catch {
+            daemon.terminals.InvalidTerminalInputError { reason } =>
+                return plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_TERMINAL_INPUT, reason))
+            std.sys.IoError { path, .. } =>
+                return plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_IO, "failed to spawn terminal ($path)"))
+        }
+        let info = spawned.info.clone()
+        let tid = info.terminal_id.clone()
+        let payload = std.json.encode(info)
+        state.terminal_by_token.insert(token, tid.clone())
+        state.terminal_info.insert(tid.clone(), info.clone())
+        terminals.push_linear(move spawned)
+        let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_TERMINAL_OPENED,
+            entity_id: tid.clone(),
+            occurred_on: now.clone(),
+            payload_json: payload.clone(),
+        })?
+        let ev = protocol.EventEnvelope {
+            seq,
+            event_type: protocol.EVENT_TERMINAL_OPENED,
+            entity_id: tid,
+            occurred_on: now,
+            payload_json: payload.clone(),
+        }
+        return DispatchResult {
+            response: protocol.RpcResponse.success(req.id, payload),
+            followups: [],
+            broadcasts: [ev],
+            action: .None,
+            should_stop: false,
+        }
+    }
+    if req.method == protocol.METHOD_TERMINAL_ATTACH {
+        let params = std.json.decode<protocol.TerminalAttachParams>(req.params_json) catch {
+            std.json.Bad { .. } => return plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid terminal.attach params JSON"))
+        }
+        let tid = try {
+            protocol.format_terminal_id(daemon.terminals.parse_terminal_id(params.terminal_id)?)
+        } catch {
+            daemon.terminals.InvalidTerminalInputError { reason } =>
+                return plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_TERMINAL_INPUT, reason))
+        }
+        let .Some(term) = move pop_terminal(mut terminals, tid) else {
+            return plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TERMINAL_NOT_FOUND, "terminal not found: $tid"))
+        }
+        let buf = term.ring_snapshot()
+        let tid_bytes = term.id_bytes
+        terminals.push_linear(move term)
+        let followups: Vec<Vec<u8>> = []
+        if !buf.is_empty() {
+            let encoded = try {
+                Option.Some(protocol.encode_terminal_bytes(tid_bytes, buf.view_of())?)
+            } catch {
+                protocol.InvalidFrameError { .. } => .None
+            }
+            if encoded is .Some(frame) {
+                followups.push(frame)
+            }
+        }
+        return DispatchResult {
+            response: protocol.RpcResponse.success(req.id, "{\"ok\":true,\"replayed_bytes\":${buf.len()}}"),
+            followups,
+            broadcasts: [],
+            action: .None,
+            should_stop: false,
+        }
+    }
+    if req.method == protocol.METHOD_TERMINAL_LIST {
+        let items = list_terminal_infos(state)
+        return plain_result(protocol.RpcResponse.success(req.id, std.json.encode(items)))
+    }
+    if req.method == protocol.METHOD_TERMINAL_RESIZE {
+        let params = std.json.decode<daemon.terminals.ResizeTerminalParams>(req.params_json) catch {
+            std.json.Bad { .. } => return plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid terminal.resize params JSON"))
+        }
+        let tid = try {
+            protocol.format_terminal_id(daemon.terminals.parse_terminal_id(params.terminal_id)?)
+        } catch {
+            daemon.terminals.InvalidTerminalInputError { reason } =>
+                return plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_TERMINAL_INPUT, reason))
+        }
+        let .Some(term) = move pop_terminal(mut terminals, tid) else {
+            return plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TERMINAL_NOT_FOUND, "terminal not found: $tid"))
+        }
+        let resize_err: Option<str> = try {
+            daemon.terminals.resize_owner_terminal(mut term, params.rows, params.cols)?
+            .None
+        } catch {
+            daemon.terminals.InvalidTerminalInputError { reason } => .Some(reason)
+            std.sys.IoError { .. } => .Some("failed to resize terminal")
+        }
+        let info = term.info.clone()
+        terminals.push_linear(move term)
+        if resize_err is .Some(msg) {
+            return plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_TERMINAL_INPUT, msg))
+        }
+        state.terminal_info.insert(tid, info.clone())
+        return plain_result(protocol.RpcResponse.success(req.id, std.json.encode(info)))
+    }
+    // terminal.close
+    let params = std.json.decode<daemon.terminals.CloseTerminalParams>(req.params_json) catch {
+        std.json.Bad { .. } => return plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid terminal.close params JSON"))
+    }
+    let tid = try {
+        protocol.format_terminal_id(daemon.terminals.parse_terminal_id(params.terminal_id)?)
+    } catch {
+        daemon.terminals.InvalidTerminalInputError { reason } =>
+            return plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_TERMINAL_INPUT, reason))
+    }
+    let .Some(term) = move pop_terminal(mut terminals, tid) else {
+        let not_found = daemon.terminals.TerminalNotFoundError { terminal_id: tid }
+        return plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_TERMINAL_NOT_FOUND, "terminal not found: ${not_found.terminal_id}"))
+    }
+    let token = term.poll_token
+    remove_term_more_pending(mut state, tid)
+    let status = daemon.terminals.close_owner_terminal(move term, mut poll)
+    let _ = state.terminal_by_token.remove(token)
+    let _ = state.terminal_info.remove(tid)
+    let code_json = match daemon.terminals.exit_status_code(status) {
+        .Some(code) => "$code"
+        .None => "null"
+    }
+    let payload = "{\"terminal_id\":${std.json.encode(tid)},\"exit_code\":$code_json}"
+    let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+        event_type: protocol.EVENT_TERMINAL_CLOSED,
+        entity_id: tid.clone(),
+        occurred_on: now.clone(),
+        payload_json: payload.clone(),
+    })?
+    let ev = protocol.EventEnvelope {
+        seq,
+        event_type: protocol.EVENT_TERMINAL_CLOSED,
+        entity_id: tid,
+        occurred_on: now,
+        payload_json: payload.clone(),
+    }
+    DispatchResult {
+        response: protocol.RpcResponse.success(req.id, payload),
+        followups: [],
+        broadcasts: [ev],
+        action: .None,
+        should_stop: false,
+    }
+}
+
+fn append_and_broadcast(
+    mut state: ServerState,
+    mut db: bsqlite.Database,
+    entry: daemon.chats.NewBlock,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let appended = try {
+        daemon.chats.append_block(mut db, entry)?
+    } catch {
+        daemon.chats.ChatNotFoundError { .. } | daemon.chats.InvalidChatInputError { .. } => return
+        err => fail err
+    }
+    broadcast_event(mut state, appended.event)
+}
+
+fn emit_system_notice(
+    mut state: ServerState,
+    mut db: bsqlite.Database,
+    chat_id: str,
+    text: str,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let entry = notice_block(chat_id, text)
+    if has_deferred_transcript_write(state, chat_id) {
+        state.deferred.push(DeferredWrite.Block { entry: entry.clone() })
+        return
+    }
+    append_and_broadcast(mut state, mut db, entry)?
+}
+
+/// Queues `ev` for every client; it leaves on the next `flush_events`.
+fn broadcast_event(mut state: ServerState, ev: protocol.EventEnvelope) {
+    state.outbound_events.push(ev.clone())
+}
+
+/// Sends the queued events. A client drops anything at or below the last `seq` it applied, and one unit of
+/// work may persist an event early and announce it late, so persisted events leave in ascending `seq`.
+fn flush_events(mut state: ServerState, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+    if state.outbound_events.is_empty() {
+        return
+    }
+    let ordered = in_seq_order(state.outbound_events.view_of())
+    state.outbound_events = []
+    for ev in ordered {
+        let .Some(bytes) = try_encode_json(ev) else { continue }
+        broadcast_raw(mut state, mut poll, bytes.view_of())
+    }
+}
+
+/// Persisted events sorted by `seq`; ephemeral ones (`seq == 0`) keep their position.
+fn in_seq_order(queued: [protocol.EventEnvelope]) -> Vec<protocol.EventEnvelope> {
+    let persisted: Vec<protocol.EventEnvelope> = [ev.clone() for ev in queued if ev.seq > 0]
+    persisted.sort_by { a, b => a.seq.cmp(b.seq) }
+    let out: Vec<protocol.EventEnvelope> = []
+    let next: u64 = 0
+    for ev in queued {
+        if ev.seq == 0 {
+            out.push(ev.clone())
+        } else {
+            out.push(persisted[next].clone())
+            next += 1
+        }
+    }
+    out
+}
+
+fn broadcast_raw(mut state: ServerState, mut poll: std.sys.Poller, bytes: [u8]) needs { std.sys.Poll, std.sys.Net } {
+    let fds: Vec<i32> = [fd for fd in state.clients.keys_view()]
+    for fd in fds {
+        let .Some(c) = state.clients.remove(fd) else { continue }
+        if c.greeted && !c.gone {
+            queue_raw(mut c, mut poll, bytes)
+        }
+        state.clients.insert(fd, move c)
+    }
+}
+
+fn broadcast_terminal_bytes(mut state: ServerState, mut poll: std.sys.Poller, bytes: [u8]) needs { std.sys.Poll, std.sys.Net } {
+    let fds: Vec<i32> = [fd for fd in state.clients.keys_view()]
+    for fd in fds {
+        let .Some(c) = state.clients.remove(fd) else { continue }
+        if c.greeted && c.wants_terminal_bytes && !c.gone {
+            queue_raw(mut c, mut poll, bytes)
+        }
+        state.clients.insert(fd, move c)
+    }
+}

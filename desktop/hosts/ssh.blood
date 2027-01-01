@@ -1,0 +1,1407 @@
+/// Managed SSH Unix-socket tunnel supervisor, stale socket cleanup, exponential reconnect
+/// backoff, safe `scp` Linux daemon deploy builder, and multi-machine `HostRegistry` router.
+namespace desktop.hosts
+
+pub const BACKOFF_INITIAL_MS: u64 = 1000u64
+pub const BACKOFF_CAP_MS: u64 = 30000u64
+const STOP_WAIT_NS: u64 = 250_000_000u64
+const TUNNEL_READY_TIMEOUT_MS: u64 = 3000u64
+const TUNNEL_POLL_INTERVAL_MS: u64 = 25u64
+const S_IFMT_MASK: u16 = 0o170000u16
+const S_IFSOCK_MODE: u16 = 0o140000u16
+
+@derive(Copy, std.Eq, std.Show)
+pub struct ReconnectBackoff {
+    pub attempt: u32 = 0u32
+}
+
+pub fn ReconnectBackoff.new() -> ReconnectBackoff {
+    ReconnectBackoff { attempt: 0u32 }
+}
+
+/// Returns the delay for the given attempt index (`1s -> 2s -> 4s -> 8s -> 16s -> 30s` cap).
+pub fn backoff_delay_ms(attempt: u32) -> u64 {
+    if attempt == 0u32 {
+        return BACKOFF_INITIAL_MS
+    }
+    if attempt >= 5u32 {
+        return BACKOFF_CAP_MS
+    }
+    let delay = BACKOFF_INITIAL_MS
+    for _ in 0..attempt {
+        delay = delay * 2u64
+        if delay >= BACKOFF_CAP_MS {
+            return BACKOFF_CAP_MS
+        }
+    }
+    delay
+}
+
+pub fn ReconnectBackoff.peek_delay_ms(b: ReconnectBackoff) -> u64 {
+    backoff_delay_ms(b.attempt)
+}
+
+pub fn ReconnectBackoff.next_delay_ms(mut b: ReconnectBackoff) -> u64 {
+    let delay = b.peek_delay_ms()
+    if b.attempt < 10u32 {
+        b.attempt += 1u32
+    }
+    delay
+}
+
+pub fn ReconnectBackoff.reset(mut b: ReconnectBackoff) {
+    b.attempt = 0u32
+}
+
+/// Builds a safe SSH command to resolve the absolute remote daemon socket path via `$HOME`,
+/// because OpenSSH `-L` does not expand `~` on remote Unix socket paths.
+pub fn resolve_remote_sock_cmd(ssh_target: str) -> (str, Vec<str>) fails { MachineError } {
+    let parsed = parse_ssh_target(ssh_target)?
+    let args: Vec<str> = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=3"]
+    if parsed.port is .Some(port) {
+        args.push("-p")
+        args.push("$port")
+    }
+    args.push("--")
+    args.push(parsed.user_host)
+    args.push("printf '%s/$DEFAULT_REMOTE_SOCK_REL' \"$$HOME\"")
+    ("ssh", args)
+}
+
+/// Re-brackets IPv6 hosts containing `:` for `scp` destination syntax (`user@[2001:db8::1]:path`).
+priv fn format_scp_target(user_host: str) -> str {
+    let bytes = std.bytes.of_str(user_host)
+    let at_pos: Option<u64> = .None
+    for i in 0u64..bytes.len() {
+        if bytes[i] == '@' {
+            at_pos = .Some(i)
+            break
+        }
+    }
+    let user_prefix = ""
+    let host = user_host.clone()
+    if at_pos is .Some(at) {
+        user_prefix = "${user_host[0..at + 1u64]}"
+        host = "${user_host[at + 1u64..bytes.len()]}"
+    }
+    if host.contains(":") && !host.starts_with("[") {
+        return "${user_prefix}[$host]"
+    }
+    user_host.clone()
+}
+
+/// Builds the exact safe SSH forwarding argv with `--` terminator before the target.
+/// Rejects unexpanded `~` or relative remote socket paths because OpenSSH `-L` never expands `~`.
+pub fn build_ssh_tunnel_args(local_sock: str, remote_sock: str, ssh_target: str) -> Vec<str> fails { MachineError } {
+    validate_safe_path(local_sock)?
+    validate_remote_socket_path(remote_sock)?
+    let parsed = parse_ssh_target(ssh_target)?
+    let args: Vec<str> = [
+        "-N",
+        "-T",
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=3",
+        "-o", "ExitOnForwardFailure=yes",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=3",
+    ]
+    if parsed.port is .Some(port) {
+        args.push("-p")
+        args.push("$port")
+    }
+    args.push("-L")
+    args.push("$local_sock:$remote_sock")
+    args.push("--")
+    args.push(parsed.user_host)
+    args
+}
+
+@derive(std.Eq, std.Show)
+pub struct DeployCommand {
+    pub mkdir_program: str
+    pub mkdir_args: Vec<str>
+    pub scp_program: str
+    pub scp_args: Vec<str>
+    pub ssh_program: str
+    pub ssh_args: Vec<str>
+}
+
+pub fn DeployCommand.preview(cmd: DeployCommand) -> str {
+    let mkdir_line = cmd.mkdir_program.clone()
+    for a in cmd.mkdir_args {
+        mkdir_line.push(" ")
+        mkdir_line.push(a)
+    }
+    let scp_line = cmd.scp_program.clone()
+    for a in cmd.scp_args {
+        scp_line.push(" ")
+        scp_line.push(a)
+    }
+    let ssh_line = cmd.ssh_program.clone()
+    for a in cmd.ssh_args {
+        ssh_line.push(" ")
+        ssh_line.push(a)
+    }
+    "$mkdir_line && $scp_line && $ssh_line"
+}
+
+/// Builds safe remote `mkdir -p`, `scp`, and restart commands with zero shell injection risk.
+/// Remote directory creation runs before `scp` uploads to `$remote_bin.tmp`.
+pub fn deploy_remote_daemon_cmd(
+    ssh_target: str,
+    local_linux_bin: str,
+    remote_bin: str,
+) -> DeployCommand fails { MachineError } {
+    let parsed = parse_ssh_target(ssh_target)?
+    validate_safe_path(local_linux_bin)?
+    validate_safe_path(remote_bin)?
+
+    let remote_tmp = "$remote_bin.tmp"
+    let remote_dir = parent_dir_of(remote_bin)
+    if remote_dir.is_empty() {
+        remote_dir = "."
+    }
+
+    let mkdir_args: Vec<str> = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=3"]
+    if parsed.port is .Some(port) {
+        mkdir_args.push("-p")
+        mkdir_args.push("$port")
+    }
+    mkdir_args.push("--")
+    mkdir_args.push(parsed.user_host.clone())
+    mkdir_args.push("mkdir -p $remote_dir")
+
+    let scp_args: Vec<str> = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=3"]
+    if parsed.port is .Some(port) {
+        scp_args.push("-P")
+        scp_args.push("$port")
+    }
+    scp_args.push("--")
+    scp_args.push(local_linux_bin.clone())
+    scp_args.push("${format_scp_target(parsed.user_host)}:$remote_tmp")
+
+    let ssh_args: Vec<str> = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=3"]
+    if parsed.port is .Some(port) {
+        ssh_args.push("-p")
+        ssh_args.push("$port")
+    }
+    ssh_args.push("--")
+    ssh_args.push(parsed.user_host)
+    ssh_args.push("chmod 0755 $remote_tmp && mv $remote_tmp $remote_bin && systemctl --user restart forjar-botsd")
+
+    DeployCommand {
+        mkdir_program: "ssh",
+        mkdir_args,
+        scp_program: "scp",
+        scp_args,
+        ssh_program: "ssh",
+        ssh_args,
+    }
+}
+
+/// Runs remote `mkdir -p`, then `scp`, then `ssh ... systemctl --user restart forjar-botsd`
+/// with tight bounded timeouts (`ConnectTimeout=3`, 5s mkdir, 10s scp, 8s restart).
+/// Fails with an actionable message if `local_linux_bin` has not been built yet.
+pub fn run_deploy_remote_daemon(
+    ssh_target: str,
+    local_linux_bin: str,
+    remote_bin: str,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { MachineError } {
+    let exists = std.sys.Fs.exists(local_linux_bin) catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        fail MachineError.InvalidPath {
+            path: local_linux_bin.clone(),
+            reason: "Linux binary not built yet ($local_linux_bin). Run ./scripts/build-linux.sh first, then retry deploy.",
+        }
+    }
+    let deploy = deploy_remote_daemon_cmd(ssh_target, local_linux_bin, remote_bin)?
+    let mkdir_cmd = std.sys.Command {
+        program: deploy.mkdir_program,
+        args: deploy.mkdir_args,
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 5_000_000_000u64,
+        raw_win_args: .None,
+    }
+    let _ = std.sys.Process.run(mkdir_cmd) catch {
+        std.sys.IoError { .. } => fail MachineError.Io { detail: "remote mkdir failed to launch" }
+        std.sys.Nonzero { .. } => fail MachineError.Io { detail: "remote mkdir failed for $ssh_target" }
+    }
+    let scp_cmd = std.sys.Command {
+        program: deploy.scp_program,
+        args: deploy.scp_args,
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 10_000_000_000u64,
+        raw_win_args: .None,
+    }
+    let _ = std.sys.Process.run(scp_cmd) catch {
+        std.sys.IoError { .. } => fail MachineError.Io { detail: "scp failed to launch" }
+        std.sys.Nonzero { .. } => fail MachineError.Io { detail: "scp failed for $ssh_target" }
+    }
+    let ssh_cmd = std.sys.Command {
+        program: deploy.ssh_program,
+        args: deploy.ssh_args,
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 8_000_000_000u64,
+        raw_win_args: .None,
+    }
+    let _ = std.sys.Process.run(ssh_cmd) catch {
+        std.sys.IoError { .. } => fail MachineError.Io { detail: "remote restart failed to launch" }
+        std.sys.Nonzero { .. } => fail MachineError.Io { detail: "remote restart failed for $ssh_target" }
+    }
+    "Deployed and restarted forjar-botsd on $ssh_target"
+}
+
+priv fn remove_file_quiet(path: str) needs { std.sys.Fs } {
+    if path.is_empty() {
+        return
+    }
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Removes a stale Unix socket only when `lstat` confirms it is an actual socket (never a symlink
+/// or regular file) AND connecting to it returns `ECONNREFUSED`. Never deletes a live listening socket.
+pub fn cleanup_stale_socket(socket_path: str) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
+    let st = std.sys.Fs.lstat(socket_path) catch {
+        std.sys.IoError { .. } => return false
+    }
+    if st.kind != .Other || (st.mode & S_IFMT_MASK) != S_IFSOCK_MODE {
+        return false
+    }
+    let probe: Option<std.sys.IoKind> = try {
+        let fd = std.sys.Unix.connect(socket_path)?
+        std.sys.Net.close_quiet(move fd)
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some(kind)
+    }
+    match probe {
+        .None => false
+        .Some(kind) => match kind {
+            .NotFound => false
+            .Other { code } if code == std.os.ECONNREFUSED => {
+                remove_file_quiet(socket_path)
+                true
+            }
+            _ => false
+        }
+    }
+}
+
+priv fn send_pgid_signal(pid: u32, sig: str) needs { std.sys.Process } {
+    if pid == 0u32 {
+        return
+    }
+    let cmd = std.sys.command("kill")
+    std.sys.arg(mut cmd, sig)
+    // `--` is required: procps `kill` reads `-19999` without it as pid -1, every process of the user.
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, "-$pid")
+    let _ = try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => false
+    }
+}
+
+/// Supervised SSH tunnel transport mirroring `LocalSocketLink`.
+/// Always terminates its spawned `ssh` process group and cleans up its local socket on `stop`/`close`.
+pub struct SshTunnelLink {
+    pub machine_id: str
+    pub ssh_target: str
+    pub local_sock: str
+    pub remote_sock: str
+    pub ssh_program: str = "ssh"
+    pub conn_status: ConnectionStatus = .Disconnected
+    pub backoff: ReconnectBackoff = ReconnectBackoff.new()
+    pub offline_since: Option<str> = .None
+    pub last_seq: u64 = 0u64
+    pub announced_seq: u64 = 0u64
+    pub child_pid: u32 = 0u32
+    pub connect_started_ns: u64 = 0u64
+    priv resolve_started_ns: u64 = 0u64
+    priv resolve_pid: u32 = 0u32
+    priv resolve_child: Option<std.sys.IoChild> = .None
+    priv child: Option<std.sys.IoChild> = .None
+    priv local_link: LocalSocketLink
+}
+
+pub fn SshTunnelLink.new(cfg: MachineConfig) -> SshTunnelLink {
+    SshTunnelLink.with_program(cfg, "ssh")
+}
+
+pub fn SshTunnelLink.with_program(cfg: MachineConfig, ssh_program: str) -> SshTunnelLink {
+    SshTunnelLink {
+        machine_id: cfg.machine_id.clone(),
+        ssh_target: cfg.ssh_target.clone(),
+        local_sock: cfg.local_sock.clone(),
+        remote_sock: cfg.remote_sock.clone(),
+        ssh_program: ssh_program.clone(),
+        local_link: LocalSocketLink.new(cfg.local_sock),
+    }
+}
+
+pub fn SshTunnelLink.status(link: SshTunnelLink) -> ConnectionStatus {
+    link.conn_status
+}
+
+pub fn SshTunnelLink.raw_fd(link: SshTunnelLink) -> Option<i32> {
+    if link.conn_status != .Connected {
+        return .None
+    }
+    link.local_link.raw_fd()
+}
+
+/// Spawns the supervised SSH tunnel process in its own process group.
+/// Validates target/paths and removes stale dead sockets first.
+pub fn SshTunnelLink.start_tunnel(
+    mut link: SshTunnelLink,
+) -> u32 needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Process } fails { MachineError } {
+    link.stop()
+    let args = build_ssh_tunnel_args(link.local_sock, link.remote_sock, link.ssh_target)?
+    let parent = parent_dir_of(link.local_sock)
+    if !parent.is_empty() {
+        ensure_private_dir(parent) catch {
+            e => fail MachineError.Io { detail: "failed to create tunnel dir: ${e.path}" }
+        }
+    }
+    let _ = cleanup_stale_socket(link.local_sock)
+
+    let cmd = std.sys.Command {
+        program: link.ssh_program.clone(),
+        args,
+        cwd: "",
+        env: .None,
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns: 0u64,
+        raw_win_args: .None,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        e => {
+            link.conn_status = .Offline
+            fail MachineError.Io { detail: "failed to spawn ssh tunnel: ${e.path}" }
+        }
+    }
+    let pid = child.pid()
+    link.child_pid = pid
+    link.conn_status = .Connecting
+    if move std.mem.replace(mut link.child, .Some(move child)) is .Some(old) {
+        std.sys.IoChild.abort(move old)
+    }
+    pid
+}
+
+pub fn SshTunnelLink.is_tunnel_alive(mut link: SshTunnelLink) -> bool needs { std.sys.Process } {
+    let .Some(c) = move std.mem.replace(mut link.child, .None) else {
+        return false
+    }
+    let exited = try {
+        c.try_wait()?.is_some()
+    } catch {
+        std.sys.IoError { .. } => true
+    }
+    if !exited {
+        if move std.mem.replace(mut link.child, .Some(move c)) is .Some(old) {
+            std.sys.IoChild.abort(move old)
+        }
+        return true
+    }
+    std.sys.IoChild.abort(move c)
+    link.child_pid = 0u32
+    false
+}
+
+/// Connects the protocol socket over the already-forwarded local Unix socket with `since_seq` replay.
+pub fn SshTunnelLink.connect_forwarded(
+    mut link: SshTunnelLink,
+    client_id: str,
+    since_seq: u64,
+) -> protocol.Welcome needs { std.sys.Unix, std.sys.Net, std.sys.Poll } fails { HostError } {
+    let welcome = link.local_link.connect(client_id, since_seq) catch {
+        e => {
+            let _ = link.backoff.next_delay_ms()
+            match e {
+                HostError.VersionMismatch { .. } => { link.conn_status = .VersionMismatch }
+                _ => { link.conn_status = .Offline }
+            }
+            fail e
+        }
+    }
+    link.backoff.reset()
+    link.offline_since = .None
+    if welcome.current_seq > link.announced_seq {
+        link.announced_seq = welcome.current_seq
+    }
+    link.conn_status = .Connected
+    welcome
+}
+
+pub fn SshTunnelLink.rpc(
+    mut link: SshTunnelLink,
+    method: str,
+    params_json: str,
+) -> protocol.RpcResponse needs { std.sys.Net, std.sys.Poll } fails { HostError } {
+    if link.conn_status != .Connected {
+        fail HostError.Offline { detail: "SSH machine ${link.machine_id} is offline" }
+    }
+    link.local_link.rpc(method, params_json)?
+}
+
+pub fn SshTunnelLink.read_available(mut link: SshTunnelLink) -> bool needs { std.sys.Net } {
+    if link.conn_status != .Connected {
+        return false
+    }
+    let alive = link.local_link.read_available()
+    if !alive {
+        link.conn_status = .Offline
+        let _ = link.backoff.next_delay_ms()
+    }
+    alive
+}
+
+pub fn SshTunnelLink.take_events(mut link: SshTunnelLink) -> Vec<protocol.EventEnvelope> {
+    link.local_link.take_events()
+}
+
+pub fn SshTunnelLink.take_snapshots(mut link: SshTunnelLink) -> Vec<protocol.Snapshot> {
+    link.local_link.take_snapshots()
+}
+
+pub fn SshTunnelLink.record_applied_seq(mut link: SshTunnelLink, seq: u64) {
+    if seq > link.last_seq {
+        link.last_seq = seq
+    }
+    link.local_link.record_applied_seq(seq)
+}
+
+/// Resets `last_seq` unconditionally after applying a full daemon `Snapshot` (handles DB reset).
+pub fn SshTunnelLink.reset_applied_seq(mut link: SshTunnelLink, seq: u64) {
+    link.last_seq = seq
+    link.local_link.reset_applied_seq(seq)
+}
+
+pub fn SshTunnelLink.take_terminal_bytes(mut link: SshTunnelLink) -> Vec<protocol.TerminalChunk> {
+    link.local_link.take_terminal_bytes()
+}
+
+pub fn SshTunnelLink.send_terminal_bytes(
+    mut link: SshTunnelLink,
+    terminal_id: [u8; 16],
+    data: [u8],
+) needs { std.sys.Net, std.sys.Poll } fails { HostError } {
+    if link.conn_status != .Connected {
+        fail HostError.Offline { detail: "SSH machine ${link.machine_id} is offline" }
+    }
+    link.local_link.send_terminal_bytes(terminal_id, data) catch {
+        err => {
+            match err {
+                HostError.Offline { .. } | HostError.Io { .. } | HostError.Protocol { .. } => {
+                    link.conn_status = .Offline
+                    let _ = link.backoff.next_delay_ms()
+                }
+                HostError.VersionMismatch { .. } => {
+                    link.conn_status = .VersionMismatch
+                }
+                HostError.RpcFailed { .. } => {}
+            }
+            fail err
+        }
+    }
+}
+
+/// Cleanly terminates the supervised `ssh` child process group (`TERM` -> wait -> `KILL` -> `abort`)
+/// and removes its forwarded Unix socket file. Safe to call multiple times.
+pub fn SshTunnelLink.stop(mut link: SshTunnelLink) needs { std.sys.Net, std.sys.Process, std.sys.Fs } {
+    link.local_link.disconnect()
+    let rpid = link.resolve_pid
+    if move std.mem.replace(mut link.resolve_child, .None) is .Some(rc) {
+        send_pgid_signal(rpid, "-TERM")
+        let exited = try {
+            rc.wait_within(STOP_WAIT_NS)?.is_some()
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !exited {
+            send_pgid_signal(rpid, "-KILL")
+        }
+        std.sys.IoChild.abort(move rc)
+    }
+    link.resolve_pid = 0u32
+    link.resolve_started_ns = 0u64
+    let pid = link.child_pid
+    if move std.mem.replace(mut link.child, .None) is .Some(c) {
+        send_pgid_signal(pid, "-TERM")
+        let exited = try {
+            c.wait_within(STOP_WAIT_NS)?.is_some()
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !exited {
+            send_pgid_signal(pid, "-KILL")
+        }
+        std.sys.IoChild.abort(move c)
+    }
+    link.child_pid = 0u32
+    link.connect_started_ns = 0u64
+    remove_file_quiet(link.local_sock)
+    link.conn_status = .Disconnected
+}
+
+pub fn SshTunnelLink.close(move link: SshTunnelLink) needs { std.sys.Net, std.sys.Process, std.sys.Fs } {
+    link.stop()
+    let SshTunnelLink {
+        machine_id: _,
+        ssh_target: _,
+        local_sock: _,
+        remote_sock: _,
+        ssh_program: _,
+        conn_status: _,
+        backoff: _,
+        offline_since: _,
+        last_seq: _,
+        announced_seq: _,
+        child_pid: _,
+        connect_started_ns: _,
+        resolve_started_ns: _,
+        resolve_pid: _,
+        resolve_child,
+        child,
+        local_link,
+    } = move link
+    if move resolve_child is .Some(rc) {
+        std.sys.IoChild.abort(move rc)
+    }
+    if move child is .Some(c) {
+        std.sys.IoChild.abort(move c)
+    }
+    LocalSocketLink.close(move local_link)
+}
+
+pub enum HostTransport {
+    Local { link: LocalSocketLink }
+    Ssh { link: SshTunnelLink }
+}
+
+pub struct ManagedHost {
+    pub config: MachineConfig
+    pub status: MachineStatus = .Offline
+    pub last_seq: u64 = 0u64
+    pub announced_seq: u64 = 0u64
+    pub last_since_seq_sent: u64 = 0u64
+    pub offline_since: Option<str> = .None
+    pub daemon_version: str = ""
+    pub detected_clis: Vec<str> = []
+    pub counts: protocol.MachineCounts = protocol.MachineCounts {}
+    pub backoff: ReconnectBackoff = ReconnectBackoff.new()
+    pub transport: HostTransport
+}
+
+/// Multi-machine connection router storing per-machine links, routing RPCs strictly by `machine_id`,
+/// tracking `offline_since` timestamps, and preserving `last_seq` for gapless `since_seq` reconnect replay.
+pub struct HostRegistry {
+    pub hosts: Vec<ManagedHost> = []
+}
+
+pub fn HostRegistry.new() -> HostRegistry {
+    HostRegistry {}
+}
+
+pub fn HostRegistry.index_of(reg: HostRegistry, machine_id: str) -> Option<u64> {
+    for i in 0..reg.hosts.len() {
+        if reg.hosts[i].config.machine_id == machine_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn HostRegistry.register(mut reg: HostRegistry, cfg: MachineConfig) fails { MachineError } {
+    validate_machine_kind(cfg.kind)?
+    validate_machine_id(cfg.machine_id)?
+    if reg.index_of(cfg.machine_id) is .Some(_) {
+        fail MachineError.DuplicateMachine { machine_id: cfg.machine_id.clone() }
+    }
+    if cfg.kind == "ssh" {
+        validate_ssh_target(cfg.ssh_target)?
+        if !cfg.remote_sock.is_empty() {
+            validate_remote_socket_path(cfg.remote_sock)?
+        }
+        if !cfg.local_sock.is_empty() {
+            validate_safe_path(cfg.local_sock)?
+        }
+        if !cfg.remote_bin.is_empty() {
+            validate_safe_path(cfg.remote_bin)?
+        }
+        let link = SshTunnelLink.new(cfg)
+        reg.hosts.push(ManagedHost {
+            config: cfg.clone(),
+            status: .Offline,
+            transport: .Ssh { link: move link },
+        })
+    } else {
+        if !cfg.local_sock.is_empty() {
+            validate_safe_path(cfg.local_sock)?
+        }
+        let link = LocalSocketLink.new(cfg.local_sock)
+        reg.hosts.push(ManagedHost {
+            config: cfg.clone(),
+            status: .Offline,
+            transport: .Local { link: move link },
+        })
+    }
+}
+
+pub fn HostRegistry.remove(
+    mut reg: HostRegistry,
+    machine_id: str,
+) needs { std.sys.Net, std.sys.Process, std.sys.Fs } fails { MachineError } {
+    if machine_id == LOCAL_MACHINE_ID {
+        fail MachineError.CannotRemoveLocal
+    }
+    let .Some(ix) = reg.index_of(machine_id) else {
+        fail MachineError.MachineNotFound { machine_id: machine_id.clone() }
+    }
+    let removed = reg.hosts.remove(ix) catch {
+        std.NotFound { .. } => fail MachineError.MachineNotFound { machine_id: machine_id.clone() }
+    }
+    close_managed_host(move removed)
+}
+
+priv fn close_managed_host(move h: ManagedHost) needs { std.sys.Net, std.sys.Process, std.sys.Fs } {
+    let ManagedHost {
+        config: _,
+        status: _,
+        last_seq: _,
+        announced_seq: _,
+        last_since_seq_sent: _,
+        offline_since: _,
+        daemon_version: _,
+        detected_clis: _,
+        counts: _,
+        backoff: _,
+        transport,
+    } = move h
+    match move transport {
+        .Local { link } => LocalSocketLink.close(move link)
+        .Ssh { link } => SshTunnelLink.close(move link)
+    }
+}
+
+pub fn HostRegistry.close(move reg: HostRegistry) needs { std.sys.Net, std.sys.Process, std.sys.Fs } {
+    let HostRegistry { hosts } = move reg
+    for h in move hosts {
+        close_managed_host(move h)
+    }
+}
+
+pub fn HostRegistry.record_seq(mut reg: HostRegistry, machine_id: str, seq: u64) needs { std.sys.Net, std.sys.Process, std.sys.Fs } {
+    if reg.index_of(machine_id) is .Some(ix) {
+        if seq > reg.hosts[ix].last_seq {
+            reg.hosts[ix].last_seq = seq
+        }
+        let transport = take_transport(mut reg.hosts[ix])
+        match move transport {
+            .Ssh { link: sl } => {
+                sl.record_applied_seq(seq)
+                put_transport(mut reg.hosts[ix], .Ssh { link: move sl })
+            }
+            .Local { link: ll } => {
+                ll.record_applied_seq(seq)
+                put_transport(mut reg.hosts[ix], .Local { link: move ll })
+            }
+        }
+    }
+}
+
+/// Resets `last_seq` unconditionally after applying a full daemon `Snapshot` (handles DB reset).
+pub fn HostRegistry.reset_seq(mut reg: HostRegistry, machine_id: str, seq: u64) needs { std.sys.Net, std.sys.Process, std.sys.Fs } {
+    if reg.index_of(machine_id) is .Some(ix) {
+        reg.hosts[ix].last_seq = seq
+        let transport = take_transport(mut reg.hosts[ix])
+        match move transport {
+            .Ssh { link: sl } => {
+                sl.reset_applied_seq(seq)
+                put_transport(mut reg.hosts[ix], .Ssh { link: move sl })
+            }
+            .Local { link: ll } => {
+                ll.reset_applied_seq(seq)
+                put_transport(mut reg.hosts[ix], .Local { link: move ll })
+            }
+        }
+    }
+}
+
+pub fn HostRegistry.set_announced_seq(mut reg: HostRegistry, machine_id: str, seq: u64) {
+    if reg.index_of(machine_id) is .Some(ix) {
+        if seq > reg.hosts[ix].announced_seq {
+            reg.hosts[ix].announced_seq = seq
+        }
+    }
+}
+
+pub fn HostRegistry.reconnect_since_seq(reg: HostRegistry, machine_id: str) -> u64 {
+    match reg.index_of(machine_id) {
+        .Some(ix) => reg.hosts[ix].last_seq
+        .None => 0u64
+    }
+}
+
+pub fn HostRegistry.mark_offline(mut reg: HostRegistry, machine_id: str, at_iso: str) needs { std.sys.Net, std.sys.Process, std.sys.Fs } {
+    let .Some(ix) = reg.index_of(machine_id) else { return }
+    let transport = take_transport(mut reg.hosts[ix])
+    match move transport {
+        .Ssh { link: sl } => {
+            sl.local_link.disconnect()
+            sl.conn_status = .Offline
+            put_transport(mut reg.hosts[ix], .Ssh { link: move sl })
+        }
+        .Local { link: ll } => {
+            ll.disconnect()
+            ll.conn_status = .Offline
+            put_transport(mut reg.hosts[ix], .Local { link: move ll })
+        }
+    }
+    reg.hosts[ix].status = .Offline
+    if reg.hosts[ix].offline_since is .None {
+        reg.hosts[ix].offline_since = .Some(at_iso.clone())
+    }
+    let _ = reg.hosts[ix].backoff.next_delay_ms()
+}
+
+priv fn wait_for_tunnel_socket(
+    mut sl: SshTunnelLink,
+    timeout_ms: u64,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let waited_ms: u64 = 0u64
+    loop {
+        let exists = std.sys.Fs.exists(sl.local_sock) catch {
+            std.sys.IoError { .. } => false
+        }
+        if exists {
+            return true
+        }
+        if !sl.is_tunnel_alive() {
+            return false
+        }
+        if waited_ms >= timeout_ms {
+            return false
+        }
+        let step_ms = if timeout_ms - waited_ms < TUNNEL_POLL_INTERVAL_MS {
+            timeout_ms - waited_ms
+        } else {
+            TUNNEL_POLL_INTERVAL_MS
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: (step_ms * 1_000_000u64).to_i64() })
+        waited_ms += step_ms
+    }
+}
+
+/// Resolves the remote daemon's absolute Unix socket path over SSH when `remote_sock` is empty.
+priv fn resolve_remote_sock_via_ssh(
+    ssh_program: str,
+    ssh_target: str,
+) -> str needs { std.sys.Process } fails { MachineError } {
+    let (_prog, args) = resolve_remote_sock_cmd(ssh_target)?
+    let cmd = std.sys.Command {
+        program: ssh_program.clone(),
+        args,
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .Null,
+        timeout_ns: 5_000_000_000u64,
+        raw_win_args: .None,
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        _ => fail MachineError.Io { detail: "failed to resolve remote socket path via ssh" }
+    }
+    let clean = out.stdout.trim()
+    validate_remote_socket_path(clean)?
+    clean
+}
+
+priv fn take_transport(mut h: ManagedHost) -> HostTransport {
+    std.mem.replace(mut h.transport, .Local { link: LocalSocketLink.new("") })
+}
+
+priv fn put_transport(mut h: ManagedHost, move t: HostTransport) needs { std.sys.Net, std.sys.Process, std.sys.Fs } {
+    let old = std.mem.replace(mut h.transport, move t)
+    close_transport(move old)
+}
+
+priv fn close_transport(move t: HostTransport) needs { std.sys.Net, std.sys.Process, std.sys.Fs } {
+    match move t {
+        .Local { link } => LocalSocketLink.close(move link)
+        .Ssh { link } => SshTunnelLink.close(move link)
+    }
+}
+
+pub fn HostRegistry.host_status(reg: HostRegistry, machine_id: str) -> Option<MachineStatus> {
+    match reg.index_of(machine_id) {
+        .Some(ix) => .Some(reg.hosts[ix].status)
+        .None => .None
+    }
+}
+
+/// Cleanly disconnects a host's active transport and resets it to `.Offline` with backoff cleared,
+/// so a subsequent explicit reconnect (e.g. after deploy or `.VersionMismatch`) starts fresh.
+pub fn HostRegistry.disconnect_host(mut reg: HostRegistry, machine_id: str) needs { std.sys.Net, std.sys.Process, std.sys.Fs } {
+    let .Some(ix) = reg.index_of(machine_id) else { return }
+    let transport = take_transport(mut reg.hosts[ix])
+    match move transport {
+        .Ssh { link: sl } => {
+            sl.stop()
+            put_transport(mut reg.hosts[ix], .Ssh { link: move sl })
+        }
+        .Local { link: ll } => {
+            ll.disconnect()
+            ll.conn_status = .Disconnected
+            put_transport(mut reg.hosts[ix], .Local { link: move ll })
+        }
+    }
+    reg.hosts[ix].status = .Offline
+    reg.hosts[ix].backoff.reset()
+}
+
+pub fn HostRegistry.reset_backoff(mut reg: HostRegistry, machine_id: str) {
+    if reg.index_of(machine_id) is .Some(ix) {
+        reg.hosts[ix].backoff.reset()
+    }
+}
+
+pub enum SshConnectStep {
+    Skipped
+    Pending
+    Connected { welcome: protocol.Welcome }
+    Failed { err: HostError }
+}
+
+priv fn spawn_resolve_remote_sock(
+    ssh_program: str,
+    ssh_target: str,
+) -> std.sys.IoChild needs { std.sys.Process } fails { MachineError } {
+    let (_prog, args) = resolve_remote_sock_cmd(ssh_target)?
+    let cmd = std.sys.Command {
+        program: ssh_program.clone(),
+        args,
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .Null,
+        timeout_ns: 0u64,
+        raw_win_args: .None,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    std.sys.spawn_io(cmd, opts) catch {
+        _ => fail MachineError.Io { detail: "failed to spawn ssh remote socket lookup" }
+    }
+}
+
+/// Advances an SSH machine's connection lifecycle WITHOUT blocking the macOS UI thread.
+/// Uses `-o BatchMode=yes -o ConnectTimeout=3` for both remote socket lookup and tunnel forwarding,
+/// polls `try_wait()` and socket existence incrementally, and enforces `ReconnectBackoff` on failure.
+pub fn HostRegistry.poll_ssh_connect_nonblocking(
+    mut reg: HostRegistry,
+    machine_id: str,
+    client_id: str,
+    now_ns: u64,
+    tunnel_timeout_ms: u64,
+) -> SshConnectStep needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs } {
+    let .Some(ix) = reg.index_of(machine_id) else {
+        return .Skipped
+    }
+    if reg.hosts[ix].config.kind != "ssh" || reg.hosts[ix].status == .Connected || reg.hosts[ix].status == .VersionMismatch {
+        return .Skipped
+    }
+    let since_seq = reg.hosts[ix].last_seq
+    reg.hosts[ix].last_since_seq_sent = since_seq
+    let transport = take_transport(mut reg.hosts[ix])
+    match move transport {
+        .Local { link: ll } => {
+            put_transport(mut reg.hosts[ix], .Local { link: move ll })
+            .Skipped
+        }
+        .Ssh { link: sl } => {
+            // Step 1: resolve remote socket path over SSH when empty (non-blocking IoChild poll).
+            if sl.remote_sock.is_empty() {
+                if move std.mem.replace(mut sl.resolve_child, .None) is .Some(rc) {
+                    let exited = try {
+                        rc.try_wait()?.is_some()
+                    } catch {
+                        std.sys.IoError { .. } => true
+                    }
+                    if !exited {
+                        let elapsed_ns = if now_ns >= sl.resolve_started_ns { now_ns - sl.resolve_started_ns } else { 0u64 }
+                        if elapsed_ns < 4_500_000_000u64 {
+                            if move std.mem.replace(mut sl.resolve_child, .Some(move rc)) is .Some(old) {
+                                std.sys.IoChild.abort(move old)
+                            }
+                            reg.hosts[ix].status = .Connecting
+                            put_transport(mut reg.hosts[ix], .Ssh { link: move sl })
+                            return .Pending
+                        }
+                        let rpid = sl.resolve_pid
+                        send_pgid_signal(rpid, "-KILL")
+                        std.sys.IoChild.abort(move rc)
+                        sl.resolve_pid = 0u32
+                        sl.resolve_started_ns = 0u64
+                        reg.hosts[ix].status = .Offline
+                        let _ = reg.hosts[ix].backoff.next_delay_ms()
+                        put_transport(mut reg.hosts[ix], .Ssh { link: move sl })
+                        return .Failed { err: HostError.Offline { detail: "SSH remote socket lookup timed out for $machine_id" } }
+                    } else {
+                        let buf = std.bytes.Bytes.with_capacity(512u64)
+                        let _ = try { rc.read_stdout_within(mut buf, 50_000_000u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                        std.sys.IoChild.abort(move rc)
+                        sl.resolve_pid = 0u32
+                        sl.resolve_started_ns = 0u64
+                        let raw_out = match try std.text.from_utf8(buf.view_of().to_vec()) {
+                            .Ok(s) => s.trim()
+                            .Err(_) => ""
+                        }
+                        let valid_sock = match try validate_remote_socket_path(raw_out) {
+                            .Ok(_) => true
+                            .Err(_) => false
+                        }
+                        if !valid_sock {
+                            reg.hosts[ix].status = .Offline
+                            let _ = reg.hosts[ix].backoff.next_delay_ms()
+                            put_transport(mut reg.hosts[ix], .Ssh { link: move sl })
+                            return .Failed { err: HostError.Offline { detail: "SSH unreachable or remote socket unavailable for $machine_id" } }
+                        }
+                        sl.remote_sock = raw_out.clone()
+                        reg.hosts[ix].config.remote_sock = raw_out
+                    }
+                } else {
+                    match try spawn_resolve_remote_sock(sl.ssh_program, sl.ssh_target) {
+                        .Ok(rc) => {
+                            sl.resolve_pid = rc.pid()
+                            sl.resolve_started_ns = now_ns
+                            if move std.mem.replace(mut sl.resolve_child, .Some(move rc)) is .Some(old) {
+                                std.sys.IoChild.abort(move old)
+                            }
+                            reg.hosts[ix].status = .Connecting
+                            put_transport(mut reg.hosts[ix], .Ssh { link: move sl })
+                            return .Pending
+                        }
+                        .Err(e) => {
+                            reg.hosts[ix].status = .Offline
+                            let _ = reg.hosts[ix].backoff.next_delay_ms()
+                            put_transport(mut reg.hosts[ix], .Ssh { link: move sl })
+                            return .Failed { err: HostError.Offline { detail: "failed to resolve remote socket for $machine_id: ${e}" } }
+                        }
+                    }
+                }
+            }
+
+            // Step 2: start tunnel if not started yet; detect early exit of an in-flight tunnel.
+            if sl.connect_started_ns > 0u64 {
+                if !sl.is_tunnel_alive() {
+                    sl.stop()
+                    reg.hosts[ix].status = .Offline
+                    let _ = reg.hosts[ix].backoff.next_delay_ms()
+                    put_transport(mut reg.hosts[ix], .Ssh { link: move sl })
+                    return .Failed { err: HostError.Offline { detail: "SSH tunnel exited before connecting to $machine_id" } }
+                }
+            } else {
+                let start_res = try sl.start_tunnel()
+                match start_res {
+                    .Ok(_) => {
+                        sl.connect_started_ns = now_ns
+                        reg.hosts[ix].status = .Connecting
+                        put_transport(mut reg.hosts[ix], .Ssh { link: move sl })
+                        return .Pending
+                    }
+                    .Err(e) => {
+                        sl.stop()
+                        reg.hosts[ix].status = .Offline
+                        let _ = reg.hosts[ix].backoff.next_delay_ms()
+                        put_transport(mut reg.hosts[ix], .Ssh { link: move sl })
+                        return .Failed { err: HostError.Offline { detail: "failed to start SSH tunnel for $machine_id: ${e}" } }
+                    }
+                }
+            }
+
+            // Step 3: poll forwarded socket existence without sleeping.
+            let sock_exists = std.sys.Fs.exists(sl.local_sock) catch {
+                std.sys.IoError { .. } => false
+            }
+            if !sock_exists {
+                let elapsed_ms = if now_ns >= sl.connect_started_ns {
+                    (now_ns - sl.connect_started_ns) / 1_000_000u64
+                } else {
+                    0u64
+                }
+                if elapsed_ms >= tunnel_timeout_ms {
+                    sl.stop()
+                    reg.hosts[ix].status = .Offline
+                    let _ = reg.hosts[ix].backoff.next_delay_ms()
+                    put_transport(mut reg.hosts[ix], .Ssh { link: move sl })
+                    return .Failed { err: HostError.Offline { detail: "SSH tunnel timed out for $machine_id" } }
+                }
+                reg.hosts[ix].status = .Connecting
+                put_transport(mut reg.hosts[ix], .Ssh { link: move sl })
+                return .Pending
+            }
+
+            // Step 4: forwarded socket exists — perform hello handshake.
+            let welcome_res = try sl.connect_forwarded(client_id, since_seq)
+            match welcome_res {
+                .Ok(welcome) => {
+                    if welcome.current_seq > reg.hosts[ix].announced_seq {
+                        reg.hosts[ix].announced_seq = welcome.current_seq
+                    }
+                    reg.hosts[ix].daemon_version = welcome.daemon_version.clone()
+                    reg.hosts[ix].detected_clis = welcome.detected_clis.clone()
+                    reg.hosts[ix].offline_since = .None
+                    reg.hosts[ix].backoff.reset()
+                    reg.hosts[ix].status = .Connected
+                    put_transport(mut reg.hosts[ix], .Ssh { link: move sl })
+                    .Connected { welcome }
+                }
+                .Err(err) => {
+                    sl.stop()
+                    reg.hosts[ix].status = match err {
+                        HostError.VersionMismatch { .. } => .VersionMismatch
+                        _ => .Offline
+                    }
+                    let _ = reg.hosts[ix].backoff.next_delay_ms()
+                    put_transport(mut reg.hosts[ix], .Ssh { link: move sl })
+                    .Failed { err }
+                }
+            }
+        }
+    }
+}
+
+pub fn HostRegistry.connect_machine_with_timeout(
+    mut reg: HostRegistry,
+    machine_id: str,
+    client_id: str,
+    tunnel_timeout_ms: u64,
+) -> protocol.Welcome needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { HostError } {
+    let .Some(ix) = reg.index_of(machine_id) else {
+        fail HostError.Offline { detail: "unknown machine_id: $machine_id" }
+    }
+    let since_seq = reg.hosts[ix].last_seq
+    reg.hosts[ix].last_since_seq_sent = since_seq
+    reg.hosts[ix].status = .Connecting
+
+    let transport = take_transport(mut reg.hosts[ix])
+    match move transport {
+        .Ssh { link: sl } => {
+            if !sl.is_tunnel_alive() && sl.status() != .Connected {
+                if sl.remote_sock.is_empty() {
+                    let resolved = resolve_remote_sock_via_ssh(sl.ssh_program, sl.ssh_target) catch {
+                        e => {
+                            reg.hosts[ix].status = .Offline
+                            let _ = reg.hosts[ix].backoff.next_delay_ms()
+                            put_transport(mut reg.hosts[ix], .Ssh { link: move sl })
+                            fail HostError.Offline { detail: "failed to resolve remote socket for $machine_id: ${e}" }
+                        }
+                    }
+                    sl.remote_sock = resolved.clone()
+                    reg.hosts[ix].config.remote_sock = resolved
+                }
+                let _ = sl.start_tunnel() catch {
+                    e => {
+                        sl.stop()
+                        reg.hosts[ix].status = .Offline
+                        let _ = reg.hosts[ix].backoff.next_delay_ms()
+                        put_transport(mut reg.hosts[ix], .Ssh { link: move sl })
+                        fail HostError.Offline { detail: "failed to start SSH tunnel for $machine_id: ${e}" }
+                    }
+                }
+                if !wait_for_tunnel_socket(mut sl, tunnel_timeout_ms) {
+                    sl.stop()
+                    reg.hosts[ix].status = .Offline
+                    let _ = reg.hosts[ix].backoff.next_delay_ms()
+                    put_transport(mut reg.hosts[ix], .Ssh { link: move sl })
+                    fail HostError.Offline { detail: "SSH tunnel socket did not appear for $machine_id" }
+                }
+            }
+            let welcome_res = try sl.connect_forwarded(client_id, since_seq)
+            match welcome_res {
+                .Ok(welcome) => {
+                    if welcome.current_seq > reg.hosts[ix].announced_seq {
+                        reg.hosts[ix].announced_seq = welcome.current_seq
+                    }
+                    reg.hosts[ix].daemon_version = welcome.daemon_version.clone()
+                    reg.hosts[ix].detected_clis = welcome.detected_clis.clone()
+                    reg.hosts[ix].offline_since = .None
+                    reg.hosts[ix].backoff.reset()
+                    reg.hosts[ix].status = .Connected
+                    put_transport(mut reg.hosts[ix], .Ssh { link: move sl })
+                    welcome
+                }
+                .Err(err) => {
+                    // Always stop the tunnel on any handshake/connect failure so zero ssh children leak.
+                    sl.stop()
+                    reg.hosts[ix].status = match err {
+                        HostError.VersionMismatch { .. } => .VersionMismatch
+                        _ => .Offline
+                    }
+                    let _ = reg.hosts[ix].backoff.next_delay_ms()
+                    put_transport(mut reg.hosts[ix], .Ssh { link: move sl })
+                    fail err
+                }
+            }
+        }
+        .Local { link: ll } => {
+            let welcome_res = try ll.connect(client_id, since_seq)
+            match welcome_res {
+                .Ok(welcome) => {
+                    if welcome.current_seq > reg.hosts[ix].announced_seq {
+                        reg.hosts[ix].announced_seq = welcome.current_seq
+                    }
+                    reg.hosts[ix].daemon_version = welcome.daemon_version.clone()
+                    reg.hosts[ix].detected_clis = welcome.detected_clis.clone()
+                    reg.hosts[ix].offline_since = .None
+                    reg.hosts[ix].backoff.reset()
+                    reg.hosts[ix].status = MachineStatus.from_connection(ll.status())
+                    put_transport(mut reg.hosts[ix], .Local { link: move ll })
+                    welcome
+                }
+                .Err(err) => {
+                    reg.hosts[ix].status = match err {
+                        HostError.VersionMismatch { .. } => .VersionMismatch
+                        _ => .Offline
+                    }
+                    let _ = reg.hosts[ix].backoff.next_delay_ms()
+                    put_transport(mut reg.hosts[ix], .Local { link: move ll })
+                    fail err
+                }
+            }
+        }
+    }
+}
+
+pub fn HostRegistry.connect_machine(
+    mut reg: HostRegistry,
+    machine_id: str,
+    client_id: str,
+) -> protocol.Welcome needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { HostError } {
+    reg.connect_machine_with_timeout(machine_id, client_id, TUNNEL_READY_TIMEOUT_MS)?
+}
+
+pub fn HostRegistry.raw_fd(
+    mut reg: HostRegistry,
+    machine_id: str,
+) -> Option<i32> needs { std.sys.Net, std.sys.Process, std.sys.Fs } {
+    let .Some(ix) = reg.index_of(machine_id) else {
+        return .None
+    }
+    if reg.hosts[ix].status != .Connected {
+        return .None
+    }
+    let transport = take_transport(mut reg.hosts[ix])
+    match move transport {
+        .Ssh { link: sl } => {
+            let out = sl.raw_fd()
+            put_transport(mut reg.hosts[ix], .Ssh { link: move sl })
+            out
+        }
+        .Local { link: ll } => {
+            let out = ll.raw_fd()
+            put_transport(mut reg.hosts[ix], .Local { link: move ll })
+            out
+        }
+    }
+}
+
+pub fn HostRegistry.read_available(
+    mut reg: HostRegistry,
+    machine_id: str,
+) -> bool needs { std.sys.Net, std.sys.Process, std.sys.Fs } {
+    let .Some(ix) = reg.index_of(machine_id) else {
+        return false
+    }
+    if reg.hosts[ix].status != .Connected {
+        return false
+    }
+    let transport = take_transport(mut reg.hosts[ix])
+    let alive = match move transport {
+        .Ssh { link: sl } => {
+            let ok = sl.read_available()
+            put_transport(mut reg.hosts[ix], .Ssh { link: move sl })
+            ok
+        }
+        .Local { link: ll } => {
+            let ok = ll.read_available()
+            put_transport(mut reg.hosts[ix], .Local { link: move ll })
+            ok
+        }
+    }
+    if !alive {
+        reg.mark_offline(machine_id, "")
+    }
+    alive
+}
+
+pub fn HostRegistry.take_events(
+    mut reg: HostRegistry,
+    machine_id: str,
+) -> Vec<protocol.EventEnvelope> needs { std.sys.Net, std.sys.Process, std.sys.Fs } {
+    let .Some(ix) = reg.index_of(machine_id) else {
+        return []
+    }
+    let transport = take_transport(mut reg.hosts[ix])
+    match move transport {
+        .Ssh { link: sl } => {
+            let evs = sl.take_events()
+            put_transport(mut reg.hosts[ix], .Ssh { link: move sl })
+            move evs
+        }
+        .Local { link: ll } => {
+            let evs = ll.take_events()
+            put_transport(mut reg.hosts[ix], .Local { link: move ll })
+            move evs
+        }
+    }
+}
+
+pub fn HostRegistry.take_snapshots(
+    mut reg: HostRegistry,
+    machine_id: str,
+) -> Vec<protocol.Snapshot> needs { std.sys.Net, std.sys.Process, std.sys.Fs } {
+    let .Some(ix) = reg.index_of(machine_id) else {
+        return []
+    }
+    let transport = take_transport(mut reg.hosts[ix])
+    match move transport {
+        .Ssh { link: sl } => {
+            let s = sl.take_snapshots()
+            put_transport(mut reg.hosts[ix], .Ssh { link: move sl })
+            move s
+        }
+        .Local { link: ll } => {
+            let s = ll.take_snapshots()
+            put_transport(mut reg.hosts[ix], .Local { link: move ll })
+            move s
+        }
+    }
+}
+
+pub fn HostRegistry.take_terminal_bytes(
+    mut reg: HostRegistry,
+    machine_id: str,
+) -> Vec<protocol.TerminalChunk> needs { std.sys.Net, std.sys.Process, std.sys.Fs } {
+    let .Some(ix) = reg.index_of(machine_id) else {
+        return []
+    }
+    let transport = take_transport(mut reg.hosts[ix])
+    match move transport {
+        .Ssh { link: sl } => {
+            let chunks = sl.take_terminal_bytes()
+            put_transport(mut reg.hosts[ix], .Ssh { link: move sl })
+            move chunks
+        }
+        .Local { link: ll } => {
+            let chunks = ll.take_terminal_bytes()
+            put_transport(mut reg.hosts[ix], .Local { link: move ll })
+            move chunks
+        }
+    }
+}
+
+/// Strictly routes raw binary PTY input bytes (`FrameKind.TerminalBytes (2)`) to the owning machine.
+/// Fails with `HostError.Offline` when unknown or disconnected/offline.
+pub fn HostRegistry.send_terminal_bytes(
+    mut reg: HostRegistry,
+    machine_id: str,
+    terminal_id: [u8; 16],
+    data: [u8],
+) needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs } fails { HostError } {
+    let .Some(ix) = reg.index_of(machine_id) else {
+        fail HostError.Offline { detail: "unknown machine_id: $machine_id" }
+    }
+    if reg.hosts[ix].status != .Connected {
+        fail HostError.Offline { detail: "machine $machine_id is offline" }
+    }
+    let transport = take_transport(mut reg.hosts[ix])
+    match move transport {
+        .Ssh { link: sl } => {
+            let res = try sl.send_terminal_bytes(terminal_id, data)
+            put_transport(mut reg.hosts[ix], .Ssh { link: move sl })
+            match res {
+                .Ok(_) => {}
+                .Err(e) => fail e
+            }
+        }
+        .Local { link: ll } => {
+            let res = try ll.send_terminal_bytes(terminal_id, data)
+            put_transport(mut reg.hosts[ix], .Local { link: move ll })
+            match res {
+                .Ok(_) => {}
+                .Err(e) => fail e
+            }
+        }
+    }
+}
+
+/// Strictly routes an RPC call to the owning machine by `machine_id`.
+/// Fails with `HostError.Offline` when unknown or disconnected/offline.
+pub fn HostRegistry.route_rpc(
+    mut reg: HostRegistry,
+    machine_id: str,
+    method: str,
+    params_json: str,
+) -> protocol.RpcResponse needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs } fails { HostError } {
+    let .Some(ix) = reg.index_of(machine_id) else {
+        fail HostError.Offline { detail: "unknown machine_id: $machine_id" }
+    }
+    if reg.hosts[ix].status != .Connected {
+        fail HostError.Offline { detail: "machine $machine_id is offline" }
+    }
+    let transport = take_transport(mut reg.hosts[ix])
+    match move transport {
+        .Ssh { link: sl } => {
+            let res = try sl.rpc(method, params_json)
+            put_transport(mut reg.hosts[ix], .Ssh { link: move sl })
+            match res {
+                .Ok(resp) => resp
+                .Err(e) => fail e
+            }
+        }
+        .Local { link: ll } => {
+            let res = try ll.rpc(method, params_json)
+            put_transport(mut reg.hosts[ix], .Local { link: move ll })
+            match res {
+                .Ok(resp) => resp
+                .Err(e) => fail e
+            }
+        }
+    }
+}

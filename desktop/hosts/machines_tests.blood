@@ -1,0 +1,444 @@
+namespace desktop.hosts
+
+test "validate_ssh_target accepts safe targets and rejects injection" {
+    let ok_targets: Vec<str> = [
+        "user@host",
+        "vm-1.local",
+        "prod",
+        "root@10.0.0.5",
+        "dev_user@build-01.internal.example",
+        "[::1]",
+        "user@[2001:db8::1]:2222",
+        "user@vm.example.com:2200",
+    ]
+    for t in ok_targets {
+        validate_ssh_target(t)?
+    }
+    let parsed_port = parse_ssh_target("user@vm.example.com:2222")?
+    assert parsed_port.user_host == "user@vm.example.com"
+    assert parsed_port.port == .Some(2222u16)
+
+    let parsed_v6 = parse_ssh_target("root@[::1]:22")?
+    assert parsed_v6.user_host == "root@::1"
+    assert parsed_v6.port == .Some(22u16)
+
+    let bad_targets: Vec<str> = [
+        "",
+        "-oProxyCommand=x",
+        "-p22",
+        "--help",
+        "user@host;id",
+        "user@host && whoami",
+        "user@host|cat /etc/passwd",
+        "$(id)@host",
+        "`id`@host",
+        "foo bar",
+        "foo\tbar",
+        "foo\nbar",
+        "../x",
+        "host..name",
+        "@host",
+        "user@",
+        "a@b@c",
+        "-bad@host",
+        "user@-bad",
+        "user@.hidden",
+        "host:0",
+        "host:70000",
+        "host:abc",
+    ]
+    for bad in bad_targets {
+        let rejected = match try validate_ssh_target(bad) {
+            .Err(MachineError.InvalidTarget { .. }) => true
+            _ => false
+        }
+        assert rejected
+    }
+}
+
+test "validate_machine_id rejects path traversal and option injection" {
+    let valid: Vec<str> = ["local", "vm-1", "prod_linux_01", "A1"]
+    for id in valid {
+        validate_machine_id(id)?
+    }
+    let invalid: Vec<str> = ["", "../evil", "..", ".hidden", "foo/bar", "a\\b", "-flag", "a b", "a;id"]
+    for bad in invalid {
+        let rejected = match try validate_machine_id(bad) {
+            .Err(MachineError.InvalidMachineId { .. }) => true
+            _ => false
+        }
+        assert rejected
+    }
+    assert derive_machine_id("Prod VM #1!", "x") == "prod-vm-1"
+    assert derive_machine_id("local", "x") == "ssh-vm"
+}
+
+test "build_ssh_tunnel_args and deploy_remote_daemon_cmd use safe separators" {
+    let args = build_ssh_tunnel_args(
+        "/tmp/remote-vm1.sock",
+        "/home/alice/.forjar-bots/daemon.sock",
+        "alice@vm-1.local:2222",
+    )?
+    assert args.contains("-N")
+    assert args.contains("-T")
+    assert args.contains("BatchMode=yes")
+    assert args.contains("ConnectTimeout=3")
+    assert args.contains("ExitOnForwardFailure=yes")
+    assert args.contains("ServerAliveInterval=15")
+    assert args.contains("ServerAliveCountMax=3")
+    assert args.contains("-p")
+    assert args.contains("2222")
+    assert args.contains("-L")
+    assert args.contains("/tmp/remote-vm1.sock:/home/alice/.forjar-bots/daemon.sock")
+    assert args.contains("--")
+    assert args[args.len() - 1u64] == "alice@vm-1.local"
+
+    // OpenSSH -L does not expand '~' on remote Unix socket paths.
+    let bad_tilde: Vec<str> = ["~/.forjar-bots/daemon.sock", "~alice/.forjar-bots/daemon.sock", ".forjar-bots/daemon.sock"]
+    for rs in bad_tilde {
+        let rejected = match try build_ssh_tunnel_args("/tmp/a.sock", rs, "alice@vm-1.local") {
+            .Err(MachineError.InvalidPath { .. }) => true
+            _ => false
+        }
+        assert rejected
+    }
+
+    let (rprog, rargs) = resolve_remote_sock_cmd("alice@vm-1.local:2222")?
+    assert rprog == "ssh"
+    assert rargs.contains("-p")
+    assert rargs.contains("2222")
+    assert rargs.contains("--")
+    assert rargs.contains("alice@vm-1.local")
+
+    let bad_args = match try build_ssh_tunnel_args("/tmp/a.sock", "/home/alice/.forjar-bots/daemon.sock", "-oProxyCommand=id") {
+        .Err(MachineError.InvalidTarget { .. }) => true
+        _ => false
+    }
+    assert bad_args
+
+    let deploy = deploy_remote_daemon_cmd("alice@vm-1.local:2222", "out/forjar-botsd-linux", "~/.forjar-bots/bin/forjar-botsd")?
+    assert deploy.mkdir_program == "ssh"
+    assert deploy.mkdir_args.contains("-p")
+    assert deploy.mkdir_args.contains("2222")
+    assert deploy.mkdir_args.contains("--")
+    assert deploy.mkdir_args.contains("mkdir -p ~/.forjar-bots/bin")
+    assert deploy.scp_program == "scp"
+    assert deploy.scp_args.contains("-P")
+    assert deploy.scp_args.contains("2222")
+    assert deploy.scp_args.contains("--")
+    assert deploy.scp_args.contains("alice@vm-1.local:~/.forjar-bots/bin/forjar-botsd.tmp")
+    assert deploy.ssh_program == "ssh"
+    assert deploy.ssh_args.contains("--")
+    assert !deploy.ssh_args.contains("mkdir -p ~/.forjar-bots/bin && chmod 0755 ~/.forjar-bots/bin/forjar-botsd.tmp && mv ~/.forjar-bots/bin/forjar-botsd.tmp ~/.forjar-bots/bin/forjar-botsd && systemctl --user restart forjar-botsd")
+    let preview = deploy.preview()
+    assert preview.contains("mkdir -p ~/.forjar-bots/bin")
+    assert preview.contains("scp ")
+    assert preview.contains("ssh ")
+    assert preview.contains("ConnectTimeout=3")
+    assert preview.contains("systemctl --user restart forjar-botsd")
+    let mkdir_at = preview.find("mkdir -p") catch { std.NotFound => 999999u64 }
+    let scp_at = preview.find("scp ") catch { std.NotFound => 0u64 }
+    let restart_at = preview.find("systemctl --user restart") catch { std.NotFound => 0u64 }
+    assert mkdir_at < scp_at
+    assert scp_at < restart_at
+
+    // Missing Linux binary fails cleanly with actionable ./scripts/build-linux.sh guidance.
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let missing_err = match try run_deploy_remote_daemon("alice@vm-1.local", "/tmp/definitely-missing-forjar-botsd-linux", "~/.forjar-bots/bin/forjar-botsd") {
+            .Err(MachineError.InvalidPath { reason, .. }) => reason.contains("build-linux.sh")
+            _ => false
+        }
+        assert missing_err
+    }
+
+    // IPv6 hosts must be re-bracketed for scp destination syntax.
+    let deploy_v6 = deploy_remote_daemon_cmd("user@[2001:db8::1]:2222", "out/forjar-botsd-linux", "~/.forjar-bots/bin/forjar-botsd")?
+    assert deploy_v6.scp_args.contains("user@[2001:db8::1]:~/.forjar-bots/bin/forjar-botsd.tmp")
+    assert deploy_v6.ssh_args.contains("user@2001:db8::1")
+
+    let deploy_v6_bare = deploy_remote_daemon_cmd("[::1]", "out/forjar-botsd-linux", "~/.forjar-bots/bin/forjar-botsd")?
+    assert deploy_v6_bare.scp_args.contains("[::1]:~/.forjar-bots/bin/forjar-botsd.tmp")
+
+    let bad_deploy = match try deploy_remote_daemon_cmd("alice@vm-1.local", "out/bin;id", "~/.forjar-bots/bin/forjar-botsd") {
+        .Err(MachineError.InvalidPath { .. }) => true
+        _ => false
+    }
+    assert bad_deploy
+}
+
+test "exponential reconnect backoff follows 1s 2s 4s 8s 16s 30s cap and resets" {
+    let b = ReconnectBackoff.new()
+    assert b.peek_delay_ms() == 1000u64
+    assert b.next_delay_ms() == 1000u64
+    assert b.next_delay_ms() == 2000u64
+    assert b.next_delay_ms() == 4000u64
+    assert b.next_delay_ms() == 8000u64
+    assert b.next_delay_ms() == 16000u64
+    assert b.next_delay_ms() == 30000u64
+    assert b.next_delay_ms() == 30000u64
+    assert b.next_delay_ms() == 30000u64
+    b.reset()
+    assert b.next_delay_ms() == 1000u64
+}
+
+test "machines.json and per-machine cache round-trip and reject traversal" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-bots-reg-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let reg_path = "$base/machines.json"
+        let cache_dir = "$base/cache"
+
+        let local = default_local_machine("/tmp/local.sock")
+        let vm = MachineConfig {
+            machine_id: "vm-1",
+            name: "Linux VM",
+            kind: "ssh",
+            ssh_target: "alice@vm-1.local",
+            remote_sock: "/home/alice/.forjar-bots/daemon.sock",
+            local_sock: "/tmp/remote-vm-1.sock",
+            remote_bin: "~/.forjar-bots/bin/forjar-botsd",
+        }
+        save_machines(reg_path, [local, vm])?
+        let loaded = load_machines(reg_path, "/tmp/local.sock")
+        assert loaded.len() == 2u64
+        assert loaded[0].machine_id == LOCAL_MACHINE_ID
+        assert loaded[0].name == LOCAL_MACHINE_NAME
+        assert loaded[1].machine_id == "vm-1"
+        assert loaded[1].ssh_target == "alice@vm-1.local"
+
+        // load_machines skips unknown kind, duplicate machine_id, and unsafe/tilde remote_sock
+        let bad_reg_path = "$base/bad-machines.json"
+        let bad_json = "{\"version\":1,\"machines\":[{\"machine_id\":\"vm-dup\",\"name\":\"A\",\"kind\":\"ssh\",\"ssh_target\":\"u@h\",\"remote_sock\":\"/home/u/d.sock\"},{\"machine_id\":\"vm-dup\",\"name\":\"B\",\"kind\":\"ssh\",\"ssh_target\":\"u@h2\",\"remote_sock\":\"/home/u/d2.sock\"},{\"machine_id\":\"vm-badkind\",\"name\":\"C\",\"kind\":\"ftp\",\"ssh_target\":\"u@h\"},{\"machine_id\":\"vm-tilde\",\"name\":\"D\",\"kind\":\"ssh\",\"ssh_target\":\"u@h\",\"remote_sock\":\"~/.forjar-bots/daemon.sock\"},{\"machine_id\":\"vm-badbin\",\"name\":\"E\",\"kind\":\"ssh\",\"ssh_target\":\"u@h\",\"remote_bin\":\"/bin/x;id\"}]}"
+        write_private_atomic(bad_reg_path, bad_json)?
+        let filtered = load_machines(bad_reg_path, "/tmp/local.sock")
+        assert filtered.len() == 2u64
+        assert filtered[1].machine_id == "vm-dup"
+        assert filtered[1].ssh_target == "u@h"
+
+        // Symlinked machines.json must be rejected (nofollow)
+        let sym_reg = "$base/sym-machines.json"
+        let _ = std.r#test.try_make_file_link(sym_reg, reg_path)?
+        let sym_loaded = load_machines(sym_reg, "/tmp/local.sock")
+        assert sym_loaded.len() == 1u64
+
+        let cache = MachineSnapshotCache {
+            machine_id: "vm-1",
+            cached_at_iso: "2026-12-30T16:00:00Z",
+            last_seq: 42u64,
+            bots_json: "[{\"bot_id\":\"b-vm\",\"name\":\"Atlas\"}]",
+            chats_json: "[]",
+            approvals_json: "[]",
+            detected_clis: ["claude", "gh"],
+            daemon_version: "0.1.0",
+        }
+        save_machine_snapshot_cache(cache_dir, cache)?
+        let got = load_machine_snapshot_cache(cache_dir, "vm-1")?
+        assert got is .Some(_)
+        if got is .Some(c) {
+            assert c.last_seq == 42u64
+            assert c.daemon_version == "0.1.0"
+            assert c.detected_clis == ["claude", "gh"]
+        }
+
+        // Symlinked cache file must be rejected (nofollow)
+        let _ = std.r#test.try_make_file_link("$cache_dir/vm-sym.json", "$cache_dir/vm-1.json")?
+        let sym_cache = load_machine_snapshot_cache(cache_dir, "vm-sym")?
+        assert sym_cache is .None
+
+        let traversal_rejected = match try load_machine_snapshot_cache(cache_dir, "../etc/passwd") {
+            .Err(MachineError.InvalidMachineId { .. }) => true
+            _ => false
+        }
+        assert traversal_rejected
+    }
+}
+
+test "parse_machine_info parses exact daemon response schema" {
+    let raw = "{\"daemon_version\":\"0.1.0\",\"protocol_version\":1,\"machine_name\":\"mac.home\",\"os\":\"macos\",\"arch\":\"arm64\",\"detected_clis\":[\"claude\",\"codex\",\"gh\"],\"current_seq\":17,\"counts\":{\"bots\":2,\"open_tickets\":3,\"active_workers\":1,\"active_terminals\":0,\"pending_approvals\":1}}"
+    let info = parse_machine_info(raw)?
+    assert info.daemon_version == "0.1.0"
+    assert info.protocol_version == 1u32
+    assert info.machine_name == "mac.home"
+    assert info.os == "macos"
+    assert info.arch == "arm64"
+    assert info.detected_clis == ["claude", "codex", "gh"]
+    assert info.current_seq == 17u64
+    assert info.counts.bots == 2u64
+    assert info.counts.open_tickets == 3u64
+    assert info.counts.active_workers == 1u64
+    assert info.counts.active_terminals == 0u64
+    assert info.counts.pending_approvals == 1u64
+}
+
+test "HostRegistry tracks since_seq replay across disconnect and blocks local removal" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess, std.sys.SystemFs } {
+        let reg = HostRegistry.new()
+        defer HostRegistry.close(move reg)
+
+        reg.register(default_local_machine("/tmp/forjar-missing-local.sock"))?
+        reg.register(MachineConfig {
+            machine_id: "vm-1",
+            name: "VM 1",
+            kind: "ssh",
+            ssh_target: "alice@vm-1.local",
+            remote_sock: "/home/alice/.forjar-bots/daemon.sock",
+            local_sock: "/tmp/forjar-missing-vm1.sock",
+            remote_bin: "~/.forjar-bots/bin/forjar-botsd",
+        })?
+
+        let bad_kind = match try reg.register(MachineConfig {
+            machine_id: "vm-badkind",
+            name: "Bad",
+            kind: "telnet",
+            ssh_target: "alice@vm-1.local",
+        }) {
+            .Err(MachineError.InvalidTarget { .. }) => true
+            _ => false
+        }
+        assert bad_kind
+
+        reg.record_seq("vm-1", 12u64)
+        reg.record_seq("vm-1", 9u64)
+        assert reg.reconnect_since_seq("vm-1") == 12u64
+
+        reg.mark_offline("vm-1", "2026-12-30T16:10:00Z")
+        assert reg.reconnect_since_seq("vm-1") == 12u64
+        if reg.index_of("vm-1") is .Some(ix) {
+            assert reg.hosts[ix].status == .Offline
+            assert reg.hosts[ix].offline_since == .Some("2026-12-30T16:10:00Z")
+        } else {
+            assert false
+        }
+
+        let rpc_offline = match try reg.route_rpc("vm-1", protocol.METHOD_SYSTEM_PING, "{}") {
+            .Err(HostError.Offline { .. }) => true
+            _ => false
+        }
+        assert rpc_offline
+
+        let cannot_rm_local = match try reg.remove(LOCAL_MACHINE_ID) {
+            .Err(MachineError.CannotRemoveLocal) => true
+            _ => false
+        }
+        assert cannot_rm_local
+
+        reg.remove("vm-1")?
+        assert reg.index_of("vm-1") is .None
+    }
+}
+
+test "SshTunnelLink supervisor terminates mock process cleanly with zero orphans and removes socket" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-bots-ssh-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let script = "$dir/fake-ssh.sh"
+        let sock = "$dir/remote-test.sock"
+
+        // Write harmless mock ssh executable that sleeps 30s (never touches network).
+        write_private_atomic(script, "#!/bin/sh\nexec sleep 30\n")?
+        let chmod_cmd = std.sys.command("chmod")
+        std.sys.arg(mut chmod_cmd, "700")
+        std.sys.arg(mut chmod_cmd, script)
+        let _ = std.sys.Process.run(chmod_cmd)?
+
+        // Create a dummy regular file at sock path; cleanup_stale_socket must NOT delete non-sockets.
+        write_private_atomic(sock, "not-a-socket")?
+        assert !cleanup_stale_socket(sock)
+        assert std.sys.Fs.exists(sock)?
+
+        // Create a real dead Unix socket + symlink to it: symlink must NOT be deleted, real dead socket MUST be deleted.
+        let sock_tmp = std.r#test.TempDir.new_in("/tmp", "fb-")?
+        defer std.r#test.TempDir.close_quiet(move sock_tmp)
+        let dead_sock = "${sock_tmp.path()}/d.sock"
+        let dead_link = "${sock_tmp.path()}/l.sock"
+        let lfd = std.sys.Unix.listen(dead_sock, 1)?
+        std.sys.Net.close_quiet(move lfd)
+        let _ = std.r#test.try_make_file_link(dead_link, dead_sock)?
+        assert !cleanup_stale_socket(dead_link)
+        assert std.sys.Fs.lstat(dead_link)?.kind == .Symlink
+        assert cleanup_stale_socket(dead_sock)
+        assert !std.sys.Fs.exists(dead_sock)?
+        std.sys.Fs.remove(dead_link)?
+
+        let cfg = MachineConfig {
+            machine_id: "vm-test",
+            name: "Mock VM",
+            kind: "ssh",
+            ssh_target: "tester@vm-test.local",
+            remote_sock: "/home/tester/.forjar-bots/daemon.sock",
+            local_sock: sock.clone(),
+            remote_bin: "~/.forjar-bots/bin/forjar-botsd",
+        }
+        let link = SshTunnelLink.with_program(cfg, script)
+        defer SshTunnelLink.close(move link)
+
+        let pid = link.start_tunnel()?
+        assert pid > 0u32
+        assert link.status() == .Connecting
+        assert link.is_tunnel_alive()
+
+        link.stop()
+        assert link.child_pid == 0u32
+        assert link.status() == .Disconnected
+        assert !std.sys.Fs.exists(sock)?
+
+        // Confirm OS reports PID is dead (kill -0 returns nonzero).
+        let probe = std.sys.command("kill")
+        std.sys.arg(mut probe, "-0")
+        std.sys.arg(mut probe, "$pid")
+        let dead = try {
+            let _ = std.sys.Process.run(probe)?
+            false
+        } catch {
+            std.sys.Nonzero { .. } => true
+            std.sys.IoError { .. } => true
+        }
+        assert dead
+
+        // Regression: failed connect_machine_with_timeout kills spawned stub ssh (both when socket exists & fails handshake, and on timeout).
+        let reg = HostRegistry.new()
+        defer HostRegistry.close(move reg)
+        let sock2 = "$dir/fail-connect.sock"
+        let cfg2 = MachineConfig {
+            machine_id: "vm-fail",
+            name: "Fail VM",
+            kind: "ssh",
+            ssh_target: "tester@vm-fail.local",
+            remote_sock: "/home/tester/.forjar-bots/daemon.sock",
+            local_sock: sock2.clone(),
+            remote_bin: "~/.forjar-bots/bin/forjar-botsd",
+        }
+        let sl2 = SshTunnelLink.with_program(cfg2, script)
+        reg.hosts.push(ManagedHost {
+            config: cfg2,
+            status: .Offline,
+            transport: .Ssh { link: move sl2 },
+        })
+        let failed_timeout = match try reg.connect_machine_with_timeout("vm-fail", "test-client", 60u64) {
+            .Err(HostError.Offline { .. }) => true
+            _ => false
+        }
+        assert failed_timeout
+        assert reg.hosts[0].status == .Offline
+        match reg.hosts[0].transport {
+            .Ssh { link: ref_sl } => { assert ref_sl.child_pid == 0u32 }
+            .Local { .. } => { assert false }
+        }
+
+        // Case 2: socket path exists (non-socket file) so wait succeeds and connect_forwarded fails -> must kill stub ssh.
+        write_private_atomic(sock2, "dummy")?
+        let failed_connect = match try reg.connect_machine_with_timeout("vm-fail", "test-client", 60u64) {
+            .Err(HostError.Offline { .. }) => true
+            _ => false
+        }
+        assert failed_connect
+        assert reg.hosts[0].status == .Offline
+        assert !std.sys.Fs.exists(sock2)?
+        match reg.hosts[0].transport {
+            .Ssh { link: ref_sl2 } => { assert ref_sl2.child_pid == 0u32 }
+            .Local { .. } => { assert false }
+        }
+    }
+}

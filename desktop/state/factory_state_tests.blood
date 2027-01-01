@@ -1,0 +1,198 @@
+namespace desktop.state
+
+priv fn staged_ticket_state() -> AppState {
+    let s = AppState.new()
+    s.apply_ticket_detail("local", protocol.TicketDetailDto {
+        ticket: protocol.TicketDto { ticket_id: "t-st", number: 7u64, bot_id: "bot-1", chat_id: "chat-st", title: "Staged work" },
+        prs: [],
+        comments: [],
+        workers: [],
+        history: [],
+        stages: [
+            protocol.TicketStageDto { stage_id: "st-review", ticket_id: "t-st", ordinal: 2u64, name: "Review" },
+            protocol.TicketStageDto { stage_id: "st-plan", ticket_id: "t-st", ordinal: 0u64, name: "Plan", status: "passed", outcome_reason: "ok" },
+            protocol.TicketStageDto { stage_id: "st-build", ticket_id: "t-st", ordinal: 1u64, name: "Build" },
+        ],
+    })
+    s
+}
+
+priv fn stages_of(s: AppState, ticket_id: str) -> Vec<TicketStageItem> {
+    let .Some(tix) = s.ticket_index(ticket_id) else { return [] }
+    s.board.tickets[tix].stages.clone()
+}
+
+test "worker profile events upsert update delete and filter per bot" {
+    let s = AppState.new()
+    s.upsert_bot(BotItem { bot_id: "bot-1", machine_id: "local", name: "Forge", permission: "ask" })
+    s.upsert_bot(BotItem { bot_id: "bot-2", machine_id: "local", name: "Atlas", permission: "full" })
+
+    let p1 = protocol.WorkerProfileDto {
+        profile_id: "prof-impl",
+        bot_id: "bot-1",
+        name: "Implementer",
+        role_prompt: "Build cleanly",
+        engine: "codex",
+        model: "gpt-5-codex",
+        effort: "medium",
+        permission: "full",
+        skill_refs_json: "[\"testing\"]",
+        revision: 1u64,
+    }
+    s.apply_event_for_machine("local", protocol.EventEnvelope {
+        seq: 1u64,
+        event_type: protocol.EVENT_WORKER_PROFILE_CREATED,
+        entity_id: "prof-impl",
+        occurred_on: "2026-12-31T14:00:00Z",
+        payload_json: std.json.encode(p1),
+    })
+
+    let p2 = protocol.WorkerProfileDto {
+        profile_id: "prof-rev",
+        bot_id: "bot-2",
+        name: "Reviewer",
+        engine: "claude",
+        model: "sonnet",
+        effort: "high",
+        permission: "ask",
+        skill_refs_json: "[\"blind-review\"]",
+        revision: 1u64,
+    }
+    s.apply_event_for_machine("local", protocol.EventEnvelope {
+        seq: 2u64,
+        event_type: protocol.EVENT_WORKER_PROFILE_CREATED,
+        entity_id: "prof-rev",
+        occurred_on: "2026-12-31T14:01:00Z",
+        payload_json: std.json.encode(p2),
+    })
+
+    assert s.worker_profiles_for_bot("bot-1").len() == 1u64
+    assert s.worker_profiles_for_bot("bot-2").len() == 1u64
+    assert s.worker_profiles_for_bot("bot-1")[0].skill_refs == ["testing"]
+
+    // Effective permission clamps Full profile down to Ask on an Ask bot.
+    let (eff_w, eff_l, clamped) = effective_worker_permission_meta("ask", "full")
+    assert eff_w == "ask" && eff_l == "Ask" && clamped
+    let (eff_w2, eff_l2, clamped2) = effective_worker_permission_meta("full", "full")
+    assert eff_w2 == "full" && eff_l2 == "Full" && !clamped2
+    let (eff_w3, eff_l3, clamped3) = effective_worker_permission_meta("full", "ask")
+    assert eff_w3 == "ask" && eff_l3 == "Ask" && !clamped3
+
+    // Update event replaces profile fields and bumps revision.
+    let p1_upd = protocol.WorkerProfileDto {
+        profile_id: "prof-impl",
+        bot_id: "bot-1",
+        name: "Senior Implementer",
+        engine: "codex",
+        model: "gpt-5-codex",
+        effort: "high",
+        permission: "ask",
+        skill_refs_json: "[\"testing\",\"ui\"]",
+        revision: 2u64,
+    }
+    s.apply_event_for_machine("local", protocol.EventEnvelope {
+        seq: 3u64,
+        event_type: protocol.EVENT_WORKER_PROFILE_UPDATED,
+        entity_id: "prof-impl",
+        occurred_on: "2026-12-31T14:02:00Z",
+        payload_json: std.json.encode(p1_upd),
+    })
+    let after_upd = s.worker_profiles_for_bot("bot-1")
+    assert after_upd.len() == 1u64
+    assert after_upd[0].name == "Senior Implementer"
+    assert after_upd[0].revision == 2u64
+    assert after_upd[0].effort == "high"
+    assert after_upd[0].skill_refs == ["testing", "ui"]
+
+    // Delete event removes profile from bot-1 without touching bot-2.
+    s.apply_event_for_machine("local", protocol.EventEnvelope {
+        seq: 4u64,
+        event_type: protocol.EVENT_WORKER_PROFILE_DELETED,
+        entity_id: "prof-impl",
+        occurred_on: "2026-12-31T14:03:00Z",
+        payload_json: "{\"profile_id\":\"prof-impl\",\"bot_id\":\"bot-1\",\"revision\":2}",
+    })
+    assert s.worker_profiles_for_bot("bot-1").is_empty()
+    assert s.worker_profiles_for_bot("bot-2").len() == 1u64
+}
+
+test "ticket detail hydrates stages in ordinal order and the chat summary names the next pending one" {
+    let s = staged_ticket_state()
+    let stages = stages_of(s, "t-st")
+    assert stages.len() == 3u64
+    assert stages[0].name == "Plan" && stages[1].name == "Build" && stages[2].name == "Review"
+    assert ticket_stage_summary(stages) == "Stages 1/3 · Build (Pending)"
+    let none: Vec<TicketStageItem> = []
+    assert ticket_stage_summary(none) == ""
+}
+
+test "a stage event updates status, summary and outcome reason and redraws the open chat" {
+    let s = staged_ticket_state()
+    s.chat.active_chat_id = .Some("chat-st")
+    let chat_rev = s.chat.rev
+    s.apply_event(protocol.EventEnvelope {
+        seq: 1u64,
+        event_type: protocol.EVENT_TICKET_STAGE_UPDATED,
+        entity_id: "t-st",
+        occurred_on: "2026-12-31T10:00:00Z",
+        payload_json: std.json.encode(protocol.TicketStageDto {
+            stage_id: "st-build", ticket_id: "t-st", ordinal: 1u64, name: "Build", status: "failed",
+            summary: "Tests fail.", outcome_reason: "execution_failed", revision: 2u64,
+        }),
+    })
+    let stages = stages_of(s, "t-st")
+    assert stages[1].status == "failed" && stages[1].summary == "Tests fail." && stages[1].revision == 2u64
+    assert ticket_stage_outcome_label(stages[1].outcome_reason) == "Execution failed"
+    assert ticket_stage_summary(stages) == "Stages 1/3 · Build (Failed)"
+    assert s.chat.rev > chat_rev
+}
+
+test "reconfiguring stages clears the stage card and drops the selection only for the ticket on screen" {
+    let s = staged_ticket_state()
+    s.open_ticket("t-st")
+    s.toggle_selected_stage("st-build")
+    s.apply_ticket_detail("local", protocol.TicketDetailDto {
+        ticket: protocol.TicketDto { ticket_id: "t-other", number: 8u64, bot_id: "bot-1", chat_id: "chat-st", title: "Legacy" },
+        prs: [],
+        comments: [],
+        workers: [],
+        history: [],
+    })
+    assert s.board.selected_stage_id == .Some("st-build")
+    s.apply_event(protocol.EventEnvelope {
+        seq: 2u64,
+        event_type: protocol.EVENT_TICKET_STAGES_CONFIGURED,
+        entity_id: "t-st",
+        occurred_on: "2026-12-31T10:00:00Z",
+        payload_json: std.json.encode(protocol.TicketStagesResult { ticket_id: "t-st" }),
+    })
+    assert stages_of(s, "t-st").is_empty()
+    assert s.board.selected_stage_id.is_none()
+}
+
+test "retry is offered after a setback and skip only while a stage has no verdict" {
+    assert ticket_stage_can_retry("failed") && ticket_stage_can_retry("needs_you") && ticket_stage_can_retry("skipped")
+    assert !ticket_stage_can_retry("pending") && !ticket_stage_can_retry("active") && !ticket_stage_can_retry("passed")
+    assert ticket_stage_can_skip("pending") && ticket_stage_can_skip("active") && ticket_stage_can_skip("needs_you")
+    assert !ticket_stage_can_skip("failed") && !ticket_stage_can_skip("passed") && !ticket_stage_can_skip("skipped")
+}
+
+test "retrying a template apply reuses its ids and a new name or template mints new ones" {
+    let s = AppState.new()
+    s.avatar_draft.name = "Factory"
+    let first = s.prepare_team_template_apply_params("local")
+    s.reset_team_template_draft()
+    s.avatar_draft.name = "Factory"
+    let retry = s.prepare_team_template_apply_params("local")
+    assert !first.request_id.is_empty() && !first.bot_id.is_empty() && first.profile_ids.len() == 2u64
+    assert retry.request_id == first.request_id && retry.bot_id == first.bot_id && retry.profile_ids == first.profile_ids
+
+    s.avatar_draft.name = "Factory Two"
+    let renamed = s.prepare_team_template_apply_params("local")
+    assert renamed.request_id != first.request_id && renamed.bot_id != first.bot_id
+
+    s.templates.selected_template_id = "full-factory"
+    let switched = s.prepare_team_template_apply_params("local")
+    assert switched.request_id != renamed.request_id && switched.bot_id != renamed.bot_id
+    assert switched.profile_ids.len() == 4u64
+}

@@ -1,0 +1,508 @@
+/// Multiline chat composer model with undo/redo, IME preedit cursor, selection, and key semantics
+/// (`Enter` send, `⌥Enter` newline/queue, `⇧Enter` newline, `Esc` interrupt active turn).
+namespace desktop.text
+
+pub const DRAFT_LINES: u64 = 8
+const MOST_UNDO: u64 = 200
+
+struct DraftSnapshot {
+    text: str
+    caret: u64
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Grain {
+    Character
+    Word
+    Line
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Asked {
+    Nothing
+    Send
+    Queue
+    Interrupt
+    Copy
+    Cut
+    Paste
+}
+
+@derive(Copy)
+struct Grip {
+    from: u64
+    to: u64
+    grain: Grain
+}
+
+pub struct Draft {
+    pub text: str = ""
+    pub caret: u64 = 0
+    pub anchor: u64 = 0
+    pub composing: str = ""
+    pub focused: bool = false
+    pub layout: TextLayout = TextLayout {}
+    pub top: u64 = 0
+    pub caret_row: u64 = 0
+    pub caret_x: f32 = 0.0
+    pub highlights: Vec<ui.Rect> = []
+    pub composing_areas: Vec<ui.Rect> = []
+    pub max_lines: u64 = DRAFT_LINES
+    priv width: f32 = 480.0
+    priv scroll_acc: f32 = 0.0
+    priv undone: Vec<DraftSnapshot> = []
+    priv done: Vec<DraftSnapshot> = []
+    priv typing: bool = false
+    priv grip: Option<Grip> = .None
+}
+
+pub fn Draft.new() -> Draft {
+    Draft {}
+}
+
+pub fn Draft.wrap_width(d: Draft) -> f32 {
+    d.width
+}
+
+pub fn Draft.is_dragging(d: Draft) -> bool {
+    d.grip is .Some(_)
+}
+
+pub fn Draft.from_offset(d: Draft) -> u64 {
+    std.num.min(d.caret, d.anchor)
+}
+
+pub fn Draft.to_offset(d: Draft) -> u64 {
+    std.num.max(d.caret, d.anchor)
+}
+
+pub fn Draft.selected(d: Draft) -> str {
+    "${d.text[d.from_offset()..d.to_offset()]}"
+}
+
+pub fn Draft.lines_in_sight(d: Draft) -> u64 {
+    let count = std.num.max(d.layout.lines.len(), 1)
+    let limit = std.num.max(d.max_lines, 1u64)
+    std.num.clamp(count, 1, limit)
+}
+
+priv fn Draft.shown(d: Draft) -> str {
+    "${d.text[0..d.caret]}${d.composing}${d.text[d.caret..d.text.len()]}"
+}
+
+pub fn Draft.arrange_in(mut d: Draft, width: f32, max_lines: u64) needs { Letters } {
+    d.max_lines = std.num.max(max_lines, 1u64)
+    d.width = std.num.max(width, 40.0)
+    d.layout = layout_verbatim(d.shown(), d.width)
+    let after = d.caret + d.composing.len()
+    d.composing_areas = areas(d.layout, d.caret, after)
+    d.highlights = if d.composing.is_empty() {
+        areas(d.layout, d.from_offset(), d.to_offset())
+    } else {
+        []
+    }
+    let (row, x) = caret_at(d.layout, after)
+    d.caret_row = row
+    d.caret_x = x
+    let prev_top = d.top
+    if row < d.top {
+        d.top = row
+    }
+    if row >= d.top + d.max_lines {
+        d.top = row + 1u64 - d.max_lines
+    }
+    let max_top = if d.layout.lines.len() > d.max_lines {
+        d.layout.lines.len() - d.max_lines
+    } else {
+        0u64
+    }
+    d.top = std.num.min(d.top, max_top)
+    if d.top != prev_top {
+        d.scroll_acc = 0.0
+    }
+}
+
+pub fn Draft.arrange(mut d: Draft, width: f32) needs { Letters } {
+    d.arrange_in(width, d.max_lines)
+}
+
+/// Scrolls the visible line window by `dy` logical points using the same sign convention as
+/// `ui.VList.scroll_by` (`dy > 0` scrolls down toward later lines, `dy < 0` scrolls up).
+/// Returns `false` when content does not overflow `max_lines` so the wheel passes to parent scroll.
+pub fn Draft.scroll_wheel(mut d: Draft, dy: f32, max_lines: u64) -> bool {
+    let limit = std.num.max(max_lines, 1u64)
+    let lines = d.layout.lines.len()
+    if lines <= limit {
+        d.scroll_acc = 0.0
+        return false
+    }
+    if !std.f32.is_finite(dy) || dy == 0.0 {
+        return true
+    }
+    let max_top = lines - limit
+    d.scroll_acc += dy
+    let delta_rows = (d.scroll_acc / LINE_H).to_i64()
+    if delta_rows != 0i64 {
+        d.scroll_acc -= delta_rows.to_f32() * LINE_H
+        let clamped = std.num.clamp<i64>(d.top.to_i64() + delta_rows, 0i64, max_top.to_i64()).to_u64()
+        if clamped == d.top {
+            d.scroll_acc = 0.0
+        } else {
+            d.top = clamped
+        }
+    }
+    true
+}
+
+priv fn Draft.refresh(mut d: Draft) needs { Letters } {
+    d.arrange(d.width)
+}
+
+priv fn Draft.remember(mut d: Draft) {
+    if d.done.len() >= MOST_UNDO {
+        d.done.drop_front(1)
+    }
+    d.done.push(DraftSnapshot { text: d.text.clone(), caret: d.caret })
+    d.undone = []
+}
+
+priv fn Draft.replace(mut d: Draft, text: str) {
+    let from = d.from_offset()
+    d.text = "${d.text[0..from]}$text${d.text[d.to_offset()..d.text.len()]}"
+    d.caret = from + text.len()
+    d.anchor = d.caret
+}
+
+pub fn draft_type_text(mut d: Draft, text: str) needs { Letters } {
+    d.type_text(text)
+}
+
+pub fn Draft.type_text(mut d: Draft, text: str) needs { Letters } {
+    d.composing = ""
+    let joins = d.typing && d.from_offset() == d.to_offset() && text != " "
+    if !joins {
+        d.remember()
+    }
+    d.replace(text)
+    d.typing = true
+    d.refresh()
+}
+
+pub fn Draft.insert(mut d: Draft, text: str) needs { Letters } {
+    d.composing = ""
+    d.remember()
+    d.replace(text.replace("\r\n", "\n").replace("\r", "\n"))
+    d.typing = false
+    d.refresh()
+}
+
+pub fn Draft.erase_selection(mut d: Draft) needs { Letters } {
+    if d.from_offset() == d.to_offset() {
+        return
+    }
+    d.composing = ""
+    d.remember()
+    d.replace("")
+    d.typing = false
+    d.refresh()
+}
+
+pub fn Draft.set_text(mut d: Draft, text: str) {
+    d.composing = ""
+    d.text = text.clone()
+    d.caret = d.text.len()
+    d.anchor = d.caret
+    d.layout = TextLayout {}
+    d.top = 0u64
+    d.caret_row = 0u64
+    d.caret_x = 0.0
+    d.highlights = []
+    d.composing_areas = []
+    d.scroll_acc = 0.0
+    d.typing = false
+    d.grip = .None
+    d.done = []
+    d.undone = []
+}
+
+/// IME preedit text displayed at the caret without modifying committed text.
+pub fn draft_compose(mut d: Draft, composing: str) needs { Letters } {
+    if !composing.is_empty() && d.from_offset() != d.to_offset() {
+        d.remember()
+        d.replace("")
+        d.typing = true
+    }
+    d.composing = composing.clone()
+    d.refresh()
+}
+
+pub fn Draft.clear(mut d: Draft) {
+    d = Draft { focused: d.focused, width: d.width, max_lines: d.max_lines }
+}
+
+priv fn Draft.swap_with(mut d: Draft, snapshot: DraftSnapshot) {
+    d.text = snapshot.text.clone()
+    d.caret = snapshot.caret
+    d.anchor = snapshot.caret
+    d.typing = false
+}
+
+pub fn draft_undo(mut d: Draft) needs { Letters } {
+    d.undo()
+}
+
+priv fn Draft.undo(mut d: Draft) needs { Letters } {
+    let before = d.done.pop() catch { std.NotFound { .. } => return }
+    d.undone.push(DraftSnapshot { text: d.text.clone(), caret: d.caret })
+    d.swap_with(before)
+    d.refresh()
+}
+
+pub fn draft_redo(mut d: Draft) needs { Letters } {
+    d.redo()
+}
+
+priv fn Draft.redo(mut d: Draft) needs { Letters } {
+    let after = d.undone.pop() catch { std.NotFound { .. } => return }
+    d.done.push(DraftSnapshot { text: d.text.clone(), caret: d.caret })
+    d.swap_with(after)
+    d.refresh()
+}
+
+@derive(Copy, std.Eq)
+enum Stride {
+    Character
+    Word
+    Line
+}
+
+priv fn stride_of(mods: ui.Mods) -> Stride {
+    if mods.cmd {
+        .Line
+    } else if mods.opt {
+        .Word
+    } else {
+        .Character
+    }
+}
+
+priv fn is_space(text: str, at: u64) -> bool {
+    let b = text.byte(at)
+    b == ' ' || b == '\n' || b == '\t'
+}
+
+priv fn Draft.line_end(d: Draft, row: u64) -> u64 {
+    if row >= d.layout.lines.len() {
+        return d.text.len()
+    }
+    let line = d.layout.lines[row]
+    let wraps = row + 1 < d.layout.lines.len() && d.layout.lines[row + 1].from == line.to
+    if wraps && line.to > line.from {
+        ui.prev_utf8_cluster(std.bytes.of_str(d.text), line.from, line.to)
+    } else {
+        line.to
+    }
+}
+
+priv fn Draft.before(d: Draft, stride: Stride) -> u64 {
+    let bytes = std.bytes.of_str(d.text)
+    match stride {
+        .Character => ui.prev_utf8_cluster(bytes, 0, d.caret)
+        .Line => if d.caret_row < d.layout.lines.len() {
+            std.num.min(d.layout.lines[d.caret_row].from, d.caret)
+        } else {
+            0
+        }
+        .Word => {
+            let at = d.caret
+            while at > 0 && is_space(d.text, at - 1) {
+                at -= 1
+            }
+            while at > 0 && !is_space(d.text, at - 1) {
+                at -= 1
+            }
+            at
+        }
+    }
+}
+
+priv fn Draft.after(d: Draft, stride: Stride) -> u64 {
+    let bytes = std.bytes.of_str(d.text)
+    match stride {
+        .Character => ui.next_utf8_cluster(bytes, d.caret, d.text.len())
+        .Line => d.line_end(d.caret_row)
+        .Word => {
+            let at = d.caret
+            while at < d.text.len() && is_space(d.text, at) {
+                at += 1
+            }
+            while at < d.text.len() && !is_space(d.text, at) {
+                at += 1
+            }
+            at
+        }
+    }
+}
+
+priv fn Draft.move_to(mut d: Draft, at: u64, extends: bool) {
+    d.caret = at
+    if !extends {
+        d.anchor = at
+    }
+    d.typing = false
+}
+
+priv fn Draft.sideways(mut d: Draft, forward: bool, mods: ui.Mods) {
+    let chosen = d.from_offset() != d.to_offset()
+    let stride = stride_of(mods)
+    if chosen && !mods.shift && stride == .Character {
+        d.move_to(if forward { d.to_offset() } else { d.from_offset() }, false)
+        return
+    }
+    d.move_to(if forward { d.after(stride) } else { d.before(stride) }, mods.shift)
+}
+
+priv fn Draft.place_on(d: Draft, row: u64, x: f32) -> u64 needs { Letters } {
+    if row >= d.layout.lines.len() {
+        return d.text.len()
+    }
+    std.num.min(line_offset_at(d.layout.lines[row], x), d.line_end(row))
+}
+
+priv fn Draft.vertically(mut d: Draft, down: bool, mods: ui.Mods) needs { Letters } {
+    if d.layout.lines.is_empty() {
+        return
+    }
+    let last = d.layout.lines.len() - 1
+    if mods.cmd || (down && d.caret_row == last) || (!down && d.caret_row == 0) {
+        d.move_to(if down { d.text.len() } else { 0 }, mods.shift)
+        return
+    }
+    let row = if down { d.caret_row + 1 } else { d.caret_row - 1 }
+    d.move_to(d.place_on(row, d.caret_x), mods.shift)
+}
+
+priv fn Draft.erase(mut d: Draft, forward: bool, mods: ui.Mods) {
+    if d.from_offset() == d.to_offset() {
+        d.anchor = if forward { d.after(stride_of(mods)) } else { d.before(stride_of(mods)) }
+    }
+    if d.from_offset() == d.to_offset() {
+        return
+    }
+    d.remember()
+    d.replace("")
+    d.typing = false
+}
+
+priv fn Draft.command(mut d: Draft, letter: u32, shift: bool) -> Asked needs { Letters } {
+    let lower = if letter >= 'A' && letter <= 'Z' { letter + 32u32 } else { letter }
+    match lower {
+        'a' => {
+            d.anchor = 0
+            d.caret = d.text.len()
+            .Nothing
+        }
+        'c' => .Copy
+        'x' => .Cut
+        'v' => .Paste
+        'z' => {
+            if shift {
+                draft_redo(mut d)
+            } else {
+                draft_undo(mut d)
+            }
+            .Nothing
+        }
+        _ => .Nothing
+    }
+}
+
+/// Processes a key press in the composer. While an IME composition is active, returns `.Nothing`.
+pub fn draft_key(mut d: Draft, key: ui.KeyIn, mods: ui.Mods) -> Asked needs { Letters } {
+    if !d.composing.is_empty() {
+        return .Nothing
+    }
+    if d.layout.lines.is_empty() {
+        d.refresh()
+    }
+    let asked: Asked = .Nothing
+    match key {
+        .Char { ch } => if mods.cmd {
+            asked = d.command(ch, mods.shift)
+        }
+        .Enter => {
+            if mods.shift {
+                d.insert("\n")
+            } else if mods.opt {
+                return .Queue
+            } else if !mods.cmd && !mods.ctrl {
+                return .Send
+            }
+        }
+        .Escape => return .Interrupt
+        .Space => d.type_text(" ")
+        .Backspace => d.erase(false, mods)
+        .Delete => d.erase(true, mods)
+        .Left => d.sideways(false, mods)
+        .Right => d.sideways(true, mods)
+        .Up => d.vertically(false, mods)
+        .Down => d.vertically(true, mods)
+        .Home => d.move_to(d.before(.Line), mods.shift)
+        .End => d.move_to(d.after(.Line), mods.shift)
+        _ => {}
+    }
+    d.refresh()
+    asked
+}
+
+fn Draft.under(d: Draft, x: f32, y: f32) -> u64 needs { Letters } {
+    if d.layout.lines.is_empty() {
+        return 0
+    }
+    let row = d.top + std.num.max(y / LINE_H, 0.0).to_u64()
+    d.place_on(std.num.min(row, d.layout.lines.len() - 1), x)
+}
+
+fn Draft.around(d: Draft, at: u64, grain: Grain) -> (u64, u64) {
+    match grain {
+        .Character => (at, at)
+        .Word => word_around(d.text, at)
+        .Line => line_around(d.layout, at)
+    }
+}
+
+pub fn Draft.press(mut d: Draft, x: f32, y: f32, grain: Grain, extends: bool) needs { Letters } {
+    if !d.composing.is_empty() || d.layout.lines.is_empty() {
+        return
+    }
+    let at = d.under(x, y)
+    if extends {
+        d.grip = .Some(Grip { from: d.anchor, to: d.anchor, grain: .Character })
+        d.move_to(at, true)
+    } else {
+        let (from, to) = d.around(at, grain)
+        d.grip = .Some(Grip { from, to, grain })
+        d.move_to(from, false)
+        d.move_to(to, true)
+    }
+    d.refresh()
+}
+
+pub fn Draft.drag(mut d: Draft, x: f32, y: f32) needs { Letters } {
+    let .Some(grip) = d.grip else { return }
+    let inside = std.num.clamp(y, -1.0, d.lines_in_sight().to_f32() * LINE_H)
+    let at = if inside < 0.0 && d.top > 0 {
+        d.place_on(d.top - 1, x)
+    } else {
+        d.under(x, inside)
+    }
+    let (from, to) = d.around(at, grip.grain)
+    d.anchor = if from < grip.from { grip.to } else { grip.from }
+    d.caret = if from < grip.from { from } else { std.num.max(to, grip.to) }
+    d.typing = false
+    d.refresh()
+}
+
+pub fn Draft.release(mut d: Draft) {
+    d.grip = .None
+}

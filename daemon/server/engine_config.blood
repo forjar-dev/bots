@@ -1,0 +1,402 @@
+/// Shared bot/worker engine config prep: connectors, skills, MCP setup, `config_revision`, working dir, and degradation notices.
+namespace daemon.server
+
+fn engine_display_name(engine_id: str) -> str {
+    match engine_id.trim() {
+        "codex" => "Codex"
+        "agy" => "Antigravity"
+        "opencode" => "OpenCode"
+        "cursor-agent" => "Cursor Agent"
+        "copilot" => "Copilot"
+        "claude" => "Claude"
+        _ => engine_id.trim()
+    }
+}
+
+fn cleanup_engine_temp_paths(mcp_config_path: str, opencode_config_dir: str) needs { std.sys.Fs } {
+    if !mcp_config_path.is_empty() {
+        let _ = daemon.storage.remove_quiet(mcp_config_path)
+    }
+    if !opencode_config_dir.is_empty() {
+        let _ = daemon.storage.remove_tree_quiet(opencode_config_dir)
+    }
+}
+
+fn write_engine_mcp_config(
+    paths: daemon.storage.Paths,
+    key_tag: str,
+    spec: daemon.skills.McpConfigSpec,
+) -> str needs { std.sys.Fs } {
+    let path = "${paths.run_dir()}/mcp-$key_tag.json"
+    let json = daemon.skills.build_mcp_config_json(spec)
+    let _ = try {
+        daemon.storage.write_private_atomic(path, json)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    path
+}
+
+struct RevisionInput {
+    engine: str
+    model: str
+    effort: str
+    permission: str
+    cwd: str
+    instructions: str
+    connectors_fingerprint: str = ""
+}
+
+@overflow(wrap)
+fn compute_config_revision(inp: RevisionInput) -> str {
+    let h: u64 = 14695981039346656037u64
+    let bytes = std.bytes.of_str(inp.instructions)
+    for b in bytes {
+        h = (h ^ b.to_u64()).wrapping_mul(1099511628211u64)
+    }
+    "$h|${inp.engine}|${inp.model}|${inp.effort}|${inp.permission}|${inp.cwd}|${inp.connectors_fingerprint}"
+}
+
+fn revision_without_instructions(revision: str) -> str {
+    let parts = std.text.split(revision, "|")
+    std.text.join([parts[i].clone() for i in 1..parts.len()], "|")
+}
+
+/// An instructions change alone waits for the running turn (a `MEMORY.md` write must not kill it);
+/// anything else, such as a revoked connector, reloads at once.
+fn needs_reload(running: str, desired: str, turn_active: bool) -> bool {
+    if running.is_empty() || running == desired {
+        return false
+    }
+    !turn_active || revision_without_instructions(running) != revision_without_instructions(desired)
+}
+
+fn ensure_opencode_agents_md(paths: daemon.storage.Paths, key_tag: str, instructions: str) -> str needs { std.sys.Fs } {
+    let dir = "${paths.run_dir()}/opencode-$key_tag"
+    let _ = try {
+        daemon.storage.make_private_dir(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => return ""
+    }
+    let target = "$dir/AGENTS.md"
+    let _ = try {
+        daemon.storage.write_private_atomic(target, instructions)?
+        true
+    } catch {
+        std.sys.IoError { .. } => return ""
+    }
+    dir
+}
+
+fn append_secret_env(base_pairs: [(str, str)], secret_env: [(str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (k, v) in base_pairs {
+        out.push((k.clone(), v.clone()))
+    }
+    for (k, v) in secret_env {
+        if !daemon.skills.is_forbidden_env_ref_name(k) {
+            out.push((k.clone(), v.clone()))
+        }
+    }
+    out
+}
+
+fn expand_tilde_path(path: str) -> str needs { std.sys.Env } {
+    let trimmed = path.trim()
+    if trimmed == "~" {
+        return (std.sys.Env.var("HOME") ?? "").trim()
+    }
+    if trimmed.starts_with("~/") {
+        let home = (std.sys.Env.var("HOME") ?? "").trim()
+        if !home.is_empty() {
+            let rest = trimmed[2..trimmed.len()]
+            return if home.ends_with("/") { "$home$rest" } else { "$home/$rest" }
+        }
+    }
+    trimmed
+}
+
+fn is_existing_dir(path: str) -> bool needs { std.sys.Fs } {
+    let trimmed = path.trim()
+    if trimmed.is_empty() || !trimmed.starts_with("/") || trimmed.contains("\0") {
+        return false
+    }
+    let st = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(trimmed))?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    st.kind is .Dir
+}
+
+fn is_safe_worker_worktree(paths: daemon.storage.Paths, worktree_path: str) -> bool needs { std.sys.Fs } {
+    let wt = worktree_path.trim()
+    if wt.is_empty() {
+        return false
+    }
+    !daemon.workers.has_symlink_from_root(paths.root, wt)
+        && daemon.workers.is_path_strictly_inside(daemon.workers.worktrees_dir(paths), wt)
+        && is_existing_dir(wt)
+}
+
+/// Resolves a valid absolute working directory for a bot (expanding `~/`), never treating sidebar labels like `"Personal"` as filesystem paths.
+pub fn resolve_bot_working_dir(bot: daemon.bots.Bot) -> str needs { std.sys.Fs, std.sys.Env } {
+    let folder_exp = expand_tilde_path(bot.folder)
+    if is_existing_dir(folder_exp) {
+        return folder_exp
+    }
+    let projects = std.json.decode<Vec<str>>(bot.projects_json) catch {
+        std.json.Bad { .. } => []
+    }
+    for p in projects {
+        let p_exp = expand_tilde_path(p)
+        if is_existing_dir(p_exp) {
+            return p_exp
+        }
+    }
+    let folders = std.json.decode<Vec<str>>(bot.folders_json) catch {
+        std.json.Bad { .. } => []
+    }
+    for f in folders {
+        let f_exp = expand_tilde_path(f)
+        if is_existing_dir(f_exp) {
+            return f_exp
+        }
+    }
+    let home = bot.home_dir.trim()
+    if !home.is_empty() && !is_existing_dir(home) {
+        let _ = try {
+            daemon.storage.make_private_dir(home)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+    home
+}
+
+struct HarnessPrepSpec {
+    engine: str
+    key_tag: str
+    bot_id: str
+    chat_id: str = ""
+    worker_id: str = ""
+    role: str
+    daemon_exe: str
+    sock: str
+    effective_path: str
+    system_prompt: str
+    skills_prompt: str
+    skill_warnings: Vec<str> = []
+}
+
+struct PreparedEngineHarness {
+    mcp_config_path: str
+    mcp_servers_json: str
+    codex_mcp_flags: Vec<str>
+    opencode_config_dir: str
+    extra_env: Vec<(str, str)>
+    warnings: Vec<str>
+}
+
+/// Shared connector/secret/MCP/OpenCode harness preparation for both chat bots and workers.
+/// Surfaces concise diagnostic warnings when connectors, secrets, or approved skills degrade.
+fn prepare_engine_harness(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    spec: HarnessPrepSpec,
+) -> PreparedEngineHarness needs { std.sys.Fs } {
+    let conn_load = daemon.skills.load_connectors_for_engine(mut db, paths, spec.bot_id)
+    let warnings: Vec<str> = []
+    for w in spec.skill_warnings {
+        warnings.push(w.clone())
+    }
+    for w in conn_load.warnings {
+        warnings.push(w.clone())
+    }
+    let is_codex = daemon.engines.engine_kind_of(spec.engine) == .Some(.Codex)
+    let is_claude = daemon.engines.engine_kind_of(spec.engine) == .Some(.Claude)
+    let codex_mcp_flags = if is_codex {
+        daemon.skills.build_codex_mcp_flags(conn_load.connectors, conn_load.resolved_env)
+    } else {
+        []
+    }
+    let mcp_spec = daemon.skills.McpConfigSpec {
+        daemon_exe: spec.daemon_exe.clone(),
+        sock: spec.sock.clone(),
+        bot_id: spec.bot_id.clone(),
+        chat_id: spec.chat_id.clone(),
+        worker_id: spec.worker_id.clone(),
+        role: spec.role.clone(),
+        connectors: conn_load.connectors,
+        resolved_env: conn_load.resolved_env.clone(),
+    }
+    let mcp_config_path = if is_claude {
+        write_engine_mcp_config(paths, spec.key_tag, mcp_spec)
+    } else {
+        ""
+    }
+    let mcp_servers_json = daemon.skills.build_acp_mcp_servers_json(mcp_spec)
+    let opencode_config_dir = if spec.engine == "opencode" {
+        ensure_opencode_agents_md(
+            paths,
+            spec.key_tag,
+            daemon.engines.combine_system_prompt(spec.system_prompt, spec.skills_prompt),
+        )
+    } else {
+        ""
+    }
+    let base_env: Vec<(str, str)> = [
+        ("PATH", spec.effective_path.clone()),
+        ("FORJAR_SOCK", spec.sock.clone()),
+        ("FORJAR_BOT_ID", spec.bot_id.clone()),
+        ("FORJAR_ROLE", spec.role.clone()),
+    ]
+    if !spec.chat_id.is_empty() {
+        base_env.push(("FORJAR_CHAT_ID", spec.chat_id.clone()))
+    }
+    if !spec.worker_id.is_empty() {
+        base_env.push(("FORJAR_WORKER_ID", spec.worker_id.clone()))
+    }
+    let extra_env = append_secret_env(base_env.view_of(), conn_load.resolved_env.view_of())
+    PreparedEngineHarness {
+        mcp_config_path,
+        mcp_servers_json,
+        codex_mcp_flags,
+        opencode_config_dir,
+        extra_env,
+        warnings,
+    }
+}
+
+struct WorkerPromptPrep {
+    system_prompt: str
+    skills_prompt: str
+    skill_warnings: Vec<str>
+    fail_reason: Option<str> = .None
+}
+
+fn compute_effective_worker_permission(bot_permission: str, worker_effective_permission: str) -> str {
+    let eff = if !worker_effective_permission.trim().is_empty() {
+        worker_effective_permission.trim()
+    } else {
+        daemon.workers.effective_worker_permission(bot_permission, .None)
+    }
+    daemon.workers.effective_worker_permission(bot_permission, .Some(eff))
+}
+
+fn load_worker_profile_role_and_skills(
+    mut db: bsqlite.Database,
+    worker: daemon.workers.Worker,
+) -> (str, Vec<str>, Option<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let role_prompt = ""
+    let raw_skill_refs = ""
+    let snap = worker.profile_snapshot_json.trim()
+    if !snap.is_empty() {
+        role_prompt = extract_json_str(snap, "role_prompt") ?? ""
+        raw_skill_refs = extract_json_str(snap, "skill_refs_json") ?? ""
+    } else if !worker.profile_id.trim().is_empty() {
+        let profile_opt: Option<daemon.workers.WorkerProfile> = try {
+            .Some(daemon.workers.get_worker_profile(mut db, worker.profile_id.trim())?)
+        } catch {
+            daemon.workers.WorkerProfileNotFoundError { .. } => .None
+            err => fail err
+        }
+        if profile_opt is .Some(p) {
+            role_prompt = p.role_prompt
+            raw_skill_refs = p.skill_refs_json
+        }
+    }
+    let trimmed_refs = raw_skill_refs.trim()
+    if trimmed_refs.is_empty() || trimmed_refs == "[]" {
+        return (role_prompt, [], .None)
+    }
+    let parsed = try {
+        daemon.workers.parse_and_validate_skill_refs(trimmed_refs)?
+    } catch {
+        daemon.workers.InvalidWorkerInputError { reason } => {
+            return (role_prompt, [], .Some("Worker profile skill_refs_json invalid: $reason"))
+        }
+    }
+    (role_prompt, parsed, .None)
+}
+
+fn prepare_worker_prompt_and_skills(
+    mut db: bsqlite.Database,
+    bot: daemon.bots.Bot,
+    worker: daemon.workers.Worker,
+) -> WorkerPromptPrep needs { std.sys.Fs } fails { bsqlite.Error } {
+    let base_prompt = if worker.context_mode == "blind_review" {
+        daemon.bots.build_blind_review_prompt(daemon.bots.BlindReviewPrompt {
+            bot_name: bot.name.clone(),
+            worker_title: worker.title.clone(),
+            brief: worker.brief.clone(),
+            base_sha: worker.base_sha.clone(),
+            subject_sha: worker.subject_sha.clone(),
+        })
+    } else {
+        daemon.bots.build_worker_prompt(bot.name, worker.title, worker.brief)
+    }
+    let (role_prompt, required_skills, parse_err) = load_worker_profile_role_and_skills(mut db, worker)?
+    if parse_err is .Some(msg) {
+        return WorkerPromptPrep {
+            system_prompt: base_prompt,
+            skills_prompt: "",
+            skill_warnings: [msg.clone()],
+            fail_reason: .Some(msg),
+        }
+    }
+    let sys_prompt = if !role_prompt.trim().is_empty() {
+        "$base_prompt\n\n## Profile Role\n${role_prompt.trim()}"
+    } else {
+        base_prompt
+    }
+    let skills_load = if !required_skills.is_empty() {
+        daemon.skills.load_selected_approved_skills_prompt_checked(mut db, worker.bot_id, required_skills.view_of())
+    } else {
+        daemon.skills.load_approved_skills_prompt_checked(mut db, worker.bot_id)
+    }
+    if !required_skills.is_empty() && skills_load.missing_or_invalid {
+        let diag = if !skills_load.warnings.is_empty() {
+            "Required profile skill unavailable: ${std.text.join(skills_load.warnings, " ")}"
+        } else {
+            "Required profile skill is missing, unapproved, or tampered."
+        }
+        return WorkerPromptPrep {
+            system_prompt: sys_prompt,
+            skills_prompt: "",
+            skill_warnings: skills_load.warnings,
+            fail_reason: .Some(diag),
+        }
+    }
+    WorkerPromptPrep {
+        system_prompt: sys_prompt,
+        skills_prompt: skills_load.prompt,
+        skill_warnings: skills_load.warnings,
+        fail_reason: .None,
+    }
+}
+
+/// Emits a contextual `SystemNotice` in `chat_id` when degraded harness warnings change,
+/// avoiding duplicate notices on unchanged consecutive turns.
+fn emit_harness_warnings_if_changed(
+    mut state: ServerState,
+    mut db: bsqlite.Database,
+    chat_id: str,
+    warnings: Vec<str>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if warnings.is_empty() {
+        let _ = state.harness_warning_sig.remove(chat_id)
+        return
+    }
+    let combined = std.text.join(warnings, " ")
+    let sig = daemon.storage.sha256_hex(combined)
+    if state.harness_warning_sig.get_view(chat_id) == .Some(sig) {
+        return
+    }
+    state.harness_warning_sig.insert(chat_id.clone(), sig)
+    daemon.storage.append_log(state.paths, "harness degraded chat=$chat_id: $combined")
+    emit_system_notice(mut state, mut db, chat_id, combined)?
+}

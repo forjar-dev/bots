@@ -1,0 +1,502 @@
+namespace desktop.state
+
+/// Hydrates full ticket detail (PRs, comments, linked workers) from a `ticket.get` RPC response.
+pub fn AppState.apply_ticket_detail(mut s: AppState, machine_id: str, detail: protocol.TicketDetailDto) {
+    let tid = detail.ticket.ticket_id.clone()
+    upsert_ticket_from_dto_for_machine(mut s, machine_id, detail.ticket, "", false)
+    if s.ticket_index_for_machine(machine_id, tid) is .Some(tix) {
+        let prs: Vec<TicketPrItem> = []
+        for pr in detail.prs {
+            prs.push(TicketPrItem {
+                repo: pr.repo.clone(),
+                number: pr.number,
+                title: pr.title.clone(),
+                worker_id: pr.worker_id.clone(),
+                merged: pr.merged,
+                created_at: pr.created_at.clone(),
+            })
+        }
+        let comments: Vec<TicketCommentItem> = []
+        for c in detail.comments {
+            comments.push(TicketCommentItem {
+                comment_id: c.comment_id.clone(),
+                ticket_id: tid.clone(),
+                author_kind: c.author_kind.clone(),
+                author_name: c.author_name.clone(),
+                body: c.body.clone(),
+                created_at: c.created_at.clone(),
+            })
+        }
+        s.board.tickets[tix].prs = prs
+        s.board.tickets[tix].comments = comments
+        s.board.tickets[tix].stages = ticket_stages_from_dtos(detail.stages)
+        s.board.tickets[tix].stages_loaded = true
+        s.drop_stale_stage_selection(tid)
+        if !detail.stages.is_empty() {
+            s.chat.rev += 1u64
+        }
+    }
+    for w in detail.workers {
+        upsert_worker_from_dto_for_machine(mut s, machine_id, w, w.status, w.archived, "", "")
+    }
+    s.board.rev += 1
+}
+
+/// Strictly normalizes ticket status wire values to `'todo'|'working'|'waiting'|'needs_you'|'closed'`.
+pub fn normalize_ticket_status_wire(raw: str) -> str {
+    match raw.trim().lower() {
+        "working" | "in_progress" | "active" => "working"
+        "waiting" | "blocked" => "waiting"
+        "needs_you" | "needs you" | "needs_approval" => "needs_you"
+        "closed" | "done" => "closed"
+        _ => "todo"
+    }
+}
+
+/// Strictly normalizes ticket priority wire values to `'none'|'high'|'medium'|'low'`.
+pub fn normalize_ticket_priority_wire(raw: str) -> str {
+    match raw.trim().lower() {
+        "high" => "high"
+        "medium" | "med" => "medium"
+        "low" => "low"
+        _ => "none"
+    }
+}
+
+/// Strictly normalizes worker status wire values to lowercase.
+pub fn normalize_worker_status_wire(raw: str) -> str {
+    match raw.trim().lower() {
+        "starting" => "starting"
+        "working" | "running" => "working"
+        "waiting" => "waiting"
+        "needs_you" | "needs you" => "needs_you"
+        "done" | "completed" => "done"
+        "failed" | "error" => "failed"
+        "stopped" | "cancelled" => "stopped"
+        "sleeping" | "slept" | "idle" => "sleeping"
+        "archived" => "archived"
+        _ => "working"
+    }
+}
+
+pub fn AppState.ticket_index(s: AppState, ticket_id: str) -> Option<u64> {
+    for i in 0..s.board.tickets.len() {
+        if s.board.tickets[i].ticket_id == ticket_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn AppState.ticket_index_for_machine(s: AppState, machine_id: str, ticket_id: str) -> Option<u64> {
+    for i in 0..s.board.tickets.len() {
+        if s.board.tickets[i].machine_id == machine_id && s.board.tickets[i].ticket_id == ticket_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn AppState.ticket_machine_id(s: AppState, ticket_id: str) -> str {
+    match s.ticket_index(ticket_id) {
+        .Some(ix) => s.board.tickets[ix].machine_id.clone()
+        .None => s.active_bot_machine_id()
+    }
+}
+
+pub fn AppState.worker_index(s: AppState, worker_id: str) -> Option<u64> {
+    for i in 0..s.board.workers.len() {
+        if s.board.workers[i].worker_id == worker_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn AppState.worker_index_for_machine(s: AppState, machine_id: str, worker_id: str) -> Option<u64> {
+    for i in 0..s.board.workers.len() {
+        if s.board.workers[i].machine_id == machine_id && s.board.workers[i].worker_id == worker_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn AppState.worker_machine_id(s: AppState, worker_id: str) -> str {
+    match s.worker_index(worker_id) {
+        .Some(ix) => s.board.workers[ix].machine_id.clone()
+        .None => s.active_bot_machine_id()
+    }
+}
+
+pub fn AppState.upsert_ticket(mut s: AppState, move ticket: TicketItem) {
+    let norm_status = normalize_ticket_status_wire(ticket.status)
+    let norm_prio = normalize_ticket_priority_wire(ticket.priority)
+    ticket.status = norm_status
+    ticket.priority = norm_prio
+    if s.ticket_index_for_machine(ticket.machine_id, ticket.ticket_id) is .Some(ix) {
+        s.board.tickets[ix] = move ticket
+    } else {
+        s.board.tickets.push(move ticket)
+    }
+    s.board.ticket_count = s.board.tickets.len()
+    s.board.rev += 1
+}
+
+pub fn AppState.upsert_worker(mut s: AppState, move worker: WorkerItem) {
+    let bid = worker.bot_id.clone()
+    worker.status = normalize_worker_status_wire(worker.status)
+    if s.worker_index_for_machine(worker.machine_id, worker.worker_id) is .Some(ix) {
+        s.board.workers[ix] = move worker
+    } else {
+        s.board.workers.push(move worker)
+    }
+    if !bid.is_empty() {
+        s.recompute_bot_live_status(bid)
+    }
+    s.board.rev += 1
+    s.sidebar.rev += 1
+}
+
+pub fn AppState.workers_for_chat(s: AppState, chat_id: str) -> Vec<WorkerItem> {
+    let out: Vec<WorkerItem> = []
+    for w in s.board.workers {
+        if w.chat_id == chat_id {
+            out.push(w.clone())
+        }
+    }
+    out
+}
+
+pub fn AppState.workers_for_ticket(s: AppState, ticket_id: str) -> Vec<WorkerItem> {
+    let out: Vec<WorkerItem> = []
+    for w in s.board.workers {
+        if w.ticket_id == .Some(ticket_id.clone()) {
+            out.push(w.clone())
+        }
+    }
+    out
+}
+
+pub fn AppState.active_ticket_for_chat(s: AppState, chat_id: str) -> Option<TicketItem> {
+    let best: Option<TicketItem> = .None
+    for t in s.board.tickets {
+        if t.chat_id == chat_id && t.status != "closed" {
+            return .Some(t.clone())
+        }
+        if t.chat_id == chat_id && best is .None {
+            best = .Some(t.clone())
+        }
+    }
+    best
+}
+
+pub fn AppState.tickets_for_bot(s: AppState, bot_id: str) -> Vec<TicketItem> {
+    let out: Vec<TicketItem> = []
+    for t in s.board.tickets {
+        if t.bot_id == bot_id {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+pub fn AppState.ticket_matches_filters(s: AppState, t: TicketItem) -> bool {
+    if s.sidebar.machine_filter is .Some(mid) {
+        if t.machine_id != mid {
+            return false
+        }
+    }
+    if s.board.bot_filter is .Some(bid) {
+        if t.bot_id != bid {
+            return false
+        }
+    }
+    match s.board.filter_tab {
+        .All => {}
+        .Active => {
+            if t.status != "working" && t.status != "waiting" && t.status != "needs_you" {
+                return false
+            }
+        }
+        .ToDo => {
+            if t.status != "todo" {
+                return false
+            }
+        }
+    }
+    let q = s.board.search_query.trim().lower()
+    if !q.is_empty() {
+        let key_l = t.key().lower()
+        let title_l = t.title.lower()
+        let proj_l = t.project.lower()
+        if !key_l.contains(q) && !title_l.contains(q) && !proj_l.contains(q) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn AppState.filtered_tickets(s: AppState) -> Vec<TicketItem> {
+    let out: Vec<TicketItem> = []
+    for t in s.board.tickets {
+        if s.ticket_matches_filters(t) {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+pub fn AppState.board_tab_counts(s: AppState) -> (u64, u64, u64) {
+    let all_n: u64 = 0u64
+    let active_n: u64 = 0u64
+    let todo_n: u64 = 0u64
+    for t in s.board.tickets {
+        if s.sidebar.machine_filter is .Some(mid) {
+            if t.machine_id != mid {
+                continue
+            }
+        }
+        if s.board.bot_filter is .Some(bid) {
+            if t.bot_id != bid {
+                continue
+            }
+        }
+        all_n += 1u64
+        if t.status == "working" || t.status == "waiting" || t.status == "needs_you" {
+            active_n += 1u64
+        } else if t.status == "todo" {
+            todo_n += 1u64
+        }
+    }
+    (all_n, active_n, todo_n)
+}
+
+/// Minimum board content width required before auto-folding the `Closed` column to a 52 pt rail.
+pub const BOARD_AUTO_FOLD_CLOSED_W: f32 = 1160.0
+
+pub fn AppState.board_avail_w(s: AppState) -> f32 {
+    let side_w: f32 = if s.sidebar.collapsed { 8.0 } else { 280.0 }
+    std.num.max<f32>(s.window_w - side_w - 48.0, 480.0)
+}
+
+pub fn AppState.toggle_board_col_collapsed(mut s: AppState, status_wire: str) {
+    let norm = normalize_ticket_status_wire(status_wire)
+    let is_auto_folded = norm == "closed" && s.board_avail_w() < BOARD_AUTO_FOLD_CLOSED_W && !s.board.expanded_cols.contains(norm)
+    if s.board.collapsed_cols.contains(norm) {
+        let _ = s.board.collapsed_cols.remove(norm)
+        let _ = s.board.expanded_cols.insert(norm)
+    } else if is_auto_folded {
+        let _ = s.board.expanded_cols.insert(norm)
+    } else {
+        let _ = s.board.expanded_cols.remove(norm)
+        let _ = s.board.collapsed_cols.insert(norm)
+    }
+    s.board.rev += 1
+}
+
+pub fn AppState.is_board_col_folded(s: AppState, status_wire: str, col_count: u64) -> bool {
+    let norm = normalize_ticket_status_wire(status_wire)
+    if col_count == 0u64 || s.board.collapsed_cols.contains(norm) {
+        return true
+    }
+    norm == "closed" && s.board_avail_w() < BOARD_AUTO_FOLD_CLOSED_W && !s.board.expanded_cols.contains(norm)
+}
+
+pub fn AppState.open_ticket(mut s: AppState, ticket_id: str) {
+    s.board.selected_ticket_id = .Some(ticket_id.clone())
+    s.board.selected_stage_id = .None
+    s.board.ticket_options_open = false
+    s.board.comment_draft = ""
+    s.active_view = .Ticket
+    s.active_modal = .None
+    s.board.rev += 1
+    let now_ns = std.perf.now_ns()
+    let linked_approvals = s.pending_approvals_for_ticket(ticket_id)
+    for item in linked_approvals {
+        guard_observe_visible(mut s.guards, item.approval_id, now_ns)
+        if item.kind != "question" && !awaits_knowledge_diff(item.knowledge) {
+            guard_init_payload(mut s.guards, item.approval_id, estimate_payload_height(item.command), COMPACT_PREVIEW_H)
+        }
+    }
+}
+
+pub fn AppState.open_worker(mut s: AppState, worker_id: str) {
+    s.board.selected_worker_id = .Some(worker_id.clone())
+    s.board.worker_reply_draft = ""
+    s.active_view = .Worker
+    s.active_modal = .None
+    s.board.rev += 1
+}
+
+pub fn AppState.observe_inbox_approvals_at(mut s: AppState, now_ns: u64) {
+    for item in s.inbox.needs_you {
+        guard_observe_visible(mut s.guards, item.approval_id, now_ns)
+        if item.kind != "question" && !awaits_knowledge_diff(item.knowledge) {
+            guard_init_payload(mut s.guards, item.approval_id, estimate_payload_height(item.command), COMPACT_PREVIEW_H)
+        }
+    }
+}
+
+pub fn AppState.toggle_inbox_at(mut s: AppState, now_ns: u64) {
+    s.inbox.open = !s.inbox.open
+    if s.chat.attach_menu_open {
+        s.chat.attach_menu_open = false
+        s.chat.rev += 1
+    }
+    if s.inbox.open {
+        s.observe_inbox_approvals_at(now_ns)
+    }
+    s.inbox.rev += 1
+}
+
+/// Resolves an approval's linked ticket id, falling back to its worker's `ticket_id` when missing.
+pub fn AppState.approval_ticket_id(s: AppState, apr: InboxApprovalItem) -> Option<str> {
+    if apr.ticket_id is .Some(tid) && !tid.is_empty() {
+        return .Some(tid.clone())
+    }
+    if apr.worker_id is .Some(wid) {
+        if s.worker_index(wid) is .Some(wix) {
+            return s.board.workers[wix].ticket_id.clone()
+        }
+    }
+    .None
+}
+
+pub fn AppState.push_inbox_approval_at(mut s: AppState, move item: InboxApprovalItem, now_ns: u64) {
+    let item_bot_id = item.bot_id.clone()
+    let tid = s.approval_ticket_id(item)
+    if awaits_knowledge_diff(item.knowledge) {
+        guard_forget_payload(mut s.guards, item.approval_id)
+    }
+    s.sync_content_lock(item.approval_id, item.knowledge)
+    for i in 0..s.inbox.needs_you.len() {
+        if s.inbox.needs_you[i].approval_id == item.approval_id {
+            s.inbox.needs_you[i] = move item
+            s.inbox.needs_you_count = s.inbox.needs_you.len()
+            s.sync_inbox_odometer()
+            if !item_bot_id.is_empty() {
+                s.recompute_bot_live_status(item_bot_id)
+            }
+            if tid is .Some(t_id) {
+                if s.ticket_index(t_id) is .Some(tix) {
+                    if s.board.tickets[tix].status != "closed" && s.board.tickets[tix].status != "needs_you" {
+                        s.board.tickets[tix].status = "needs_you"
+                        s.board.rev += 1
+                    }
+                }
+            }
+            s.inbox.rev += 1
+            return
+        }
+    }
+    let aid = item.approval_id.clone()
+    let is_perm = item.kind != "question" && !awaits_knowledge_diff(item.knowledge)
+    let cmd = item.command.clone()
+    s.inbox.needs_you.push(move item)
+    s.inbox.needs_you_count = s.inbox.needs_you.len()
+    s.sync_inbox_odometer()
+    s.inbox.rev += 1
+    guard_observe_visible(mut s.guards, aid, now_ns)
+    if is_perm {
+        guard_init_payload(mut s.guards, aid, estimate_payload_height(cmd), COMPACT_PREVIEW_H)
+    }
+    if !item_bot_id.is_empty() {
+        s.recompute_bot_live_status(item_bot_id)
+    }
+    if tid is .Some(t_id) {
+        if s.ticket_index(t_id) is .Some(tix) {
+            if s.board.tickets[tix].status != "closed" && s.board.tickets[tix].status != "needs_you" {
+                s.board.tickets[tix].status = "needs_you"
+                s.board.rev += 1
+            }
+        }
+    }
+}
+
+pub fn AppState.push_inbox_update(mut s: AppState, move item: InboxUpdateItem) {
+    s.inbox.updates.push(move item)
+    s.inbox.updates_count = s.inbox.updates.len()
+    s.inbox.rev += 1
+}
+
+pub fn AppState.pending_approvals_for_ticket(s: AppState, ticket_id: str) -> Vec<InboxApprovalItem> {
+    let out: Vec<InboxApprovalItem> = []
+    let worker_ids: Vec<str> = []
+    for w in s.board.workers {
+        if w.ticket_id == .Some(ticket_id.clone()) {
+            worker_ids.push(w.worker_id.clone())
+        }
+    }
+    for item in s.inbox.needs_you {
+        let matched = item.ticket_id == .Some(ticket_id.clone())
+        if !matched {
+            if item.worker_id is .Some(wid) {
+                if worker_ids.contains(wid) {
+                    matched = true
+                }
+            }
+        }
+        if matched {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+pub fn AppState.pending_approval_for_ticket(s: AppState, ticket_id: str) -> Option<InboxApprovalItem> {
+    let all = s.pending_approvals_for_ticket(ticket_id)
+    if !all.is_empty() {
+        return .Some(all[0].clone())
+    }
+    .None
+}
+
+/// Derives a concrete human-readable reason for a ticket's `Waiting` / `Needs you` state.
+pub fn AppState.ticket_waiting_reason(s: AppState, ticket: TicketItem) -> str {
+    let pending = s.pending_approvals_for_ticket(ticket.ticket_id)
+    if !pending.is_empty() {
+        return "Needs your approval"
+    }
+    for pr in ticket.prs {
+        if !pr.merged {
+            let num_tok = "\"number\":${pr.number}"
+            let watched = for w in s.automations.wakes {
+                if w.enabled && normalize_wake_kind_wire(w.kind) == "pr_watch" {
+                    if w.ticket_id == .Some(ticket.ticket_id.clone()) || w.config_json.contains(num_tok) {
+                        break true
+                    }
+                }
+            } else {
+                false
+            }
+            if watched {
+                return "Waiting for CI on #${pr.number}"
+            }
+            return "Waiting on PR #${pr.number}"
+        }
+    }
+    let workers = s.workers_for_ticket(ticket.ticket_id)
+    let running_n: u64 = 0u64
+    let done_n: u64 = 0u64
+    for w in workers {
+        let ws = normalize_worker_status_wire(w.status)
+        if ws == "working" || ws == "starting" {
+            running_n += 1u64
+        } else if ws == "done" && !w.archived {
+            done_n += 1u64
+        }
+    }
+    let total_n = workers.filter { w => !w.archived }.len()
+    if running_n > 0u64 {
+        return "$running_n of $total_n running"
+    }
+    if total_n > 0u64 && done_n == total_n {
+        if done_n == 1u64 {
+            return "1 worker done · Waiting"
+        }
+        return "$done_n workers done · Waiting"
+    }
+    "Waiting"
+}
+

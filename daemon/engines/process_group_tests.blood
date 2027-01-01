@@ -1,0 +1,60 @@
+/// Signalling a process group must reach that group and nothing else.
+///
+/// Without `--`, procps `kill` (Ubuntu 24.04) reads `-19999` as pid `-1`: every process of the user.
+/// These tests record the command instead of running it, so a regression cannot signal anything.
+namespace daemon.engines
+
+/// Records every `kill` command line. `ps` reports group 19999 as alive, so callers escalate.
+layer RecordedKills(move sent: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "kill" {
+            let line = std.text.join(cmd.args, " ")
+            std.sync.Shared.with_mutex<Vec<str>, ()>(sent, |mut lines: Vec<str>| lines.push(line.clone()))
+        }
+        let table = if cmd.program == "ps" { "19999 S\n" } else { "" }
+        std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: table, stderr: "" }
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+
+    fn pid() -> u32 {
+        1
+    }
+
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+
+    fn ignore_sigpipe() {
+        ()
+    }
+
+    fn exit(code: u8) {
+        let _ = code
+        ()
+    }
+}
+
+test "interrupting or stopping an engine signals only its own process group" {
+    let sent = std.sync.Shared.new_mutex(Vec.new<str>())
+    provide { RecordedKills(sent.share()) } {
+        send_pgid_signal(19999u32, "-INT")
+    }
+    let lines = std.sync.Shared.with_mutex<Vec<str>, str>(sent, |mut l: Vec<str>| std.text.join(l, "\n"))
+    std.sync.Shared.release_mutex(move sent)
+    assert lines == "-INT -- -19999"
+}
+
+test "confirming a process group exited kills only that group" {
+    let sent = std.sync.Shared.new_mutex(Vec.new<str>())
+    provide { RecordedKills(sent.share()), std.sys.Clock.Live } {
+        assert !daemon.workers.confirm_process_group_exited(19999u64)
+    }
+    let first = std.sync.Shared.with_mutex<Vec<str>, str>(sent, |mut l: Vec<str>| l[0].clone())
+    std.sync.Shared.release_mutex(move sent)
+    assert first == "-KILL -- -19999"
+}

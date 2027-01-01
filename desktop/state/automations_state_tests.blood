@@ -1,0 +1,155 @@
+namespace desktop.state
+
+test "wake human formatting cron wrap error routing PR linked update and prefs persistence" {
+    let s = AppState.new()
+    assert normalize_wake_config_input("cron", "0 9 * * *") == "{\"expr\":\"0 9 * * *\"}"
+    assert format_wake_trigger("cron", "{\"expr\":\"0 9 * * 1-5\"}") == "Weekdays at 09:00 UTC"
+    assert format_wake_trigger("pr_watch", "{\"repo\":\"acme/app\",\"number\":42}") == "PR acme/app#42"
+    assert !format_wake_trigger("cron", "{\"expr\":\"15 8 * * *\"}").contains("{")
+
+    s.upsert_wake(WakeItem { wake_id: "wk-1", bot_id: "b-1", name: "Watch", status: "needs_approval", enabled: false })
+    assert s.toggle_wake("wk-1") is .None
+    assert !s.automations.error_banner.is_empty()
+    assert s.chat.error_banner is .None
+
+    s.toggle_app_cli("codex")
+    assert s.settings.prefs_dirty
+    assert !s.settings.enabled_clis.contains("codex")
+    assert s.add_saved_project("/tmp/repo")
+    assert s.remove_saved_project("/tmp/repo")
+    assert !s.settings.projects.contains("/tmp/repo")
+
+    s.upsert_ticket(TicketItem { ticket_id: "tk-1", bot_id: "b-1", title: "PR", prs: [TicketPrItem { repo: "acme/app", number: 7u64, merged: false }] })
+    s.pr_proof = .Some(PrProofSheet { ticket_id: "tk-1", repo: "acme/app", number: 7u64, merged: false, head_sha: "abc123" })
+    s.apply_event_for_machine("local", protocol.EventEnvelope {
+        seq: 1u64,
+        event_type: protocol.EVENT_TICKET_PR_LINKED,
+        entity_id: "tk-1",
+        occurred_on: "2026-12-30T19:00:00Z",
+        payload_json: "{\"ticket_id\":\"tk-1\",\"repo\":\"acme/app\",\"number\":7,\"title\":\"Fix\",\"merged\":true}",
+    })
+    match s.pr_proof {
+        .Some(sh) => assert sh.merged && sh.state == "merged"
+        .None => assert false
+    }
+}
+
+test "automation counts tally failed and needs-you wakes, including needs_approval and auth_required" {
+    let s = AppState.new()
+    s.upsert_wake(WakeItem { wake_id: "w1", name: "Ok", enabled: true, status: "active" })
+    s.upsert_wake(WakeItem { wake_id: "w2", name: "Failing", enabled: true, status: "failed" })
+    s.upsert_wake(WakeItem { wake_id: "w3", name: "Manual", enabled: true, status: "needs_you" })
+    s.upsert_wake(WakeItem { wake_id: "w4", name: "Pending", enabled: false, status: "needs_approval" })
+    s.upsert_wake(WakeItem { wake_id: "w5", name: "Auth", enabled: true, status: "auth_required" })
+
+    let (enabled_n, total_n, failing_n, needs_n) = s.automations_counts()
+    assert enabled_n == 4u64
+    assert total_n == 5u64
+    assert failing_n == 1u64
+    assert needs_n == 3u64
+}
+
+test "wake run history lists and upserts newest first, and takes the failed count from the daemon" {
+    let s = make_connected_state()
+    s.upsert_wake(WakeItem { wake_id: "w1", bot_id: "b1", name: "Nightly", failed_7d_count: 1, last_success_at: "2027-01-01T09:00:00Z" })
+    let params = std.json.encode(protocol.ListWakeRunsParams { wake_id: "w1" })
+    s.apply_wake_run_list("local", params, std.json.encode(protocol.WakeRunListResult { runs: [
+        protocol.WakeRunDto { run_id: "r1", wake_id: "w1", occurrence_key: "a", status: "succeeded", started_at: "2027-01-01T09:00:00Z" },
+        protocol.WakeRunDto { run_id: "r2", wake_id: "w1", occurrence_key: "b", status: "running", started_at: "2027-01-02T09:00:00Z" },
+    ] }))
+    let runs = s.wake_runs_for("local", "w1")
+    assert runs.len() == 2u64 && runs[0].run_id == "r2"
+
+    let failed = "{\"run_id\":\"r2\",\"wake_id\":\"w1\",\"occurrence_key\":\"b\",\"status\":\"failed\",\"started_at\":\"2027-01-02T09:00:00Z\",\"failure_reason\":\"boom\",\"failed_7d_count\":2,\"last_success_at\":\"2027-01-01T09:00:00Z\"}"
+    s.apply_event_for_machine_at("local", domain_event(1u64, protocol.EVENT_WAKE_RUN_UPDATED, "w1", failed), 1u64)
+    s.apply_event_for_machine_at("local", domain_event(2u64, protocol.EVENT_WAKE_RUN_UPDATED, "w1", failed), 1u64)
+    assert s.automations.wakes[0].failed_7d_count == 2
+    assert s.wake_runs_for("local", "w1").len() == 2u64
+    assert s.wake_runs_for("local", "w1")[0].failure_reason == "boom"
+
+    let ok = "{\"run_id\":\"r3\",\"wake_id\":\"w1\",\"occurrence_key\":\"c\",\"status\":\"succeeded\",\"started_at\":\"2027-01-03T09:00:00Z\",\"finished_at\":\"2027-01-03T09:01:00Z\",\"failed_7d_count\":2,\"last_success_at\":\"2027-01-03T09:01:00Z\"}"
+    s.apply_event_for_machine_at("local", domain_event(3u64, protocol.EVENT_WAKE_RUN_UPDATED, "w1", ok), 1u64)
+    assert s.automations.wakes[0].last_success_at == "2027-01-03T09:01:00Z"
+
+    s.apply_wake_run_list("local", params, "[]")
+    assert s.wake_runs_for("local", "w1").is_empty()
+}
+
+test "Failed 7 days sums each wake's count under the machine filter and survives payloads without run stats" {
+    let s = make_connected_state()
+    let first = std.json.encode(protocol.WakeDto { wake_id: "w1", bot_id: "b1", name: "A", kind: "cron", status: "active", enabled: true, failed_7d_count: 3, last_success_at: "2027-01-01T09:00:00Z" })
+    s.apply_event_for_machine_at("local", domain_event(1u64, protocol.EVENT_WAKE_CREATED, "w1", first), 1u64)
+    s.upsert_wake(WakeItem { wake_id: "w2", machine_id: "vm", name: "B", status: "active", failed_7d_count: 2 })
+    assert s.automations_failed_7d() == 5u64
+    s.sidebar.machine_filter = .Some("vm")
+    assert s.automations_failed_7d() == 2u64
+    s.sidebar.machine_filter = .None
+
+    let bare = "{\"wake_id\":\"w1\",\"bot_id\":\"b1\",\"name\":\"A\",\"kind\":\"cron\",\"status\":\"active\",\"enabled\":true}"
+    s.apply_event_for_machine_at("local", domain_event(2u64, protocol.EVENT_WAKE_UPDATED, "w1", bare), 1u64)
+    s.apply_event_for_machine_at("local", domain_event(3u64, protocol.EVENT_WAKE_FIRED, "w1", "{\"wake_id\":\"w1\",\"last_event\":\"scheduled\"}"), 1u64)
+    let ix = s.wake_index("w1") ?? 99u64
+    assert s.automations.wakes[ix].failed_7d_count == 3
+    assert s.automations.wakes[ix].last_success_at == "2027-01-01T09:00:00Z"
+    assert s.automations_failed_7d() == 5u64
+}
+
+test "wake health is never Healthy without evidence of success" {
+    let wake = WakeItem { wake_id: "w1", name: "A", kind: "cron", enabled: true, status: "active" }
+    let none = WakeHealthFacts {}
+    assert classify_wake_health(wake, none) == .NeverRan
+    assert classify_wake_health(wake, WakeHealthFacts { offline: true, latest_outcome: "succeeded", has_runs: true }) == .Offline
+    assert classify_wake_health(WakeItem { wake_id: "w1", enabled: false, status: "failed" }, none) == .Paused
+    assert classify_wake_health(WakeItem { wake_id: "w1", enabled: true, status: "auth_required" }, none) == .Failed
+    assert classify_wake_health(wake, WakeHealthFacts { latest_outcome: "failed", has_runs: true }) == .Failed
+    assert classify_wake_health(wake, WakeHealthFacts { latest_outcome: "uncertain", has_runs: true }) == .Uncertain
+    assert classify_wake_health(wake, WakeHealthFacts { latest_outcome: "succeeded", has_runs: true }) == .Healthy
+    // Only a running or skipped run so far.
+    assert classify_wake_health(wake, WakeHealthFacts { has_runs: true }) == .Uncertain
+    let fired = WakeItem { wake_id: "w1", kind: "cron", enabled: true, status: "active", last_event: "scheduled" }
+    assert classify_wake_health(fired, none) == .Uncertain
+    let watcher = WakeItem { wake_id: "w1", kind: "pr_watch", enabled: true, status: "active", last_event: "checks" }
+    assert classify_wake_health(watcher, none) == .Uncertain
+    assert classify_wake_health(WakeItem { wake_id: "w1", enabled: true, status: "active", failed_7d_count: 2 }, none) == .Failed
+}
+
+test "run stats sent by the daemon replace the known ones, zeros included" {
+    let s = make_connected_state()
+    let failing = std.json.encode(protocol.WakeDto { wake_id: "w1", bot_id: "b1", name: "A", kind: "cron", status: "active", enabled: true, failed_7d_count: 3, last_success_at: "2027-01-01T09:00:00Z" })
+    s.apply_event_for_machine_at("local", domain_event(1u64, protocol.EVENT_WAKE_CREATED, "w1", failing), 1u64)
+
+    let aged_out = std.json.encode(protocol.WakeDto { wake_id: "w1", bot_id: "b1", name: "A", kind: "cron", status: "active", enabled: true })
+    s.apply_event_for_machine_at("local", domain_event(2u64, protocol.EVENT_WAKE_UPDATED, "w1", aged_out), 1u64)
+    assert s.automations.wakes[0].failed_7d_count == 0 && s.automations.wakes[0].last_success_at == ""
+
+    s.apply_event_for_machine_at("local", domain_event(3u64, protocol.EVENT_WAKE_UPDATED, "w1", failing), 1u64)
+    let fired = "{\"wake_id\":\"w1\",\"last_event\":\"scheduled\",\"failed_7d_count\":0,\"last_success_at\":\"\"}"
+    s.apply_event_for_machine_at("local", domain_event(4u64, protocol.EVENT_WAKE_FIRED, "w1", fired), 1u64)
+    assert s.automations.wakes[0].failed_7d_count == 0 && s.automations.wakes[0].last_success_at == ""
+}
+
+test "snapshot, live and reconnect replay leave the same Failed 7 days count and the new next run" {
+    let s = make_connected_state()
+    let wake = protocol.WakeDto { wake_id: "w1", bot_id: "b1", name: "Nightly", kind: "cron", status: "active", enabled: true, next_run_at: .Some("2027-01-05T10:00:00Z"), failed_7d_count: 1 }
+    s.apply_snapshot("local", protocol.Snapshot {
+        current_seq: 10u64,
+        bots_json: "[]",
+        chats_json: "[]",
+        tickets_json: "[]",
+        workers_json: "[]",
+        approvals_json: "[]",
+        wakes_json: "[${std.json.encode(wake)}]",
+        terminals_json: "[]",
+    }, 1u64)
+    assert s.automations.wakes[0].failed_7d_count == 1
+
+    let fired = "{\"wake_id\":\"w1\",\"last_event\":\"scheduled\",\"failed_7d_count\":1,\"last_success_at\":\"\",\"next_run_at\":\"2027-01-05T11:00:00Z\"}"
+    let failed = "{\"run_id\":\"r1\",\"wake_id\":\"w1\",\"occurrence_key\":\"a\",\"status\":\"failed\",\"started_at\":\"2027-01-05T10:00:00Z\",\"failed_7d_count\":1,\"last_success_at\":\"\"}"
+    // Live, then the same events again as a replay would send them after a reconnect.
+    for seq in [11u64, 13u64] {
+        s.apply_event_for_machine_at("local", domain_event(seq, protocol.EVENT_WAKE_FIRED, "w1", fired), 1u64)
+        s.apply_event_for_machine_at("local", domain_event(seq + 1u64, protocol.EVENT_WAKE_RUN_UPDATED, "w1", failed), 1u64)
+        assert s.automations.wakes[0].failed_7d_count == 1
+        assert s.automations.wakes[0].next_run_at == "2027-01-05T11:00:00Z"
+    }
+}

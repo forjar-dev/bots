@@ -1,0 +1,53 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  scripts:
+    name: scripts and docs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Shell syntax
+        # One file per `sh -n`: extra arguments would be passed to the first script, not checked.
+        run: |
+          for f in scripts/*.sh scripts/check; do
+            sh -n "$f"
+          done
+
+      - name: ShellCheck
+        run: shellcheck -s sh scripts/*.sh scripts/check
+
+      - name: Version, changelog and doc drift
+        run: ./scripts/check --drift-only
+
+  linux:
+    name: linux daemon
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-blood
+      - run: ./scripts/check --daemon-only
+
+  macos:
+    name: macos full gate
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-blood
+      - run: ./scripts/check

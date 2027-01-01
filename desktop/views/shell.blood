@@ -1,0 +1,1755 @@
+namespace desktop.views
+
+pub const TOPBAR_H: f32 = 42.0
+pub const LIGHTS_CLEAR_LEFT: f32 = 76.0
+pub const TOGGLE_SIZE: f32 = 28.0
+pub const FRAME_INSET: f32 = 8.0
+pub const COLLAPSED_BAR_LEFT_PAD: f32 = 108.0
+
+pub enum ComposerEvent {
+    Text { text: str }
+    Composing { text: str, caret: u64 }
+    Key { key: ui.KeyIn, mods: ui.Mods }
+    Press { x: f32, y: f32, clicks: u32, shift: bool }
+    Drag { x: f32, y: f32 }
+    Release
+    Wheel { dy: f32 }
+    Focus { focused: bool }
+}
+
+pub enum Msg {
+    ToggleSidebar
+    ToggleRightPanel
+    ToggleTheme
+    SetThemeMode { mode: desktop.theme.ThemeMode }
+    ToggleInbox
+    SetInboxTab { tab: desktop.state.InboxTab }
+    ToggleMachineMenu
+    SetMachineFilter { machine_id: Option<str> }
+    DismissErrorBanner
+    CheckMachine { machine_id: str }
+    DeployMachine { machine_id: str }
+    SshReconnectTick
+    RemoveMachine { machine_id: str }
+    PreviewDeployDaemon { machine_id: str }
+    SetAddMachineName { value: str }
+    SetAddMachineTarget { value: str }
+    SetAddMachineRemoteSock { value: str }
+    SubmitAddMachine
+    SelectHome
+    SelectStorybook
+    ToggleAddProjectMenu
+    PickAddProjectFolder
+    AddProjectOnHost
+    ToggleHomeBotPicker
+    SelectHomeBot { bot_id: str }
+    SetHomeDraft { value: str }
+    HomeDraftInput { event: ComposerEvent, rect: ui.Rect }
+    UseHomeStarter { text: str }
+    SubmitHomePrompt
+    HomeFieldMove { x: f32, y: f32 }
+    HomeFieldLeave
+    RefreshEngineCatalogs
+    CatalogProbeTick
+    AddSavedProjectChip { bot_id: str, path: str }
+    SetTicketProjectChip { path: str }
+    CloseContextMenus
+    OpenCommandPalette
+    OpenCreateBot
+    OpenEditAvatar { bot_id: str }
+    SetAvatarColor { color: desktop.theme.AnvilColor }
+    SetAvatarEngine { engine: str }
+    SetAvatarPermission { permission: str }
+    SetAvatarName { value: str }
+    SetAvatarRole { value: str }
+    SetAvatarInstructions { value: str }
+    SubmitAvatarModal
+    CloseModal
+    SelectBot { bot_id: str }
+    ToggleBotExpanded { bot_id: str }
+    OpenBotMenu { bot_id: str }
+    ToggleBotPaused { bot_id: str }
+    OpenDeleteBot { bot_id: str }
+    ConfirmDeleteBot { bot_id: str }
+    ToggleBotPinned { bot_id: str }
+    NewChat { bot_id: str }
+    SelectChatId { chat_id: str }
+    OpenChatMenu { chat_id: str }
+    OpenRenameChat { chat_id: str }
+    SetRenameDraft { value: str }
+    SubmitRenameChat { chat_id: str }
+    OpenDeleteChat { chat_id: str }
+    ConfirmDeleteChat { chat_id: str }
+    OpenActiveBotSettings { tab: desktop.state.BotSettingsTab }
+    SetBotSettingsTab { bot_id: str, tab: desktop.state.BotSettingsTab }
+    ToggleActiveBotPermission
+    SetBotPermission { bot_id: str, permission: str }
+    ToggleModelMenu
+    SetActiveBotModel { model: str, effort: str }
+    ToggleAttachMenu
+    AttachFilePicker
+    RemoveChatAttachment { path: str }
+    SendStarterPrompt { text: str }
+    CopyText { text: str, toast: str }
+    CopyChatSelection
+    ClearChatSelection
+    StartBlockSelection { block_id: str, block_ix: u64, offset: u64 }
+    SelectBlockRange { block_id: str, block_ix: u64, from_offset: u64, to_offset: u64 }
+    ShiftExtendSelection { block_id: str, block_ix: u64, offset: u64 }
+    ExtendBlockSelection { block_id: str, block_ix: u64, offset: u64 }
+    EndBlockSelection
+    OpenExternalUrl { url: str }
+    ChatScrollWheel { dy: f32 }
+    ComposerInput { event: ComposerEvent, rect: ui.Rect }
+    DismissToast { id: u64 }
+    ToastTick
+    SetChatDraft { value: str }
+    SendChat
+    InterruptChat
+    ScrollToBottom
+    LoadOlderMessages
+    ToggleBlockExpanded { block_id: str }
+    ToggleWorkCluster { cluster_id: str }
+    ToggleToolGroup { group_id: str }
+    ToggleChatTicketExpanded { ticket_id: str }
+    ToggleRightPanelClosedTickets
+    ToggleTicketArchivedWorkers
+    ToggleBotSettingsDropdown { key: str }
+    ExpandApproval { approval_id: str }
+    ScrollApprovalBottom { approval_id: str }
+    LoadFullKnowledgeDiff { approval_id: str }
+    SelectQuestionOption { approval_id: str, option: str }
+    SetQuestionTextDraft { approval_id: str, value: str }
+    ResolveApproval { approval_id: str, allow: bool }
+    SetAppSettingsSection { section: desktop.state.AppSettingsSection }
+    SelectChat
+    SelectBoard
+    SetBoardFilterTab { tab: desktop.state.BoardFilterTab }
+    SetBoardDisplayMode { mode: desktop.state.BoardDisplayMode }
+    SetBoardSearch { query: str }
+    ToggleBoardSearch
+    CycleBoardBotFilter
+    ToggleBoardCol { status: str }
+    OpenNewTicket
+    SetNewTicketTitle { value: str }
+    SetNewTicketBrief { value: str }
+    SetNewTicketProject { value: str }
+    SetNewTicketPriority { priority: str }
+    SubmitNewTicket { start_now: bool }
+    OpenTicket { ticket_id: str }
+    NavigateTicket { delta: i64 }
+    ToggleTicketOptions
+    StartTicket { ticket_id: str }
+    SetTicketPriority { ticket_id: str, priority: str }
+    SetTicketHistoryFilter { filter: desktop.state.TicketHistoryFilter }
+    SetTicketCommentDraft { value: str }
+    SubmitTicketComment { ticket_id: str }
+    OpenCloseTicket { ticket_id: str }
+    SetCloseNote { value: str }
+    ToggleCloseStopWorkers
+    SetCloseDeleteWorktrees { delete: bool }
+    ConfirmCloseTicket { ticket_id: str }
+    OpenReopenTicket { ticket_id: str }
+    SetReopenNote { value: str }
+    ConfirmReopenTicket { ticket_id: str }
+    OpenWorker { worker_id: str }
+    ToggleWorkerBrief { worker_id: str }
+    StopWorker { worker_id: str }
+    ArchiveWorker { worker_id: str }
+    RetryWorker { worker_id: str }
+    OpenWorkerChanges { worker_id: str }
+    SetWorkerReplyDraft { value: str }
+    SendWorkerReply { worker_id: str }
+    SelectAutomations
+    SelectTerminals
+    SelectSettings
+    OpenContextualSettings
+    HandleEscape
+    SetPaletteQuery { value: str }
+    PaletteMove { delta: i64 }
+    PaletteConfirm
+    PaletteRunEntry { entry: PaletteEntry }
+    ToggleTerminalPicker
+    SetTerminalPickerMachine { machine_id: str }
+    SetTerminalPickerFolder { value: str }
+    SetTerminalPickerCommand { value: str }
+    SubmitNewTerminalTab
+    SelectTerminalTab { tab_id: str }
+    ResizeTerminalTab { tab_id: str, rows: u16, cols: u16 }
+    CloseTerminalTab { tab_id: str }
+    TerminalInput { tab_id: str, input: ui.terminal.PaneInput, width_pt: f32, height_pt: f32, time_ns: u64 }
+    TerminalTick
+    WindowResized { w: f32, h: f32 }
+    SetSettingsSearch { value: str }
+    ToggleNotifications
+    ToggleSounds
+    SendTestNotification
+    ToggleAppCli { cli_id: str }
+    SetDefaultShell { value: str }
+    ToggleShowUnreadCount
+    SetBotEngine { bot_id: str, engine: str }
+    SetBotMachine { bot_id: str, machine_id: str }
+    ToggleBotWorkerCli { bot_id: str, cli_id: str }
+    SetAddProjectDraft { value: str }
+    AddBotProject { bot_id: str }
+    RemoveBotProject { bot_id: str, name: str }
+    SetAddFolderDraft { value: str }
+    AddBotFolder { bot_id: str }
+    RemoveBotFolder { bot_id: str, path: str }
+    ToggleImportSkillsSheet
+    ImportBotSkill { bot_id: str, name: str }
+    ApproveSkill { bot_id: str, skill_id: str, content_hash: str }
+    RejectOrRemoveSkill { bot_id: str, skill_id: str }
+    ToggleImportConnectorsSheet
+    ImportBotConnector { bot_id: str, name: str }
+    RemoveSavedProject { path: str }
+    ToggleAddConnectorSheet
+    SetConnectorTransport { transport: str }
+    SetConnectorName { value: str }
+    SetConnectorTarget { value: str }
+    SetConnectorSecretRef { value: str }
+    SetConnectorSecretValue { value: str }
+    CheckConnectorSecret { secret_ref: str }
+    SyncConnectorSecret { bot_id: str, secret_ref: str }
+    DeleteConnectorSecret { secret_ref: str }
+    SubmitAddConnector { bot_id: str }
+    RemoveBotConnector { bot_id: str, connector_id: str }
+    SetDeleteBotTransfer { bot_id: str }
+    OpenNewWake
+    OpenNewPrWatch { ticket_id: str, bot_id: str, repo: str, number: u64 }
+    OpenEditWake { wake_id: str }
+    OpenWakeDetail { wake_id: str }
+    CloseWakeDetail
+    SetWakeDraftName { value: str }
+    SetWakeDraftBot { bot_id: str }
+    SetWakeDraftKind { kind: str }
+    SetWakeDraftConfig { value: str }
+    SetWakeDraftPrompt { value: str }
+    WakePromptInput { event: ComposerEvent, rect: ui.Rect }
+    DismissAutomationsError
+    ToggleWakeRuns { wake_id: str }
+    ToggleBotNightlyReview { bot_id: str }
+    RunKnowledgeReview { bot_id: str, kind: str }
+    RevertKnowledgeChange { change_id: str }
+    ToggleKnowledgeChange { change_id: str }
+    SubmitWakeEditor
+    ToggleWake { wake_id: str }
+    RunWakeNow { wake_id: str }
+    OpenDeleteWake { wake_id: str }
+    ConfirmDeleteWake { wake_id: str }
+    OpenPrProof { ticket_id: str, repo: str, number: u64 }
+    SetPrMergeMethod { method: str }
+    MergeTicketPr
+    ToggleTicketTransferMenu
+    TransferTicket { ticket_id: str, to_bot_id: str }
+    HostReadable { machine_id: str }
+    SettleTick
+    AnimTick
+    AnvilBlink
+    AnvilBlinkEnd
+    AnvilDoneEnd
+    ToggleReduceMotion
+    SetNewTicketBot { bot_id: str }
+    SetBotProfileName { bot_id: str, value: str }
+    SetBotProfileRole { bot_id: str, value: str }
+    SetBotProfileInstructions { bot_id: str, value: str }
+    BotInstructionsInput { bot_id: str, event: ComposerEvent, rect: ui.Rect }
+    SaveBotProfile { bot_id: str }
+    SetBotMemoryDraft { bot_id: str, value: str }
+    BotMemoryInput { bot_id: str, event: ComposerEvent, rect: ui.Rect }
+    SaveBotMemory { bot_id: str }
+    SetBotModelEffort { bot_id: str, model: str, effort: str }
+    OpenNewWorkerProfilePreset { bot_id: str, preset: str }
+    EditWorkerProfile { bot_id: str, profile_id: str }
+    CancelWorkerProfileDraft
+    SetProfileDraftName { value: str }
+    SetProfileDraftRolePrompt { value: str }
+    SetProfileDraftEngine { bot_id: str, engine: str }
+    SetProfileDraftModel { model: str, effort: str }
+    SetProfileDraftEffort { effort: str }
+    SetProfileDraftPermission { permission: str }
+    ToggleProfileDraftSkill { skill_name: str }
+    SaveWorkerProfile
+    DeleteWorkerProfile { bot_id: str, profile_id: str }
+    AddTicketStages { ticket_id: str }
+    ToggleTicketStage { stage_id: str }
+    RetryTicketStage { ticket_id: str, stage_id: str }
+    SkipTicketStage { ticket_id: str, stage_id: str }
+    SetCreateBotMode { mode: desktop.state.CreateBotMode }
+    SelectTeamTemplate { template_id: str }
+    ToggleTeamTemplateAutomations
+}
+
+fn palette_query_field_id() -> ui.Id {
+    ui.key("root_stack").child("palette_scrim").child("cp_center_row").child("cmd_palette_sheet").child("cp_search_row").child("cp_query_field")
+}
+
+fn avatar_name_field_id(_is_edit: bool) -> ui.Id {
+    ui.key("root_stack").child("modal_overlay").child("modal_center").child("modal_middle").child("modal_panel_wrap").child("avatar_modal_sheet").child("av_name_c").child("av_name_v")
+}
+
+fn rename_chat_field_id() -> ui.Id {
+    ui.key("root_stack").child("modal_overlay").child("modal_center").child("modal_middle").child("modal_panel_wrap").child("rename_chat_sheet").child("rc_value")
+}
+
+fn board_search_field_id() -> ui.Id {
+    ui.key("root_stack").child("app_shell").child("frame_outer").child("app_frame").child("board_root").child("board_search_bar").child("board_search_val")
+}
+
+fn new_ticket_title_field_id() -> ui.Id {
+    ui.key("root_stack").child("modal_overlay").child("modal_center").child("modal_middle").child("modal_panel_wrap").child("new_ticket_sheet").child("nt_t_c").child("nt_t_v")
+}
+
+fn persist_theme(mut s: desktop.state.AppState) {
+    s.settings.prefs_dirty = true
+}
+
+pub fn on_msg_live(mut s: desktop.state.AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { desktop.text.Letters } {
+    on_msg_at_with_letters(mut s, move msg, mut cmds, std.perf.now_ns())
+}
+
+pub fn on_msg_at_with_letters(mut s: desktop.state.AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>, now_ns: u64) needs { desktop.text.Letters } {
+    match move msg {
+        .ToggleSidebar => {
+            s.toggle_sidebar()
+            recompute_and_arrange_composer(mut s)
+        }
+        .ToggleRightPanel => {
+            s.toggle_right_panel()
+            recompute_and_arrange_composer(mut s)
+        }
+        .ToggleTheme => {
+            s.toggle_theme()
+            persist_theme(mut s)
+        }
+        .SetThemeMode { mode } => {
+            s.set_theme_mode(mode)
+            persist_theme(mut s)
+        }
+        .ToggleInbox => s.toggle_inbox_at(now_ns)
+        .SetInboxTab { tab } => handle_set_inbox_tab(mut s, tab, now_ns)
+        .ToggleMachineMenu => s.toggle_machine_menu()
+        .SetMachineFilter { machine_id } => s.set_machine_filter(machine_id)
+        .DismissErrorBanner => s.dismiss_error_banner()
+        .CheckMachine { machine_id } => handle_check_machine(mut s, machine_id)
+        .DeployMachine { machine_id } => handle_deploy_machine(mut s, machine_id)
+        .SshReconnectTick => {
+            s.pending_ssh_reconnect_tick = true
+        }
+        .RemoveMachine { machine_id } => handle_remove_machine(mut s, machine_id)
+        .PreviewDeployDaemon { machine_id } => handle_preview_deploy_daemon(mut s, machine_id)
+        .SetAddMachineName { value } => {
+            s.settings.add_machine_name = value.clone()
+            s.settings.machine_form_error = .None
+            s.settings.rev += 1
+        }
+        .SetAddMachineTarget { value } => {
+            s.settings.add_machine_target = value.clone()
+            s.settings.machine_form_error = .None
+            s.settings.rev += 1
+        }
+        .SetAddMachineRemoteSock { value } => {
+            s.settings.add_machine_remote_sock = value.clone()
+            s.settings.machine_form_error = .None
+            s.settings.rev += 1
+        }
+        .SubmitAddMachine => handle_submit_add_machine(mut s, now_ns)
+        .SelectHome => {
+            s.close_context_menus()
+            s.active_modal = .None
+            s.home.lens_moving = false
+            s.home.lens_k = 0.0
+            s.home.lens_tk = 0.0
+            s.home.lens_stepped_ns = 0u64
+            s.home.error = .None
+            s.home.rev += 1u64
+            s.select_view(.Home)
+        }
+        .SelectStorybook => {
+            s.close_context_menus()
+            s.active_modal = .None
+            s.select_view(.Storybook)
+        }
+        .ToggleAddProjectMenu => s.toggle_add_project_menu()
+        .PickAddProjectFolder => {
+            s.sidebar.add_project_menu_open = false
+            s.sidebar.pending_add_project_picker = true
+            s.sidebar.rev += 1u64
+        }
+        .AddProjectOnHost => {
+            s.sidebar.add_project_menu_open = false
+            s.sidebar.rev += 1u64
+            s.set_settings_section(.Machines)
+            s.select_view(.Settings)
+        }
+        .ToggleHomeBotPicker => {
+            s.home.bot_picker_open = !s.home.bot_picker_open
+            s.home.rev += 1u64
+        }
+        .SelectHomeBot { bot_id } => {
+            s.home.bot_id = .Some(bot_id.clone())
+            s.home.bot_picker_open = false
+            s.home.error = .None
+            s.home.rev += 1u64
+        }
+        .SetHomeDraft { value } => {
+            s.home.draft.set_text(value)
+            s.home.draft.arrange_in(540.0, desktop.text.DRAFT_LINES)
+            s.home.error = .None
+            s.home.rev += 1u64
+        }
+        .HomeDraftInput { event, rect } => handle_home_draft_input(mut s, move event, rect)
+        .UseHomeStarter { text } => {
+            s.home.draft.set_text(text)
+            s.home.draft.arrange_in(540.0, desktop.text.DRAFT_LINES)
+            s.home.error = .None
+            s.home.rev += 1u64
+        }
+        .SubmitHomePrompt => handle_submit_home_prompt(mut s)
+        .HomeFieldMove { x, y } => {
+            if s.active_view == .Home && s.motion_pref == .Full {
+                home_field_aim(mut s.home, x, y, true)
+                s.pending_anim_invalidate = true
+            }
+        }
+        .HomeFieldLeave => {
+            if s.active_view == .Home {
+                home_field_aim(mut s.home, s.home.lens_tx, s.home.lens_ty, false)
+                s.pending_anim_invalidate = true
+            }
+        }
+        .RefreshEngineCatalogs => {
+            let target_machine = match s.active_modal {
+                .BotSettings { bot_id, .. } => s.bot_machine_id(bot_id)
+                _ => {
+                    if s.active_view == .Settings {
+                        match s.sidebar.machine_filter {
+                            .Some(mid) => mid.clone()
+                            .None => s.active_bot_machine_id()
+                        }
+                    } else {
+                        s.active_bot_machine_id()
+                    }
+                }
+            }
+            s.queue_refresh_engine_catalog_probes(target_machine)
+            s.push_toast("Refreshing CLI catalogs…", false)
+        }
+        .CatalogProbeTick => {
+            if s.pop_next_catalog_probe() is .Some(probe) {
+                let params = std.json.encode(protocol.EngineCatalogParams {
+                    engine: probe.engine,
+                    force_refresh: probe.force_refresh,
+                })
+                s.enqueue_host_rpc(probe.machine_id, protocol.METHOD_ENGINE_CATALOG, params)
+            }
+        }
+        .AddSavedProjectChip { bot_id, path } => {
+            if !s.guard_mutation_for_machine(s.bot_machine_id(bot_id), "attach project") {
+                return
+            }
+            s.add_bot_project(bot_id, path)
+            s.enqueue_bot_update(bot_id)
+        }
+        .SetTicketProjectChip { path } => {
+            s.board.new_ticket_draft.project = path.clone()
+            s.board.rev += 1u64
+        }
+        .CloseContextMenus => s.close_context_menus()
+        .OpenCommandPalette => handle_open_command_palette(mut s, mut cmds)
+        .OpenCreateBot => handle_open_create_bot(mut s, mut cmds)
+        .OpenEditAvatar { bot_id } => handle_open_edit_avatar(mut s, move bot_id, mut cmds)
+        .SetAvatarColor { color } => {
+            s.avatar_draft.color = color
+        }
+        .SetAvatarEngine { engine } => {
+            s.avatar_draft.engine = desktop.state.normalize_engine_wire(engine)
+            if s.active_modal == .CreateBot && s.templates.mode == .Template {
+                enqueue_team_template_preview(mut s)
+            }
+        }
+        .SetAvatarPermission { permission } => {
+            s.avatar_draft.permission = desktop.state.normalize_permission_wire(permission)
+            if s.active_modal == .CreateBot && s.templates.mode == .Template {
+                enqueue_team_template_preview(mut s)
+            }
+        }
+        .SetAvatarName { value } => {
+            s.avatar_draft.name = value.clone()
+            if s.active_modal == .CreateBot && s.templates.mode == .Template {
+                enqueue_team_template_preview(mut s)
+            }
+        }
+        .SetAvatarRole { value } => {
+            s.avatar_draft.role = value.clone()
+        }
+        .SetAvatarInstructions { value } => {
+            s.avatar_draft.instructions = value.clone()
+        }
+        .SubmitAvatarModal => handle_submit_avatar_modal(mut s)
+        .CloseModal => {
+            s.active_modal = .None
+            s.settings.import_skills_open = false
+            s.settings.connectors_import_open = false
+            s.settings.bot_dropdown_open = ""
+            s.settings.add_connector_open = false
+            s.settings.connector_secret_value = ""
+            s.settings.connector_error = .None
+        }
+        .SelectBot { bot_id } => handle_select_bot(mut s, bot_id)
+        .ToggleBotExpanded { bot_id } => s.toggle_bot_expanded(bot_id)
+        .OpenBotMenu { bot_id } => s.open_bot_menu(bot_id)
+        .ToggleBotPaused { bot_id } => handle_toggle_bot_paused(mut s, move bot_id)
+        .OpenDeleteBot { bot_id } => handle_open_delete_bot(mut s, move bot_id)
+        .SetDeleteBotTransfer { bot_id } => {
+            s.delete_bot_state.transfer_to_bot_id = .Some(bot_id.clone())
+            s.delete_bot_state.error = .None
+            s.sidebar.rev += 1u64
+        }
+        .ConfirmDeleteBot { bot_id } => handle_confirm_delete_bot(mut s, bot_id)
+        .ToggleBotPinned { bot_id } => handle_toggle_bot_pinned(mut s, bot_id)
+        .NewChat { bot_id } => handle_new_chat(mut s, move bot_id)
+        .SelectChatId { chat_id } => {
+            s.select_chat(chat_id)
+            let params = protocol.ChatBlocksParams { chat_id: chat_id.clone(), since_seq: 0u64, limit: 500u64 }
+            s.enqueue_host_rpc(s.chat_machine_id(chat_id), protocol.METHOD_CHAT_BLOCKS, std.json.encode(params))
+        }
+        .OpenChatMenu { chat_id } => s.open_chat_menu(chat_id)
+        .OpenRenameChat { chat_id } => handle_open_rename_chat(mut s, move chat_id, mut cmds)
+        .SetRenameDraft { value } => {
+            s.rename_draft = value.clone()
+        }
+        .SubmitRenameChat { chat_id } => handle_submit_rename_chat(mut s, move chat_id)
+        .OpenDeleteChat { chat_id } => handle_open_delete_chat(mut s, move chat_id)
+        .ConfirmDeleteChat { chat_id } => handle_delete_chat(mut s, move chat_id)
+        .OpenActiveBotSettings { tab } => handle_open_active_bot_settings(mut s, tab)
+        .SetBotSettingsTab { bot_id, tab } => handle_set_bot_settings_tab(mut s, move bot_id, tab)
+        .ToggleActiveBotPermission => handle_toggle_active_bot_permission(mut s)
+        .SetBotPermission { bot_id, permission } => handle_set_bot_permission(mut s, bot_id, permission)
+        .ToggleModelMenu => s.toggle_model_menu()
+        .SetActiveBotModel { model, effort } => handle_set_active_bot_model(mut s, model, effort)
+        .ToggleAttachMenu => s.toggle_attach_menu()
+        .AttachFilePicker => {
+            s.chat.attach_menu_open = false
+            s.chat.pending_attach_picker = true
+            s.chat.rev += 1u64
+        }
+        .RemoveChatAttachment { path } => s.remove_chat_attachment(path)
+        .SendStarterPrompt { text } => handle_send_starter_prompt(mut s, text)
+        .CopyText { text, toast } => handle_copy_text(mut s, move text, toast)
+        .CopyChatSelection => {
+            let _ = s.copy_selected_chat_text()
+        }
+        .ClearChatSelection => handle_clear_chat_selection(mut s)
+        .StartBlockSelection { block_id, block_ix, offset } => {
+            s.chat.selection.start_at(block_id, block_ix, offset)
+            // Single click should not leave a sticky dragging flag when no drag handler fires.
+            s.chat.selection.end_drag()
+            s.chat.rev += 1u64
+        }
+        .SelectBlockRange { block_id, block_ix, from_offset, to_offset } => handle_select_block_range(mut s, block_id, block_ix, from_offset, to_offset)
+        .ShiftExtendSelection { block_id, block_ix, offset } => handle_shift_extend_selection(mut s, block_id, block_ix, offset)
+        .ExtendBlockSelection { block_id, block_ix, offset } => handle_extend_block_selection(mut s, block_id, block_ix, offset)
+        .EndBlockSelection => handle_end_block_selection(mut s)
+        .OpenExternalUrl { url } => {
+            if desktop.text.web_address(url) is .Some(safe_url) {
+                s.chat.pending_open_url = .Some(safe_url)
+            }
+        }
+        .ChatScrollWheel { dy } => {
+            s.scroll_active_chat_by(dy)
+        }
+        .ComposerInput { event, rect } => handle_composer_input(mut s, move event, rect, mut cmds, now_ns)
+        .DismissToast { id } => s.dismiss_toast(id)
+        .ToastTick => {
+            let _ = s.tick_toasts(500u32)
+            s.next_toast_tick_ns = if s.toasts.is_empty() { 0u64 } else { now_ns + 500_000_000u64 }
+        }
+        .SetChatDraft { value } => handle_set_chat_draft(mut s, value)
+        .SendChat => handle_send_chat(mut s)
+        .InterruptChat => handle_interrupt_chat(mut s)
+        .ScrollToBottom => s.set_chat_sticky_bottom(true)
+        .LoadOlderMessages => handle_load_older_messages(mut s)
+        .ToggleBlockExpanded { block_id } => s.toggle_block_expanded(block_id)
+        .ToggleWorkCluster { cluster_id } => s.toggle_work_cluster(cluster_id)
+        .ToggleToolGroup { group_id } => s.toggle_tool_group(group_id)
+        .ToggleChatTicketExpanded { ticket_id } => s.toggle_chat_ticket_expanded(ticket_id)
+        .ToggleRightPanelClosedTickets => s.toggle_right_panel_closed_tickets()
+        .ToggleTicketArchivedWorkers => s.toggle_ticket_archived_workers()
+        .ToggleBotSettingsDropdown { key } => s.toggle_bot_settings_dropdown(key)
+        .ExpandApproval { approval_id } => {
+            desktop.state.guard_expand(mut s.guards, approval_id)
+            s.chat.rev += 1
+        }
+        .ScrollApprovalBottom { approval_id } => {
+            desktop.state.guard_mark_scrolled_bottom(mut s.guards, approval_id)
+            s.chat.rev += 1
+        }
+        .LoadFullKnowledgeDiff { approval_id } => s.request_full_knowledge_diff(approval_id)
+        .SelectQuestionOption { approval_id, option } => {
+            desktop.state.guard_select_option(mut s.guards, approval_id, option)
+            s.set_question_text_draft(approval_id, "")
+            s.chat.rev += 1
+        }
+        .SetQuestionTextDraft { approval_id, value } => s.set_question_text_draft(approval_id, value)
+        .ResolveApproval { approval_id, allow } => handle_resolve_approval(mut s, approval_id, allow, now_ns)
+        .SetAppSettingsSection { section } => s.set_settings_section(section)
+        .SelectChat => {
+            s.active_modal = .None
+            s.select_view(.Chat)
+        }
+        .SelectBoard => handle_select_board(mut s, now_ns)
+        .SetBoardFilterTab { tab } => s.set_board_filter_tab(tab)
+        .SetBoardDisplayMode { mode } => s.set_board_display_mode(mode)
+        .SetBoardSearch { query } => {
+            s.board.search_query = query.clone()
+            s.board.rev += 1
+        }
+        .ToggleBoardSearch => handle_toggle_board_search(mut s, mut cmds)
+        .CycleBoardBotFilter => handle_cycle_board_bot_filter(mut s)
+        .ToggleBoardCol { status } => s.toggle_board_col_collapsed(status)
+        .OpenNewTicket => handle_open_new_ticket(mut s, mut cmds)
+        .SetNewTicketTitle { value } => {
+            s.board.new_ticket_draft.title = value.clone()
+            s.board.rev += 1
+        }
+        .SetNewTicketBrief { value } => {
+            s.board.new_ticket_draft.brief = value.clone()
+            s.board.rev += 1
+        }
+        .SetNewTicketProject { value } => {
+            s.board.new_ticket_draft.project = value.clone()
+            s.board.rev += 1
+        }
+        .SetNewTicketPriority { priority } => {
+            s.board.new_ticket_draft.priority = desktop.state.normalize_ticket_priority_wire(priority)
+            s.board.rev += 1
+        }
+        .SubmitNewTicket { start_now } => handle_submit_new_ticket(mut s, start_now)
+        .OpenTicket { ticket_id } => {
+            s.open_ticket(ticket_id)
+            let params = protocol.GetTicketParams { ticket_id: ticket_id.clone(), filter: "all" }
+            s.enqueue_host_rpc(s.ticket_machine_id(ticket_id), protocol.METHOD_TICKET_GET, std.json.encode(params))
+        }
+        .NavigateTicket { delta } => handle_navigate_ticket(mut s, delta)
+        .ToggleTicketOptions => {
+            s.board.ticket_options_open = !s.board.ticket_options_open
+            s.board.rev += 1
+        }
+        .StartTicket { ticket_id } => handle_start_ticket(mut s, move ticket_id)
+        .SetTicketPriority { ticket_id, priority } => handle_set_ticket_priority(mut s, move ticket_id, priority)
+        .SetTicketHistoryFilter { filter } => {
+            s.board.history_filter = filter
+            s.board.rev += 1
+        }
+        .SetTicketCommentDraft { value } => {
+            s.board.comment_draft = value.clone()
+            s.board.rev += 1
+        }
+        .SubmitTicketComment { ticket_id } => handle_submit_ticket_comment(mut s, ticket_id)
+        .OpenCloseTicket { ticket_id } => handle_open_close_ticket(mut s, move ticket_id)
+        .SetCloseNote { value } => handle_set_close_note(mut s, value)
+        .ToggleCloseStopWorkers => handle_toggle_close_stop_workers(mut s)
+        .SetCloseDeleteWorktrees { delete } => handle_set_close_delete_worktrees(mut s, delete)
+        .ConfirmCloseTicket { ticket_id } => handle_confirm_close_ticket(mut s, ticket_id)
+        .OpenReopenTicket { ticket_id } => handle_open_reopen_ticket(mut s, move ticket_id)
+        .SetReopenNote { value } => {
+            s.board.reopen_draft.note = value.clone()
+            s.board.rev += 1
+        }
+        .ConfirmReopenTicket { ticket_id } => handle_confirm_reopen_ticket(mut s, ticket_id)
+        .OpenWorker { worker_id } => s.open_worker(worker_id)
+        .ToggleWorkerBrief { worker_id } => handle_toggle_worker_brief(mut s, worker_id)
+        .StopWorker { worker_id } => handle_stop_worker(mut s, worker_id)
+        .ArchiveWorker { worker_id } => handle_archive_worker(mut s, worker_id)
+        .RetryWorker { worker_id } => handle_retry_worker(mut s, move worker_id)
+        .OpenWorkerChanges { worker_id } => {
+            s.enqueue_host_rpc(s.worker_machine_id(worker_id), protocol.METHOD_WORKER_CHANGES, std.json.encode(protocol.WorkerIdParams { worker_id: worker_id.clone() }))
+            s.active_modal = .WorkerChanges { worker_id }
+            s.board.rev += 1
+        }
+        .SetWorkerReplyDraft { value } => {
+            s.board.worker_reply_draft = value.clone()
+            s.board.rev += 1
+        }
+        .SendWorkerReply { worker_id } => handle_send_worker_reply(mut s, worker_id)
+        .SelectAutomations => {
+            s.active_modal = .None
+            s.select_view(.Automations)
+            s.refresh_all_wake_runs()
+        }
+        .SelectTerminals => {
+            s.active_modal = .None
+            s.select_view(.Terminals)
+        }
+        .SelectSettings => {
+            s.active_modal = .None
+            s.select_view(.Settings)
+        }
+        .OpenContextualSettings => {
+            s.open_contextual_settings()
+            if s.active_modal is .BotSettings { bot_id, .. } {
+                s.settings.bot_instructions_draft.arrange_in(580.0, 10u64)
+                s.enqueue_worker_profiles_list(bot_id)
+            }
+        }
+        .HandleEscape => s.handle_escape_shortcut()
+        .SetPaletteQuery { value } => {
+            s.palette.query = value.clone()
+            s.palette.selected_index = 0u64
+            s.palette.rev += 1u64
+        }
+        .PaletteMove { delta } => {
+            let entries = rank_palette_entries(s, s.palette.query)
+            s.palette.selected_index = palette_wrap_index(s.palette.selected_index, delta, entries.len())
+            s.palette.rev += 1u64
+        }
+        .PaletteConfirm => handle_palette_confirm(mut s)
+        .PaletteRunEntry { entry } => run_palette_entry(mut s, entry)
+        .ToggleTerminalPicker => handle_toggle_terminal_picker(mut s)
+        .SetTerminalPickerMachine { machine_id } => {
+            s.terminals.picker_machine_id = machine_id.clone()
+            s.terminals.rev += 1u64
+        }
+        .SetTerminalPickerFolder { value } => {
+            s.terminals.picker_folder = value.clone()
+            s.terminals.rev += 1u64
+        }
+        .SetTerminalPickerCommand { value } => {
+            s.terminals.picker_command = value.clone()
+            s.terminals.rev += 1u64
+        }
+        .SubmitNewTerminalTab => handle_submit_new_terminal_tab(mut s)
+        .SelectTerminalTab { tab_id } => s.select_terminal_tab(tab_id)
+        .ResizeTerminalTab { tab_id, rows, cols } => handle_resize_terminal_tab(mut s, tab_id, rows, cols)
+        .CloseTerminalTab { tab_id } => handle_close_terminal_tab(mut s, tab_id)
+        .TerminalInput { tab_id, input, width_pt, height_pt, time_ns } => {
+            let event_now_ns = if time_ns > 0u64 { time_ns } else { now_ns }
+            s.handle_terminal_view_size(tab_id, width_pt, height_pt, event_now_ns)
+            s.handle_terminal_input(tab_id, input, event_now_ns)
+        }
+        .TerminalTick => {
+            s.tick_terminal_panes(now_ns)
+        }
+        .WindowResized { w, h } => handle_window_resized(mut s, w, h, now_ns)
+        .SetSettingsSearch { value } => {
+            s.settings.search_query = value.clone()
+            s.settings.rev += 1u64
+        }
+        .ToggleNotifications => {
+            s.settings.notifications_enabled = !s.settings.notifications_enabled
+            s.settings.prefs_dirty = true
+            s.settings.rev += 1u64
+        }
+        .ToggleSounds => {
+            s.settings.sounds_enabled = !s.settings.sounds_enabled
+            s.settings.prefs_dirty = true
+            s.settings.rev += 1u64
+        }
+        .SendTestNotification => {
+            s.settings.pending_test_notification = true
+            s.settings.last_notification_status = .Some("Test notification queued via macOS Notification Center.")
+            s.settings.rev += 1u64
+        }
+        .ToggleAppCli { cli_id } => s.toggle_app_cli(cli_id)
+        .SetDefaultShell { value } => {
+            s.settings.default_shell = value.clone()
+            s.settings.prefs_dirty = true
+            s.settings.rev += 1u64
+        }
+        .ToggleShowUnreadCount => handle_toggle_show_unread_count(mut s)
+        .SetBotEngine { bot_id, engine } => handle_set_bot_engine(mut s, bot_id, engine)
+        .SetBotMachine { bot_id, machine_id } => s.set_bot_machine(bot_id, machine_id)
+        .ToggleBotWorkerCli { bot_id, cli_id } => {
+            if !s.guard_mutation_for_machine(s.bot_machine_id(bot_id), "change worker CLI") {
+                return
+            }
+            s.toggle_bot_worker_cli(bot_id, cli_id)
+            s.enqueue_bot_update(bot_id)
+        }
+        .SetAddProjectDraft { value } => {
+            s.settings.add_project_draft = value.clone()
+            s.settings.rev += 1u64
+        }
+        .AddBotProject { bot_id } => handle_add_bot_project(mut s, bot_id)
+        .RemoveBotProject { bot_id, name } => {
+            if !s.guard_mutation_for_machine(s.bot_machine_id(bot_id), "remove bot project") {
+                return
+            }
+            s.remove_bot_project(bot_id, name)
+            s.enqueue_bot_update(bot_id)
+        }
+        .SetAddFolderDraft { value } => {
+            s.settings.add_folder_draft = value.clone()
+            s.settings.rev += 1u64
+        }
+        .AddBotFolder { bot_id } => handle_add_bot_folder(mut s, bot_id)
+        .RemoveBotFolder { bot_id, path } => {
+            if !s.guard_mutation_for_machine(s.bot_machine_id(bot_id), "remove bot folder") {
+                return
+            }
+            s.remove_bot_folder(bot_id, path)
+            s.enqueue_bot_update(bot_id)
+        }
+        .ToggleImportSkillsSheet => handle_toggle_import_skills_sheet(mut s)
+        .ImportBotSkill { bot_id, name } => handle_import_bot_skill(mut s, bot_id, name)
+        .ApproveSkill { bot_id, skill_id, content_hash } => handle_approve_skill(mut s, move bot_id, skill_id, content_hash)
+        .RejectOrRemoveSkill { bot_id, skill_id } => handle_reject_or_remove_skill(mut s, move bot_id, skill_id)
+        .ToggleImportConnectorsSheet => handle_toggle_import_connectors_sheet(mut s)
+        .ImportBotConnector { bot_id, name } => handle_import_bot_connector(mut s, bot_id, name)
+        .RemoveSavedProject { path } => {
+            let _ = s.remove_saved_project(path)
+        }
+        .ToggleAddConnectorSheet => handle_toggle_add_connector_sheet(mut s)
+        .SetConnectorTransport { transport } => {
+            s.settings.connector_transport = desktop.hosts.normalize_connector_transport(transport)
+            s.settings.connector_error = .None
+            s.settings.rev += 1u64
+        }
+        .SetConnectorName { value } => {
+            s.settings.connector_name = value.clone()
+            s.settings.connector_error = .None
+            s.settings.rev += 1u64
+        }
+        .SetConnectorTarget { value } => {
+            s.settings.connector_target = value.clone()
+            s.settings.connector_error = .None
+            s.settings.rev += 1u64
+        }
+        .SetConnectorSecretRef { value } => {
+            s.settings.connector_secret_ref = value.clone()
+            s.settings.connector_error = .None
+            s.settings.rev += 1u64
+        }
+        .SetConnectorSecretValue { value } => {
+            s.settings.connector_secret_value = value.clone()
+            s.settings.connector_error = .None
+            s.settings.rev += 1u64
+        }
+        .CheckConnectorSecret { secret_ref } => handle_check_connector_secret(mut s, secret_ref)
+        .SyncConnectorSecret { bot_id, secret_ref } => handle_sync_connector_secret(mut s, bot_id, secret_ref)
+        .DeleteConnectorSecret { secret_ref } => handle_delete_connector_secret(mut s, secret_ref)
+        .SubmitAddConnector { bot_id } => handle_submit_add_connector(mut s, bot_id)
+        .RemoveBotConnector { bot_id, connector_id } => handle_remove_bot_connector(mut s, move bot_id, connector_id)
+        .OpenNewWake => handle_open_new_wake(mut s)
+        .OpenNewPrWatch { ticket_id, bot_id, repo, number } => handle_open_new_pr_watch(mut s, ticket_id, bot_id, repo, number)
+        .OpenEditWake { wake_id } => handle_open_edit_wake(mut s, wake_id)
+        .OpenWakeDetail { wake_id } => handle_open_wake_detail(mut s, wake_id)
+        .CloseWakeDetail => {
+            s.automations.selected_wake_id = .None
+            s.automations.rev += 1u64
+        }
+        .SetWakeDraftName { value } => {
+            s.automations.draft.name = value.clone()
+            s.automations.rev += 1u64
+        }
+        .SetWakeDraftBot { bot_id } => handle_set_wake_draft_bot(mut s, bot_id)
+        .SetWakeDraftKind { kind } => handle_set_wake_draft_kind(mut s, kind)
+        .SetWakeDraftConfig { value } => {
+            s.automations.draft.config_json = value.clone()
+            s.automations.draft.error = ""
+            s.automations.rev += 1u64
+        }
+        .SetWakeDraftPrompt { value } => {
+            s.automations.draft.prompt = value.clone()
+            s.automations.draft.prompt_draft.set_text(value)
+            s.automations.draft.prompt_draft.arrange_in(404.0, 8u64)
+            s.automations.draft.error = ""
+            s.automations.rev += 1u64
+        }
+        .WakePromptInput { event, rect } => handle_wake_prompt_input(mut s, move event, rect)
+        .DismissAutomationsError => {
+            s.automations.error_banner = ""
+            s.automations.rev += 1u64
+        }
+        .SubmitWakeEditor => handle_submit_wake_editor(mut s)
+        .ToggleWake { wake_id } => handle_toggle_wake(mut s, wake_id)
+        .RunWakeNow { wake_id } => handle_run_wake_now(mut s, wake_id)
+        .ToggleWakeRuns { wake_id } => s.toggle_wake_runs(wake_id)
+        .ToggleBotNightlyReview { bot_id } => handle_toggle_nightly_review(mut s, bot_id)
+        .RunKnowledgeReview { bot_id, kind } => handle_run_knowledge_review(mut s, bot_id, kind)
+        .RevertKnowledgeChange { change_id } => handle_revert_knowledge_change(mut s, change_id)
+        .ToggleKnowledgeChange { change_id } => s.toggle_knowledge_change_diff(change_id)
+        .OpenDeleteWake { wake_id } => {
+            s.active_modal = .DeleteWake { wake_id: wake_id.clone() }
+        }
+        .ConfirmDeleteWake { wake_id } => handle_delete_wake(mut s, wake_id)
+        .OpenPrProof { ticket_id, repo, number } => handle_open_pr_proof(mut s, move ticket_id, move repo, number)
+        .SetPrMergeMethod { method } => handle_set_pr_merge_method(mut s, method)
+        .MergeTicketPr => handle_merge_ticket_pr(mut s)
+        .ToggleTicketTransferMenu => {
+            s.board.transfer_menu_open = !s.board.transfer_menu_open
+            s.board.rev += 1u64
+        }
+        .TransferTicket { ticket_id, to_bot_id } => handle_transfer_ticket(mut s, ticket_id, to_bot_id)
+        .HostReadable { machine_id } => {
+            if !s.pending_readable_machines.contains(machine_id) {
+                s.pending_readable_machines.push(machine_id)
+            }
+        }
+        .SettleTick => {
+            s.chat.rev += 1u64
+            s.inbox.rev += 1u64
+            s.board.rev += 1u64
+        }
+        .AnimTick => {
+            if s.active_view == .Home && s.home.lens_moving {
+                let _ = home_field_step(mut s.home, now_ns, s.motion_pref != .Full)
+            }
+            s.handle_anim_tick(now_ns)
+        }
+        .AnvilBlink => {
+            s.handle_anvil_blink(now_ns)
+            s.pending_anim_invalidate = true
+        }
+        .AnvilBlinkEnd => {
+            s.end_anvil_blink()
+        }
+        .AnvilDoneEnd => {
+            s.clear_expired_done(now_ns)
+        }
+        .ToggleReduceMotion => {
+            s.toggle_reduce_motion()
+            s.settings.prefs_dirty = true
+        }
+        .SetNewTicketBot { bot_id } => handle_set_new_ticket_bot(mut s, bot_id)
+        .SetBotProfileName { bot_id, value } => handle_set_bot_profile_name(mut s, bot_id, value)
+        .SetBotProfileRole { bot_id, value } => handle_set_bot_profile_role(mut s, bot_id, value)
+        .SetBotProfileInstructions { bot_id, value } => handle_set_bot_profile_instructions(mut s, bot_id, value)
+        .BotInstructionsInput { bot_id, event, rect } => handle_bot_instructions_input(mut s, bot_id, move event, rect)
+        .SaveBotProfile { bot_id } => handle_save_bot_profile(mut s, bot_id)
+        .SetBotMemoryDraft { bot_id, value } => {
+            s.set_bot_memory(bot_id, value)
+            s.settings.bot_memory_draft.arrange_in(580.0, 16u64)
+            s.settings.bot_memory_dirty = true
+        }
+        .BotMemoryInput { bot_id, event, rect } => handle_bot_memory_input(mut s, bot_id, move event, rect)
+        .SaveBotMemory { bot_id } => handle_save_bot_memory(mut s, move bot_id)
+        .SetBotModelEffort { bot_id, model, effort } => handle_set_bot_model_effort(mut s, bot_id, model, effort)
+        .OpenNewWorkerProfilePreset { bot_id, preset } => handle_open_new_worker_profile_preset(mut s, bot_id, preset)
+        .EditWorkerProfile { bot_id, profile_id } => handle_edit_worker_profile(mut s, bot_id, profile_id)
+        .CancelWorkerProfileDraft => {
+            s.settings.profile_draft = desktop.state.ProfileDraft {}
+            s.settings.rev += 1u64
+        }
+        .SetProfileDraftName { value } => {
+            s.settings.profile_draft.name = value.clone()
+            s.settings.profile_draft.error = .None
+            s.settings.rev += 1u64
+        }
+        .SetProfileDraftRolePrompt { value } => {
+            s.settings.profile_draft.role_prompt = value.clone()
+            s.settings.profile_draft.error = .None
+            s.settings.rev += 1u64
+        }
+        .SetProfileDraftEngine { bot_id, engine } => handle_set_profile_draft_engine(mut s, bot_id, engine)
+        .SetProfileDraftModel { model, effort } => {
+            s.settings.profile_draft.model = model.clone()
+            s.settings.profile_draft.effort = effort.clone()
+            s.settings.profile_draft.error = .None
+            s.settings.rev += 1u64
+        }
+        .SetProfileDraftEffort { effort } => {
+            s.settings.profile_draft.effort = effort.clone()
+            s.settings.profile_draft.error = .None
+            s.settings.rev += 1u64
+        }
+        .SetProfileDraftPermission { permission } => {
+            s.settings.profile_draft.permission = desktop.state.normalize_permission_wire(permission)
+            s.settings.profile_draft.error = .None
+            s.settings.rev += 1u64
+        }
+        .ToggleProfileDraftSkill { skill_name } => handle_toggle_profile_draft_skill(mut s, skill_name)
+        .SaveWorkerProfile => handle_save_worker_profile(mut s)
+        .DeleteWorkerProfile { bot_id, profile_id } => handle_delete_worker_profile(mut s, bot_id, profile_id)
+        .AddTicketStages { ticket_id } => handle_add_ticket_stages(mut s, ticket_id)
+        .ToggleTicketStage { stage_id } => s.toggle_selected_stage(stage_id)
+        .RetryTicketStage { ticket_id, stage_id } => handle_retry_ticket_stage(mut s, ticket_id, stage_id)
+        .SkipTicketStage { ticket_id, stage_id } => handle_skip_ticket_stage(mut s, ticket_id, stage_id)
+        .SetCreateBotMode { mode } => handle_set_create_bot_mode(mut s, mode)
+        .SelectTeamTemplate { template_id } => handle_select_team_template(mut s, template_id)
+        .ToggleTeamTemplateAutomations => handle_toggle_team_template_automations(mut s)
+    }
+}
+
+fn draw_floating_menu_overlay(
+    mut v: ui.View<Msg>,
+    key: str,
+    pad: ui.Insets,
+    justify: ui.Justify,
+    move dismiss_msg: Msg,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    let ov_st = v.style(ui.Style { overlay: true, blocks_input: true })
+    let tr_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, style: ov_st }) { mut v =>
+        v.rect("${key}_backdrop", ui.Box { w: .Fill, h: .Fill, style: tr_st })
+        v.on_click(move dismiss_msg)
+        v.decorative()
+        v.row("${key}_pos", ui.Box { w: .Fill, h: .Fill, align: .Start, justify, pad }) { mut v =>
+            body(mut v)
+        }
+    }
+}
+
+/// Kept out of `draw`: two more arms in its modal `match` trip a Blood 0.0.28 ownership lowering error.
+fn draw_delete_confirm_overlay(s: desktop.state.AppState, p: desktop.theme.Palette, mut v: ui.View<Msg>) {
+    match s.active_modal {
+        .DeleteChat { chat_id } => draw_modal_scrim_overlay(mut v, p) { mut v =>
+            draw_delete_chat_modal(s, chat_id, p, mut v)
+        }
+        .DeleteWake { wake_id } => draw_modal_scrim_overlay(mut v, p) { mut v =>
+            draw_delete_wake_modal(s, wake_id, p, mut v)
+        }
+        _ => {}
+    }
+}
+
+fn draw_modal_scrim_overlay(
+    mut v: ui.View<Msg>,
+    p: desktop.theme.Palette,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    let scrim_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: .Some(desktop.theme.color_of(p.scrim)),
+        fade_enter: true,
+        fade_exit: true,
+        transition: .Curve(motion.SWIFT.enter),
+    })
+    let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    let panel_wrap_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        frost: 0.25,
+        radius: 16.0,
+        fade_enter: true,
+        fade_exit: true,
+        enter_dy: 8.0,
+        transition: .Curve(motion.POP.enter),
+    })
+    v.stack("modal_overlay", ui.Box { w: .Fill, h: .Fill, style: scrim_st }) { mut v =>
+        v.rect("modal_backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st })
+        v.on_click(.CloseModal)
+        v.decorative()
+        v.col("modal_center", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.spacer("modal_top", .Fixed { pt: 0.0 }, .Fill)
+            v.row("modal_middle", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v =>
+                v.col("modal_panel_wrap", ui.Box { w: .Hug, h: .Hug, style: panel_wrap_st }) { mut v =>
+                    body(mut v)
+                }
+            }
+            v.spacer("modal_bot", .Fixed { pt: 0.0 }, .Fill)
+        }
+    }
+}
+
+pub fn draw(s: desktop.state.AppState, mut v: ui.View<Msg>) {
+    let p = desktop.theme.palette(s.settings.theme_mode)
+    let win_style = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.window_solid)),
+    })
+    let frame_outer_pad = ui.Insets {
+        left: if s.sidebar.collapsed { FRAME_INSET } else { 0.0 },
+        top: FRAME_INSET,
+        right: FRAME_INSET,
+        bottom: FRAME_INSET,
+        specified: true,
+    }
+    let frame_style = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.surface_solid)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 12.0,
+        squircle: true,
+        shadow_blur: 8.0,
+        shadow_dy: 1.0,
+        shadow_alpha: if p.mode == .Dark { 0.3 } else { 0.04 },
+        clip_children: true,
+    })
+    let now_ns = std.perf.now_ns()
+
+    v.stack("root_stack", ui.Box { w: .Fill, h: .Fill, style: win_style }) { mut v =>
+        // Global keyboard shortcuts: ⌘K (Command Palette), ⌘N (Home / New chat), ⌘, (Bot or App Settings), ⌘\ (Sidebar), ⌘. (Interrupt), Esc
+        v.key(.Char { ch: 107u32 }, ui.Mods { cmd: true }, .OpenCommandPalette)
+        v.key(.Char { ch: 110u32 }, ui.Mods { cmd: true }, .SelectHome)
+        v.key(.Char { ch: 44u32 }, ui.Mods { cmd: true }, .OpenContextualSettings)
+        v.key(.Char { ch: 92u32 }, ui.Mods { cmd: true }, .ToggleSidebar)
+        v.key(.Char { ch: 46u32 }, ui.Mods { cmd: true }, .InterruptChat)
+        v.key(.Escape, ui.Mods {}, .HandleEscape)
+
+        v.row("app_shell", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if !s.sidebar.collapsed {
+                draw_sidebar(s, p, mut v)
+            }
+
+            // Floating .frame card wrapping Center + optional Right Panel
+            v.row("frame_outer", ui.Box { w: .Fill, h: .Fill, pad: frame_outer_pad }) { mut v =>
+                v.row("app_frame", ui.Box { w: .Fill, h: .Fill, style: frame_style }) { mut v =>
+                    // Center pane keeps live content underneath dialog modals (modals float on root_stack).
+                    match s.active_modal {
+                        .BotSettings { bot_id, tab } => draw_bot_settings_pane(s, bot_id, tab, p, mut v)
+                        _ => match s.active_view {
+                            .Home => draw_home_view(s, p, mut v)
+                            .Chat => draw_chat_center(s, s.guards, now_ns, p, mut v)
+                            .Board => draw_board_view(s, p, mut v)
+                            .Ticket => draw_ticket_detail_view(s, s.guards, now_ns, p, mut v)
+                            .Worker => draw_worker_detail_view(s, p, mut v)
+                            .Automations => draw_automations_view(s, p, mut v)
+                            .Terminals => draw_terminals_view(s, p, mut v)
+                            .Settings => draw_app_settings_pane(s, p, mut v)
+                            .Storybook => draw_storybook_view(s, p, mut v)
+                        }
+                    }
+
+                    if s.right_panel.open && s.active_view == .Chat && !s.sidebar.bots.is_empty() && !(s.active_modal is .BotSettings { .. }) {
+                        draw_right_panel(s, p, mut v)
+                    }
+                }
+            }
+        }
+
+        // Global dimmed scrim overlay on root_stack for ALL dialog modals (no Right Panel bleed!)
+        draw_delete_confirm_overlay(s, p, mut v)
+        match s.active_modal {
+            .CreateBot => draw_modal_scrim_overlay(mut v, p) { mut v =>
+                draw_avatar_modal(s, false, p, mut v)
+            }
+            .EditAvatar { .. } => draw_modal_scrim_overlay(mut v, p) { mut v =>
+                draw_avatar_modal(s, true, p, mut v)
+            }
+            .DeleteBot { bot_id } => draw_modal_scrim_overlay(mut v, p) { mut v =>
+                draw_delete_bot_modal(s, bot_id, p, mut v)
+            }
+            .RenameChat { chat_id } => draw_modal_scrim_overlay(mut v, p) { mut v =>
+                draw_rename_chat_modal(s, chat_id, p, mut v)
+            }
+            .NewTicket => draw_modal_scrim_overlay(mut v, p) { mut v =>
+                draw_new_ticket_modal(s, p, mut v)
+            }
+            .CloseTicket { ticket_id } => draw_modal_scrim_overlay(mut v, p) { mut v =>
+                draw_close_ticket_modal(s, ticket_id, p, mut v)
+            }
+            .ReopenTicket { ticket_id } => draw_modal_scrim_overlay(mut v, p) { mut v =>
+                draw_reopen_ticket_modal(s, ticket_id, p, mut v)
+            }
+            .WorkerChanges { worker_id } => draw_modal_scrim_overlay(mut v, p) { mut v =>
+                draw_worker_changes_modal(s, worker_id, p, mut v)
+            }
+            .WakeEditor => draw_modal_scrim_overlay(mut v, p) { mut v =>
+                draw_wake_editor_modal(s, p, mut v)
+            }
+            .PrProof => draw_modal_scrim_overlay(mut v, p) { mut v =>
+                draw_pr_proof_modal(s, p, mut v)
+            }
+            .CommandPalette => draw_command_palette_overlay(s, p, mut v)
+            _ => {}
+        }
+
+        // Floating Inbox popover overlay with click-outside backdrop dismissal
+        if s.inbox.open {
+            draw_floating_menu_overlay(
+                mut v,
+                "inbox_overlay",
+                ui.Insets { left: 204.0, top: 44.0, right: 0.0, bottom: 0.0, specified: true },
+                .Start,
+                .ToggleInbox,
+            ) { mut v =>
+                draw_inbox_popover(s, s.guards, now_ns, p, mut v)
+            }
+        }
+
+        // Floating Machine filter dropdown with click-outside backdrop dismissal
+        if s.sidebar.machine_menu_open {
+            draw_floating_menu_overlay(
+                mut v,
+                "machine_dropdown_overlay",
+                ui.Insets { left: 112.0, top: 40.0, right: 0.0, bottom: 0.0, specified: true },
+                .Start,
+                .ToggleMachineMenu,
+            ) { mut v =>
+                let menu_card_st = popover_card_style(mut v, p)
+                v.col("machine_dropdown", ui.Box { w: .Fixed { pt: 220.0 }, h: .Hug, gap: 2.0, style: menu_card_st }) { mut v =>
+                    draw_menu_row(mut v, "m_all", s.atlas.computer, "▣", "All machines", "", s.sidebar.machine_filter is .None, false, p, .SetMachineFilter { machine_id: .None })
+                    for mi in 0..s.sidebar.machines.len() {
+                        let m = s.sidebar.machines[mi]
+                        let is_cur = s.sidebar.machine_filter == .Some(m.machine_id.clone())
+                        draw_menu_row(mut v, "m_opt_${m.machine_id}", s.atlas.computer, "▣", m.name, if m.status == .Connected { "●" } else { "○" }, is_cur, false, p, .SetMachineFilter { machine_id: .Some(m.machine_id.clone()) })
+                    }
+                }
+            }
+        }
+
+        // Floating Sidebar Add Project popover (replaces legacy NewFolder)
+        if s.sidebar.add_project_menu_open {
+            draw_floating_menu_overlay(
+                mut v,
+                "add_project_overlay",
+                ui.Insets { left: 168.0, top: 86.0, right: 0.0, bottom: 0.0, specified: true },
+                .Start,
+                .ToggleAddProjectMenu,
+            ) { mut v =>
+                let pop_st = popover_card_style(mut v, p)
+                v.col("add_project_popover", ui.Box { w: .Fixed { pt: 236.0 }, h: .Hug, gap: 2.0, style: pop_st }) { mut v =>
+                    draw_menu_row(mut v, "ap_open_local", s.atlas.folder, "□", "Open folder…", "", false, false, p, .PickAddProjectFolder)
+                    draw_menu_row(mut v, "ap_open_host", s.atlas.computer, "▣", "Open folder on a host…", "", false, false, p, .AddProjectOnHost)
+                }
+            }
+        }
+
+        // Floating Bot context menu (anchored dynamically by bot row index and clamped to viewport height)
+        if s.sidebar.bot_menu_id is .Some(mbid) {
+            if s.bot_index(mbid) is .Some(mbix) {
+                let mbot = s.sidebar.bots[mbix]
+                let visible_idx = 0u64
+                for vb in s.visible_bots() {
+                    if vb.bot_id == mbid {
+                        break
+                    }
+                    visible_idx += 1u64
+                }
+                let raw_top = 136.0 + visible_idx.to_f32() * 44.0
+                let clamped_top = std.num.min(raw_top, std.num.max(80.0, s.window_h - 196.0))
+                draw_floating_menu_overlay(
+                    mut v,
+                    "bot_ctx_overlay",
+                    ui.Insets { left: 184.0, top: clamped_top, right: 0.0, bottom: 0.0, specified: true },
+                    .Start,
+                    .CloseContextMenus,
+                ) { mut v =>
+                    let pop_st = popover_card_style(mut v, p)
+                    v.col("bot_ctx_menu", ui.Box { w: .Fixed { pt: 210.0 }, h: .Hug, gap: 2.0, style: pop_st }) { mut v =>
+                        draw_menu_row(mut v, "bcm_edit", s.atlas.settings, "⚙", "Edit bot", "", false, false, p, .OpenEditAvatar { bot_id: mbot.bot_id.clone() })
+                        draw_menu_row(mut v, "bcm_new", s.atlas.plus, "+", "New chat", "", false, false, p, .NewChat { bot_id: mbot.bot_id.clone() })
+                        let pause_lbl = if mbot.paused { "Resume" } else { "Pause" }
+                        draw_menu_row(mut v, "bcm_pause", s.atlas.clock, "◷", pause_lbl, "", false, false, p, .ToggleBotPaused { bot_id: mbot.bot_id.clone() })
+                        draw_menu_divider(mut v, "bcm_div", p)
+                        draw_menu_row(mut v, "bcm_del", s.atlas.close, "×", "Delete bot…", "", false, true, p, .OpenDeleteBot { bot_id: mbot.bot_id.clone() })
+                    }
+                }
+            }
+        }
+
+        // Floating Chat context menu (anchored dynamically by bot/chat row index and clamped to viewport height)
+        if s.sidebar.chat_menu_id is .Some(mcid) {
+            if s.chat_index(mcid) is .Some(mcix) {
+                let mchat = s.sidebar.chats[mcix]
+                let row_pos = 0u64
+                for vb in s.visible_bots() {
+                    if vb.bot_id == mchat.bot_id {
+                        for c in s.sidebar.chats {
+                            if c.bot_id == vb.bot_id {
+                                row_pos += 1u64
+                                if c.chat_id == mcid {
+                                    break
+                                }
+                            }
+                        }
+                        break
+                    }
+                    row_pos += 1u64
+                }
+                let raw_top = 152.0 + row_pos.to_f32() * 34.0
+                let clamped_top = std.num.min(raw_top, std.num.max(80.0, s.window_h - 140.0))
+                draw_floating_menu_overlay(
+                    mut v,
+                    "chat_ctx_overlay",
+                    ui.Insets { left: 184.0, top: clamped_top, right: 0.0, bottom: 0.0, specified: true },
+                    .Start,
+                    .CloseContextMenus,
+                ) { mut v =>
+                    let pop_st = popover_card_style(mut v, p)
+                    v.col("chat_ctx_menu", ui.Box { w: .Fixed { pt: 204.0 }, h: .Hug, gap: 2.0, style: pop_st }) { mut v =>
+                        draw_menu_row(mut v, "ccm_ren", s.atlas.chat, "◦", "Rename chat…", "", false, false, p, .OpenRenameChat { chat_id: mchat.chat_id.clone() })
+                        if !mchat.is_home {
+                            draw_menu_divider(mut v, "ccm_div", p)
+                            draw_menu_row(mut v, "ccm_del", s.atlas.close, "×", "Delete chat…", "", false, true, p, .OpenDeleteChat { chat_id: mchat.chat_id.clone() })
+                        }
+                    }
+                }
+            }
+        }
+
+        // Floating Home Bot Picker popover (anchored below the bot picker chip, showing Anvil avatars)
+        if s.home.bot_picker_open && s.active_view == .Home {
+            let sb_w: f32 = if s.sidebar.collapsed { 0.0 } else { 280.0 }
+            let center_w = std.num.max(s.window_w - sb_w, 600.0)
+            let card_w = std.num.min(600.0, center_w - 48.0)
+            let pk_left = sb_w + (center_w - card_w) * 0.5 + 54.0
+            let pk_top = std.num.min(std.num.max(120.0, s.window_h - 140.0), std.num.max(160.0, s.window_h * 0.5 + 106.0))
+            draw_floating_menu_overlay(
+                mut v,
+                "home_bot_picker_overlay",
+                ui.Insets { left: pk_left, top: pk_top, right: 0.0, bottom: 0.0, specified: true },
+                .Start,
+                .ToggleHomeBotPicker,
+            ) { mut v =>
+                let pop_st = popover_card_style(mut v, p)
+                let chosen = s.home_chosen_bot_id()
+                let row_norm_st = v.style(ui.Style {
+                    bg: .Some(desktop.theme.color_of(p.transparent)),
+                    hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+                    radius: 7.0,
+                    pad: ui.Insets.xy(10.0, 6.0),
+                })
+                let row_sel_st = v.style(ui.Style {
+                    bg: .Some(desktop.theme.color_of(p.fill_2)),
+                    hover_bg: .Some(desktop.theme.color_of(p.fill_3)),
+                    radius: 7.0,
+                    pad: ui.Insets.xy(10.0, 6.0),
+                })
+                let name_st = v.style(ui.Style {
+                    color: .Some(desktop.theme.color_of(p.text)),
+                    font: ui_font(13.0, ui.FACE_MEDIUM, 1.3),
+                })
+                let meta_st = v.style(ui.Style {
+                    color: .Some(desktop.theme.color_of(p.text_3)),
+                    font: ui_font(11.5, ui.FACE_REGULAR, 1.25),
+                })
+                v.col("home_bot_picker_menu", ui.Box { w: .Fixed { pt: 240.0 }, h: .Hug, gap: 2.0, style: pop_st }) { mut v =>
+                    for bi in 0..s.sidebar.bots.len() {
+                        let b = s.sidebar.bots[bi]
+                        let sel = chosen == .Some(b.bot_id.clone())
+                        v.row("hbp_${b.bot_id}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: if sel { row_sel_st } else { row_norm_st } }) { mut v =>
+                            v.on_click(.SelectHomeBot { bot_id: b.bot_id.clone() })
+                            desktop.theme.draw_anvil_img(mut v, "hbp_av_${b.bot_id}", 18.0, desktop.theme.auto_pose(b.live_status), b.avatar_color, p.mode, s.atlas)
+                            v.text("hbp_nm_${b.bot_id}", b.name, name_st)
+                            v.spacer("hbp_sp_${b.bot_id}", .Fill, .Fixed { pt: 1.0 })
+                            v.text("hbp_cli_${b.bot_id}", desktop.state.cli_display_name(b.engine), meta_st)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Floating Ticket Options popover (replaces inline ticket.blood menu)
+        if s.board.ticket_options_open && s.active_view == .Ticket {
+            if s.board.selected_ticket_id is .Some(otid) {
+                if s.ticket_index(otid) is .Some(otix) {
+                    let ot = s.board.tickets[otix]
+                    let is_cl = desktop.state.normalize_ticket_status_wire(ot.status) == "closed"
+                    draw_floating_menu_overlay(
+                        mut v,
+                        "ticket_opts_overlay",
+                        ui.Insets { left: 0.0, top: 52.0, right: 54.0, bottom: 0.0, specified: true },
+                        .End,
+                        .ToggleTicketOptions,
+                    ) { mut v =>
+                        let pop_st = popover_card_style(mut v, p)
+                        v.col("td_opts_menu", ui.Box { w: .Fixed { pt: 204.0 }, h: .Hug, gap: 2.0, style: pop_st }) { mut v =>
+                            if is_cl {
+                                draw_menu_row(mut v, "td_opt_reopen", s.atlas.status_todo, "○", "Reopen ticket", "", false, false, p, .OpenReopenTicket { ticket_id: ot.ticket_id.clone() })
+                            } else {
+                                draw_menu_row(mut v, "td_opt_close", s.atlas.status_closed, "×", "Close ticket", "", false, false, p, .OpenCloseTicket { ticket_id: ot.ticket_id.clone() })
+                            }
+                            draw_menu_row(mut v, "td_opt_chat", s.atlas.chat, "◦", "Open origin chat", "", false, false, p, .SelectChatId { chat_id: ot.chat_id.clone() })
+                        }
+                    }
+                }
+            }
+        }
+
+        // Floating New Terminal Picker popover (replaces inline terminals.blood picker)
+        if s.terminals.picker_open && s.active_view == .Terminals {
+            let term_left: f32 = if s.sidebar.collapsed { 24.0 } else { 304.0 }
+            draw_floating_menu_overlay(
+                mut v,
+                "term_picker_overlay",
+                ui.Insets { left: term_left, top: 52.0, right: 0.0, bottom: 0.0, specified: true },
+                .Start,
+                .ToggleTerminalPicker,
+            ) { mut v =>
+                let pop_st = v.style(ui.Style {
+                    overlay: true,
+                    blocks_input: true,
+                    bg: .Some(desktop.theme.color_of(p.popover)),
+                    border: .Some(desktop.theme.color_of(p.separator_strong)),
+                    border_w: 1.0,
+                    radius: 12.0,
+                    shadow_blur: 20.0,
+                    shadow_dy: 8.0,
+                    shadow_alpha: if p.mode == .Dark { 0.45 } else { 0.14 },
+                    pad: ui.Insets.all(14.0),
+                })
+                let lbl_st = v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text_3)), font: ui_font(10.5, ui.FACE_SEMIBOLD, 1.2) })
+                let f_st = input_field_st(mut v, p, s.terminals.picker_folder.is_empty())
+                let c_st = input_field_st(mut v, p, s.terminals.picker_command.is_empty())
+                v.col("term_picker_card", ui.Box { w: .Fixed { pt: 380.0 }, h: .Hug, gap: 10.0, style: pop_st }) { mut v =>
+                    v.text("tp_title", "New terminal tab", v.style(ui.Style { color: .Some(desktop.theme.color_of(p.text)), font: ui_font(13.5, ui.FACE_SEMIBOLD, 1.3) }))
+                    v.text("tp_mach_lbl", "MACHINE", lbl_st)
+                    v.row("tp_mach_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                        for mi in 0..s.sidebar.machines.len() {
+                            let m = s.sidebar.machines[mi]
+                            choice_chip_btn(mut v, "tp_m_${m.machine_id}", m.name, s.terminals.picker_machine_id == m.machine_id, p, .SetTerminalPickerMachine { machine_id: m.machine_id.clone() })
+                        }
+                    }
+                    v.text("tp_folder_lbl", "FOLDER", lbl_st)
+                    v.field("tp_folder_in", "~/repos/web", s.terminals.picker_folder, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: f_st }, |move value| Msg.SetTerminalPickerFolder { value })
+                    if !s.settings.projects.is_empty() {
+                        v.row("tp_proj_chips", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                            let limit = if s.settings.projects.len() > 3u64 { 3u64 } else { s.settings.projects.len() }
+                            for pi in 0..limit {
+                                let proj = s.settings.projects[pi]
+                                choice_chip_btn(mut v, "tp_pc_$pi", proj, s.terminals.picker_folder == proj, p, .SetTerminalPickerFolder { value: proj.clone() })
+                            }
+                        }
+                    }
+                    v.text("tp_cmd_lbl", "COMMAND (OPTIONAL)", lbl_st)
+                    v.field("tp_cmd_in", "pnpm dev", s.terminals.picker_command, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: c_st }, |move value| Msg.SetTerminalPickerCommand { value })
+                    v.row("tp_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+                        draw_button(mut v, "tp_cancel", "Cancel", .Secondary, .Small, p, .ToggleTerminalPicker)
+                        draw_button(mut v, "tp_open", "Open terminal", .Primary, .Small, p, .SubmitNewTerminalTab)
+                    }
+                }
+            }
+        }
+
+        // Floating Right Panel Model menu (dynamic from engine_catalogs!)
+        if s.chat.model_menu_open && s.right_panel.open && s.active_view == .Chat {
+            draw_floating_menu_overlay(
+                mut v,
+                "rp_model_menu_overlay",
+                ui.Insets { left: 0.0, top: 238.0, right: 28.0, bottom: 0.0, specified: true },
+                .End,
+                .ToggleModelMenu,
+            ) { mut v =>
+                let pop_st = popover_card_style(mut v, p)
+                let eng = s.right_panel.engine_label.clone()
+                let eng_ic = provider_icon_id(s.atlas, eng)
+                let eng_fb = provider_icon_fallback(eng)
+                v.col("rp_model_menu", ui.Box { w: .Fixed { pt: 256.0 }, h: .Hug, gap: 2.0, style: pop_st }) { mut v =>
+                    if s.engine_catalog_for(eng) is .Some(cat) && !cat.models.is_empty() {
+                        let cap = if cat.models.len() > 8u64 { 8u64 } else { cat.models.len() }
+                        for mi in 0..cap {
+                            let mod_dto = cat.models[mi]
+                            let eff = if !mod_dto.default_effort.is_empty() { mod_dto.default_effort.clone() } else { "" }
+                            let is_sel = s.right_panel.model_label == mod_dto.id
+                            draw_menu_row(mut v, "mdl_cat_$mi", eng_ic, eng_fb, mod_dto.label, eff.clone(), is_sel, false, p, .SetActiveBotModel { model: mod_dto.id.clone(), effort: eff })
+                        }
+                        if desktop.state.engine_catalog_fallback_hint(cat) is .Some(fb_hint) {
+                            let fb_hint_st = v.style(ui.Style {
+                                color: .Some(desktop.theme.color_of(p.text_3)),
+                                font: ui_font(11.0, ui.FACE_MEDIUM, 1.25),
+                                pad: ui.Insets.xy(10.0, 3.0),
+                            })
+                            v.text("mdl_fb_hint", fb_hint, fb_hint_st)
+                        }
+                        // Show effort options for the currently selected model when supported.
+                        for mi in 0..cat.models.len() {
+                            let mod_dto = cat.models[mi]
+                            if mod_dto.id == s.right_panel.model_label && mod_dto.efforts.len() > 1u64 {
+                                draw_menu_divider(mut v, "mdl_eff_div", p)
+                                v.row("mdl_eff_row", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
+                                    for ei in 0..mod_dto.efforts.len() {
+                                        let eff_opt = mod_dto.efforts[ei].clone()
+                                        let active_eff = s.right_panel.effort_label == eff_opt
+                                        choice_chip_btn(mut v, "mdl_eff_$ei", eff_opt.clone(), active_eff, p, .SetActiveBotModel { model: mod_dto.id.clone(), effort: eff_opt })
+                                    }
+                                }
+                                break
+                            }
+                        }
+                        draw_menu_divider(mut v, "mdl_div", p)
+                        draw_menu_row(mut v, "mdl_refresh", s.atlas.bolt, "↻", "Refresh models", "", false, false, p, .RefreshEngineCatalogs)
+                    } else {
+                        draw_menu_row(mut v, "mdl_default", eng_ic, eng_fb, "Default", "default", s.right_panel.model_label.trim().is_empty() || s.right_panel.model_label == "default", false, p, .SetActiveBotModel { model: "", effort: "default" })
+                        draw_menu_divider(mut v, "mdl_div", p)
+                        draw_menu_row(mut v, "mdl_refresh", s.atlas.bolt, "↻", "Refresh models", "", false, false, p, .RefreshEngineCatalogs)
+                    }
+                }
+            }
+        }
+
+        // Floating Ticket Owner Transfer menu with click-outside backdrop dismissal
+        if s.board.transfer_menu_open && s.active_view == .Ticket {
+            if s.board.selected_ticket_id is .Some(tid) {
+                if s.ticket_index(tid) is .Some(tix) {
+                    let t = s.board.tickets[tix]
+                    let owner_candidates = s.other_bots_on_machine(t.bot_id)
+                    if !owner_candidates.is_empty() {
+                        draw_floating_menu_overlay(
+                            mut v,
+                            "td_transfer_overlay",
+                            ui.Insets { left: 0.0, top: 132.0, right: 26.0, bottom: 0.0, specified: true },
+                            .End,
+                            .ToggleTicketTransferMenu,
+                        ) { mut v =>
+                            let menu_st = v.style(ui.Style {
+                                overlay: true,
+                                blocks_input: true,
+                                bg: .Some(desktop.theme.color_of(p.popover)),
+                                border: .Some(desktop.theme.color_of(p.separator_strong)),
+                                border_w: 1.0,
+                                radius: 10.0,
+                                shadow_blur: 18.0,
+                                shadow_dy: 6.0,
+                                shadow_alpha: if p.mode == .Dark { 0.4 } else { 0.12 },
+                                pad: ui.Insets.all(4.0),
+                            })
+                            let menu_item_st = v.style(ui.Style {
+                                bg: .Some(desktop.theme.color_of(p.transparent)),
+                                hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+                                radius: 6.0,
+                                pad: ui.Insets.xy(8.0, 5.0),
+                            })
+                            let value_st = v.style(ui.Style {
+                                color: .Some(desktop.theme.color_of(p.text)),
+                                font: ui_font(12.5, ui.FACE_MEDIUM, 1.3),
+                            })
+                            v.col("td_transfer_menu", ui.Box { w: .Fixed { pt: 200.0 }, h: .Hug, gap: 2.0, style: menu_st }) { mut v =>
+                                for bi in 0..owner_candidates.len() {
+                                    let dest = owner_candidates[bi]
+                                    v.row("td_tr_${dest.bot_id}", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, style: menu_item_st }) { mut v =>
+                                        v.on_click(.TransferTicket { ticket_id: t.ticket_id.clone(), to_bot_id: dest.bot_id.clone() })
+                                        desktop.theme.draw_anvil_img(mut v, "td_trav_${dest.bot_id}", 16.0, desktop.theme.auto_pose(dest.live_status), dest.avatar_color, p.mode, s.atlas)
+                                        v.text("td_trnm_${dest.bot_id}", dest.name, value_st)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Floating Bot Settings selector popovers (CLI / Model / Effort) — overlay: true, p.popover
+        if s.active_modal is .BotSettings { bot_id, tab: .HowItWorks } && !s.settings.bot_dropdown_open.is_empty() {
+            if s.bot_index(bot_id) is .Some(bix) {
+                let bot = s.sidebar.bots[bix]
+                let eng_key = desktop.state.normalize_engine_wire(bot.engine)
+                let active_cat = s.engine_catalog_for_machine(bot.machine_id, bot.engine)
+                let m_cur = bot.model.trim()
+                let dd_open = s.settings.bot_dropdown_open.clone()
+                let top_off: f32 = match dd_open {
+                    "model" => 352.0
+                    "effort" => 390.0
+                    _ => 264.0
+                }
+                let center_x_pad = std.num.max<f32>(24.0, (s.window_w - (if s.sidebar.collapsed { 0.0 } else { 280.0 }) - 640.0) * 0.5 + 18.0)
+                draw_floating_menu_overlay(
+                    mut v,
+                    "bs_dd_overlay",
+                    ui.Insets { left: 0.0, top: top_off, right: center_x_pad, bottom: 0.0, specified: true },
+                    .End,
+                    .ToggleBotSettingsDropdown { key: dd_open.clone() },
+                ) { mut v =>
+                    let pop_st = popover_card_style(mut v, p)
+                    v.col("bs_dd_popover", ui.Box { w: .Fixed { pt: 240.0 }, h: .Hug, gap: 2.0, style: pop_st }) { mut v =>
+                        if dd_open == "cli" {
+                            let cli_ids = desktop.state.visible_cli_ids(s.settings.enabled_clis, [eng_key.clone()])
+                            for i in 0..cli_ids.len() {
+                                let cid = cli_ids[i]
+                                draw_menu_row(
+                                    mut v,
+                                    "bs_pop_cli_$cid",
+                                    provider_icon_id(s.atlas, cid),
+                                    provider_icon_fallback(cid),
+                                    desktop.state.cli_display_name(cid),
+                                    "",
+                                    eng_key == cid,
+                                    false,
+                                    p,
+                                    .SetBotEngine { bot_id: bot.bot_id.clone(), engine: cid.clone() },
+                                )
+                            }
+                        } else if dd_open == "model" {
+                            if active_cat is .Some(cat_m) && !cat_m.models.is_empty() {
+                                for mi in 0..cat_m.models.len() {
+                                    let md = cat_m.models[mi]
+                                    let next_eff = if !md.default_effort.is_empty() { md.default_effort.clone() } else { bot.effort.clone() }
+                                    draw_menu_row(mut v, "bs_pop_mod_$mi", ui.ImageId.none(), "", md.label, "", m_cur == md.id, false, p, .SetBotModelEffort { bot_id: bot.bot_id.clone(), model: md.id.clone(), effort: next_eff })
+                                }
+                                if desktop.state.engine_catalog_fallback_hint(cat_m) is .Some(fb_hint) {
+                                    let fb_hint_st = v.style(ui.Style {
+                                        color: .Some(desktop.theme.color_of(p.text_3)),
+                                        font: ui_font(11.0, ui.FACE_MEDIUM, 1.25),
+                                        pad: ui.Insets.xy(10.0, 3.0),
+                                    })
+                                    v.text("bs_pop_mod_fb_hint", fb_hint, fb_hint_st)
+                                }
+                            } else {
+                                draw_menu_row(mut v, "bs_pop_mod_def", ui.ImageId.none(), "", "Default", "", m_cur.is_empty() || m_cur.lower() == "default", false, p, .SetBotModelEffort { bot_id: bot.bot_id.clone(), model: "", effort: "default" })
+                            }
+                        } else if dd_open == "effort" {
+                            let efforts_list: Vec<str> = match active_cat {
+                                .Some(cat_e) => {
+                                    let found: Vec<str> = []
+                                    for md in cat_e.models {
+                                        if md.id == m_cur {
+                                            found = md.efforts.clone()
+                                            break
+                                        }
+                                    }
+                                    if found.is_empty() { ["default", "low", "medium", "high"] } else { found }
+                                }
+                                .None => ["default", "low", "medium", "high"]
+                            }
+                            let e_low = bot.effort.trim().lower()
+                            for ei in 0..efforts_list.len() {
+                                let ef = efforts_list[ei]
+                                let is_ef = e_low == ef.lower() || (e_low.is_empty() && ei == 0u64)
+                                draw_menu_row(mut v, "bs_pop_eff_$ei", ui.ImageId.none(), "", display_effort_label(ef), "", is_ef, false, p, .SetBotModelEffort { bot_id: bot.bot_id.clone(), model: bot.model.clone(), effort: ef.clone() })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Floating Chat Attach menu with click-outside backdrop dismissal
+        if s.chat.attach_menu_open && s.active_view == .Chat {
+            let attach_left = if s.sidebar.collapsed { 56.0 } else { 336.0 }
+            let ov_st = v.style(ui.Style { overlay: true, blocks_input: true })
+            let tr_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+            v.stack("attach_menu_overlay", ui.Box { w: .Fill, h: .Fill, style: ov_st }) { mut v =>
+                v.rect("attach_menu_backdrop", ui.Box { w: .Fill, h: .Fill, style: tr_st })
+                v.on_click(.ToggleAttachMenu)
+                v.decorative()
+                v.row("attach_menu_pos", ui.Box {
+                    w: .Fill,
+                    h: .Fill,
+                    align: .End,
+                    justify: .Start,
+                    pad: ui.Insets { left: attach_left, top: 0.0, right: 0.0, bottom: 78.0, specified: true },
+                }) { mut v =>
+                    let menu_st = v.style(ui.Style {
+                        overlay: true,
+                        blocks_input: true,
+                        bg: .Some(desktop.theme.color_of(p.popover)),
+                        border: .Some(desktop.theme.color_of(p.hairline)),
+                        border_w: 1.0,
+                        radius: 10.0,
+                        shadow_blur: 18.0,
+                        shadow_dy: 6.0,
+                        shadow_alpha: if p.mode == .Dark { 0.4 } else { 0.12 },
+                        pad: ui.Insets.all(6.0),
+                    })
+                    let menu_btn_st = v.style(ui.Style {
+                        bg: .Some(desktop.theme.color_of(p.fill_2)),
+                        hover_bg: .Some(desktop.theme.color_of(p.fill_3)),
+                        color: .Some(desktop.theme.color_of(p.text)),
+                        corners: .Capsule,
+                        pad: ui.Insets.xy(11.0, 5.0),
+                        font: ui_font(12.0, ui.FACE_MEDIUM, 1.25),
+                    })
+                    v.row("attach_menu", ui.Box { w: .Hug, h: .Hug, gap: 6.0, style: menu_st }) { mut v =>
+                        v.button_styled("att_file", "Attach file…", menu_btn_st, .AttachFilePicker)
+                        v.button_styled("att_term", "Terminal", menu_btn_st, .SelectTerminals)
+                    }
+                }
+            }
+        }
+
+        // Global collapsed-sidebar toggle overlaid at the exact same pixel origin as sidebar_collapse.
+        if s.sidebar.collapsed {
+            v.row("sidebar_expand_overlay", ui.Box {
+                w: .Hug,
+                h: .Hug,
+                pad: ui.Insets { left: LIGHTS_CLEAR_LEFT, top: 7.0, right: 0.0, bottom: 0.0, specified: true },
+            }) { mut v =>
+                draw_icon_btn_tip(mut v, "btn_expand_sidebar", TOGGLE_SIZE, 15.0, s.atlas.sidebar_expand, "◧", false, p, .ToggleSidebar)
+            }
+        }
+
+        // Unclipped root-level hover tooltips for icon-only shortcut buttons (never squashed to 28..36 pt!).
+        if s.active_modal == .None {
+            let root_id = ui.key("root_stack")
+            let sb_id = root_id.child("app_shell").child("sidebar_col")
+            let tip_text = ""
+            let tip_left: f32 = 0.0
+            let tip_top: f32 = 0.0
+            let tip_bottom: f32 = 0.0
+            let tip_side: ui.kit.PopoverSide = .Bottom
+            if s.sidebar.collapsed {
+                if v.is_hovered(root_id.child("sidebar_expand_overlay").child("btn_expand_sidebar")) {
+                    tip_text = "Sidebar  ⌘\\"
+                    tip_left = LIGHTS_CLEAR_LEFT
+                    tip_top = 42.0
+                }
+            } else {
+                let topbar_id = sb_id.child("sidebar_topbar")
+                let hdr_id = sb_id.child("sidebar_header")
+                let rail_id = sb_id.child("sidebar_rail")
+                if v.is_hovered(topbar_id.child("btn_collapse_sidebar")) {
+                    tip_text = "Sidebar  ⌘\\"
+                    tip_left = LIGHTS_CLEAR_LEFT
+                    tip_top = 42.0
+                } else if v.is_hovered(topbar_id.child("btn_inbox")) {
+                    tip_text = "Inbox"
+                    tip_left = 228.0
+                    tip_top = 42.0
+                } else if v.is_hovered(hdr_id.child("btn_search_palette")) {
+                    tip_text = "Search  ⌘K"
+                    tip_left = 152.0
+                    tip_top = 86.0
+                } else if v.is_hovered(hdr_id.child("btn_add_project")) {
+                    tip_text = "Add project"
+                    tip_left = 186.0
+                    tip_top = 86.0
+                } else if v.is_hovered(rail_id.child("rail_settings")) {
+                    tip_text = "Settings  ⌘,"
+                    tip_left = 14.0
+                    tip_bottom = 58.0
+                    tip_side = .Top
+                } else if v.is_hovered(rail_id.child("rail_board")) {
+                    tip_text = "Board"
+                    tip_left = 54.0
+                    tip_bottom = 58.0
+                    tip_side = .Top
+                } else if v.is_hovered(rail_id.child("rail_automations")) {
+                    tip_text = "Automations"
+                    tip_left = 86.0
+                    tip_bottom = 58.0
+                    tip_side = .Top
+                } else if v.is_hovered(rail_id.child("rail_terminals")) {
+                    tip_text = "Terminals"
+                    tip_left = 126.0
+                    tip_bottom = 58.0
+                    tip_side = .Top
+                } else if v.is_hovered(rail_id.child("rail_theme")) {
+                    tip_text = "Toggle theme"
+                    tip_left = 184.0
+                    tip_bottom = 58.0
+                    tip_side = .Top
+                }
+            }
+            if !tip_text.is_empty() {
+                let tip_align: ui.Align = if tip_side == .Top { .End } else { .Start }
+                let tip_pad = ui.Insets { left: tip_left, top: tip_top, right: 0.0, bottom: tip_bottom, specified: true }
+                v.row("hover_tip_overlay", ui.Box {
+                    w: .Fill,
+                    h: .Fill,
+                    align: tip_align,
+                    justify: .Start,
+                    pad: tip_pad,
+                    style: v.style(ui.Style { overlay: true, blocks_input: false }),
+                }) { mut v =>
+                    ui.kit.tooltip_with(
+                        mut v,
+                        "hover_tip",
+                        true,
+                        tip_text,
+                        p.mode.to_ui_theme(),
+                        ui.kit.TooltipConfig { side: tip_side },
+                    )
+                }
+            }
+        }
+
+        // Non-blocking bottom-right toast stack (ui.kit.toast_stack bound to s.toasts)
+        let toast_items = s.toasts.items()
+        if !toast_items.is_empty() {
+            v.row("toast_stack_wrap", ui.Box {
+                w: .Fill,
+                h: .Fill,
+                align: .End,
+                justify: .End,
+                pad: ui.Insets { left: 0.0, top: 0.0, right: 20.0, bottom: 20.0, specified: true },
+                style: v.style(ui.Style { overlay: true, blocks_input: false }),
+            }) { mut v =>
+                ui.kit.toast_stack(mut v, "toast_stack", toast_items, p.mode.to_ui_theme(), |id| Msg.DismissToast { id })
+            }
+        }
+    }
+}

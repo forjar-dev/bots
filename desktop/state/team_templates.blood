@@ -1,0 +1,242 @@
+namespace desktop.state
+
+@derive(Copy, std.Eq, std.Show)
+pub enum CreateBotMode {
+    Blank
+    Template
+}
+
+/// Partitioned slice for Team Templates inside the CreateBot modal.
+/// Keeps template selection, preview, and errors isolated from `board.rev` and `chat.rev`.
+pub struct TeamTemplatesSlice {
+    pub rev: u64 = 0u64
+    pub mode: CreateBotMode = .Blank
+    pub templates: Vec<protocol.TeamTemplateDto> = []
+    pub loaded: bool = false
+    pub loading: bool = false
+    pub selected_template_id: str = "builder-reviewer"
+    /// Opt-in toggle: OFF by default so templates never silently create recurring automations.
+    pub enable_automations: bool = false
+    pub preview: Option<protocol.TeamTemplatePreviewResult> = .None
+    pub preview_loading: bool = false
+    pub applying: bool = false
+    /// Bot just created from a template, to be selected once its home chat arrives.
+    pub awaiting_bot_id: str = ""
+    /// Machine + template + bot name the ids below were minted for; a retry with the same key reuses them,
+    /// even after the modal is closed, so an unfinished apply can resume.
+    pub request_key: str = ""
+    pub request_id: str = ""
+    pub pending_bot_id: str = ""
+    pub pending_profile_ids: Vec<str> = []
+    pub error: Option<str> = .None
+}
+
+/// Embedded fallback copy of the 3 canonical templates (used before daemon `team_template.list` returns and in Storybook).
+pub fn fallback_team_templates() -> Vec<protocol.TeamTemplateDto> {
+    [
+        protocol.TeamTemplateDto {
+            template_id: "builder-reviewer",
+            name: "Builder + Blind Reviewer",
+            tagline: "One bot builds, a blind reviewer checks.",
+            description: "A Builder profile implements tickets in isolated worktrees; a Blind Reviewer judges only the ticket brief and the diff.",
+            profiles: [
+                protocol.TeamTemplateProfileDto { key: "builder", name: "Builder", permission: "full", skill_names: ["forjar-builder-playbook"] },
+                protocol.TeamTemplateProfileDto { key: "blind-reviewer", name: "Blind Reviewer", permission: "ask", effort: "high", skill_names: ["forjar-blind-review-playbook"] },
+            ],
+            skill_names: ["forjar-builder-playbook", "forjar-blind-review-playbook"],
+            optional_automations: [
+                protocol.TeamTemplateAutomationDto { key: "weekday-board-check", name: "Weekday board check", kind: "cron", description: "Weekdays at 09:00 UTC" },
+            ],
+        },
+        protocol.TeamTemplateDto {
+            template_id: "solo-builder",
+            name: "Solo Builder",
+            tagline: "One bot, one builder profile.",
+            description: "The smallest setup: a single Builder profile for focused implementation work.",
+            profiles: [
+                protocol.TeamTemplateProfileDto { key: "solo-builder", name: "Solo Builder", permission: "full", skill_names: ["forjar-builder-playbook"] },
+            ],
+            skill_names: ["forjar-builder-playbook"],
+            optional_automations: [],
+        },
+        protocol.TeamTemplateDto {
+            template_id: "full-factory",
+            name: "Full Software Factory",
+            tagline: "Planner, Builder, Blind Reviewer and Verifier.",
+            description: "A four-stage factory: plan, build, blind review, verify. Pair it with optional ticket stages to track each step.",
+            profiles: [
+                protocol.TeamTemplateProfileDto { key: "planner", name: "Planner", permission: "ask", effort: "high", skill_names: ["forjar-planner-playbook"] },
+                protocol.TeamTemplateProfileDto { key: "builder", name: "Builder", permission: "full", skill_names: ["forjar-builder-playbook"] },
+                protocol.TeamTemplateProfileDto { key: "blind-reviewer", name: "Blind Reviewer", permission: "ask", effort: "high", skill_names: ["forjar-blind-review-playbook"] },
+                protocol.TeamTemplateProfileDto { key: "verifier", name: "Verifier", permission: "full", skill_names: ["forjar-verifier-playbook"] },
+            ],
+            skill_names: ["forjar-planner-playbook", "forjar-builder-playbook", "forjar-blind-review-playbook", "forjar-verifier-playbook"],
+            optional_automations: [
+                protocol.TeamTemplateAutomationDto { key: "weekday-board-check", name: "Weekday board check", kind: "cron", description: "Weekdays at 09:00 UTC" },
+                protocol.TeamTemplateAutomationDto { key: "friday-retro", name: "Friday retro", kind: "cron", description: "Fridays at 17:00 UTC" },
+            ],
+        },
+    ]
+}
+
+pub fn AppState.visible_team_templates(s: AppState) -> Vec<protocol.TeamTemplateDto> {
+    if !s.templates.templates.is_empty() {
+        s.templates.templates.clone()
+    } else {
+        fallback_team_templates()
+    }
+}
+
+pub fn AppState.selected_team_template(s: AppState) -> Option<protocol.TeamTemplateDto> {
+    let list = s.visible_team_templates()
+    for tpl in list {
+        if tpl.template_id == s.templates.selected_template_id {
+            return .Some(tpl.clone())
+        }
+    }
+    if !list.is_empty() {
+        .Some(list[0].clone())
+    } else {
+        .None
+    }
+}
+
+pub fn AppState.reset_team_template_draft(mut s: AppState) {
+    s.templates.mode = .Blank
+    s.templates.enable_automations = false
+    s.templates.preview = .None
+    s.templates.preview_loading = false
+    s.templates.applying = false
+    s.templates.error = .None
+    if s.templates.selected_template_id.is_empty() {
+        s.templates.selected_template_id = "builder-reviewer"
+    }
+    s.templates.rev += 1u64
+}
+
+/// Once the team exists, the next apply is a new request.
+pub fn AppState.forget_team_template_request(mut s: AppState) {
+    s.templates.request_key = ""
+    s.templates.request_id = ""
+    s.templates.pending_bot_id = ""
+    s.templates.pending_profile_ids = []
+}
+
+/// `team_template.apply` answers before its `bot.created` / `chat.created` events arrive, so the new bot
+/// is selected now if its home chat is already known and otherwise when that chat shows up.
+pub fn AppState.select_templated_bot(mut s: AppState, bot_id: str) {
+    let has_home = for c in s.sidebar.chats {
+        if c.bot_id == bot_id && c.is_home { break true }
+    } else { false }
+    if has_home {
+        s.templates.awaiting_bot_id = ""
+        s.select_bot(bot_id)
+    } else {
+        s.templates.awaiting_bot_id = bot_id.clone()
+    }
+}
+
+pub fn AppState.apply_team_template_list(mut s: AppState, list: Vec<protocol.TeamTemplateDto>) {
+    s.templates.templates = list.clone()
+    s.templates.loaded = true
+    s.templates.loading = false
+    if s.templates.selected_template_id.is_empty() && !s.templates.templates.is_empty() {
+        s.templates.selected_template_id = s.templates.templates[0].template_id.clone()
+    }
+    s.templates.rev += 1u64
+}
+
+pub fn AppState.apply_team_template_preview(mut s: AppState, res: protocol.TeamTemplatePreviewResult) {
+    s.templates.preview_loading = false
+    if res.template_id == s.templates.selected_template_id {
+        s.templates.preview = .Some(res.clone())
+        s.templates.error = .None
+    }
+    s.templates.rev += 1u64
+}
+
+pub fn AppState.set_team_template_error(mut s: AppState, message: str) {
+    s.templates.loading = false
+    s.templates.preview_loading = false
+    s.templates.applying = false
+    s.templates.error = .Some(message.clone())
+    s.templates.rev += 1u64
+}
+
+fn team_template_bot_name(s: AppState) -> str {
+    let typed = s.avatar_draft.name.trim()
+    if !typed.is_empty() {
+        return typed.clone()
+    }
+    match s.selected_team_template() {
+        .Some(tpl) => tpl.name.clone()
+        .None => "Team Bot"
+    }
+}
+
+/// The daemon identifies an apply by `request_id` + `bot_id`, and refuses to resume one under another
+/// template or bot name. So the ids survive a retry and are minted again when either of those changes.
+fn AppState.ensure_team_template_ids(mut s: AppState, machine_id: str) {
+    let bot_name = team_template_bot_name(s)
+    let key = "$machine_id\n${s.templates.selected_template_id}\n$bot_name"
+    if s.templates.request_key == key {
+        return
+    }
+    s.templates.request_key = key
+    s.templates.request_id = s.next_id("tplreq")
+    s.templates.pending_bot_id = s.next_id("bot")
+    let profile_count: u64 = match s.selected_team_template() {
+        .Some(tpl) => tpl.profiles.len()
+        .None => 0u64
+    }
+    let pids: Vec<str> = []
+    for _ in 0..profile_count {
+        pids.push(s.next_id("prof"))
+    }
+    s.templates.pending_profile_ids = pids
+}
+
+/// The owner picks no effort for a team, so none is sent: a catalog default would override the profiles' own.
+pub fn AppState.build_team_template_preview_params(
+    mut s: AppState,
+    machine_id: str,
+) -> protocol.TeamTemplatePreviewParams {
+    s.ensure_team_template_ids(machine_id)
+    let eng = normalize_engine_wire(s.avatar_draft.engine)
+    let (def_model, _) = s.default_model_effort_for_machine_engine(machine_id, eng)
+    protocol.TeamTemplatePreviewParams {
+        template_id: s.templates.selected_template_id.clone(),
+        bot_id: s.templates.pending_bot_id.clone(),
+        bot_name: team_template_bot_name(s),
+        machine_id: machine_id.clone(),
+        engine: eng,
+        model: def_model,
+        effort: "",
+        permission: normalize_permission_wire(s.avatar_draft.permission),
+        enable_automations: s.templates.enable_automations,
+    }
+}
+
+pub fn AppState.prepare_team_template_apply_params(
+    mut s: AppState,
+    machine_id: str,
+) -> protocol.TeamTemplateApplyParams {
+    s.ensure_team_template_ids(machine_id)
+    let eng = normalize_engine_wire(s.avatar_draft.engine)
+    let (def_model, _) = s.default_model_effort_for_machine_engine(machine_id, eng)
+    s.templates.rev += 1u64
+    protocol.TeamTemplateApplyParams {
+        request_id: s.templates.request_id.clone(),
+        template_id: s.templates.selected_template_id.clone(),
+        bot_id: s.templates.pending_bot_id.clone(),
+        bot_name: team_template_bot_name(s),
+        home_dir: "",
+        machine_id: machine_id.clone(),
+        engine: eng,
+        model: def_model,
+        effort: "",
+        permission: normalize_permission_wire(s.avatar_draft.permission),
+        enable_automations: s.templates.enable_automations,
+        profile_ids: s.templates.pending_profile_ids.clone(),
+    }
+}

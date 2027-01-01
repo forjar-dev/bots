@@ -1,0 +1,516 @@
+namespace desktop.views
+
+fn handle_set_inbox_tab(mut s: desktop.state.AppState, tab: desktop.state.InboxTab, now_ns: u64) {
+    s.inbox.tab = tab
+    if tab == .NeedsYou {
+        s.observe_inbox_approvals_at(now_ns)
+    }
+    s.inbox.rev += 1
+}
+
+fn handle_select_board(mut s: desktop.state.AppState, now_ns: u64) {
+    s.active_modal = .None
+    s.board.ticket_options_open = false
+    s.select_view(.Board)
+    s.observe_inbox_approvals_at(now_ns)
+}
+
+fn handle_toggle_board_search(mut s: desktop.state.AppState, mut cmds: ui.Cmds<Msg>) {
+    s.board.search_open = !s.board.search_open
+    s.board.rev += 1
+    if s.board.search_open {
+        cmds.focus(board_search_field_id())
+    }
+}
+
+fn handle_cycle_board_bot_filter(mut s: desktop.state.AppState) {
+    if s.sidebar.bots.is_empty() {
+        s.board.bot_filter = .None
+    } else if s.board.bot_filter is .None {
+        s.board.bot_filter = .Some(s.sidebar.bots[0].bot_id.clone())
+    } else if s.board.bot_filter is .Some(cur) {
+        let next_ix: Option<u64> = .None
+        for i in 0..s.sidebar.bots.len() {
+            if s.sidebar.bots[i].bot_id == cur {
+                if i + 1u64 < s.sidebar.bots.len() {
+                    next_ix = .Some(i + 1u64)
+                }
+                break
+            }
+        }
+        s.board.bot_filter = match next_ix {
+            .Some(ix) => .Some(s.sidebar.bots[ix].bot_id.clone())
+            .None => .None
+        }
+    }
+    s.board.rev += 1
+}
+
+fn handle_open_new_ticket(mut s: desktop.state.AppState, mut cmds: ui.Cmds<Msg>) {
+    let bot_id = match s.sidebar.selected_bot {
+        .Some(b) => b.clone()
+        .None => if !s.sidebar.bots.is_empty() { s.sidebar.bots[0].bot_id.clone() } else { "" }
+    }
+    let chat_id = match s.sidebar.selected_chat {
+        .Some(c) => c.clone()
+        .None => ""
+    }
+    s.board.new_ticket_draft = desktop.state.NewTicketDraft {
+        bot_id,
+        chat_id,
+        title: "",
+        brief: "",
+        project: "",
+        priority: "none",
+    }
+    s.active_modal = .NewTicket
+    s.board.rev += 1
+    cmds.focus(new_ticket_title_field_id())
+}
+
+fn handle_submit_new_ticket(mut s: desktop.state.AppState, start_now: bool) {
+    let target_bot = s.board.new_ticket_draft.bot_id.clone()
+    let target_machine = if target_bot.is_empty() {
+        s.active_bot_machine_id()
+    } else {
+        s.bot_machine_id(target_bot)
+    }
+    if !s.guard_mutation_for_machine(target_machine, "create ticket") {
+        return
+    }
+    let tid = s.next_id("tkt")
+    let num = s.board.tickets.len() + 1u64
+    let title = if s.board.new_ticket_draft.title.trim().is_empty() { "Untitled ticket" } else { s.board.new_ticket_draft.title.trim() }
+    let status = if start_now { "working" } else { "todo" }
+    let priority = desktop.state.normalize_ticket_priority_wire(s.board.new_ticket_draft.priority)
+    let create_params = protocol.CreateTicketParams {
+        ticket_id: .Some(tid.clone()),
+        bot_id: target_bot.clone(),
+        chat_id: .Some(s.board.new_ticket_draft.chat_id.clone()),
+        title: title.clone(),
+        brief: s.board.new_ticket_draft.brief.clone(),
+        project: s.board.new_ticket_draft.project.clone(),
+        priority: priority.clone(),
+        status: "todo",
+        key_prefix: "FB",
+        created_by_kind: "owner",
+        created_by_name: "You",
+    }
+    s.enqueue_host_rpc(target_machine, protocol.METHOD_TICKET_CREATE, std.json.encode(create_params))
+    if start_now {
+        let start_params = protocol.TicketStartParams {
+            ticket_id: tid.clone(),
+            request_id: s.next_id("tstart"),
+        }
+        s.enqueue_host_rpc(target_machine, protocol.METHOD_TICKET_START, std.json.encode(start_params))
+    }
+    s.upsert_ticket(desktop.state.TicketItem {
+        ticket_id: tid.clone(),
+        machine_id: target_machine,
+        number: num,
+        key_prefix: "FB",
+        bot_id: target_bot,
+        chat_id: s.board.new_ticket_draft.chat_id.clone(),
+        title,
+        brief: s.board.new_ticket_draft.brief.clone(),
+        status,
+        priority,
+        project: s.board.new_ticket_draft.project.clone(),
+        created_by_kind: "owner",
+        created_by_name: "You",
+        // A ticket that was just created is known to have no stages.
+        stages_loaded: true,
+    })
+    s.open_ticket(tid)
+}
+
+fn handle_navigate_ticket(mut s: desktop.state.AppState, delta: i64) {
+    let list = s.filtered_tickets()
+    if list.is_empty() {
+        return
+    }
+    let cur_ix: i64 = 0
+    if s.board.selected_ticket_id is .Some(tid) {
+        for i in 0..list.len() {
+            if list[i].ticket_id == tid {
+                cur_ix = i.to_i64()
+                break
+            }
+        }
+    }
+    let n = list.len().to_i64()
+    let next = ((cur_ix + delta) % n + n) % n
+    let next_tid = list[next.to_u64()].ticket_id.clone()
+    s.open_ticket(next_tid)
+    let params = protocol.GetTicketParams { ticket_id: next_tid.clone(), filter: "all" }
+    s.enqueue_host_rpc(s.ticket_machine_id(next_tid), protocol.METHOD_TICKET_GET, std.json.encode(params))
+}
+
+fn handle_start_ticket(mut s: desktop.state.AppState, move ticket_id: str) {
+    let target_machine = s.ticket_machine_id(ticket_id)
+    if !s.guard_mutation_for_machine(target_machine, "start ticket") {
+        return
+    }
+    if s.ticket_index(ticket_id) is .Some(ix) {
+        s.board.tickets[ix].status = "working"
+        s.board.rev += 1
+        let params = protocol.TicketStartParams {
+            ticket_id,
+            request_id: s.next_id("tstart"),
+        }
+        s.enqueue_host_rpc(target_machine, protocol.METHOD_TICKET_START, std.json.encode(params))
+    }
+}
+
+fn handle_set_ticket_priority(mut s: desktop.state.AppState, move ticket_id: str, priority: str) {
+    let target_machine = s.ticket_machine_id(ticket_id)
+    if !s.guard_mutation_for_machine(target_machine, "update ticket priority") {
+        return
+    }
+    let norm = desktop.state.normalize_ticket_priority_wire(priority)
+    if s.ticket_index(ticket_id) is .Some(ix) {
+        s.board.tickets[ix].priority = norm.clone()
+        s.board.rev += 1
+        let params = protocol.UpdateTicketParams { ticket_id, priority: .Some(norm) }
+        s.enqueue_host_rpc(target_machine, protocol.METHOD_TICKET_UPDATE, std.json.encode(params))
+    }
+}
+
+fn handle_submit_ticket_comment(mut s: desktop.state.AppState, ticket_id: str) {
+    let target_machine = s.ticket_machine_id(ticket_id)
+    if !s.guard_mutation_for_machine(target_machine, "comment on ticket") {
+        return
+    }
+    let body = s.board.comment_draft.trim()
+    if body.is_empty() {
+        return
+    }
+    if s.ticket_index(ticket_id) is .Some(ix) {
+        let cid = s.next_id("cmt")
+        let params = protocol.TicketCommentParams {
+            ticket_id: ticket_id.clone(),
+            comment_id: .Some(cid.clone()),
+            author_kind: "owner",
+            author_name: "You",
+            body: body.clone(),
+        }
+        s.enqueue_host_rpc(target_machine, protocol.METHOD_TICKET_COMMENT, std.json.encode(params))
+        s.board.tickets[ix].comments.push(desktop.state.TicketCommentItem {
+            comment_id: cid,
+            ticket_id: ticket_id.clone(),
+            author_kind: "owner",
+            author_name: "You",
+            body,
+            created_at: "now",
+        })
+        s.board.comment_draft = ""
+        s.board.rev += 1
+    }
+}
+
+fn handle_open_close_ticket(mut s: desktop.state.AppState, move ticket_id: str) {
+    s.board.ticket_options_open = false
+    let active_count: u64 = 0u64
+    for w in s.board.workers {
+        if w.ticket_id == .Some(ticket_id.clone()) && worker_is_running(w.status) {
+            active_count += 1u64
+        }
+    }
+    let keep_existing = match s.board.pending_close {
+        .Some(pi) if pi.ticket_id == ticket_id => true
+        _ => false
+    }
+    if !keep_existing {
+        s.board.pending_close = .Some(desktop.state.PendingCloseInfo {
+            ticket_id: ticket_id.clone(),
+            active_worker_count: active_count,
+            delete_worktrees: false,
+            stop_workers: false,
+        })
+    }
+    s.enqueue_host_rpc(s.ticket_machine_id(ticket_id), protocol.METHOD_TICKET_PENDING, std.json.encode(protocol.TicketIdParams { ticket_id: ticket_id.clone() }))
+    s.active_modal = .CloseTicket { ticket_id }
+    s.board.rev += 1
+}
+
+fn handle_set_close_note(mut s: desktop.state.AppState, value: str) {
+    if s.board.pending_close is .Some(pi) {
+        let next = pi.clone()
+        next.note = value.clone()
+        next.error = .None
+        s.board.pending_close = .Some(next)
+        s.board.rev += 1
+    }
+}
+
+fn handle_toggle_close_stop_workers(mut s: desktop.state.AppState) {
+    if s.board.pending_close is .Some(pi) {
+        let next = pi.clone()
+        next.stop_workers = !next.stop_workers
+        next.error = .None
+        s.board.pending_close = .Some(next)
+        s.board.rev += 1
+    }
+}
+
+fn handle_set_close_delete_worktrees(mut s: desktop.state.AppState, delete: bool) {
+    if s.board.pending_close is .Some(pi) {
+        let next = pi.clone()
+        if delete && !next.can_delete_worktrees() {
+            next.error = if next.has_unreadable() {
+                .Some("Cannot delete an unreadable worktree. Keep worktree instead.")
+            } else {
+                .Some("Stop active workers before deleting worktrees.")
+            }
+            next.delete_worktrees = false
+        } else {
+            next.delete_worktrees = delete
+            next.error = .None
+        }
+        s.board.pending_close = .Some(next)
+        s.board.rev += 1
+    }
+}
+
+fn handle_confirm_close_ticket(mut s: desktop.state.AppState, ticket_id: str) {
+    if !s.guard_mutation_for_machine(s.ticket_machine_id(ticket_id), "close ticket") {
+        return
+    }
+    let info = match s.board.pending_close {
+        .Some(pi) if pi.ticket_id == ticket_id => pi.clone()
+        _ => desktop.state.PendingCloseInfo { ticket_id: ticket_id.clone() }
+    }
+    if info.delete_worktrees && !info.can_delete_worktrees() {
+        info.error = if info.has_unreadable() {
+            .Some("Cannot delete an unreadable worktree. Keep worktree instead.")
+        } else {
+            .Some("Stop active workers before deleting worktrees.")
+        }
+        s.board.pending_close = .Some(info)
+        s.board.rev += 1
+        return
+    }
+    let seen_hashes: Vec<protocol.WorktreeSeenEntry> = []
+    if info.delete_worktrees {
+        for wt in info.worktrees {
+            if !wt.seen.is_empty() {
+                seen_hashes.push(protocol.WorktreeSeenEntry {
+                    worker_id: wt.worker_id.clone(),
+                    seen: wt.seen.clone(),
+                })
+            }
+        }
+    }
+    let close_params = protocol.CloseTicketParams {
+        ticket_id: ticket_id.clone(),
+        close_note: info.note.clone(),
+        stop_workers: info.stop_workers,
+        delete_worktrees: info.delete_worktrees,
+        seen_map: .Some(protocol.encode_seen_map_json(seen_hashes)),
+    }
+    s.enqueue_host_rpc(s.ticket_machine_id(ticket_id), protocol.METHOD_TICKET_CLOSE, std.json.encode(close_params))
+    s.push_toast("Closing ticket…", false)
+    s.board.pending_close = .None
+    s.active_modal = .None
+    s.board.rev += 1
+}
+
+fn handle_open_reopen_ticket(mut s: desktop.state.AppState, move ticket_id: str) {
+    s.board.ticket_options_open = false
+    s.board.reopen_draft = desktop.state.ReopenTicketDraft { ticket_id: ticket_id.clone(), note: "" }
+    s.active_modal = .ReopenTicket { ticket_id }
+    s.board.rev += 1
+}
+
+fn handle_confirm_reopen_ticket(mut s: desktop.state.AppState, ticket_id: str) {
+    let target_machine = s.ticket_machine_id(ticket_id)
+    if !s.guard_mutation_for_machine(target_machine, "reopen ticket") {
+        return
+    }
+    let note = s.board.reopen_draft.note.trim()
+    let reopen_params = protocol.ReopenTicketParams {
+        ticket_id: ticket_id.clone(),
+        note: note.clone(),
+        status: "working",
+        author_kind: "owner",
+        author_name: "You",
+    }
+    s.enqueue_host_rpc(target_machine, protocol.METHOD_TICKET_REOPEN, std.json.encode(reopen_params))
+    if s.ticket_index(ticket_id) is .Some(tix) {
+        s.board.tickets[tix].status = "working"
+        s.board.tickets[tix].close_note = ""
+        if !note.is_empty() {
+            let cid = s.next_id("cmt")
+            s.board.tickets[tix].comments.push(desktop.state.TicketCommentItem {
+                comment_id: cid,
+                ticket_id: ticket_id.clone(),
+                author_kind: "owner",
+                author_name: "You",
+                body: "Reopened: $note",
+                created_at: "now",
+            })
+        }
+    }
+    s.board.reopen_draft = desktop.state.ReopenTicketDraft {}
+    s.active_modal = .None
+    s.board.rev += 1
+}
+
+fn handle_toggle_worker_brief(mut s: desktop.state.AppState, worker_id: str) {
+    if s.worker_index(worker_id) is .Some(wix) {
+        s.board.workers[wix].brief_expanded = !s.board.workers[wix].brief_expanded
+        s.board.rev += 1
+    }
+}
+
+fn handle_stop_worker(mut s: desktop.state.AppState, worker_id: str) {
+    let target_machine = s.worker_machine_id(worker_id)
+    if !s.guard_mutation_for_machine(target_machine, "stop worker") {
+        return
+    }
+    let stop_params = protocol.WorkerIdParams { worker_id: worker_id.clone() }
+    s.enqueue_host_rpc(target_machine, protocol.METHOD_WORKER_STOP, std.json.encode(stop_params))
+    if s.worker_index(worker_id) is .Some(wix) {
+        s.board.workers[wix].status = "stopped"
+        s.board.rev += 1
+        s.sidebar.rev += 1
+    }
+}
+
+fn handle_archive_worker(mut s: desktop.state.AppState, worker_id: str) {
+    let target_machine = s.worker_machine_id(worker_id)
+    if !s.guard_mutation_for_machine(target_machine, "archive worker") {
+        return
+    }
+    s.enqueue_host_rpc(target_machine, protocol.METHOD_WORKER_ARCHIVE, std.json.encode(protocol.WorkerIdParams { worker_id: worker_id.clone() }))
+    if s.worker_index(worker_id) is .Some(wix) {
+        s.board.workers[wix].archived = true
+        s.board.workers[wix].status = "archived"
+        s.board.rev += 1
+        s.sidebar.rev += 1
+    }
+}
+
+fn handle_retry_worker(mut s: desktop.state.AppState, move worker_id: str) {
+    let target_machine = s.worker_machine_id(worker_id)
+    if !s.guard_mutation_for_machine(target_machine, "retry worker") {
+        return
+    }
+    s.enqueue_host_rpc(target_machine, protocol.METHOD_WORKER_RETRY, std.json.encode(protocol.RetryWorkerParams { worker_id }))
+}
+
+fn handle_send_worker_reply(mut s: desktop.state.AppState, worker_id: str) {
+    let target_machine = s.worker_machine_id(worker_id)
+    if !s.guard_mutation_for_machine(target_machine, "reply to worker") {
+        return
+    }
+    let original_draft = s.board.worker_reply_draft.clone()
+    let text = original_draft.trim()
+    if text.is_empty() {
+        return
+    }
+    let prev_status = ""
+    let prev_archived = false
+    let prev_lines: u64 = 0u64
+    if s.worker_index(worker_id) is .Some(wix) {
+        prev_status = s.board.workers[wix].status.clone()
+        prev_archived = s.board.workers[wix].archived
+        prev_lines = s.board.workers[wix].stream_lines.len()
+    }
+    let mid = s.next_id("wmsg")
+    let reply_params = protocol.WorkerSendParams {
+        worker_id: worker_id.clone(),
+        message: text.clone(),
+        message_id: .Some(mid),
+    }
+    let rpc_opt = s.enqueue_host_rpc_tracked(
+        target_machine,
+        protocol.METHOD_WORKER_SEND,
+        std.json.encode(reply_params),
+        desktop.state.PendingRpcMeta {
+            kind: .WorkerSend,
+            target_id: worker_id.clone(),
+            original_draft,
+            prev_worker_status: prev_status,
+            prev_worker_archived: prev_archived,
+            prev_worker_line_count: prev_lines,
+        },
+    )
+    if rpc_opt is .None {
+        s.push_toast("Could not send worker reply — machine is not connected.", true)
+        return
+    }
+    if s.worker_index(worker_id) is .Some(wix) {
+        s.board.workers[wix].stream_lines.push("You: $text")
+        // Transparently resumes sleeping/archived worker
+        if s.board.workers[wix].status == "sleeping" || s.board.workers[wix].archived {
+            s.board.workers[wix].status = "working"
+            s.board.workers[wix].archived = false
+        }
+        s.board.worker_reply_draft = ""
+        s.board.rev += 1
+        s.sidebar.rev += 1
+    }
+}
+
+fn handle_set_new_ticket_bot(mut s: desktop.state.AppState, bot_id: str) {
+    s.board.new_ticket_draft.bot_id = bot_id.clone()
+    s.board.new_ticket_draft.chat_id = match s.home_chat_for_bot(bot_id) {
+        .Some(c) => c.chat_id.clone()
+        .None => ""
+    }
+    s.board.rev += 1u64
+}
+
+fn handle_add_ticket_stages(mut s: desktop.state.AppState, ticket_id: str) {
+    let target_machine = s.ticket_machine_id(ticket_id)
+    if !s.guard_mutation_for_machine(target_machine, "add ticket stages") {
+        return
+    }
+    let .Some(tix) = s.ticket_index(ticket_id) else { return }
+    if !s.board.tickets[tix].offers_default_stages() {
+        return
+    }
+    let params = s.default_ticket_stages_params(ticket_id)
+    s.enqueue_host_rpc(target_machine, protocol.METHOD_TICKET_STAGES_SET, std.json.encode(params))
+}
+
+fn handle_retry_ticket_stage(mut s: desktop.state.AppState, ticket_id: str, stage_id: str) {
+    let target_machine = s.ticket_machine_id(ticket_id)
+    if !s.guard_mutation_for_machine(target_machine, "retry ticket stage") {
+        return
+    }
+    let .Some(tix) = s.ticket_index(ticket_id) else { return }
+    let rev: u64 = for st in s.board.tickets[tix].stages {
+        if st.stage_id == stage_id { break st.revision }
+    } else { return }
+    let params = protocol.RetryTicketStageParams {
+        ticket_id: ticket_id.clone(),
+        stage_id: stage_id.clone(),
+        expected_revision: rev,
+        actor: "owner",
+    }
+    s.enqueue_host_rpc(target_machine, protocol.METHOD_TICKET_STAGE_RETRY, std.json.encode(params))
+}
+
+fn handle_skip_ticket_stage(mut s: desktop.state.AppState, ticket_id: str, stage_id: str) {
+    let target_machine = s.ticket_machine_id(ticket_id)
+    if !s.guard_mutation_for_machine(target_machine, "skip ticket stage") {
+        return
+    }
+    let .Some(tix) = s.ticket_index(ticket_id) else { return }
+    let rev: u64 = for st in s.board.tickets[tix].stages {
+        if st.stage_id == stage_id { break st.revision }
+    } else { return }
+    let params = protocol.UpdateTicketStageParams {
+        ticket_id: ticket_id.clone(),
+        stage_id: stage_id.clone(),
+        expected_revision: rev,
+        status: "skipped",
+        summary: .None,
+        outcome_reason: "skipped_by_owner",
+        worker_id: "",
+        actor: "owner",
+    }
+    s.enqueue_host_rpc(target_machine, protocol.METHOD_TICKET_STAGE_UPDATE, std.json.encode(params))
+}

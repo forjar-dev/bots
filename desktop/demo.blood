@@ -1,0 +1,478 @@
+namespace desktop
+
+fn seed_demo_state(mut s: desktop.state.AppState) {
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    s.sidebar.bots = []
+    s.sidebar.chats = []
+    s.clear_chat_blocks()
+    s.board.tickets = []
+    s.board.workers = []
+    s.inbox.needs_you = []
+    s.inbox.updates = []
+
+    // 4 demo bots
+    s.upsert_bot(desktop.state.BotItem {
+        bot_id: "forge",
+        name: "Forge",
+        role: "Engineering",
+        folder: "Personal",
+        instructions: "Keep changes small. Ask another bot for help when useful. Report the result in the original chat.",
+        avatar_color: .Ink,
+        live_status: .Available,
+        engine: "claude",
+        model: "opus",
+        effort: "default",
+        permission: "full",
+        pinned: true,
+        expanded: true,
+    })
+    s.upsert_bot(desktop.state.BotItem {
+        bot_id: "scout",
+        name: "Scout",
+        role: "Research",
+        folder: "Personal",
+        instructions: "Compare tradeoffs quickly and cite file paths.",
+        avatar_color: .Moss,
+        live_status: .NeedsYou,
+        engine: "claude",
+        model: "sonnet",
+        effort: "default",
+        permission: "ask",
+        pinned: true,
+        expanded: false,
+    })
+    s.upsert_bot(desktop.state.BotItem {
+        bot_id: "specs",
+        name: "Specs",
+        role: "Design",
+        folder: "Personal",
+        instructions: "Keep visual layout tight, calm, and consistent.",
+        avatar_color: .Violet,
+        live_status: .Available,
+        engine: "claude",
+        model: "opus",
+        effort: "default",
+        permission: "ask",
+        pinned: true,
+        expanded: true,
+    })
+    s.upsert_bot(desktop.state.BotItem {
+        bot_id: "quill",
+        name: "Quill",
+        role: "Docs",
+        folder: "Personal",
+        instructions: "Write clear release notes and changelogs.",
+        avatar_color: .Sky,
+        live_status: .NeedsYou,
+        engine: "claude",
+        model: "opus",
+        effort: "default",
+        permission: "ask",
+        pinned: false,
+        expanded: false,
+    })
+
+    // Chats
+    s.sidebar.chats = [
+        desktop.state.ChatItem { chat_id: "forge-home", bot_id: "forge", title: "Home Chat", is_home: true, age_label: "2m" },
+        desktop.state.ChatItem { chat_id: "forge-checkout", bot_id: "forge", title: "Checkout", is_home: false, age_label: "12m" },
+        desktop.state.ChatItem { chat_id: "specs-home", bot_id: "specs", title: "Home Chat", is_home: true, age_label: "2m" },
+        desktop.state.ChatItem { chat_id: "scout-home", bot_id: "scout", title: "Home Chat", is_home: true, age_label: "5m" },
+        desktop.state.ChatItem { chat_id: "quill-home", bot_id: "quill", title: "Home Chat", is_home: true, age_label: "2m" },
+    ]
+
+    // Demo tickets
+    s.board.tickets = [
+        desktop.state.TicketItem {
+            ticket_id: "t-38", number: 38u64, key_prefix: "APP", bot_id: "specs", chat_id: "specs-home",
+            title: "Check keyboard navigation", brief: "Review the payment form.", report: "Review the payment form.",
+            status: "todo", priority: "none", project: "Atlas", created_by_name: "Specs", updated_at: "4m ago", created_at: "29 Dec, 09:12",
+        },
+        desktop.state.TicketItem {
+            ticket_id: "t-41", number: 41u64, key_prefix: "APP", bot_id: "forge", chat_id: "forge-checkout",
+            title: "Fix flaky checkout test", brief: "Replace the live cart call and check the retry path.", report: "Testing the cart mock.",
+            status: "working", priority: "high", project: "Atlas", created_by_name: "Forge", updated_at: "4m ago", created_at: "29 Dec, 09:45",
+        },
+        desktop.state.TicketItem {
+            ticket_id: "t-34", number: 34u64, key_prefix: "APP", bot_id: "specs", chat_id: "specs-home",
+            title: "Check cart totals", brief: "Comparing layouts.", report: "Comparing layouts.",
+            status: "working", priority: "none", project: "Atlas", created_by_name: "Specs", updated_at: "4m ago", created_at: "28 Dec, 16:40",
+        },
+        desktop.state.TicketItem {
+            ticket_id: "t-42", number: 42u64, key_prefix: "APP", bot_id: "forge", chat_id: "forge-home",
+            title: "Prevent duplicate charges",
+            brief: "Keep the same payment key when checkout retries.",
+            report: "CI is checking PR #811.",
+            status: "waiting", priority: "none", project: "Atlas", created_by_name: "Forge", updated_at: "4m ago", created_at: "29 Dec, 10:03",
+            prs: [
+                desktop.state.TicketPrItem { repo: "atlas", number: 810u64, title: "Reuse payment keys", merged: true },
+                desktop.state.TicketPrItem { repo: "atlas", number: 811u64, title: "Keep the key on retry", merged: false },
+            ],
+            comments: [
+                desktop.state.TicketCommentItem { comment_id: "c1", ticket_id: "t-42", author_name: "Forge", body: "Ticket created by Forge", created_at: "Yesterday" },
+            ],
+            helper_replies: [
+                desktop.state.HelperReplyItem {
+                    helper_bot_id: "scout",
+                    helper_name: "Scout",
+                    helper_color: .Moss,
+                    summary: "Two retries are safe for network errors.",
+                    target_chat_id: "scout-home",
+                },
+            ],
+        },
+        desktop.state.TicketItem {
+            ticket_id: "t-40", number: 40u64, key_prefix: "APP", bot_id: "scout", chat_id: "scout-home",
+            title: "Compare retry policies", brief: "Should we retry declined cards?", report: "Should we retry declined cards?",
+            status: "needs_you", priority: "none", project: "Atlas", created_by_name: "Scout", updated_at: "4m ago", created_at: "29 Dec, 10:12",
+        },
+        desktop.state.TicketItem {
+            ticket_id: "t-39", number: 39u64, key_prefix: "APP", bot_id: "quill", chat_id: "quill-home",
+            title: "Publish checkout notes", brief: "Needs permission to push.", report: "Needs permission to push.",
+            status: "needs_you", priority: "none", project: "Atlas", created_by_name: "Quill", updated_at: "4m ago", created_at: "29 Dec, 10:15",
+        },
+        desktop.state.TicketItem {
+            ticket_id: "t-36", number: 36u64, key_prefix: "APP", bot_id: "scout", chat_id: "scout-home",
+            title: "Explain slow checkout", brief: "The tax lookup adds 420 ms.", report: "The tax lookup adds 420 ms.",
+            status: "closed", priority: "none", project: "Atlas", created_by_name: "Scout", updated_at: "4m ago", created_at: "27 Dec, 14:22",
+        },
+        desktop.state.TicketItem {
+            ticket_id: "t-35", number: 35u64, key_prefix: "APP", bot_id: "quill", chat_id: "quill-home",
+            title: "Write release notes", brief: "Release notes published.", report: "Release notes published.",
+            status: "closed", priority: "none", project: "Atlas", created_by_name: "Quill", updated_at: "4m ago", created_at: "27 Dec, 11:05",
+        },
+    ]
+
+    // Demo workers
+    s.board.workers = [
+        desktop.state.WorkerItem {
+            worker_id: "w-reuse", bot_id: "forge", chat_id: "forge-home", ticket_id: .Some("t-42"),
+            title: "Reuse payment keys", status: "done", age_label: "1h", engine: "claude", model: "opus",
+            branch: "reuse-payment-keys", summary: "API reuses idempotency key on retries.",
+        },
+        desktop.state.WorkerItem {
+            worker_id: "w-update", bot_id: "forge", chat_id: "forge-home", ticket_id: .Some("t-42"),
+            title: "Update checkout", status: "done", age_label: "1h", engine: "claude", model: "opus",
+            branch: "update-checkout", summary: "Checkout forwards existing payment key.",
+        },
+        desktop.state.WorkerItem {
+            worker_id: "w-flaky", bot_id: "forge", chat_id: "forge-checkout", ticket_id: .Some("t-41"),
+            title: "Fix flaky checkout test", status: "working", age_label: "4m", engine: "codex", model: "gpt-5.3-codex",
+            repo_path: "Atlas", branch: "fix-flaky-checkout-test", brief_expanded: true,
+            brief: "Replace the live cart call and check the retry path.",
+            stream_lines: ["Read checkout.test.ts", "The test waits on a real network call. I replaced it with a cart mock."],
+            summary: "Testing the cart mock.",
+        },
+        desktop.state.WorkerItem {
+            worker_id: "w-cart", bot_id: "specs", chat_id: "specs-home", ticket_id: .Some("t-34"),
+            title: "Check cart totals", status: "working", age_label: "4m", engine: "claude", model: "opus",
+            branch: "check-cart-totals", summary: "Comparing layouts.",
+        },
+    ]
+
+    // Chat blocks for Forge Home Chat
+    s.seed_chat_blocks([
+        desktop.state.StreamBlock { block_id: "m1", chat_id: "forge-home", kind: .UserText, text: "Can a retry charge the same card twice?" },
+        desktop.state.StreamBlock { block_id: "m2", chat_id: "forge-home", kind: .AssistantText, text: "Yes. Checkout creates a new payment key on each attempt, so the bank sees two different payments." },
+        desktop.state.StreamBlock { block_id: "m3", chat_id: "forge-home", kind: .UserText, text: "Fix that and follow the PRs through review." },
+        desktop.state.StreamBlock { block_id: "m4", chat_id: "forge-home", kind: .AssistantText, text: "I split the change across the API and checkout. Both workers have reported back." },
+        desktop.state.StreamBlock { block_id: "m5", chat_id: "forge-home", kind: .TicketCard, ticket_id: .Some("t-42"), summary: "CI is checking PR #811.", text: "CI is checking PR #811." },
+        desktop.state.StreamBlock { block_id: "m6", chat_id: "forge-home", kind: .AssistantText, text: "I'll watch #811 and let you know if anything changes." },
+        // Permission chat blocks for Quill Home Chat
+        desktop.state.StreamBlock { block_id: "q1", chat_id: "quill-home", kind: .UserText, text: "Publish the checkout notes." },
+        desktop.state.StreamBlock { block_id: "q2", chat_id: "quill-home", kind: .Permission, approval_id: .Some("apr-39"), text: "git push origin checkout-notes" },
+    ])
+
+    // Demo inbox items
+    s.inbox.needs_you = [
+        desktop.state.InboxApprovalItem {
+            approval_id: "apr-40", bot_id: "scout", chat_id: "scout-home", ticket_id: .Some("t-40"),
+            kind: "question", title: "Compare retry policies", command: "Should we retry declined cards?",
+            options: ["Retry once", "Don't retry"],
+        },
+        desktop.state.InboxApprovalItem {
+            approval_id: "apr-39", bot_id: "quill", chat_id: "quill-home", ticket_id: .Some("t-39"),
+            kind: "permission", title: "Needs permission to push", command: "git push origin checkout-notes",
+        },
+    ]
+    s.inbox.needs_you_count = 2u64
+    s.inbox.updates = [
+        desktop.state.InboxUpdateItem {
+            update_id: "u1", bot_id: "forge", ticket_id: .Some("t-42"),
+            title: "PR #810 merged", body: "Reuse payment keys merged cleanly.", age_label: "12m",
+        },
+        desktop.state.InboxUpdateItem {
+            update_id: "u2", bot_id: "forge", worker_id: .Some("w-reuse"),
+            title: "Worker completed", body: "Reuse payment keys finished with all tests green.", age_label: "1h",
+        },
+    ]
+    s.inbox.updates_count = 2u64
+
+    // Demo-only automations
+    s.automations.wakes = [
+        desktop.state.WakeItem {
+            wake_id: "wake-pr-811",
+            machine_id: "local",
+            bot_id: "forge",
+            chat_id: .Some("forge-home"),
+            ticket_id: .Some("t-42"),
+            name: "Watch PR #811",
+            created_by: "Forge",
+            kind: "pr_watch",
+            config_json: "CI, review or merge",
+            trigger_label: "CI, review or merge",
+            prompt: "Send changes in CI or review back to Forge. Check again when this Mac wakes.",
+            enabled: true,
+            status: "active",
+            next_run_at: "Next GitHub event",
+        },
+        desktop.state.WakeItem {
+            wake_id: "wake-eod",
+            machine_id: "local",
+            bot_id: "forge",
+            chat_id: .Some("forge-home"),
+            name: "End-of-day summary",
+            created_by: "You",
+            kind: "cron",
+            config_json: "Weekdays at 18:00",
+            trigger_label: "Weekdays at 18:00",
+            prompt: "Summarize changes in open tickets.",
+            enabled: true,
+            status: "active",
+            next_run_at: "Today at 18:00",
+        },
+        desktop.state.WakeItem {
+            wake_id: "wake-morning",
+            machine_id: "local",
+            bot_id: "scout",
+            chat_id: .Some("scout-home"),
+            name: "Morning briefing",
+            created_by: "You",
+            kind: "cron",
+            config_json: "Daily at 09:00",
+            trigger_label: "Daily at 09:00 UTC",
+            prompt: "Summarize new research.",
+            enabled: true,
+            status: "active",
+            next_run_at: "Tomorrow at 09:00",
+        },
+        desktop.state.WakeItem {
+            wake_id: "wake-sweep",
+            machine_id: "local",
+            bot_id: "forge",
+            chat_id: .Some("forge-home"),
+            name: "Review queue sweep",
+            created_by: "Forge",
+            kind: "cron",
+            config_json: "Weekdays at 14:00",
+            trigger_label: "Weekdays at 14:00",
+            prompt: "Find PRs waiting for review.",
+            enabled: false,
+            status: "paused",
+            next_run_at: "Paused",
+        },
+    ]
+    s.automations.events = [
+        desktop.state.WakeEventItem {
+            event_id: "wev-1",
+            wake_id: "wake-eod",
+            title: "Last checked 2 minutes ago",
+            detail: "This Mac · Today at 18:00",
+            status: "ok",
+            occurred_at: "2m ago",
+        },
+        desktop.state.WakeEventItem {
+            event_id: "wev-2",
+            wake_id: "wake-pr-811",
+            title: "PR #811 CI checks running",
+            detail: "This Mac · 4 minutes ago",
+            status: "ok",
+            occurred_at: "4m ago",
+        },
+    ]
+    s.automations.rev += 1u64
+
+    s.right_panel.automations = [
+        desktop.state.AutomationPreview { automation_id: "a1", bot_id: "forge", title: "Watch PR #811", subtitle: "CI, review or merge", enabled: true },
+        desktop.state.AutomationPreview { automation_id: "a2", bot_id: "forge", title: "End-of-day summary", subtitle: "Weekdays at 18:00", enabled: true },
+        desktop.state.AutomationPreview { automation_id: "a3", bot_id: "forge", title: "Review queue sweep", subtitle: "Weekdays at 14:00", enabled: false },
+    ]
+
+    s.select_bot("forge")
+    s.select_chat("forge-home")
+    s.right_panel.model_label = "Opus"
+    s.right_panel.effort_label = "Default"
+    s.right_panel.computer_name = "This Mac"
+    s.right_panel.permission_mode = "full"
+
+    // Demo-only Bot Settings data (projects, folders, skills, proposed skill, connectors)
+    if s.bot_index("forge") is .Some(zix) {
+        s.sidebar.bots[zix].worker_clis = ["claude", "codex"]
+        s.sidebar.bots[zix].projects = ["Atlas"]
+        s.sidebar.bots[zix].folders = []
+        s.sidebar.bots[zix].skills = [
+            desktop.state.SkillItem { skill_id: "sk-1", bot_id: "forge", name: "Review a PR", description: "Check diffs, invariants, and tests", source: "mac", proposed: false },
+            desktop.state.SkillItem { skill_id: "sk-2", bot_id: "forge", name: "Check checkout", description: "Verify retry idempotency flow", source: "bot", proposed: true, content_hash: "9f2c4a1b7d3e5f60", preview: "# Check checkout\nRetry a payment with the same idempotency key and compare the charges.", size_bytes: 86u64 },
+        ]
+        s.sidebar.bots[zix].connectors = [
+            desktop.state.ConnectorItem {
+                connector_id: "cn-1",
+                bot_id: "forge",
+                name: "Linear",
+                transport: "url",
+                target: "https://mcp.linear.app/sse",
+                secret_ref: "{{secret:LINEAR_API_KEY}}",
+                enabled: true,
+            },
+        ]
+    }
+
+    // Demo-only terminal tabs
+    let web_ansi = "\u{1b}[38;2;155;155;155m~/repos/web\u{1b}[0m \u{1b}[38;2;61;214;140mmain\u{1b}[0m\r\n\u{1b}[38;2;180;180;180m$$\u{1b}[0m pnpm dev\r\n\r\n  ready in 412 ms\r\n  Local: http://localhost:3000\r\n\r\n\u{1b}[38;2;130;130;130m12:04:31\u{1b}[0m GET /checkout \u{1b}[38;2;61;214;140m200\u{1b}[0m\r\n\u{1b}[38;2;130;130;130m12:04:33\u{1b}[0m GET /api/cart \u{1b}[38;2;61;214;140m200\u{1b}[0m\r\n"
+    let infra_ansi = "\u{1b}[38;2;155;155;155m~/repos/infra\u{1b}[0m \u{1b}[38;2;61;214;140mmain\u{1b}[0m\r\n\u{1b}[38;2;180;180;180m$$\u{1b}[0m ls -la\r\nterraform/  k8s/  Makefile\r\n"
+    let home_ansi = "\u{1b}[38;2;155;155;155m~\u{1b}[0m\r\n\u{1b}[38;2;180;180;180m$$\u{1b}[0m "
+    let _ = s.open_terminal_tab(desktop.state.TerminalTabItem { tab_id: "term-web", machine_id: "local", title: "web · pnpm dev", cwd: "~/repos/web", command: "pnpm dev", connected: true })
+    s.seed_terminal_pane_text("term-web", web_ansi)
+    let _ = s.open_terminal_tab(desktop.state.TerminalTabItem { tab_id: "term-infra", machine_id: "local", title: "infra", cwd: "~/repos/infra", command: "", connected: false })
+    s.seed_terminal_pane_text("term-infra", infra_ansi)
+    let _ = s.open_terminal_tab(desktop.state.TerminalTabItem { tab_id: "term-home", machine_id: "local", title: "~", cwd: "~", command: "", connected: false })
+    s.seed_terminal_pane_text("term-home", home_ansi)
+    s.terminals.tab_count = 3u64
+    s.terminals.active_terminal_id = .Some("term-web")
+    s.terminals.tabs_dirty = false
+    s.terminals.rev += 1u64
+}
+
+fn apply_initial_view(mut s: desktop.state.AppState, view: str) {
+    match view {
+        "home" => {
+            s.active_view = .Home
+        }
+        "storybook" => {
+            s.active_view = .Storybook
+        }
+        "empty" => {
+            s.sidebar.bots = []
+            s.sidebar.chats = []
+            s.clear_chat_blocks()
+            s.sidebar.selected_bot = .None
+            s.sidebar.selected_chat = .None
+            s.chat.active_chat_id = .None
+            s.active_view = .Chat
+        }
+        "board" => {
+            s.active_view = .Board
+            s.observe_inbox_approvals_at(std.perf.now_ns())
+        }
+        "ticket" => {
+            s.open_ticket("t-42")
+        }
+        "worker" => {
+            s.open_worker("w-flaky")
+        }
+        "inbox" => {
+            s.active_view = .Chat
+            s.inbox.open = true
+            s.observe_inbox_approvals_at(std.perf.now_ns())
+        }
+        "settings" | "app-settings" => {
+            s.active_view = .Settings
+            s.set_settings_section(.Appearance)
+        }
+        "terminals" => {
+            s.active_view = .Terminals
+        }
+        "palette" => {
+            s.active_view = .Chat
+            s.palette.query = ""
+            s.palette.selected_index = 0u64
+            s.active_modal = .CommandPalette
+        }
+        "skills" => {
+            s.active_view = .Chat
+            let bid = match s.sidebar.selected_bot {
+                .Some(b) => b.clone()
+                .None => if !s.sidebar.bots.is_empty() { s.sidebar.bots[0].bot_id.clone() } else { "" }
+            }
+            if !bid.is_empty() {
+                s.active_modal = .BotSettings { bot_id: bid, tab: .SkillsAndConnectors }
+            }
+        }
+        "projects" => {
+            s.active_view = .Chat
+            let bid = match s.sidebar.selected_bot {
+                .Some(b) => b.clone()
+                .None => if !s.sidebar.bots.is_empty() { s.sidebar.bots[0].bot_id.clone() } else { "" }
+            }
+            if !bid.is_empty() {
+                s.active_modal = .BotSettings { bot_id: bid, tab: .ProjectsAndGitHub }
+            }
+        }
+        "work" => {
+            s.active_view = .Chat
+            let bid = match s.sidebar.selected_bot {
+                .Some(b) => b.clone()
+                .None => if !s.sidebar.bots.is_empty() { s.sidebar.bots[0].bot_id.clone() } else { "" }
+            }
+            if !bid.is_empty() {
+                s.active_modal = .BotSettings { bot_id: bid, tab: .HowItWorks }
+            }
+        }
+        "create" => {
+            s.active_view = .Chat
+            s.active_modal = .CreateBot
+        }
+        "permission" => {
+            s.active_view = .Chat
+            s.select_bot("quill")
+            s.select_chat("quill-home")
+            s.observe_inbox_approvals_at(std.perf.now_ns())
+            s.right_panel.model_label = "Opus"
+            s.right_panel.effort_label = "Default"
+            s.right_panel.permission_mode = "ask"
+        }
+        "close" => {
+            s.open_ticket("t-42")
+            s.active_modal = .CloseTicket { ticket_id: "t-42" }
+        }
+        "automations" => {
+            s.automations.selected_wake_id = .None
+            s.active_view = .Automations
+        }
+        "auto-detail" => {
+            s.automations.selected_wake_id = .Some("wake-eod")
+            s.active_view = .Automations
+        }
+        "pr" => {
+            s.open_ticket("t-42")
+            s.pr_proof = .Some(desktop.state.PrProofSheet {
+                ticket_id: "t-41",
+                repo: "Atlas",
+                number: 812u64,
+                title: "Fix flaky checkout test",
+                author: "You (gh)",
+                branch: "checkout-812 → main",
+                state: "passed",
+                merged: false,
+                checks_passed: 4u64,
+                checks_total: 4u64,
+                head_sha: "a1b2c3d",
+                summary: "Replace the live cart call and check the retry path.",
+                method: "squash",
+            })
+            s.active_modal = .PrProof
+        }
+        "delete-bot" => {
+            s.active_view = .Chat
+            s.delete_bot_state = desktop.state.DeleteBotState {
+                bot_id: "forge",
+                transfer_to_bot_id: .None,
+                error: .None,
+            }
+            s.active_modal = .DeleteBot { bot_id: "forge" }
+        }
+        _ => {}
+    }
+}
+

@@ -1,0 +1,193 @@
+namespace desktop.theme
+
+test "light palette matches ui-spec tokens verbatim" {
+    let p = palette(.Light)
+    assert p.window_solid == 0xf6f5f1ffu32
+    assert p.surface == 0xfffefaffu32
+    assert p.surface_solid == 0xfffefaffu32
+    assert p.composer_surface == 0xffffffffu32
+    assert p.popover == 0xffffffffu32
+    assert p.page == 0xfaf9f5ffu32
+    assert p.canvas_bg == 0xfffefaffu32
+    assert p.side == 0xf6f5f1ffu32
+    assert p.card == 0xfaf9f5ffu32
+    assert p.card_raised == 0xfaf9f5ffu32
+    assert p.text == 0x1b130effu32
+    assert p.text_body == 0x403932ffu32
+    assert p.text_2 == 0x605951ffu32
+    assert p.text_3 == 0x706960ffu32
+    assert p.text_4 == 0x9b948bffu32
+    assert p.text_on == 0xfffefaffu32
+    assert p.fill_1 == 0xf1efe9ffu32
+    assert p.fill_2 == 0xefede7ffu32
+    assert p.fill_3 == 0xe6e2daffu32
+    assert p.fill_4 == 0xdcd7cdffu32
+    assert p.hairline == 0xe6e2daffu32
+    assert p.separator == 0xe6e2daffu32
+    assert p.separator_strong == 0xd8d3c8ffu32
+    assert p.waiting == 0xac380bffu32
+    assert p.waiting_text == 0xac380bffu32
+    assert p.failed == 0xcd2b31ffu32
+    assert p.success == 0x2b9a66ffu32
+    assert p.success_text == 0x136b44ffu32
+    assert p.working == 0xcc4e00ffu32
+    assert p.merged == 0x8250dfffu32
+    assert p.action == 0x5e6ad2ffu32
+    assert p.diff_added_text == 0x136b44ffu32
+    assert p.diff_removed_text == 0xb8232affu32
+    assert p.markdown_link == 0x0068daffu32
+    assert p.markdown_code_bg == 0xf9f9f9ffu32
+    assert p.syntax_keyword == 0x8e4ec6ffu32
+    assert p.syntax_function == 0x3e63ddffu32
+    assert p.syntax_string == 0x18794effu32
+    assert p.syntax_comment == 0xa1a1aaffu32
+}
+
+test "dark palette matches ui-spec tokens verbatim" {
+    let p = palette(.Dark)
+    assert p.window_solid == 0x191511ffu32
+    assert p.surface == 0x211d19ffu32
+    assert p.surface_solid == 0x211d19ffu32
+    assert p.composer_surface == 0x2e2924ffu32
+    assert p.popover == 0x322c26ffu32
+    assert p.page == 0x27231fffu32
+    assert p.canvas_bg == 0x211d19ffu32
+    assert p.side == 0x191511ffu32
+    assert p.card == 0x27231fffu32
+    assert p.card_raised == 0x27231fffu32
+    assert p.text == 0xf6f5f1ffu32
+    assert p.text_body == 0xe0dcd5ffu32
+    assert p.text_2 == 0xc6beb4ffu32
+    assert p.text_3 == 0xafa69dffu32
+    assert p.text_4 == 0x7d756dffu32
+    assert p.text_on == 0x191511ffu32
+    assert p.fill_1 == 0x2a2520ffu32
+    assert p.fill_2 == 0x302a24ffu32
+    assert p.fill_3 == 0x39332dffu32
+    assert p.fill_4 == 0x453e37ffu32
+    assert p.hairline == 0x3a342effu32
+    assert p.separator == 0x3a342effu32
+    assert p.separator_strong == 0x4a433cffu32
+    assert p.waiting == 0xff8656ffu32
+    assert p.waiting_text == 0xff8656ffu32
+    assert p.failed == 0xe5484dffu32
+    assert p.failed_text == 0xff9592ffu32
+    assert p.success == 0x30a46cffu32
+    assert p.success_text == 0x3dd68cffu32
+    assert p.working == 0xf76b15ffu32
+    assert p.merged == 0xa371f7ffu32
+    assert p.merged_text == 0xc4a7ffffu32
+    assert p.action == 0x7c85e3ffu32
+    assert p.diff_added_text == 0x3dd68cffu32
+    assert p.diff_removed_text == 0xff9592ffu32
+    assert p.markdown_link == 0x419cffffu32
+    assert p.markdown_code_bg == 0x262626ffu32
+    assert p.syntax_keyword == 0xd19dffffu32
+    assert p.syntax_function == 0x9eb1ffffu32
+    assert p.syntax_string == 0x3dd68cffu32
+    assert p.syntax_comment == 0x818181ffu32
+}
+
+test "anvil five colors match spec in light and dark modes" {
+    assert anvil_color_hex(.Ink, .Light) == "#1B130E"
+    assert anvil_color_hex(.Ink, .Dark) == "#F6F5F1"
+    assert anvil_color_hex(.Clay, .Light) == "#874933"
+    assert anvil_color_hex(.Clay, .Dark) == "#ecad94"
+    assert anvil_color_hex(.Moss, .Light) == "#426150"
+    assert anvil_color_hex(.Moss, .Dark) == "#a7c7ae"
+    assert anvil_color_hex(.Sky, .Light) == "#305b75"
+    assert anvil_color_hex(.Sky, .Dark) == "#96bed8"
+    assert anvil_color_hex(.Violet, .Light) == "#675178"
+    assert anvil_color_hex(.Violet, .Dark) == "#c7afd8"
+    assert ANVIL_ACCENT_HEX == "#FF5A1F"
+}
+
+priv fn anvil_spark_count(pose: AnvilPose) -> u64 {
+    match pose {
+        .Idle => 0
+        .Asking => 1
+        .Working => 3
+    }
+}
+
+priv fn rasterize_anvil(pose: AnvilPose, color: AnvilColor, mode: ThemeMode, size_px: u64) -> svg.Surface fails { svg.Error } {
+    let markup = anvil_svg(pose, color, mode)
+    svg.render(markup, size_px, size_px)?
+}
+
+test "anvil three poses and auto resolution match bot status" {
+    assert anvil_spark_count(.Idle) == 0
+    assert anvil_spark_count(.Asking) == 1
+    assert anvil_spark_count(.Working) == 3
+    assert auto_pose(.Available) == .Idle
+    assert auto_pose(.Paused) == .Idle
+    assert auto_pose(.NeedsYou) == .Asking
+    assert auto_pose(.Working) == .Working
+}
+
+test "anvil svg markup rasterizes cleanly via pkg/svg" {
+    let idle = anvil_svg(.Idle, .Clay, .Light)
+    let asking = anvil_svg(.Asking, .Moss, .Dark)
+    let working = anvil_svg(.Working, .Violet, .Light)
+    assert idle.contains(ANVIL_ACCENT_HEX)
+    assert idle.contains("#874933")
+    assert asking.contains("forjar-spark")
+    assert working.contains("M24.5 4L25.7 5.2")
+    let surf_idle = rasterize_anvil(.Idle, .Ink, .Light, 32)?
+    let surf_asking = rasterize_anvil(.Asking, .Sky, .Dark, 32)?
+    let surf_working = rasterize_anvil(.Working, .Clay, .Light, 32)?
+    assert surf_idle.width == 32 && surf_idle.height == 32
+    assert surf_asking.width == 32 && surf_asking.height == 32
+    assert surf_working.width == 32 && surf_working.height == 32
+}
+
+priv fn count_visible_pixels(surf: svg.Surface) -> u64 {
+    let visible: u64 = 0
+    let i: u64 = 3
+    while i < surf.pixels.len() {
+        if surf.pixels[i] > 0 {
+            visible = visible + 1
+        }
+        i = i + 4
+    }
+    visible
+}
+
+priv fn rasterize_icon(kind: IconKind, color_hex: str, bg_hex: str, size_px: u64) -> svg.Surface fails { svg.Error } {
+    let markup = icon_svg(kind, color_hex, bg_hex)
+    svg.render(markup, size_px, size_px)?
+}
+
+test "all six official cli provider svgs rasterize cleanly in light and dark modes" {
+    let providers: [IconKind; 6] = [.Claude, .Codex, .OpenCode, .Cursor, .Antigravity, .Copilot]
+    let light_fg = "#5d5d66"
+    let light_bg = "#fbfbf9"
+    let dark_fg = "#b8b0a6"
+    let dark_bg = "#1c1a18"
+
+    for kind in providers {
+        let light_color = match kind {
+            .Claude => CLAUDE_ACCENT_HEX
+            .Antigravity => ANTIGRAVITY_ACCENT_HEX
+            _ => light_fg
+        }
+        let dark_color = match kind {
+            .Claude => CLAUDE_ACCENT_HEX
+            .Antigravity => ANTIGRAVITY_ACCENT_HEX
+            _ => dark_fg
+        }
+        let surf_light = rasterize_icon(kind, light_color, light_bg, ICON_ATLAS_PX)?
+        let surf_dark = rasterize_icon(kind, dark_color, dark_bg, ICON_ATLAS_PX)?
+        assert surf_light.width == ICON_ATLAS_PX && surf_light.height == ICON_ATLAS_PX
+        assert surf_dark.width == ICON_ATLAS_PX && surf_dark.height == ICON_ATLAS_PX
+        assert count_visible_pixels(surf_light) > 400
+        assert count_visible_pixels(surf_dark) > 400
+    }
+
+    assert CLAUDE_ACCENT_HEX == "#d97757"
+    assert ANTIGRAVITY_ACCENT_HEX == "#3186ff"
+    assert icon_svg(.Claude, CLAUDE_ACCENT_HEX, light_bg).contains(CLAUDE_ACCENT_HEX)
+    assert icon_svg(.OpenCode, light_fg, light_bg).contains("M384 416H128V96H384V416")
+    assert icon_svg(.Cursor, light_fg, light_bg).contains("fill-rule=\"evenodd\"")
+    assert icon_svg(.Antigravity, ANTIGRAVITY_ACCENT_HEX, light_bg).contains("#3186FF")
+}

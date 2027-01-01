@@ -1,0 +1,357 @@
+/// Machine health metadata and safe PATH-based CLI detection (no shell invocation).
+namespace daemon.server
+
+pub const KNOWN_CLIS: [str; 7] = [
+    "claude",
+    "codex",
+    "opencode",
+    "cursor-agent",
+    "agy",
+    "copilot",
+    "gh",
+]
+
+pub fn host_os_name() -> str {
+    match std.os.target() {
+        .MacOs => "macos"
+        .Linux => "linux"
+        .Windows => "windows"
+        .Wasm => "wasm"
+    }
+}
+
+pub fn host_arch_name() -> str {
+    match std.os.host_arch_raw() {
+        .Some(.Aarch64) => "arm64"
+        .Some(.X86_64) => "x86_64"
+        .None => "unknown"
+    }
+}
+
+fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    st.kind is .File && (st.mode & 0o111u16) != 0u16
+}
+
+fn join_dir_cli(dir: str, cli: str) -> str {
+    let end = dir.len()
+    while end > 1 && dir.byte(end - 1) == 47u8 {
+        end -= 1
+    }
+    let clean = dir[0..end]
+    if clean == "/" {
+        "/$cli"
+    } else {
+        "$clean/$cli"
+    }
+}
+
+/// Finds the first executable path matching `cli` across `:`-separated `path_value` without invoking a shell.
+pub fn find_executable_in_path(path_value: str, cli: str) -> Option<str> needs { std.sys.Fs } {
+    if path_value.is_empty() || cli.trim().is_empty() || cli.contains("\0") || cli.contains("/") {
+        return .None
+    }
+    for dir in std.text.split(path_value, ":") {
+        if dir.is_empty() || dir.contains("\0") {
+            continue
+        }
+        let candidate = join_dir_cli(dir, cli)
+        if is_executable_file(candidate) {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+/// Resolves an engine CLI binary path on `path_value` (or accepts an executable absolute path).
+pub fn resolve_cli_executable_in_path(path_value: str, cli: str) -> Option<str> needs { std.sys.Fs } {
+    let trimmed = cli.trim()
+    if trimmed.is_empty() || trimmed.contains("\0") {
+        return .None
+    }
+    if trimmed.starts_with("/") {
+        return if is_executable_file(trimmed) { .Some(trimmed.clone()) } else { .None }
+    }
+    find_executable_in_path(path_value, trimmed)
+}
+
+/// `gh` on the daemon's effective `PATH`, run with that same `PATH` (as `pr_watch` does).
+fn gh_cli_in(effective_path: str) -> Option<daemon.tickets.GhCli> needs { std.sys.Env, std.sys.Fs } {
+    let program = resolve_cli_executable_in_path(effective_path, "gh")?
+    .Some(daemon.tickets.GhCli {
+        program,
+        env: .Some(daemon.engines.engine_env_from_host([("PATH", effective_path.clone())])),
+    })
+}
+
+/// Resolves an engine CLI binary path on host `PATH` (or accepts an executable absolute path).
+pub fn resolve_cli_executable(cli: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    resolve_cli_executable_in_path(std.sys.Env.var("PATH") ?? "", cli)
+}
+
+const LOGIN_PATH_START: str = "__FP__"
+const LOGIN_PATH_END: str = "__FE__"
+const LOGIN_PATH_PROBE_TIMEOUT_NS: u64 = 2_000_000_000
+
+/// Returns `true` when `raw_path` has no entries under `home` (e.g. macOS LaunchServices `.app`
+/// `/usr/bin:/bin:/usr/sbin:/sbin` or minimal Linux `systemd --user` environments).
+pub fn path_needs_login_shell_probe(raw_path: str, home: str) -> bool {
+    let clean_home = home.trim()
+    if clean_home.is_empty() {
+        return false
+    }
+    let home_prefix = if clean_home.ends_with("/") {
+        clean_home.clone()
+    } else {
+        "$clean_home/"
+    }
+    for entry in std.text.split(raw_path, ":") {
+        let trimmed = entry.trim()
+        if trimmed == clean_home || trimmed.starts_with(home_prefix) {
+            return false
+        }
+    }
+    true
+}
+
+/// Extracts the `PATH` value printed between `__FP__` and `__FE__` markers, ignoring any shell noise.
+pub fn extract_login_path_marker(output: str) -> Option<str> {
+    let start_pos = try {
+        std.text.find(output, LOGIN_PATH_START)?
+    } catch {
+        std.NotFound { .. } => return .None
+    }
+    let content_start = start_pos + LOGIN_PATH_START.len()
+    let rest = output[content_start..output.len()]
+    let rel_end = try {
+        std.text.find(rest, LOGIN_PATH_END)?
+    } catch {
+        std.NotFound { .. } => return .None
+    }
+    let raw = rest[0..rel_end].clone()
+    let no_cr = std.text.replace(raw, "\r", "")
+    let no_nl = std.text.replace(no_cr, "\n", "")
+    let cleaned = no_nl.trim().clone()
+    if cleaned.is_empty() || cleaned.contains("\0") {
+        return .None
+    }
+    .Some(cleaned)
+}
+
+/// Merges `:`-separated PATH strings in priority order, deduplicating and dropping empty/NUL entries.
+pub fn merge_path_entries(groups: [str]) -> str {
+    let kept: Vec<str> = []
+    for group in groups {
+        for raw_entry in std.text.split(group, ":") {
+            let entry = raw_entry.trim()
+            if entry.is_empty() || entry.contains("\0") {
+                continue
+            }
+            if !kept.contains(entry) {
+                kept.push(entry.clone())
+            }
+        }
+    }
+    let out = ""
+    for i in 0..kept.len() {
+        if i > 0 {
+            out = "$out:"
+        }
+        out = "$out${kept[i]}"
+    }
+    out
+}
+
+fn collect_nvm_bin_dirs(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if home.is_empty() {
+        return out
+    }
+    let versions_dir = "$home/.nvm/versions/node"
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(versions_dir)?
+    } catch {
+        std.sys.IoError { .. } => return out
+    }
+    let names: Vec<str> = []
+    for entry in entries {
+        if !entry.name.starts_with(".") && entry.name.starts_with("v") {
+            let candidate = "$versions_dir/${entry.name}/bin"
+            let exists = std.sys.Fs.exists(candidate) catch {
+                std.sys.IoError { .. } => false
+            }
+            if exists {
+                names.push(entry.name.clone())
+            }
+        }
+    }
+    if names.is_empty() {
+        return out
+    }
+    names.sort()
+    let alias_path = "$home/.nvm/alias/default"
+    let alias_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(alias_path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None
+    }
+    let alias = match alias_opt {
+        .Some(raw) => raw.trim()
+        .None => ""
+    }
+    let prefix = if !alias.is_empty() && alias.starts_with("v") {
+        alias.clone()
+    } else if !alias.is_empty() && alias.byte(0) >= 48u8 && alias.byte(0) <= 57u8 {
+        "v$alias"
+    } else {
+        ""
+    }
+    let matched: Vec<str> = []
+    let rest: Vec<str> = []
+    let i = names.len()
+    while i > 0 {
+        i -= 1
+        let name = names[i].clone()
+        let is_match = !prefix.is_empty() && (name == prefix || name.starts_with("$prefix."))
+        if is_match {
+            matched.push("$versions_dir/$name/bin")
+        } else {
+            rest.push("$versions_dir/$name/bin")
+        }
+    }
+    for dir in matched {
+        out.push(dir.clone())
+    }
+    for dir in rest {
+        out.push(dir.clone())
+    }
+    out
+}
+
+fn collect_fallback_bin_dirs(home: str) -> str needs { std.sys.Fs } {
+    let candidates: Vec<str> = []
+    if !home.is_empty() {
+        candidates.push("$home/.local/bin")
+        candidates.push("$home/.opencode/bin")
+        candidates.push("$home/.claude/local")
+        candidates.push("$home/.bun/bin")
+        candidates.push("$home/.cargo/bin")
+        candidates.push("$home/.volta/bin")
+        candidates.push("$home/.blood/bin")
+        candidates.push("$home/Library/pnpm")
+        candidates.push("$home/.local/share/mise/shims")
+        candidates.push("$home/.asdf/shims")
+        candidates.push("$home/.fnm/current/bin")
+        for nvm_bin in collect_nvm_bin_dirs(home) {
+            candidates.push(nvm_bin.clone())
+        }
+    }
+    candidates.push("/opt/homebrew/bin")
+    candidates.push("/opt/homebrew/sbin")
+    candidates.push("/usr/local/bin")
+    let out = ""
+    for dir in candidates {
+        let exists = std.sys.Fs.exists(dir) catch {
+            std.sys.IoError { .. } => false
+        }
+        if exists {
+            out = if out.is_empty() { dir.clone() } else { "$out:$dir" }
+        }
+    }
+    out
+}
+
+fn run_login_shell_path_probe(shell: str) -> Option<str> needs { std.sys.Process } {
+    // Non-interactive login shell only (`-l -c`): avoids zsh `-i` SIGTTIN/SIGTTOU hangs
+    // when launched from macOS LaunchServices without a controlling TTY.
+    let inner = "printf '${LOGIN_PATH_START}%s${LOGIN_PATH_END}' \"$$PATH\""
+    let cmd = std.sys.Command {
+        program: "/bin/sh",
+        args: ["-c", "exec \"$$1\" -l -c \"$$2\" </dev/null", "_", shell.clone(), inner],
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .Null,
+        timeout_ns: LOGIN_PATH_PROBE_TIMEOUT_NS,
+        raw_win_args: .None,
+    }
+    let output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if output.stdout.is_empty() {
+        return .None
+    }
+    extract_login_path_marker(output.stdout)
+}
+
+/// Resolves the effective `PATH` once at daemon startup so macOS `.app` (LaunchServices minimal PATH)
+/// and Linux `systemd --user` daemons discover user-installed CLIs (`~/.local/bin`, nvm, homebrew, etc.).
+pub fn resolve_effective_path() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let raw_path = std.sys.Env.var("PATH") ?? ""
+    let home = (std.sys.Env.var("HOME") ?? "").trim()
+    let skip_probe = (std.sys.Env.var("FORJAR_SKIP_LOGIN_PATH") ?? "") == "1"
+    let probed = ""
+    if !skip_probe && path_needs_login_shell_probe(raw_path, home) {
+        let default_shell = match std.os.target() {
+            .MacOs => "/bin/zsh"
+            _ => "/bin/sh"
+        }
+        let env_shell = (std.sys.Env.var("SHELL") ?? "").trim()
+        let shell = if env_shell.starts_with("/") && is_executable_file(env_shell) {
+            env_shell
+        } else if is_executable_file(default_shell) {
+            default_shell
+        } else {
+            ""
+        }
+        if !shell.is_empty() {
+            if run_login_shell_path_probe(shell) is .Some(p) {
+                probed = p
+            }
+        }
+    }
+    let fallbacks = collect_fallback_bin_dirs(home)
+    merge_path_entries([probed, raw_path, fallbacks])
+}
+
+/// Probes `KNOWN_CLIS` across `path_value` (`:`-separated) without invoking a shell.
+/// Follows symlinks (e.g. Homebrew shims), ignores directories and non-executable files,
+/// and skips empty PATH entries rather than probing the current working directory.
+pub fn detect_clis_in_path(path_value: str) -> Vec<str> needs { std.sys.Fs } {
+    if path_value.is_empty() {
+        return []
+    }
+    let found: Vec<str> = []
+    for cli in KNOWN_CLIS {
+        if find_executable_in_path(path_value, cli).is_some() {
+            found.push(cli.clone())
+        }
+    }
+    found
+}
+
+pub fn build_machine_info_with_terminals_in_path(
+    mut db: bsqlite.Database,
+    machine_name: str,
+    active_terminals: u64,
+    effective_path: str,
+) -> protocol.MachineInfo needs { std.sys.Fs } fails { bsqlite.Error } {
+    let seq = daemon.storage.current_seq(mut db)?
+    let counts = daemon.storage.machine_counts_with_terminals(mut db, active_terminals)?
+    protocol.MachineInfo {
+        daemon_version: daemon.storage.DAEMON_VERSION,
+        protocol_version: protocol.PROTOCOL_VERSION,
+        machine_name: machine_name.clone(),
+        os: host_os_name(),
+        arch: host_arch_name(),
+        detected_clis: detect_clis_in_path(effective_path),
+        current_seq: seq,
+        counts,
+    }
+}

@@ -1,0 +1,12 @@
+Package {
+    name: "daemon"
+    entry: "daemon.main"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler, .Db]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "protocol", caps: [] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+    ]
+}

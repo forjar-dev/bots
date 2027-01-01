@@ -1,0 +1,370 @@
+namespace desktop.state
+
+priv fn change_dto(change_id: str, status: str) -> protocol.KnowledgeChangeDto {
+    protocol.KnowledgeChangeDto {
+        change_id: change_id.clone(),
+        bot_id: "b1",
+        target: "MEMORY.md",
+        status: status.clone(),
+        review_kind: "reflect",
+        reason: "Learning from a closed ticket",
+        diff: "@@ -1,1 +1,2 @@\n # Memory\n+- fact",
+        created_at: "2027-01-04T09:00:00Z",
+    }
+}
+
+priv fn long_diff(lines: u64) -> str {
+    let out = "@@ -1,0 +1,$lines @@"
+    for i in 0..lines {
+        out.push("\n+- rule $i")
+    }
+    out
+}
+
+priv fn truncated_memory_approval(mut s: AppState) {
+    let preview = "${long_diff(20u64)}\n${protocol.KNOWLEDGE_DIFF_TRUNCATED_MARKER}"
+    let payload = "{\"bot_id\":\"b1\",\"target\":\"MEMORY.md\",\"diff\":${std.json.encode(preview)},\"truncated\":true,\"total_lines\":401}"
+    let apr_json = "{\"approval_id\":\"apr-big\",\"bot_id\":\"b1\",\"chat_id\":\"c1\",\"kind\":\"knowledge_diff\",\"payload_json\":${std.json.encode(payload)},\"status\":\"pending\"}"
+    s.apply_event_for_machine_at("local", domain_event(1u64, protocol.EVENT_APPROVAL_REQUESTED, "apr-big", apr_json), 1u64)
+}
+
+test "decode_approval_content decodes knowledge_diff fields and activates settle guard" {
+    let s = AppState.new()
+    let now_ns: u64 = 2_000_000_000u64
+    let kd_payload = "{\"target\":\"MEMORY.md\",\"reason\":\"Capture release checklist\",\"diff\":\"- old line\\n+ new line\",\"base_hash\":\"0123456789abcdef\",\"proposed_hash\":\"fedcba9876543210\",\"evidence_ticket_ids\":[\"tkt-1\",\"tkt-2\"]}"
+    let apr_json = "{\"approval_id\":\"apr-kd\",\"bot_id\":\"b1\",\"chat_id\":\"c1\",\"kind\":\"knowledge_diff\",\"payload_json\":${std.json.encode(kd_payload)},\"status\":\"pending\"}"
+    s.apply_event_for_machine_at("local", protocol.EventEnvelope {
+        seq: 1u64,
+        event_type: protocol.EVENT_APPROVAL_REQUESTED,
+        entity_id: "apr-kd",
+        occurred_on: "2026-12-31T13:00:00Z",
+        payload_json: apr_json.clone(),
+    }, now_ns)
+    assert s.inbox.needs_you.len() == 1u64
+    let kd = s.inbox.needs_you[0]
+    assert kd.kind == "knowledge_diff"
+    assert kd.title == "Update MEMORY.md"
+    assert kd.summary == "Capture release checklist"
+    assert kd.command == "- old line\n+ new line"
+    assert kd.details.contains(("Target", "MEMORY.md"))
+    assert kd.details.contains(("Reason", "Capture release checklist"))
+    assert kd.details.contains(("Evidence", "tkt-1, tkt-2"))
+    assert kd.details.contains(("Base", "01234567"))
+    assert !s.guards.is_settled("apr-kd", now_ns)
+    assert s.guards.can_allow("apr-kd", false, now_ns + SETTLE_NS)
+
+    // Empty target falls back to "Update memory" and omits optional Evidence/Base.
+    let empty_decoded = decode_approval_content("knowledge_diff", "{\"target\":\"\",\"reason\":\"\",\"diff\":\"+ fact\",\"base_hash\":\"\",\"evidence_ticket_ids\":[]}")
+    assert empty_decoded.kind == "knowledge_diff"
+    assert empty_decoded.title == "Update memory"
+    assert empty_decoded.summary == "Update memory"
+    assert empty_decoded.body == "+ fact"
+    assert empty_decoded.details.is_empty()
+
+    // StreamBlock also preserves knowledge_diff fields cleanly.
+    let kd_blk = "{\"chat_id\":\"c1\",\"seq\":1,\"block_id\":\"blk-kd\",\"kind\":\"Approval\",\"payload_json\":${std.json.encode(apr_json)},\"created_at\":\"\"}"
+    s.apply_event_for_machine_at("local", protocol.EventEnvelope {
+        seq: 2u64,
+        event_type: protocol.EVENT_CHAT_BLOCK_APPENDED,
+        entity_id: "c1",
+        occurred_on: "2026-12-31T13:00:01Z",
+        payload_json: kd_blk,
+    }, now_ns)
+    let b_kd = test_chat_block_at(s, "c1", 0u64)
+    assert b_kd.kind == .Permission
+    assert b_kd.approval_kind == "knowledge_diff"
+    assert b_kd.approval_title == "Update MEMORY.md"
+    assert b_kd.text == "- old line\n+ new line"
+    assert b_kd.details.contains(("Target", "MEMORY.md"))
+    assert b_kd.details.contains(("Base", "01234567"))
+}
+
+test "EVENT_BOT_UPDATED with knowledge_write short-circuits before BotDto decode and leaves BotItem untouched" {
+    let s = AppState.new()
+    s.upsert_bot(BotItem {
+        bot_id: "bot-full",
+        machine_id: "local",
+        name: "FullBot",
+        role: "Engineering",
+        folder: "Work",
+        engine: "codex",
+        model: "gpt-5",
+        effort: "high",
+        permission: "full",
+        projects: ["Atlas"],
+        folders: ["/tmp/atlas"],
+        worker_clis: ["codex", "claude"],
+    })
+    let rev_before = s.sidebar.rev
+    let partial_payload = "{\"bot_id\":\"bot-full\",\"actor\":\"bot\",\"knowledge_write\":true,\"target\":\"MEMORY.md\",\"base_hash\":\"abc\",\"proposed_hash\":\"def\",\"updated_at\":\"2026-12-31T14:00:00Z\"}"
+    s.apply_event_for_machine("local", protocol.EventEnvelope {
+        seq: 1u64,
+        event_type: protocol.EVENT_BOT_UPDATED,
+        entity_id: "bot-full",
+        occurred_on: "2026-12-31T14:00:00Z",
+        payload_json: partial_payload,
+    })
+    let .Some(idx) = s.bot_index("bot-full") else { assert false; return }
+    let bot = s.sidebar.bots[idx]
+    assert bot.name == "FullBot"
+    assert bot.role == "Engineering"
+    assert bot.folder == "Work"
+    assert bot.engine == "codex"
+    assert bot.model == "gpt-5"
+    assert bot.effort == "high"
+    assert bot.permission == "full"
+    assert bot.projects.len() == 1u64 && bot.projects[0] == "Atlas"
+    assert bot.folders.len() == 1u64 && bot.folders[0] == "/tmp/atlas"
+    assert bot.worker_clis.len() == 2u64
+    assert s.sidebar.rev == rev_before
+}
+
+test "knowledge_diff payload gives the inbox item and chat block the shared card fields, showing the content when there is no diff" {
+    let s = make_connected_state()
+    let payload = "{\"change_id\":\"kc-1\",\"bot_id\":\"b1\",\"target\":\"MEMORY.md\",\"review_kind\":\"meditate\",\"base_hash\":\"aa\",\"proposed_hash\":\"bb\",\"reason\":\"Consolidate\",\"evidence_ticket_ids\":[\"t-1\"],\"requires_owner_approval\":true,\"diff\":\"+- fact\"}"
+    let apr_json = "{\"approval_id\":\"apr-kc\",\"bot_id\":\"b1\",\"chat_id\":\"c1\",\"kind\":\"knowledge_diff\",\"payload_json\":${std.json.encode(payload)},\"status\":\"pending\"}"
+    s.apply_event_for_machine_at("local", domain_event(1u64, protocol.EVENT_APPROVAL_REQUESTED, "apr-kc", apr_json), 1u64)
+    let block = "{\"chat_id\":\"c1\",\"seq\":1,\"block_id\":\"blk-kc\",\"kind\":\"Approval\",\"payload_json\":${std.json.encode(apr_json)},\"created_at\":\"\"}"
+    s.apply_event_for_machine_at("local", domain_event(2u64, protocol.EVENT_CHAT_BLOCK_APPENDED, "c1", block), 1u64)
+
+    let expected = KnowledgeDiffInfo {
+        change_id: "kc-1",
+        target: "MEMORY.md",
+        review_kind: "meditate",
+        reason: "Consolidate",
+        diff: "+- fact",
+        base_hash: "aa",
+        proposed_hash: "bb",
+        evidence_ticket_ids: ["t-1"],
+        bot_id: "b1",
+        approval_id: "apr-kc",
+    }
+    assert s.inbox.needs_you[0].knowledge == .Some(expected.clone())
+    assert test_chat_block_at(s, "c1", 0u64).knowledge == .Some(expected)
+
+    let legacy = decode_approval_content("knowledge_diff", "{\"target\":\"SOUL.md\",\"content\":\"Be kind.\",\"diff\":\"\"}")
+    assert legacy.body == "Be kind."
+}
+
+test "knowledge events merge into proposals without erasing the diff, and only the open Memory tab fetches the rest" {
+    let s = make_connected_state()
+    let proposed = "{\"change_id\":\"kc-1\",\"bot_id\":\"b1\",\"target\":\"MEMORY.md\",\"review_kind\":\"reflect\",\"status\":\"proposed\",\"base_hash\":\"aa\",\"proposed_hash\":\"bb\"}"
+    s.apply_event_for_machine_at("local", domain_event(1u64, protocol.EVENT_KNOWLEDGE_DIFF_PROPOSED, "kc-1", proposed), 1u64)
+    assert s.knowledge.changes.len() == 1u64 && s.knowledge.changes[0].status == "proposed"
+    assert s.pending_rpcs.is_empty()
+
+    s.active_modal = .BotSettings { bot_id: "b1", tab: .Memory }
+    let second = proposed.replace("kc-1", "kc-2")
+    s.apply_event_for_machine_at("local", domain_event(2u64, protocol.EVENT_KNOWLEDGE_DIFF_PROPOSED, "kc-2", second), 1u64)
+    assert queued(s, protocol.METHOD_KNOWLEDGE_CHANGE_GET).len() == 1u64
+
+    s.apply_knowledge_change_result("local", std.json.encode(change_dto("kc-2", "proposed")))
+    s.pending_rpcs = []
+    let applied = second.replace("\"status\":\"proposed\"", "\"status\":\"applied\"")
+    s.apply_event_for_machine_at("local", domain_event(3u64, protocol.EVENT_KNOWLEDGE_DIFF_APPLIED, "kc-2", applied), 1u64)
+    let ix = s.knowledge_change_index("local", "kc-2") ?? 99u64
+    let change = s.knowledge.changes[ix]
+    assert change.status == "applied" && change.applied_at == "2027-01-05T09:00:00Z"
+    assert change.reason == "Learning from a closed ticket" && !change.diff.is_empty()
+    assert queued(s, protocol.METHOD_KNOWLEDGE_CHANGE_GET).is_empty()
+    assert queued(s, protocol.METHOD_BOT_MEMORY_READ).len() == 1u64
+
+    // A full list replaces this bot's proposals, wrapped or as a bare array.
+    let params = std.json.encode(protocol.KnowledgeChangeListParams { bot_id: "b1" })
+    s.apply_knowledge_change_list("local", params, std.json.encode(protocol.KnowledgeChangeListResult { changes: [change_dto("kc-3", "conflict")] }))
+    assert s.knowledge_changes_for_bot("b1").len() == 1u64
+    let bare: Vec<protocol.KnowledgeChangeDto> = []
+    bare.push(change_dto("kc-4", "applied"))
+    bare.push(change_dto("kc-5", "rejected"))
+    s.apply_knowledge_change_list("local", params, std.json.encode(bare))
+    assert s.knowledge_changes_for_bot("b1").len() == 2u64
+}
+
+test "reverting an applied change stays in flight until the daemon answers, and a pending change cannot be reverted" {
+    let s = make_connected_state()
+    s.apply_knowledge_change_result("local", std.json.encode(change_dto("kc-p", "proposed")))
+    s.apply_knowledge_change_result("local", std.json.encode(change_dto("kc-a", "applied")))
+    s.request_knowledge_revert("kc-p")
+    assert s.pending_rpcs.is_empty()
+
+    s.request_knowledge_revert("kc-a")
+    s.request_knowledge_revert("kc-a")
+    let sent = queued(s, protocol.METHOD_KNOWLEDGE_CHANGE_REVERT)
+    assert sent.len() == 1u64
+    let params = std.json.decode<protocol.KnowledgeChangeIdParams>(sent[0])?
+    assert params.change_id == "kc-a" && params.bot_id == "b1"
+    assert s.knowledge.reverts_in_flight == ["kc-a"]
+    assert s.knowledge_change_status("kc-a") == .Some("applied")
+
+    let reverted = "{\"change_id\":\"kc-a\",\"bot_id\":\"b1\",\"status\":\"reverted\"}"
+    s.apply_event_for_machine_at("local", domain_event(1u64, protocol.EVENT_KNOWLEDGE_DIFF_REVERTED, "kc-a", reverted), 1u64)
+    s.finish_knowledge_revert("kc-a")
+    assert s.knowledge_change_status("kc-a") == .Some("reverted")
+    assert s.knowledge.reverts_in_flight.is_empty()
+}
+
+test "a manual review runs once per kind and says inline whether it proposed, needs approval or found nothing" {
+    let s = make_connected_state()
+    s.request_knowledge_review("b1", "ruminate")
+    s.request_knowledge_review("b1", "ruminate")
+    let sent = queued(s, protocol.METHOD_KNOWLEDGE_REVIEW_RUN)
+    assert sent.len() == 1u64
+    assert s.knowledge_review_in_flight("b1", "ruminate")
+
+    s.apply_knowledge_review_result("local", sent[0], "{\"change\":null,\"no_proposal_reason\":\"fewer than 2 recurring failures or review rejections\"}")
+    assert !s.knowledge_review_in_flight("b1", "ruminate")
+    assert s.knowledge.changes.is_empty()
+    let nothing = s.knowledge.feedback ?? KnowledgeFeedback { bot_id: "", text: "", is_error: true }
+    assert nothing.text == "No proposal: fewer than 2 recurring failures or review rejections." && !nothing.is_error
+
+    let waiting = "{\"change\":${std.json.encode(change_dto("kc-1", "proposed"))},\"requires_owner_approval\":true}"
+    s.apply_knowledge_review_result("local", sent[0], waiting)
+    let approval = s.knowledge.feedback ?? KnowledgeFeedback { bot_id: "", text: "", is_error: true }
+    assert approval.text == "Approval created for MEMORY.md. Review it in Inbox."
+    assert s.knowledge.changes.len() == 1u64
+
+    // A bare change is accepted too.
+    s.apply_knowledge_review_result("local", sent[0], std.json.encode(change_dto("kc-2", "applied")))
+    let done = s.knowledge.feedback ?? KnowledgeFeedback { bot_id: "", text: "", is_error: true }
+    assert done.text == "Applied to MEMORY.md."
+
+    s.conn_status = .Offline
+    s.sidebar.machines[0].status = .Offline
+    s.request_knowledge_review("b1", "reflect")
+    assert !s.knowledge_review_in_flight("b1", "reflect")
+}
+
+test "a knowledge approval without its diff asks for it and keeps Allow closed until the diff lands" {
+    let s = make_connected_state()
+    let payload = "{\"change_id\":\"kc-1\",\"bot_id\":\"b1\",\"target\":\"MEMORY.md\",\"review_kind\":\"reflect\"}"
+    let apr_json = "{\"approval_id\":\"apr-kc\",\"bot_id\":\"b1\",\"chat_id\":\"c1\",\"kind\":\"knowledge_diff\",\"payload_json\":${std.json.encode(payload)},\"status\":\"pending\"}"
+    s.apply_event_for_machine_at("local", domain_event(1u64, protocol.EVENT_APPROVAL_REQUESTED, "apr-kc", apr_json), 1u64)
+    let block = "{\"chat_id\":\"c1\",\"seq\":1,\"block_id\":\"blk-kc\",\"kind\":\"Approval\",\"payload_json\":${std.json.encode(apr_json)},\"created_at\":\"\"}"
+    s.apply_event_for_machine_at("local", domain_event(2u64, protocol.EVENT_CHAT_BLOCK_APPENDED, "c1", block), 1u64)
+    assert !queued(s, protocol.METHOD_KNOWLEDGE_CHANGE_GET).is_empty()
+    assert (s.inbox.needs_you[0].knowledge ?? KnowledgeDiffInfo {}).loading
+    let settled_ns = SETTLE_NS + 2u64
+    assert !s.guards.can_allow("apr-kc", false, settled_ns)
+
+    // A failed fetch leaves it closed and no longer loading.
+    s.settle_knowledge_cards("kc-1", "", false)
+    assert !(s.inbox.needs_you[0].knowledge ?? KnowledgeDiffInfo {}).loading
+    assert !s.guards.can_allow("apr-kc", false, settled_ns)
+
+    s.apply_knowledge_change_result("local", std.json.encode(change_dto("kc-1", "proposed")))
+    let diff = change_dto("kc-1", "proposed").diff
+    assert s.inbox.needs_you[0].command == diff
+    assert test_chat_block_at(s, "c1", 0u64).text == diff
+    // The dwell restarts when the diff appears, so a click already on its way cannot approve it.
+    let landed_ns = std.perf.now_ns()
+    assert !s.guards.can_allow("apr-kc", false, landed_ns)
+    assert s.guards.can_allow("apr-kc", false, landed_ns + SETTLE_NS)
+
+    // Re-applied without its diff (a replayed snapshot), the card forgets it was readable.
+    s.knowledge.changes = []
+    s.apply_event_for_machine_at("local", domain_event(3u64, protocol.EVENT_APPROVAL_REQUESTED, "apr-kc", apr_json), 1u64)
+    assert !s.guards.can_allow("apr-kc", false, landed_ns + SETTLE_NS)
+
+    // A local reconnect asks again for what is still missing.
+    s.settle_knowledge_cards("kc-1", "", false)
+    s.pending_rpcs = []
+    s.apply_welcome(protocol.Welcome { protocol_version: 1, daemon_version: "0.1.0", machine_name: "mac", detected_clis: [], current_seq: 3u64 })
+    assert !queued(s, protocol.METHOD_KNOWLEDGE_CHANGE_GET).is_empty()
+}
+
+test "rejected, conflicted and failed events resolve the card, and a late proposal never brings it back" {
+    let s = make_connected_state()
+    let cases = [
+        (protocol.EVENT_KNOWLEDGE_DIFF_REJECTED, "rejected"),
+        (protocol.EVENT_KNOWLEDGE_DIFF_CONFLICTED, "conflict"),
+        (protocol.EVENT_KNOWLEDGE_DIFF_FAILED, "failed"),
+    ]
+    let seq: u64 = 1u64
+    for i in 0..cases.len() {
+        let (event_type, status) = cases[i]
+        let change_id = "kc-$i"
+        s.apply_knowledge_change_result("local", std.json.encode(change_dto(change_id, "proposed")))
+        let resolved = "{\"change_id\":\"$change_id\",\"bot_id\":\"b1\",\"status\":\"$status\"}"
+        s.apply_event_for_machine_at("local", domain_event(seq, event_type, change_id, resolved), 1u64)
+        assert s.knowledge_change_status(change_id) == .Some(status.clone())
+        s.apply_knowledge_change_result("local", std.json.encode(change_dto(change_id, "proposed")))
+        assert s.knowledge_change_status(change_id) == .Some(status.clone())
+        seq += 1u64
+    }
+}
+
+test "a truncated diff keeps Allow closed until the whole one is loaded and revealed" {
+    let s = make_connected_state()
+    truncated_memory_approval(mut s)
+    let long_after = std.perf.now_ns() + 60_000_000_000u64
+
+    // Neither scrolling nor expanding the preview can open Allow; Deny stays available.
+    guard_expand(mut s.guards, "apr-big")
+    assert guard_try_resolve(s.guards, "apr-big", .Allow, .Pending, long_after) == .IgnoredUnreadOverflow
+    assert guard_try_resolve(s.guards, "apr-big", .Deny, .Pending, long_after) == .Accepted
+
+    s.request_full_knowledge_diff("apr-big")
+    let asked = queued(s, protocol.METHOD_KNOWLEDGE_CHANGE_GET)
+    assert asked.len() == 1u64
+    assert asked[0].contains("\"include_full\":true")
+    assert asked[0].contains("\"approval_id\":\"apr-big\"")
+    assert !s.guards.can_allow("apr-big", false, long_after)
+
+    let whole = protocol.KnowledgeChangeDto {
+        change_id: "",
+        bot_id: "b1",
+        target: "MEMORY.md",
+        review_kind: "",
+        diff: long_diff(400u64),
+    }
+    let loaded_ns = std.perf.now_ns()
+    s.apply_full_knowledge_diff("apr-big", std.json.encode(whole))
+    assert s.inbox.needs_you[0].command == long_diff(400u64)
+    assert !s.guards.can_allow("apr-big", false, long_after)
+
+    guard_expand(mut s.guards, "apr-big")
+    assert !s.guards.can_allow("apr-big", false, loaded_ns)
+    assert s.guards.can_allow("apr-big", false, long_after)
+
+    // A rebuilt card keeps the diff the owner already loaded.
+    truncated_memory_approval(mut s)
+    assert s.inbox.needs_you[0].command == long_diff(400u64)
+    assert s.guards.can_allow("apr-big", false, long_after)
+}
+
+test "a full diff that cannot be loaded leaves Allow closed" {
+    let s = make_connected_state()
+    truncated_memory_approval(mut s)
+    s.request_full_knowledge_diff("apr-big")
+    s.fail_full_knowledge_diff("apr-big", "Couldn't load the full diff")
+    let long_after = std.perf.now_ns() + 60_000_000_000u64
+    guard_expand(mut s.guards, "apr-big")
+    assert !s.guards.can_allow("apr-big", false, long_after)
+    assert guard_try_resolve(s.guards, "apr-big", .Deny, .Pending, long_after) == .Accepted
+}
+
+test "a truncated diff keeps Allow closed on a card that only exists in the chat" {
+    let s = make_connected_state()
+    let preview = "${long_diff(20u64)}\n${protocol.KNOWLEDGE_DIFF_TRUNCATED_MARKER}"
+    let payload = "{\"bot_id\":\"b1\",\"target\":\"MEMORY.md\",\"diff\":${std.json.encode(preview)}}"
+    let apr_json = "{\"approval_id\":\"apr-chat\",\"bot_id\":\"b1\",\"chat_id\":\"c1\",\"kind\":\"knowledge_diff\",\"payload_json\":${std.json.encode(payload)},\"status\":\"pending\"}"
+    let block = "{\"chat_id\":\"c1\",\"seq\":1,\"block_id\":\"blk-chat\",\"kind\":\"Approval\",\"payload_json\":${std.json.encode(apr_json)},\"created_at\":\"\"}"
+    s.apply_event_for_machine_at("local", domain_event(1u64, protocol.EVENT_CHAT_BLOCK_APPENDED, "c1", block), 1u64)
+    assert s.inbox.needs_you.is_empty()
+    let long_after = std.perf.now_ns() + 60_000_000_000u64
+    guard_expand(mut s.guards, "apr-chat")
+    assert !s.guards.can_allow("apr-chat", false, long_after)
+
+    // An older daemon answers `include_full` with the same preview: it must not open Allow.
+    s.request_full_knowledge_diff("apr-chat")
+    let same_preview = protocol.KnowledgeChangeDto {
+        change_id: "",
+        bot_id: "b1",
+        target: "MEMORY.md",
+        review_kind: "",
+        diff: preview,
+    }
+    s.apply_full_knowledge_diff("apr-chat", std.json.encode(same_preview))
+    guard_expand(mut s.guards, "apr-chat")
+    assert !s.guards.can_allow("apr-chat", false, long_after)
+}

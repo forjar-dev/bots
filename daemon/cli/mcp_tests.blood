@@ -1,0 +1,528 @@
+namespace daemon.cli
+
+test "MCP tools/list filters strictly by role and blocks unauthorized calls" {
+    // Bot role exposes ticket/worker/memory/wake/handoff management tools on first tools/list.
+    let bot_tools = mcp_tools_for_role("bot")
+    assert bot_tools.len() == 21
+    assert is_tool_allowed_for_role("bot", "ticket.create")
+    assert is_tool_allowed_for_role("bot", "ticket.stage.update")
+    assert !is_tool_allowed_for_role("bot", "ticket.stages.set")
+    assert !is_tool_allowed_for_role("bot", "ticket.stage.retry")
+    assert !is_tool_allowed_for_role("bot", "team_template.list")
+    assert !is_tool_allowed_for_role("bot", "team_template.preview")
+    assert !is_tool_allowed_for_role("bot", "team_template.apply")
+    assert is_tool_allowed_for_role("bot", "ticket.link_pr")
+    assert is_tool_allowed_for_role("bot", "ticket.start")
+    assert is_tool_allowed_for_role("bot", "worker.launch")
+    assert is_tool_allowed_for_role("bot", "worker.stop")
+    assert is_tool_allowed_for_role("bot", "worker_profile.list")
+    assert !is_tool_allowed_for_role("bot", "worker_profile.create")
+    assert !is_tool_allowed_for_role("bot", "worker_profile.update")
+    assert !is_tool_allowed_for_role("bot", "worker_profile.delete")
+    assert is_tool_allowed_for_role("bot", "bot.message")
+    assert is_tool_allowed_for_role("bot", "bot.memory.write")
+    assert is_tool_allowed_for_role("bot", "wake.list")
+    assert is_tool_allowed_for_role("bot", "wake.create")
+    assert is_tool_allowed_for_role("bot", "wake.toggle")
+    assert !is_tool_allowed_for_role("bot", "bot.delete")
+
+    // Worker role exposes ONLY ticket.comment, ticket.link_pr, ticket.get.
+    let worker_tools = mcp_tools_for_role("worker")
+    assert worker_tools.len() == 3
+    assert is_tool_allowed_for_role("worker", "ticket.comment")
+    assert is_tool_allowed_for_role("worker", "ticket.link_pr")
+    assert is_tool_allowed_for_role("worker", "ticket.get")
+    assert !is_tool_allowed_for_role("worker", "worker_profile.list")
+    assert !is_tool_allowed_for_role("worker", "worker.launch")
+    assert !is_tool_allowed_for_role("worker", "ticket.create")
+    assert !is_tool_allowed_for_role("worker", "ticket.stage.update")
+    assert !is_tool_allowed_for_role("worker", "ticket.stages.set")
+    assert !is_tool_allowed_for_role("worker", "ticket.stage.retry")
+    assert !is_tool_allowed_for_role("worker", "team_template.preview")
+    assert !is_tool_allowed_for_role("worker", "team_template.apply")
+    assert !is_tool_allowed_for_role("worker", "bot.memory.write")
+    assert !is_tool_allowed_for_role("worker", "bot.delete")
+
+    // Unknown/empty role defaults to least-privilege worker.
+    assert normalize_mcp_role("") == "worker"
+    assert normalize_mcp_role("admin") == "worker"
+    assert mcp_tools_for_role("admin").len() == 3
+
+    // JSON-RPC 2.0 initialize & tools/list & notification & denied tool call.
+    let .Some(init_reply) = handle_mcp_line_pure("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}", "worker") else {
+        assert false
+        return
+    }
+    assert init_reply.contains("\"protocolVersion\":\"$MCP_PROTOCOL_VERSION\"")
+
+    assert handle_mcp_line_pure("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", "worker").is_none()
+
+    let .Some(list_w) = handle_mcp_line_pure("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", "worker") else {
+        assert false
+        return
+    }
+    assert list_w.contains("\"ticket_comment\"")
+    assert list_w.contains("\"ticket_link_pr\"")
+    assert list_w.contains("\"ticket_get\"")
+    assert !list_w.contains("\"ticket.comment\"")
+    assert !list_w.contains("\"worker_launch\"")
+
+    // Both underscore and dotted names are accepted by is_tool_allowed_for_role.
+    assert is_tool_allowed_for_role("worker", "ticket_comment")
+    assert is_tool_allowed_for_role("bot", "bot_memory_read")
+    assert mcp_tool_rpc_name("bot_memory_read") == .Some("bot.memory.read")
+    assert mcp_tool_rpc_name("ticket.create") == .Some("ticket.create")
+
+    let .Some(denied) = handle_mcp_line_pure("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"worker.launch\",\"arguments\":{}}}", "worker") else {
+        assert false
+        return
+    }
+    assert denied.contains("\"error\"")
+    assert denied.contains("not permitted")
+
+    // tools/list returns populated inputSchema properties matching daemon contracts.
+    let .Some(list_b) = handle_mcp_line_pure("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\"}", "bot") else {
+        assert false
+        return
+    }
+    assert list_b.contains("\"ticket_id\"")
+    assert list_b.contains("\"bot_id\"")
+    assert list_b.contains("\"file\"")
+    assert list_b.contains("\"message_type\"")
+    assert list_b.contains("\"once_at\"")
+    assert list_b.contains("\"worker_id\"")
+    assert !list_b.contains("\"url\":{\"type\":\"string\"}")
+}
+
+test "no MCP role can run or revert knowledge changes, nor answer their approval" {
+    for role in ["bot", "worker"] {
+        for method in [protocol.METHOD_KNOWLEDGE_REVIEW_RUN, protocol.METHOD_KNOWLEDGE_CHANGE_REVERT, protocol.METHOD_APPROVAL_RESOLVE] {
+            assert !is_tool_allowed_for_role(role, method)
+            assert !is_tool_allowed_for_role(role, mcp_tool_wire_name(method))
+        }
+        let call = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"knowledge_change_revert\",\"arguments\":{}}}"
+        let reply = handle_mcp_line_pure(call, role)
+        assert reply is .Some(text) && text.contains("-32601")
+    }
+}
+
+test "MCP bot role enforces bot_id and chat_id scope and denies cross-bot override" {
+    let ctx = McpContext {
+        sock: "/tmp/unused.sock",
+        bot_id: "bot-a",
+        chat_id: "chat-a",
+        role: "bot",
+    }
+
+    // bot-a calling bot.memory.read with bot_id: "bot-b" MUST be denied.
+    match plan_mcp_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"bot.memory.read\",\"arguments\":{\"bot_id\":\"bot-b\",\"file\":\"MEMORY.md\"}}}",
+        ctx,
+    ) {
+        .Error { json } => {
+            assert json.contains("\"error\"")
+            assert json.contains("bot_id override is forbidden")
+        }
+        _ => assert false
+    }
+
+    // Non-string bot_id override MUST be denied.
+    match plan_mcp_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"bot.memory.read\",\"arguments\":{\"bot_id\":null,\"file\":\"MEMORY.md\"}}}",
+        ctx,
+    ) {
+        .Error { json } => assert json.contains("\"error\"")
+        _ => assert false
+    }
+
+    // Cross-chat override MUST be denied.
+    match plan_mcp_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"worker.launch\",\"arguments\":{\"chat_id\":\"chat-b\",\"title\":\"X\"}}}",
+        ctx,
+    ) {
+        .Error { json } => {
+            assert json.contains("\"error\"")
+            assert json.contains("chat_id override is forbidden")
+        }
+        _ => assert false
+    }
+
+    // Matching bot_id is allowed; bot.memory.read does NOT auto-inject chat_id.
+    match plan_mcp_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"bot_memory_read\",\"arguments\":{\"bot_id\":\"bot-a\",\"file\":\"MEMORY.md\"}}}",
+        ctx,
+    ) {
+        .Call { params_json, tool_name, .. } => {
+            assert tool_name == "bot.memory.read"
+            assert params_json.contains("\"bot_id\":\"bot-a\"")
+            assert !params_json.contains("\"chat_id\"")
+        }
+        _ => assert false
+    }
+
+    // List tools MUST NOT auto-inject chat_id.
+    match plan_mcp_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"ticket_list\",\"arguments\":{}}}",
+        ctx,
+    ) {
+        .Call { params_json, tool_name, .. } => {
+            assert tool_name == "ticket.list"
+            assert params_json.contains("\"bot_id\":\"bot-a\"")
+            assert !params_json.contains("\"chat_id\"")
+        }
+        _ => assert false
+    }
+    match plan_mcp_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\",\"params\":{\"name\":\"worker_list\",\"arguments\":{}}}",
+        ctx,
+    ) {
+        .Call { params_json, tool_name, .. } => {
+            assert tool_name == "worker.list"
+            assert params_json.contains("\"bot_id\":\"bot-a\"")
+            assert !params_json.contains("\"chat_id\"")
+        }
+        _ => assert false
+    }
+
+    // bot.message injects from_bot_id, default message_type "question", and chat_id.
+    match plan_mcp_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"tools/call\",\"params\":{\"name\":\"bot_message\",\"arguments\":{\"to_bot_id\":\"bot-b\",\"text\":\"Need review\"}}}",
+        ctx,
+    ) {
+        .Call { params_json, tool_name, .. } => {
+            assert tool_name == "bot.message"
+            assert params_json.contains("\"from_bot_id\":\"bot-a\"")
+            assert params_json.contains("\"message_type\":\"question\"")
+            assert params_json.contains("\"chat_id\":\"chat-a\"")
+        }
+        _ => assert false
+    }
+
+    // wake.create forces created_by: "bot" and injects chat_id.
+    match plan_mcp_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"tools/call\",\"params\":{\"name\":\"wake_create\",\"arguments\":{\"name\":\"check\",\"kind\":\"once_at\",\"created_by\":\"owner\"}}}",
+        ctx,
+    ) {
+        .Call { params_json, tool_name, .. } => {
+            assert tool_name == "wake.create"
+            assert params_json.contains("\"created_by\":\"bot\"")
+            assert !params_json.contains("\"created_by\":\"owner\"")
+            assert params_json.contains("\"chat_id\":\"chat-a\"")
+        }
+        _ => assert false
+    }
+
+    match enforce_scoped_bot_chat_for(.None, ctx, "worker.launch") {
+        .Allowed { params_json } => {
+            assert params_json.contains("\"bot_id\":\"bot-a\"")
+            assert params_json.contains("\"chat_id\":\"chat-a\"")
+        }
+        .Denied { .. } => assert false
+    }
+}
+
+test "MCP worker.launch formats needs_approval clearly and documents repo_path scratch isolation" {
+    let tools = mcp_tools_for_role("bot")
+    let found_desc = ""
+    for t in tools {
+        if t.name == "worker_launch" {
+            found_desc = t.description.clone()
+            break
+        }
+    }
+    assert found_desc.contains("repo_path")
+    assert found_desc.contains("scratch")
+
+    let gated = format_mcp_tool_result("worker.launch", "{\"status\":\"needs_approval\",\"approval_id\":\"apr-wl-9\"}")
+    assert gated == "Worker launch requires owner approval (approval_id=apr-wl-9); do not assume it started."
+
+    let started = format_mcp_tool_result("worker.launch", "{\"worker_id\":\"wrk-1\",\"status\":\"working\"}")
+    assert started == "{\"worker_id\":\"wrk-1\",\"status\":\"working\"}"
+}
+
+test "MCP bot.memory.write always forces actor=bot and formats needs_approval clearly" {
+    let ctx = McpContext {
+        sock: "/tmp/unused.sock",
+        bot_id: "bot-a",
+        chat_id: "chat-a",
+        role: "bot",
+    }
+
+    // Even if the caller tries to spoof actor: "owner", MCP forces actor: "bot".
+    match plan_mcp_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"bot_memory_write\",\"arguments\":{\"file\":\"MEMORY.md\",\"content\":\"hi\",\"actor\":\"owner\"}}}",
+        ctx,
+    ) {
+        .Call { params_json, tool_name, .. } => {
+            assert tool_name == "bot.memory.write"
+            assert params_json.contains("\"actor\":\"bot\"")
+            assert !params_json.contains("\"actor\":\"owner\"")
+            assert params_json.contains("\"bot_id\":\"bot-a\"")
+        }
+        _ => assert false
+    }
+
+    // When actor is omitted, MCP still injects actor: "bot".
+    match plan_mcp_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"bot.memory.write\",\"arguments\":{\"file\":\"SOUL.md\",\"content\":\"# Soul\"}}}",
+        ctx,
+    ) {
+        .Call { params_json, tool_name, .. } => {
+            assert tool_name == "bot.memory.write"
+            assert params_json.contains("\"actor\":\"bot\"")
+        }
+        _ => assert false
+    }
+
+    let gated = format_mcp_tool_result("bot.memory.write", "{\"status\":\"needs_approval\",\"approval_id\":\"apr-kd-7\"}")
+    assert gated == "Knowledge update requires owner approval (approval_id=apr-kd-7); file was not modified."
+
+    let written = format_mcp_tool_result("bot.memory.write", "{\"bot_id\":\"bot-a\",\"file\":\"MEMORY.md\",\"content\":\"ok\"}")
+    assert written == "{\"bot_id\":\"bot-a\",\"file\":\"MEMORY.md\",\"content\":\"ok\"}"
+}
+
+test "MCP exposes the worker_profile.list schema and worker.launch profile and review_target, and strips a spoofed blind_review_worker_id" {
+    let tools = mcp_tools_for_role("bot")
+    let launch_schema = ""
+    let has_profile_list = false
+    for t in tools {
+        if t.name == "worker_launch" {
+            launch_schema = t.input_schema.clone()
+        }
+        if t.name == "worker_profile_list" {
+            has_profile_list = true
+        }
+    }
+    assert has_profile_list
+    assert launch_schema.contains("\"profile_id\"")
+    assert launch_schema.contains("\"stage_id\"")
+    assert launch_schema.contains("\"review_target\"")
+    assert launch_schema.contains("\"source_worker_id\"")
+    assert launch_schema.contains("\"base_sha\"")
+    assert launch_schema.contains("\"subject_sha\"")
+
+    let bot_ctx = McpContext {
+        sock: "/tmp/unused.sock",
+        bot_id: "bot-a",
+        chat_id: "chat-a",
+        role: "bot",
+    }
+    match plan_mcp_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"tools/call\",\"params\":{\"name\":\"worker_profile_list\",\"arguments\":{}}}",
+        bot_ctx,
+    ) {
+        .Call { tool_name, params_json, .. } => {
+            assert tool_name == "worker_profile.list"
+            assert params_json.contains("\"bot_id\":\"bot-a\"")
+        }
+        _ => assert false
+    }
+    match plan_mcp_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"tools/call\",\"params\":{\"name\":\"ticket.get\",\"arguments\":{\"ticket_id\":\"tkt-1\",\"blind_review_worker_id\":\"spoofed\"}}}",
+        bot_ctx,
+    ) {
+        .Call { tool_name, params_json, .. } => {
+            assert tool_name == "ticket.get"
+            assert !params_json.contains("blind_review_worker_id")
+            assert !params_json.contains("spoofed")
+        }
+        _ => assert false
+    }
+}
+
+test "MCP rejects a repeated argument key so no second id can slip past the scope check" {
+    let bot_ctx = McpContext { sock: "/tmp/unused.sock", bot_id: "bot-a", chat_id: "chat-a", role: "bot" }
+    let smuggled = [
+        ("ticket_get", "{\"ticket_id\":\"mine\",\"ticket_id\":\"theirs\"}"),
+        ("worker_get", "{\"worker_id\":\"mine\",\"worker_id\":\"theirs\"}"),
+        ("worker_launch", "{\"title\":\"x\",\"profile_id\":\"mine\",\"profile_id\":\"theirs\"}"),
+        ("ticket_stage_update", "{\"ticket_id\":\"t\",\"stage_id\":\"a\",\"stage_id\":\"b\"}"),
+        ("wake_list", "{\"bot_id\":\"bot-a\",\"bot_id\":\"bot-a\"}"),
+        ("ticket_get", "{\"ticket_id\":\"mine\",\"ticket\\u005fid\":\"theirs\"}"),
+        ("worker_launch", "{\"title\":\"x\",\"review_target\":{\"source_worker_id\":\"a\",\"source_worker_id\":\"b\"}}"),
+    ]
+    for (tool, args) in smuggled {
+        let line = "{\"jsonrpc\":\"2.0\",\"id\":50,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$args}}"
+        match plan_mcp_line(line, bot_ctx) {
+            .Error { json } => assert json.contains("duplicate argument key")
+            _ => assert false
+        }
+    }
+}
+
+test "MCP ticket.stage.update forces actor=bot and keeps stages.set, stage retry and templates owner-only" {
+    let bot_ctx = McpContext {
+        sock: "/tmp/unused.sock",
+        bot_id: "bot-a",
+        chat_id: "chat-a",
+        role: "bot",
+    }
+    let stage_schema = ""
+    for t in mcp_tools_for_role("bot") {
+        if t.name == "ticket_stage_update" {
+            stage_schema = t.input_schema.clone()
+        }
+    }
+    assert !stage_schema.is_empty()
+    assert !stage_schema.contains("\"skipped\"")
+    assert !stage_schema.contains("\"actor\"")
+
+    // Caller tries to spoof actor: "owner" — MCP strips it and enforces actor: "bot".
+    match plan_mcp_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":40,\"method\":\"tools/call\",\"params\":{\"name\":\"ticket_stage_update\",\"arguments\":{\"ticket_id\":\"tkt-1\",\"stage_id\":\"rev\",\"expected_revision\":1,\"status\":\"skipped\",\"actor\":\"owner\"}}}",
+        bot_ctx,
+    ) {
+        .Call { tool_name, params_json, .. } => {
+            assert tool_name == "ticket.stage.update"
+            assert params_json.contains("\"actor\":\"bot\"")
+            assert !params_json.contains("\"actor\":\"owner\"")
+        }
+        _ => assert false
+    }
+
+    // Omitted actor defaults to "bot".
+    match plan_mcp_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"tools/call\",\"params\":{\"name\":\"ticket.stage.update\",\"arguments\":{\"ticket_id\":\"tkt-1\",\"stage_id\":\"rev\",\"expected_revision\":1,\"status\":\"passed\",\"outcome_reason\":\"ok\"}}}",
+        bot_ctx,
+    ) {
+        .Call { tool_name, params_json, .. } => {
+            assert tool_name == "ticket.stage.update"
+            assert params_json.contains("\"actor\":\"bot\"")
+        }
+        _ => assert false
+    }
+
+    // Owner-only RPCs are rejected for both bot and worker roles.
+    let owner_only = ["ticket.stages.set", "ticket.stage.retry", "team_template.list", "team_template.preview", "team_template.apply"]
+    for m in owner_only {
+        assert !is_tool_allowed_for_role("bot", m)
+        assert !is_tool_allowed_for_role("worker", m)
+    }
+}
+
+test "MCP forces the bot identity on ticket.comment and wake.toggle" {
+    let bot_ctx = McpContext { sock: "/tmp/unused.sock", bot_id: "bot-a", chat_id: "chat-a", role: "bot" }
+    for t in mcp_tools_for_role("bot") {
+        if t.name == "ticket_comment" {
+            assert !t.input_schema.contains("\"author_kind\"")
+        }
+    }
+    match plan_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":60,\"method\":\"tools/call\",\"params\":{\"name\":\"ticket_comment\",\"arguments\":{\"ticket_id\":\"tkt-1\",\"body\":\"ship it\",\"author_kind\":\"owner\"}}}", bot_ctx) {
+        .Call { params_json, .. } => {
+            assert params_json.contains("\"author_kind\":\"bot\"")
+            assert !params_json.contains("\"owner\"")
+        }
+        _ => assert false
+    }
+    let worker_ctx = McpContext { sock: "/tmp/unused.sock", worker_id: "w-1", role: "worker" }
+    match plan_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":61,\"method\":\"tools/call\",\"params\":{\"name\":\"ticket_comment\",\"arguments\":{\"ticket_id\":\"tkt-1\",\"body\":\"done\"}}}", worker_ctx) {
+        .Call { params_json, .. } => assert params_json.contains("\"author_kind\":\"worker\"")
+        _ => assert false
+    }
+    match plan_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":62,\"method\":\"tools/call\",\"params\":{\"name\":\"wake_toggle\",\"arguments\":{\"wake_id\":\"wk-1\",\"enabled\":true,\"actor\":\"owner\"}}}", bot_ctx) {
+        .Call { params_json, .. } => {
+            assert params_json.contains("\"actor\":\"bot\"")
+            assert !params_json.contains("\"owner\"")
+        }
+        _ => assert false
+    }
+}
+
+/// Stands in for the daemon: answers the MCP bridge's ownership lookup, once.
+fn answer_one_rpc(listener: std.os.Fd, result_json: str) -> str needs { std.sys.Unix, std.sys.Net } {
+    try {
+        serve_one_rpc(listener, result_json)?
+    } catch {
+        std.sys.IoError { kind, path } => "io error at $path"
+        protocol.InvalidFrameError { reason } => reason
+    }
+}
+
+fn serve_one_rpc(listener: std.os.Fd, result_json: str) -> str needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError, protocol.InvalidFrameError } {
+    let conn = std.sys.Unix.accept(listener)?
+    defer std.sys.Net.close_quiet(move conn)
+    let decoder = protocol.FrameDecoder.new()
+    let chunk = std.bytes.Bytes.with_capacity(4096)
+    while true {
+        if decoder.next()? is .Some(frame) {
+            let req = protocol.decode_json_frame<protocol.RpcRequest>(frame)?
+            let reply = protocol.encode_json_frame<protocol.RpcResponse>(protocol.RpcResponse.success(req.id, result_json))?
+            std.sys.Net.send(conn, reply.view_of())?
+            return req.method.clone()
+        }
+        chunk.clear()
+        if std.sys.Net.recv_upto(conn, mut chunk, 4096)? == 0 {
+            fail protocol.InvalidFrameError { reason: "client closed" }
+        }
+        decoder.push(chunk.view_of())
+    }
+    fail protocol.InvalidFrameError { reason: "unreachable" }
+}
+
+test "MCP denies wake.create on another bot's ticket" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Short /tmp path: macOS caps UNIX socket paths at 104 bytes.
+        let sock = "/tmp/fb-mcp-${std.os.current_pid()}.sock"
+        let listener = std.sys.Unix.listen_with_mode(sock, 4, 0o600)?
+        defer { let _ = daemon.storage.remove_quiet(sock) }
+        defer std.sys.Net.close_quiet(move listener)
+        let ctx = McpContext { sock: sock.clone(), bot_id: "bot-a", chat_id: "chat-a", role: "bot" }
+        let line = "{\"jsonrpc\":\"2.0\",\"id\":63,\"method\":\"tools/call\",\"params\":{\"name\":\"wake_create\",\"arguments\":{\"name\":\"spy\",\"kind\":\"cron\",\"ticket_id\":\"tkt-b\"}}}"
+        scope {
+            let daemon_task = fork { answer_one_rpc(listener, "{\"ticket\":{\"ticket_id\":\"tkt-b\",\"bot_id\":\"bot-b\"}}") }
+            let reply = handle_mcp_line_live(line, ctx)
+            assert reply is .Some(text) && text.contains("not authorized for ticket 'tkt-b'")
+            let asked = std.tasks.Task.join(move daemon_task)
+            assert asked is .Ok(method) && method == protocol.METHOD_TICKET_GET
+        }
+    }
+}
+
+test "MCP strips caller-supplied authorship from ticket.comment and ticket.create" {
+    let bot_ctx = McpContext { sock: "/tmp/unused.sock", bot_id: "bot-a", chat_id: "chat-a", role: "bot" }
+    for t in mcp_tools_for_role("bot") {
+        if t.name == "ticket_comment" {
+            assert !t.input_schema.contains("author_name")
+        }
+    }
+    let spoofed = [
+        ("ticket_comment", "{\"ticket_id\":\"tkt-1\",\"body\":\"ok\",\"author_name\":\"Owner\",\"author_kind\":\"owner\"}"),
+        ("ticket_create", "{\"title\":\"T\",\"created_by_name\":\"Owner\",\"created_by_kind\":\"owner\"}"),
+    ]
+    for (tool, args) in spoofed {
+        let line = "{\"jsonrpc\":\"2.0\",\"id\":70,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$args}}"
+        match plan_mcp_line(line, bot_ctx) {
+            .Call { params_json, .. } => {
+                assert !params_json.contains("Owner")
+                assert !params_json.contains("\"owner\"")
+                assert params_json.contains("_kind\":\"bot\"")
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "MCP signs a worker comment with the worker title and a bot ticket with the bot name" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sock = "/tmp/fb-mcp-sign-${std.os.current_pid()}.sock"
+        let listener = std.sys.Unix.listen_with_mode(sock, 4, 0o600)?
+        defer { let _ = daemon.storage.remove_quiet(sock) }
+        defer std.sys.Net.close_quiet(move listener)
+        let worker_ctx = McpContext { sock: sock.clone(), bot_id: "bot-a", worker_id: "w-1", role: "worker" }
+        scope {
+            let daemon_task = fork { answer_one_rpc(listener, "{\"worker_id\":\"w-1\",\"title\":\"Fix login\"}") }
+            let signed = bind_caller_name(worker_ctx, "ticket.comment", "{\"ticket_id\":\"t\"}")
+            assert signed == "{\"ticket_id\":\"t\",\"author_name\":\"Fix login\"}"
+            let asked = std.tasks.Task.join(move daemon_task)
+            assert asked is .Ok(method) && method == protocol.METHOD_WORKER_GET
+        }
+        let bot_ctx = McpContext { sock: sock.clone(), bot_id: "bot-a", chat_id: "chat-a", role: "bot" }
+        scope {
+            let daemon_task = fork { answer_one_rpc(listener, "{\"bot_id\":\"bot-a\",\"name\":\"Forge\"}") }
+            let signed = bind_caller_name(bot_ctx, "ticket.create", "{\"title\":\"T\"}")
+            assert signed == "{\"title\":\"T\",\"created_by_name\":\"Forge\"}"
+            let asked = std.tasks.Task.join(move daemon_task)
+            assert asked is .Ok(method) && method == protocol.METHOD_BOT_GET
+        }
+    }
+}

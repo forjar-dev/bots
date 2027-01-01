@@ -1,0 +1,525 @@
+namespace desktop.state
+
+// Terminals helpers (owner PTY tabs only; Workers NEVER appear here).
+
+pub fn AppState.terminal_tab_index(s: AppState, tab_id: str) -> Option<u64> {
+    for i in 0..s.terminals.tabs.len() {
+        if s.terminals.tabs[i].tab_id == tab_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn new_terminal_pane(rows: u16, cols: u16) -> ui.terminal.PaneState {
+    let r = if rows > 0u16 { rows.to_u64() } else { 28u64 }
+    let c = if cols > 0u16 { cols.to_u64() } else { 108u64 }
+    let pane = ui.terminal.PaneState.new(r, c, .Dark)
+    let metrics = ui.terminal.CellMetrics.default_mono()
+    pane.set_metrics(metrics, 13.0)
+    pane
+}
+
+pub fn AppState.terminal_pane_index(s: AppState, tab_id: str) -> Option<u64> {
+    for i in 0..s.terminals.panes.len() {
+        if s.terminals.panes[i].tab_id == tab_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ensure_terminal_pane(mut s: AppState, tab_id: str) {
+    let .Some(tix) = s.terminal_tab_index(tab_id) else { return }
+    if s.terminal_pane_index(tab_id) is .Some(_) {
+        return
+    }
+    let rows = s.terminals.tabs[tix].rows
+    let cols = s.terminals.tabs[tix].cols
+    let pane = new_terminal_pane(rows, cols)
+    pane.flush_snapshot()
+    s.terminals.panes.push(TerminalPaneEntry {
+        tab_id: tab_id.clone(),
+        fed_bytes: 0u64,
+        last_view_w: 0.0,
+        last_view_h: 0.0,
+        pane,
+    })
+}
+
+/// Ensures every tab in `s.terminals.tabs` has a backing `PaneState` and removes orphaned panes.
+priv fn prune_orphaned_terminal_panes(mut s: AppState) {
+    let live_ids: Vec<str> = []
+    for i in 0..s.terminals.tabs.len() {
+        live_ids.push(s.terminals.tabs[i].tab_id.clone())
+    }
+    s.terminals.panes.retain(|entry| live_ids.contains(entry.tab_id))
+}
+
+/// Reconciles persisted and in-memory terminal tabs for `machine_id` against the daemon's live list.
+/// Re-attaches live tabs (preserving metadata and existing `PaneState`), adds missing live tabs,
+/// removes stale tabs no longer alive on the daemon, and prunes orphaned panes.
+pub fn AppState.reconcile_terminal_tabs(mut s: AppState, machine_id: str, terms: Vec<protocol.TerminalDto>) {
+    let prev_active = s.terminals.active_terminal_id.clone()
+    let seen_terms: Vec<str> = []
+    for term in terms {
+        if term.terminal_id.is_empty() {
+            continue
+        }
+        seen_terms.push(term.terminal_id.clone())
+        if s.terminal_tab_index(term.terminal_id) is .Some(tix) {
+            s.terminals.tabs[tix].connected = term.alive
+            if term.rows > 0u16 {
+                s.terminals.tabs[tix].rows = term.rows
+            }
+            if term.cols > 0u16 {
+                s.terminals.tabs[tix].cols = term.cols
+            }
+            if s.terminals.tabs[tix].cwd.trim().is_empty() && !term.cwd.is_empty() {
+                s.terminals.tabs[tix].cwd = term.cwd.clone()
+            }
+            if s.terminals.tabs[tix].title.trim().is_empty() && !term.cwd.is_empty() {
+                s.terminals.tabs[tix].title = term.cwd.clone()
+            }
+            ensure_terminal_pane(mut s, term.terminal_id)
+        } else {
+            let cwd_lbl = if term.cwd.is_empty() { "~" } else { term.cwd.clone() }
+            let _ = s.open_terminal_tab(TerminalTabItem {
+                tab_id: term.terminal_id.clone(),
+                machine_id: machine_id.clone(),
+                title: cwd_lbl.clone(),
+                cwd: cwd_lbl,
+                rows: if term.rows > 0u16 { term.rows } else { 28u16 },
+                cols: if term.cols > 0u16 { term.cols } else { 108u16 },
+                connected: term.alive,
+            })
+        }
+    }
+    let prev_len = s.terminals.tabs.len()
+    s.terminals.tabs.retain(|tab| tab.machine_id != machine_id || seen_terms.contains(tab.tab_id))
+    prune_orphaned_terminal_panes(mut s)
+    s.terminals.tab_count = s.terminals.tabs.len()
+    s.terminals.active_terminal_id = match prev_active {
+        .Some(aid) => {
+            if s.terminal_tab_index(aid) is .Some(_) {
+                .Some(aid)
+            } else if !s.terminals.tabs.is_empty() {
+                .Some(s.terminals.tabs[0].tab_id.clone())
+            } else {
+                .None
+            }
+        }
+        .None => if !s.terminals.tabs.is_empty() {
+            .Some(s.terminals.tabs[0].tab_id.clone())
+        } else {
+            .None
+        }
+    }
+    if s.terminals.tabs.len() != prev_len {
+        s.terminals.tabs_dirty = true
+    }
+    s.terminals.rev += 1
+}
+
+/// Feeds static text directly into a tab's `PaneState` once (used for `--demo` seeding and tests).
+/// Does NOT accumulate any duplicate string buffer on `TerminalTabItem`.
+pub fn AppState.seed_terminal_pane_text(mut s: AppState, tab_id: str, text: str) {
+    if text.is_empty() {
+        return
+    }
+    if s.terminal_tab_index(tab_id) is .None {
+        return
+    }
+    ensure_terminal_pane(mut s, tab_id)
+    if s.terminal_pane_index(tab_id) is .Some(pix) {
+        let raw = std.bytes.of_str(text)
+        let actions: Vec<ui.terminal.PaneAction> = []
+        s.terminals.panes[pix].pane.feed(raw, 0u64, mut actions)
+        s.terminals.panes[pix].pane.flush_snapshot()
+        s.terminals.panes[pix].fed_bytes += raw.len()
+        s.terminals.rev += 1
+    }
+}
+
+/// Drops any queued PTY keystrokes for `machine_id` so offline shell input never replays on reconnect.
+pub fn AppState.drop_pending_terminal_writes_for_machine(mut s: AppState, machine_id: str) {
+    let target = if machine_id.is_empty() { desktop.hosts.LOCAL_MACHINE_ID } else { machine_id.clone() }
+    let prev_len = s.terminals.pending_writes.len()
+    if prev_len == 0u64 {
+        return
+    }
+    s.terminals.pending_writes.retain(|w| w.machine_id != target)
+    if s.terminals.pending_writes.len() != prev_len {
+        s.terminals.rev += 1u64
+    }
+}
+
+/// Queues raw PTY stdin bytes to be sent over `FrameKind.TerminalBytes (2)` for `tab_id`.
+/// Returns `false` if bytes are empty, `tab_id` is not a valid 32-hex id, or the machine is offline.
+pub fn AppState.enqueue_terminal_write(mut s: AppState, machine_id: str, tab_id: str, data: [u8]) -> bool {
+    if data.is_empty() {
+        return false
+    }
+    let tid_bytes: [u8; 16] = match try protocol.parse_terminal_id(tab_id) {
+        .Ok(id) => id
+        .Err(_) => return false
+    }
+    let target = if machine_id.is_empty() { desktop.hosts.LOCAL_MACHINE_ID } else { machine_id.clone() }
+    match s.machine_index(target) {
+        .Some(ix) => {
+            if s.sidebar.machines[ix].status != .Connected {
+                return false
+            }
+        }
+        .None => {
+            if s.conn_status != .Connected {
+                return false
+            }
+        }
+    }
+    s.terminals.pending_writes.push(PendingTerminalWrite {
+        machine_id: target,
+        terminal_id: tid_bytes,
+        bytes: data.to_vec(),
+    })
+    true
+}
+
+/// Consumes and returns the pending initial command (if any) for `tab_id`.
+pub fn AppState.take_terminal_initial_command(mut s: AppState, tab_id: str) -> str {
+    let .Some(ix) = s.terminal_tab_index(tab_id) else { return "" }
+    let cmd = s.terminals.tabs[ix].pending_initial_command.clone()
+    s.terminals.tabs[ix].pending_initial_command = ""
+    cmd
+}
+
+/// Applies outbound `PaneAction`s emitted by `PaneState` (`feed`, `handle_input`, or `tick`).
+pub fn AppState.apply_terminal_pane_actions(mut s: AppState, tab_id: str, actions: Vec<ui.terminal.PaneAction>) {
+    let mid = match s.terminal_tab_index(tab_id) {
+        .Some(ix) => s.terminals.tabs[ix].machine_id.clone()
+        .None => return
+    }
+    for action in actions {
+        match action {
+            .SendBytes(bytes) => {
+                let _ = s.enqueue_terminal_write(mid, tab_id, bytes.view_of())
+            }
+            .ResizePty { size, pixels: _ } => {
+                let rows = if size.rows == 0u64 {
+                    1u16
+                } else if size.rows > 65535u64 {
+                    65535u16
+                } else {
+                    size.rows.to_u16()
+                }
+                let cols = if size.cols == 0u64 {
+                    1u16
+                } else if size.cols > 65535u64 {
+                    65535u16
+                } else {
+                    size.cols.to_u16()
+                }
+                // A size the host never received must stay unrecorded, so the next resize sends it.
+                if s.machine_accepts_rpcs(mid) && s.resize_terminal_tab(tab_id, rows, cols) {
+                    let resize_params = protocol.ResizeTerminalParams {
+                        terminal_id: tab_id.clone(),
+                        rows,
+                        cols,
+                    }
+                    s.enqueue_host_rpc(mid, protocol.METHOD_TERMINAL_RESIZE, std.json.encode(resize_params))
+                }
+            }
+            .CopyText(text) => {
+                if !text.is_empty() {
+                    s.terminals.pending_clipboard_copy = .Some(text.clone())
+                }
+            }
+            .RequestPaste => {
+                s.terminals.pending_paste_tab_id = .Some(tab_id.clone())
+            }
+            .TitleChanged(title) => {
+                if !title.is_empty() {
+                    if s.terminal_tab_index(tab_id) is .Some(tix) {
+                        if s.terminals.tabs[tix].title != title {
+                            s.terminals.tabs[tix].title = title.clone()
+                            s.terminals.tabs_dirty = true
+                            s.terminals.rev += 1
+                        }
+                    }
+                }
+            }
+            .CwdChanged(cwd) => {
+                if !cwd.is_empty() {
+                    if s.terminal_tab_index(tab_id) is .Some(tix) {
+                        if s.terminals.tabs[tix].cwd != cwd {
+                            s.terminals.tabs[tix].cwd = cwd.clone()
+                            s.terminals.tabs_dirty = true
+                            s.terminals.rev += 1
+                        }
+                    }
+                }
+            }
+            .OpenLink(_) | .Bell | .OscExt(_) | .TmuxControl(_) => {}
+        }
+    }
+}
+
+/// Feeds a `PaneInput` event into `tab_id`'s persistent `PaneState` and routes all outbound `PaneAction`s.
+pub fn AppState.handle_terminal_input(mut s: AppState, tab_id: str, input: ui.terminal.PaneInput, now_ns: u64) {
+    if s.terminal_tab_index(tab_id) is .None {
+        return
+    }
+    ensure_terminal_pane(mut s, tab_id)
+    let .Some(pix) = s.terminal_pane_index(tab_id) else { return }
+    let actions: Vec<ui.terminal.PaneAction> = []
+    s.terminals.panes[pix].pane.handle_input(input, now_ns, mut actions)
+    s.terminals.panes[pix].pane.flush_snapshot()
+    s.apply_terminal_pane_actions(tab_id, actions)
+    s.terminals.rev += 1
+}
+
+/// Notifies `tab_id`'s `PaneState` when its rendered logical bounds changed (debounced via `PaneState.tick`).
+pub fn AppState.handle_terminal_view_size(
+    mut s: AppState,
+    tab_id: str,
+    width_pt: f32,
+    height_pt: f32,
+    now_ns: u64,
+) {
+    if width_pt <= 0.0 || height_pt <= 0.0 {
+        return
+    }
+    if s.terminal_tab_index(tab_id) is .None {
+        return
+    }
+    ensure_terminal_pane(mut s, tab_id)
+    let .Some(pix) = s.terminal_pane_index(tab_id) else { return }
+    let dw = width_pt - s.terminals.panes[pix].last_view_w
+    let dh = height_pt - s.terminals.panes[pix].last_view_h
+    if dw > -0.5 && dw < 0.5 && dh > -0.5 && dh < 0.5 {
+        return
+    }
+    s.terminals.panes[pix].last_view_w = width_pt
+    s.terminals.panes[pix].last_view_h = height_pt
+    let actions: Vec<ui.terminal.PaneAction> = []
+    s.terminals.panes[pix].pane.handle_input(.Resize { width_pt, height_pt }, now_ns, mut actions)
+    s.apply_terminal_pane_actions(tab_id, actions)
+}
+
+/// Marks the active terminal pane's `SafePaste` overlay as presented after a frame is submitted
+/// while the Terminals view is visible, allowing a subsequent `Enter` to confirm the paste.
+pub fn AppState.mark_active_terminal_presented(mut s: AppState) {
+    if s.active_view != .Terminals {
+        return
+    }
+    let .Some(aid) = s.terminals.active_terminal_id else { return }
+    let .Some(pix) = s.terminal_pane_index(aid) else { return }
+    s.terminals.panes[pix].pane.mark_presented()
+}
+
+/// Returns the earliest monotonic tick deadline across all open terminal panes, or `None` when idle.
+pub fn AppState.next_terminal_tick_deadline_ns(s: AppState, now_ns: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..s.terminals.panes.len() {
+        if s.terminals.panes[i].pane.next_tick_deadline_ns(now_ns) is .Some(dl) {
+            best = match best {
+                .None => .Some(dl)
+                .Some(prev) => if dl < prev { .Some(dl) } else { .Some(prev) }
+            }
+        }
+    }
+    best
+}
+
+/// Advances all open terminal panes at `now_ns` (debounced resize, blink, and 3 s idle scrollback compression).
+pub fn AppState.tick_terminal_panes(mut s: AppState, now_ns: u64) {
+    let changed = false
+    for i in 0..s.terminals.panes.len() {
+        let tid = s.terminals.panes[i].tab_id.clone()
+        let before_dl = s.terminals.panes[i].pane.next_tick_deadline_ns(now_ns)
+        let should_tick = match before_dl {
+            .Some(dl) => dl <= now_ns
+            .None => false
+        }
+        if !should_tick {
+            continue
+        }
+        let actions: Vec<ui.terminal.PaneAction> = []
+        s.terminals.panes[i].pane.tick(now_ns, mut actions)
+        let compressed = s.terminals.panes[i].pane.last_tick_compressed_pages()
+        let had_actions = !actions.is_empty()
+        if had_actions {
+            s.apply_terminal_pane_actions(tid, actions)
+        }
+        if had_actions || compressed > 0u64 || s.active_view == .Terminals {
+            changed = true
+        }
+    }
+    if changed {
+        s.terminals.rev += 1
+    }
+}
+
+pub fn AppState.open_terminal_tab(mut s: AppState, move tab: TerminalTabItem) -> str {
+    let tid = tab.tab_id.clone()
+    if s.terminal_tab_index(tid) is .Some(ix) {
+        s.terminals.tabs[ix] = move tab
+    } else {
+        s.terminals.tabs.push(move tab)
+    }
+    ensure_terminal_pane(mut s, tid)
+    s.terminals.tab_count = s.terminals.tabs.len()
+    s.terminals.active_terminal_id = .Some(tid.clone())
+    s.terminals.picker_open = false
+    s.terminals.tabs_dirty = true
+    s.terminals.rev += 1
+    tid
+}
+
+pub fn AppState.set_terminal_connected(mut s: AppState, tab_id: str, connected: bool) {
+    let .Some(ix) = s.terminal_tab_index(tab_id) else { return }
+    if s.terminals.tabs[ix].connected == connected {
+        return
+    }
+    s.terminals.tabs[ix].connected = connected
+    s.terminals.rev += 1
+}
+
+/// Feeds raw PTY bytes directly into the matching tab's persistent `PaneState` without retaining
+/// any unbounded duplicate string on `TerminalTabItem`.
+pub fn AppState.append_terminal_bytes_at(mut s: AppState, tab_id: str, data: [u8], now_ns: u64) {
+    if data.is_empty() {
+        return
+    }
+    if s.terminal_tab_index(tab_id) is .None {
+        return
+    }
+    ensure_terminal_pane(mut s, tab_id)
+    if s.terminal_pane_index(tab_id) is .Some(pix) {
+        let actions: Vec<ui.terminal.PaneAction> = []
+        s.terminals.panes[pix].pane.feed(data, now_ns, mut actions)
+        s.terminals.panes[pix].pane.flush_snapshot()
+        s.terminals.panes[pix].fed_bytes += data.len()
+        if !actions.is_empty() {
+            s.apply_terminal_pane_actions(tab_id, actions)
+        }
+    }
+    s.terminals.rev += 1
+}
+
+/// Routes an incoming binary `TerminalBytes` frame chunk to the tab whose decoded 32-hex id matches.
+pub fn AppState.append_terminal_bytes_for_id_at(mut s: AppState, terminal_id: [u8; 16], data: [u8], now_ns: u64) {
+    if data.is_empty() {
+        return
+    }
+    let matched_tab: Option<str> = .None
+    for i in 0..s.terminals.tabs.len() {
+        let raw_id = s.terminals.tabs[i].tab_id.clone()
+        let decoded_opt: Option<[u8; 16]> = match try protocol.parse_terminal_id(raw_id) {
+            .Ok(id) => .Some(id)
+            .Err(_) => .None
+        }
+        if decoded_opt is .Some(decoded) && decoded == terminal_id {
+            matched_tab = .Some(raw_id)
+            break
+        }
+    }
+    if matched_tab is .Some(tid) {
+        s.append_terminal_bytes_at(tid, data, now_ns)
+    }
+}
+
+/// Updates terminal tab dimensions and returns `true` only when rows or cols changed.
+pub fn AppState.resize_terminal_tab(mut s: AppState, tab_id: str, rows: u16, cols: u16) -> bool {
+    let .Some(ix) = s.terminal_tab_index(tab_id) else { return false }
+    if rows == 0u16 || cols == 0u16 {
+        return false
+    }
+    if s.terminals.tabs[ix].rows == rows && s.terminals.tabs[ix].cols == cols {
+        return false
+    }
+    s.terminals.tabs[ix].rows = rows
+    s.terminals.tabs[ix].cols = cols
+    s.terminals.rev += 1
+    true
+}
+
+pub fn AppState.close_terminal_tab(mut s: AppState, tab_id: str) -> bool {
+    let .Some(ix) = s.terminal_tab_index(tab_id) else {
+        return false
+    }
+    let removed = s.terminals.tabs.remove(ix) catch {
+        std.NotFound { .. } => return false
+    }
+    let _ = move removed
+    if s.terminal_pane_index(tab_id) is .Some(pix) {
+        let removed_pane = s.terminals.panes.remove(pix) catch {
+            std.NotFound { .. } => return false
+        }
+        let _ = move removed_pane
+    }
+    s.terminals.tab_count = s.terminals.tabs.len()
+    if s.terminals.active_terminal_id == .Some(tab_id.clone()) {
+        s.terminals.active_terminal_id = if s.terminals.tabs.is_empty() {
+            .None
+        } else {
+            let next_ix = if ix < s.terminals.tabs.len() { ix } else { s.terminals.tabs.len() - 1u64 }
+            .Some(s.terminals.tabs[next_ix].tab_id.clone())
+        }
+    }
+    s.terminals.tabs_dirty = true
+    s.terminals.rev += 1
+    true
+}
+
+pub fn AppState.select_terminal_tab(mut s: AppState, tab_id: str) {
+    if s.terminal_tab_index(tab_id) is .Some(_) {
+        s.terminals.active_terminal_id = .Some(tab_id.clone())
+        s.terminals.rev += 1
+    }
+}
+
+pub fn AppState.terminal_tab_records(s: AppState) -> Vec<desktop.hosts.TerminalTabRecord> {
+    let out: Vec<desktop.hosts.TerminalTabRecord> = []
+    for tab in s.terminals.tabs {
+        out.push(desktop.hosts.TerminalTabRecord {
+            tab_id: tab.tab_id.clone(),
+            machine_id: tab.machine_id.clone(),
+            title: tab.title.clone(),
+            cwd: tab.cwd.clone(),
+            command: tab.command.clone(),
+        })
+    }
+    out
+}
+
+pub fn AppState.load_terminal_tab_records(mut s: AppState, records: Vec<desktop.hosts.TerminalTabRecord>) {
+    s.terminals.tabs = []
+    s.terminals.panes = []
+    for r in records {
+        let title = if r.title.trim().is_empty() {
+            if r.command.trim().is_empty() { r.cwd.clone() } else { "${r.cwd} · ${r.command}" }
+        } else {
+            r.title.clone()
+        }
+        let tid = r.tab_id.clone()
+        s.terminals.tabs.push(TerminalTabItem {
+            tab_id: tid.clone(),
+            machine_id: r.machine_id.clone(),
+            title,
+            cwd: r.cwd.clone(),
+            command: r.command.clone(),
+            connected: false,
+        })
+        ensure_terminal_pane(mut s, tid)
+    }
+    s.terminals.tab_count = s.terminals.tabs.len()
+    s.terminals.active_terminal_id = if s.terminals.tabs.is_empty() {
+        .None
+    } else {
+        .Some(s.terminals.tabs[0].tab_id.clone())
+    }
+    s.terminals.tabs_dirty = false
+    s.terminals.rev += 1
+}
+

@@ -1,0 +1,198 @@
+/// Wake run history on the wire: start/finish events, how a delivery closes its run, `pr_watch`
+/// occurrences and the run stats every outgoing `Wake` carries.
+namespace daemon.server
+
+const WAKE_EVENT_PREFIX: str = "forjar.wakes.wake."
+
+/// Appends `forjar.wakes.run.updated` for a run that has just started (finishing emits its own).
+fn wake_run_started_event(
+    mut db: bsqlite.Database,
+    run: daemon.wakes.WakeRun,
+) -> protocol.EventEnvelope needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let payload = std.json.encode(run)
+    let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+        event_type: protocol.EVENT_WAKE_RUN_UPDATED,
+        entity_id: run.wake_id.clone(),
+        occurred_on: run.started_at.clone(),
+        payload_json: payload.clone(),
+    })?
+    let started = protocol.EventEnvelope {
+        seq,
+        event_type: protocol.EVENT_WAKE_RUN_UPDATED,
+        entity_id: run.wake_id.clone(),
+        occurred_on: run.started_at.clone(),
+        payload_json: payload,
+    }
+    with_wake_event_stats(mut db, started, daemon.storage.now_rfc3339())?
+}
+
+/// `(status, summary, failure_reason)` of a run from what the engine did with the wake prompt.
+/// `succeeded` means the prompt was delivered, not that the bot's turn went well.
+fn wake_delivery_result(outcome: EngineSendOutcome) -> (str, str, str) {
+    match outcome {
+        .Accepted => ("succeeded", "Wake prompt delivered to the bot.", "")
+        .QueuedInMemory => ("succeeded", "Wake prompt queued behind the bot's active turn.", "")
+        .DeferredPaused => ("skipped", "Bot is paused.", "")
+        .RetryableError { reason } => ("failed", "", reason.clone())
+        .PermanentError { reason } => ("failed", "", reason.clone())
+        .Uncertain { reason } => ("uncertain", "", reason.clone())
+    }
+}
+
+/// Closes a run and returns its event; `.None` if it was already closed (never fails the daemon).
+fn close_wake_run(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    run_id: str,
+    result: (str, str, str),
+) -> Option<protocol.EventEnvelope> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let (status, summary, failure_reason) = result
+    try {
+        let finished = daemon.wakes.finish_wake_run(mut db, daemon.wakes.WakeRunOutcome {
+            run_id: run_id.clone(),
+            status: status.clone(),
+            finished_at: daemon.storage.now_rfc3339(),
+            summary: summary.clone(),
+            failure_reason: failure_reason.clone(),
+        })?
+        .Some(with_wake_event_stats(mut db, finished.event, daemon.storage.now_rfc3339())?)
+    } catch {
+        daemon.wakes.WakeRunNotFoundError { .. } | daemon.wakes.WakeRunAlreadyFinishedError { .. } | daemon.wakes.InvalidWakeInputError { .. } => {
+            daemon.storage.append_log(paths, "wake run=$run_id could not be closed as $status")
+            .None
+        }
+        err => fail err
+    }
+}
+
+fn pr_cursor_identity(cursor_json: str) -> str {
+    let cursor = std.json.decode<daemon.wakes.PrCursor>(cursor_json) catch {
+        std.json.Bad { .. } => daemon.wakes.PrCursor {}
+    }
+    "${cursor.last_sha}|${cursor.last_checks_hash}|${cursor.last_review_id}|${cursor.last_comment_id}|${cursor.last_merged}"
+}
+
+/// Records a `pr_watch` firing. The occurrence is the cursor transition plus the `seq` of its `wake.fired`
+/// event: a PR that goes `A -> B -> A -> B` (CI re-run on the same SHA) records a run every time, while an
+/// unchanged snapshot never fires. `.None` when it was already recorded.
+fn record_pr_watch_run(
+    mut db: bsqlite.Database,
+    previous_cursor_json: str,
+    wake: daemon.wakes.Wake,
+    events: Vec<protocol.EventEnvelope>,
+    now: str,
+) -> Option<daemon.wakes.WakeRun> needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let fired_seq: u64 = 0
+    for ev in events {
+        if ev.event_type == protocol.EVENT_WAKE_FIRED {
+            fired_seq = ev.seq
+        }
+    }
+    let transition = "${pr_cursor_identity(previous_cursor_json)}>${pr_cursor_identity(wake.cursor_json)}"
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    defer daemon.storage.rollback_quiet(mut db)
+    let start = daemon.wakes.record_wake_run_start_in_tx(mut db, daemon.wakes.NewWakeRun {
+        run_id: daemon.bots.new_id("run"),
+        wake_id: wake.wake_id.clone(),
+        occurrence_key: "pr:${daemon.storage.sha256_hex(transition)}:$fired_seq",
+        started_at: now.clone(),
+        ticket_id: match wake.ticket_id {
+            .Some(tid) => tid.clone()
+            .None => ""
+        },
+        chat_id: match wake.chat_id {
+            .Some(cid) => cid.clone()
+            .None => ""
+        },
+    })?
+    let _ = db.exec("COMMIT;")?
+    match start {
+        .Started(run) => .Some(run.clone())
+        .AlreadyRecorded => .None
+    }
+}
+
+/// Sets the daemon's current `failed_7d_count` and `last_success_at` on a wake or run event, live or
+/// replayed, so clients never count runs themselves. `wake.fired` also gets `next_run_at` (`""` when none).
+fn with_wake_event_stats(
+    mut db: bsqlite.Database,
+    ev: protocol.EventEnvelope,
+    now: str,
+) -> protocol.EventEnvelope needs { std.sys.Fs } fails { bsqlite.Error } {
+    let carries_stats = ev.event_type.starts_with(WAKE_EVENT_PREFIX) || ev.event_type == protocol.EVENT_WAKE_RUN_UPDATED
+    if !carries_stats || ev.event_type == protocol.EVENT_WAKE_DELETED {
+        return ev.clone()
+    }
+    let wake_id = extract_json_str(ev.payload_json, "wake_id") ?? ev.entity_id.clone()
+    let wake_opt: Option<daemon.wakes.Wake> = try {
+        .Some(daemon.wakes.get_wake(mut db, wake_id)?)
+    } catch {
+        daemon.wakes.WakeNotFoundError { .. } => .None
+        err => fail err
+    }
+    let .Some(wake) = wake_opt else { return ev.clone() }
+    let doc = std.json.decode<std.json.Value>(ev.payload_json) catch {
+        std.json.Bad { .. } => return ev.clone()
+    }
+    let .Object { keys, values } = doc else { return ev.clone() }
+    let fired = ev.event_type == protocol.EVENT_WAKE_FIRED
+    let pairs: Vec<str> = []
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        if key != "failed_7d_count" && key != "last_success_at" && !(fired && key == "next_run_at") {
+            pairs.push("${std.json.encode(key)}:${std.json.encode(values.get(i))}")
+        }
+    }
+    for current in daemon.wakes.with_run_stats(mut db, [wake], now)? {
+        pairs.push("\"failed_7d_count\":${current.failed_7d_count}")
+        pairs.push("\"last_success_at\":${std.json.encode(current.last_success_at)}")
+        if fired {
+            pairs.push("\"next_run_at\":${std.json.encode(current.next_run_at ?? "")}")
+        }
+    }
+    protocol.EventEnvelope {
+        seq: ev.seq,
+        event_type: ev.event_type.clone(),
+        entity_id: ev.entity_id.clone(),
+        occurred_on: ev.occurred_on.clone(),
+        payload_json: "{${std.text.join(pairs, ",")}}",
+    }
+}
+
+fn with_wake_stats_in_events(
+    mut db: bsqlite.Database,
+    events: Vec<protocol.EventEnvelope>,
+    now: str,
+) -> Vec<protocol.EventEnvelope> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<protocol.EventEnvelope> = []
+    for ev in events {
+        out.push(with_wake_event_stats(mut db, ev, now)?)
+    }
+    out
+}
+
+fn wake_with_stats(
+    mut db: bsqlite.Database,
+    wake: daemon.wakes.Wake,
+    now: str,
+) -> daemon.wakes.Wake needs { std.sys.Fs } fails { bsqlite.Error } {
+    for current in daemon.wakes.with_run_stats(mut db, [wake.clone()], now)? {
+        return current.clone()
+    }
+    wake.clone()
+}
+
+fn wake_run_dto(run: daemon.wakes.WakeRun) -> protocol.WakeRunDto {
+    protocol.WakeRunDto {
+        run_id: run.run_id.clone(),
+        wake_id: run.wake_id.clone(),
+        occurrence_key: run.occurrence_key.clone(),
+        status: run.status.clone(),
+        started_at: run.started_at.clone(),
+        finished_at: run.finished_at.clone(),
+        ticket_id: run.ticket_id.clone(),
+        chat_id: run.chat_id.clone(),
+        summary: run.summary.clone(),
+        failure_reason: run.failure_reason.clone(),
+    }
+}

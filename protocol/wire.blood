@@ -1,0 +1,109 @@
+namespace protocol
+
+pub const PROTOCOL_VERSION: u32 = 1
+
+@derive(Copy, std.Eq, std.Show)
+pub struct ProtocolVersionMismatchError {
+    pub expected: u32
+    pub received: u32
+}
+
+pub fn check_protocol_version(received: u32) fails { ProtocolVersionMismatchError } {
+    if received != PROTOCOL_VERSION {
+        fail ProtocolVersionMismatchError { expected: PROTOCOL_VERSION, received }
+    }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Hello {
+    pub protocol_version: u32
+    pub client_id: str
+    pub since_seq: u64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Welcome {
+    pub protocol_version: u32
+    pub daemon_version: str
+    pub machine_name: str
+    pub detected_clis: Vec<str>
+    pub current_seq: u64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RpcRequest {
+    pub id: str
+    pub method: str
+    pub params_json: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RpcResponse {
+    pub id: str
+    pub ok: bool
+    pub result_json: str
+    pub error_code: Option<str>
+    pub error_message: Option<str>
+}
+
+pub fn RpcResponse.success(id: str, result_json: str) -> RpcResponse {
+    RpcResponse {
+        id: id.clone(),
+        ok: true,
+        result_json: result_json.clone(),
+        error_code: .None,
+        error_message: .None,
+    }
+}
+
+pub fn RpcResponse.failure(id: str, error_code: str, error_message: str) -> RpcResponse {
+    RpcResponse {
+        id: id.clone(),
+        ok: false,
+        result_json: "{}",
+        error_code: .Some(error_code.clone()),
+        error_message: .Some(error_message.clone()),
+    }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct EventEnvelope {
+    pub seq: u64
+    pub event_type: str
+    pub entity_id: str
+    pub occurred_on: str
+    pub payload_json: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Snapshot {
+    pub current_seq: u64
+    pub bots_json: str
+    pub chats_json: str
+    pub tickets_json: str
+    pub workers_json: str
+    pub approvals_json: str
+    pub wakes_json: str
+    pub terminals_json: str
+}
+
+pub fn decode_control_json<T: std.Json>(payload: [u8]) -> T fails { InvalidFrameError } {
+    std.bytes.validate_utf8(payload) catch {
+        _ => fail InvalidFrameError { reason: "control frame payload is not valid UTF-8" }
+    }
+    std.json.decode_bytes<T>(payload) catch {
+        _ => fail InvalidFrameError { reason: "control frame payload is malformed JSON" }
+    }
+}
+
+pub fn encode_json_frame<T: std.Json>(value: T) -> Vec<u8> fails { InvalidFrameError } {
+    let encoded = std.json.encode<T>(value)
+    encode_control_json(encoded)?
+}
+
+pub fn decode_json_frame<T: std.Json>(frame: Frame) -> T fails { InvalidFrameError } {
+    if frame.kind != .ControlJson {
+        fail InvalidFrameError { reason: "expected ControlJson frame kind" }
+    }
+    decode_control_json<T>(frame.payload)?
+}

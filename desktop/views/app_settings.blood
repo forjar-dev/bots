@@ -1,0 +1,378 @@
+namespace desktop.views
+
+/// Complete MVP App Settings.
+/// Strictly omits `Files & Editor`, `Diff & Graph`, and `Browser`.
+pub fn draw_app_settings_pane(s: desktop.state.AppState, p: desktop.theme.Palette, mut v: ui.View<Msg>) {
+    let nav_bg = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.window_solid)),
+        pad: ui.Insets {
+            left: 12.0,
+            top: if s.sidebar.collapsed { 44.0 } else { 12.0 },
+            right: 12.0,
+            bottom: 12.0,
+            specified: true,
+        },
+    })
+    let content_bg = v.style(ui.Style { bg: .Some(desktop.theme.color_of(p.page)) })
+    let hdr_bg = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.surface)),
+        pad: ui.Insets {
+            left: if s.sidebar.collapsed { COLLAPSED_BAR_LEFT_PAD } else { 24.0 },
+            top: 0.0,
+            right: 24.0,
+            bottom: 0.0,
+            specified: true,
+        },
+    })
+    let sep_st = sep_st(mut v, p)
+    let group_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(11.5, ui.FACE_MEDIUM, 1.3),
+        pad: ui.Insets { left: 10.0, top: 10.0, right: 8.0, bottom: 2.0, specified: true },
+    })
+    let sec_lbl_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.3),
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.surface)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 12.0,
+        clip_children: true,
+    })
+    let row_pad = ui.Insets.xy(18.0, 14.0)
+    let title_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(14.0, ui.FACE_SEMIBOLD, 1.3),
+    })
+    let row_title_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(13.0, ui.FACE_REGULAR, 1.35),
+    })
+    let body_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_body)),
+        font: ui_font(12.5, ui.FACE_REGULAR, 1.4),
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(12.0, ui.FACE_REGULAR, 1.35),
+    })
+    let mono_box_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        radius: 6.0,
+        pad: ui.Insets.xy(7.0, 3.0),
+    })
+    let mono_lbl_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(11.5, ui.FACE_MONO, 1.25),
+    })
+    let field_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        pressed_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+        color: .Some(desktop.theme.color_of(if s.settings.search_query.is_empty() { p.text_3 } else { p.text })),
+        font: ui_font(12.5, ui.FACE_REGULAR, 1.25),
+    })
+    let btn_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 7.0,
+        pad: ui.Insets.xy(12.0, 6.0),
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.25),
+    })
+    let ic_fb = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(12.0, ui.FACE_REGULAR, 1.0),
+    })
+
+    let q = s.settings.search_query.trim().lower()
+    let all_sections = desktop.state.app_settings_sections()
+
+    let set_rev = s.settings.rev * 3u64 + s.sidebar.rev * 7u64 + (if s.atlas.loaded { 101u64 } else { 0u64 }) + (if p.mode == .Dark { 53u64 } else { 0u64 })
+    v.row_rev("app_settings_root", set_rev, ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        // Left grouped settings nav (strictly omits legacy IDE tabs)
+        v.col("app_set_nav", ui.Box { w: .Fixed { pt: 224.0 }, h: .Fill, gap: 3.0, style: nav_bg }) { mut v =>
+            v.row("set_back_row", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 6.0), style: v.style(ui.Style {
+                hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+                radius: 7.0,
+            }) }) { mut v =>
+                v.on_click(.SelectChat)
+                desktop.theme.draw_icon(mut v, "set_back_ic", 13.0, s.atlas.chevron_left, "‹", ic_fb)
+                v.text("set_back_lbl", "Back", row_title_st)
+            }
+            v.field(
+                "set_search_field",
+                "Search",
+                s.settings.search_query,
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, style: field_st },
+                |move value| Msg.SetSettingsSearch { value },
+            )
+            v.scroll("set_nav_scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
+                let last_group = ""
+                for i in 0..all_sections.len() {
+                    let sec = all_sections[i]
+                    let lbl = sec.label()
+                    let grp = sec.group()
+                    if !q.is_empty() && !lbl.lower().contains(q) && !grp.lower().contains(q) {
+                        continue
+                    }
+                    if grp != last_group {
+                        v.text("set_grp_$grp", grp, group_st)
+                        last_group = grp
+                    }
+                    let is_sel = s.settings.section == sec
+                    let item_st = v.style(ui.Style {
+                        bg: .Some(desktop.theme.color_of(if is_sel { p.fill_2 } else { p.transparent })),
+                        hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+                        radius: 8.0,
+                        pad: ui.Insets.xy(10.0, 6.0),
+                    })
+                    let lbl_st = v.style(ui.Style {
+                        color: .Some(if is_sel { desktop.theme.color_of(p.text) } else { desktop.theme.color_of(p.text_2) }),
+                        font: ui_font(12.5, if is_sel { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, 1.25),
+                    })
+                    v.row("set_nav_$i", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: item_st }) { mut v =>
+                        v.on_click(.SetAppSettingsSection { section: sec })
+                        desktop.theme.draw_icon(mut v, "set_nav_ic_$i", 14.0, app_settings_nav_icon(sec, s.atlas), "◦", ic_fb)
+                        v.text("set_nav_l_$i", lbl, lbl_st)
+                    }
+                }
+            }
+        }
+        v.rect("app_set_vdiv", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: sep_st })
+
+        // Right settings content pane
+        v.col("app_set_right", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: content_bg }) { mut v =>
+            v.row("app_set_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 46.0 }, align: .Center, style: hdr_bg }) { mut v =>
+                v.text("app_set_title", s.settings.section.label(), title_st)
+            }
+            v.rect("app_set_hsep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+
+            match s.settings.load_state {
+                .Loading => {
+                    draw_load_state_loading(mut v, "set_loading", "Loading settings…", p, false)
+                    return
+                }
+                .Error { message } => {
+                    let err_msg = if message.is_empty() { "Couldn't load settings." } else { message }
+                    draw_load_state_error(mut v, "set_error", err_msg, p, false, .SelectSettings)
+                    return
+                }
+                _ => {}
+            }
+
+            v.scroll("app_set_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(36.0, 28.0) }) { mut v =>
+                v.col("app_set_col", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
+                    match s.settings.section {
+                        .Appearance => {
+                            v.text("sec_app_h", "Appearance", sec_lbl_st)
+                            v.col("sec_app_card", ui.Box { w: .Fixed { pt: 620.0 }, h: .Hug, style: card_st }) { mut v =>
+                                v.row("app_theme_row", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: row_pad }) { mut v =>
+                                    v.col("app_theme_meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                        v.text("app_theme_l", "Theme", row_title_st)
+                                        v.text("app_theme_s", "Saved automatically to ui-prefs.json.", muted_st)
+                                    }
+                                    v.row("app_theme_btns", ui.Box { w: .Hug, h: .Hug, gap: 6.0 }) { mut v =>
+                                        choice_chip_btn(mut v, "theme_light", "Light", s.settings.theme_mode == .Light, p, .SetThemeMode { mode: .Light })
+                                        choice_chip_btn(mut v, "theme_dark", "Dark", s.settings.theme_mode == .Dark, p, .SetThemeMode { mode: .Dark })
+                                    }
+                                }
+                                v.rect("app_sep_1", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                                v.row("app_motion_row", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: row_pad }) { mut v =>
+                                    v.col("app_motion_meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                        v.text("app_motion_l", "Reduce motion", row_title_st)
+                                        v.text("app_motion_s", "Disables anvil animations, shimmer lines, and rolling badges.", muted_st)
+                                    }
+                                    draw_toggle_btn(mut v, "app_reduce_motion_sw", s.motion_pref != .Full, p, .ToggleReduceMotion)
+                                }
+                            }
+                        }
+                        .Notifications => {
+                            v.text("sec_not_h", "Notifications & Sounds", sec_lbl_st)
+                            v.col("sec_not_card", ui.Box { w: .Fixed { pt: 620.0 }, h: .Hug, style: card_st }) { mut v =>
+                                v.row("not_en_row", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: row_pad }) { mut v =>
+                                    v.text("not_en_l", "Desktop notifications", row_title_st)
+                                    v.spacer("not_en_sp", .Fill, .Fixed { pt: 1.0 })
+                                    draw_toggle_btn(mut v, "not_en_sw", s.settings.notifications_enabled, p, .ToggleNotifications)
+                                }
+                                v.rect("not_sep_1", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                                v.row("not_snd_row", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: row_pad }) { mut v =>
+                                    v.text("not_snd_l", "Play sound when a bot needs you", row_title_st)
+                                    v.spacer("not_snd_sp", .Fill, .Fixed { pt: 1.0 })
+                                    draw_toggle_btn(mut v, "not_snd_sw", s.settings.sounds_enabled, p, .ToggleSounds)
+                                }
+                                v.rect("not_sep_2", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                                v.row("not_test_row", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: row_pad }) { mut v =>
+                                    let status = match s.settings.last_notification_status {
+                                        .Some(m) => m
+                                        .None => "Send a test notification via macOS Notification Center."
+                                    }
+                                    v.text("not_test_l", status, muted_st)
+                                    v.spacer("not_test_sp", .Fill, .Fixed { pt: 1.0 })
+                                    v.button_styled("not_test_btn", "Test notification", btn_st, .SendTestNotification)
+                                }
+                            }
+                        }
+                        .Keyboard => {
+                            v.text("sec_kbd_h", "Keyboard Shortcuts", sec_lbl_st)
+                            v.col("sec_kbd_card", ui.Box { w: .Fixed { pt: 620.0 }, h: .Hug, style: card_st }) { mut v =>
+                                let rows: Vec<(str, str)> = [
+                                    ("New chat (Home)", "⌘N"),
+                                    ("Command Palette", "⌘K"),
+                                    ("Toggle sidebar", "⌘\\"),
+                                    ("Stop streaming / Close", "⌘."),
+                                    ("Bot / App Settings", "⌘,"),
+                                    ("Close modal / Back / Home Chat", "Esc"),
+                                    ("New ticket (Board)", "N"),
+                                    ("Filter by bot (Board)", "F"),
+                                    ("Search (Board)", "/"),
+                                    ("Send / Newline (Chat composer)", "Enter / ⌥Enter"),
+                                ]
+                                for i in 0..rows.len() {
+                                    let (label, shortcut) = rows[i]
+                                    if i > 0u64 {
+                                        v.rect("kbd_sep_$i", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                                    }
+                                    v.row("kbd_r_$i", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: ui.Insets.xy(18.0, 11.0) }) { mut v =>
+                                        v.text("kbd_l_$i", label, row_title_st)
+                                        v.spacer("kbd_sp_$i", .Fill, .Fixed { pt: 1.0 })
+                                        v.row("kbd_k_wrap_$i", ui.Box { w: .Hug, h: .Hug, align: .Center, style: mono_box_st }) { mut v =>
+                                            v.text("kbd_k_$i", shortcut, mono_lbl_st)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .Clis => {
+                            v.row("sec_cli_hdr", ui.Box { w: .Fixed { pt: 620.0 }, h: .Hug, align: .Center }) { mut v =>
+                                v.text("sec_cli_h", "Enabled CLIs", sec_lbl_st)
+                                v.spacer("sec_cli_hsp", .Fill, .Fixed { pt: 1.0 })
+                                draw_button(mut v, "sec_cli_refresh", "Refresh catalogs", .Secondary, .Small, p, .RefreshEngineCatalogs)
+                            }
+                            v.col("sec_cli_card", ui.Box { w: .Fixed { pt: 620.0 }, h: .Hug, style: card_st }) { mut v =>
+                                let clis = desktop.state.known_cli_ids()
+                                for i in 0..clis.len() {
+                                    let cid = clis[i]
+                                    if i > 0u64 {
+                                        v.rect("cli_sep_$i", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                                    }
+                                    let enabled = s.settings.enabled_clis.contains(cid)
+                                    let target_machine = match s.sidebar.machine_filter {
+                                        .Some(mid) => mid.clone()
+                                        .None => s.active_bot_machine_id()
+                                    }
+                                    let cat_sub = match s.engine_catalog_for_machine(target_machine, cid) {
+                                        .Some(cat) => match desktop.state.engine_catalog_fallback_hint(cat) {
+                                            .Some(hint) => "$cid · ${cat.auth_status} · ${cat.models.len()} models · $hint"
+                                            .None => "$cid · ${cat.auth_status} · ${cat.models.len()} models"
+                                        }
+                                        .None => cid.clone()
+                                    }
+                                    v.row("cli_r_$cid", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, pad: row_pad }) { mut v =>
+                                        desktop.theme.draw_icon(mut v, "cli_ic_$cid", 16.0, provider_icon_id(s.atlas, cid), provider_icon_fallback(cid), muted_st)
+                                        v.col("cli_m_$cid", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                                            v.text("cli_n_$cid", desktop.state.cli_display_name(cid), row_title_st)
+                                            v.text("cli_id_$cid", cat_sub, muted_st)
+                                        }
+                                        draw_toggle_btn(mut v, "cli_sw_$cid", enabled, p, .ToggleAppCli { cli_id: cid.clone() })
+                                    }
+                                }
+                            }
+                        }
+                        .Accounts => {
+                            v.text("sec_acc_h", "Accounts", sec_lbl_st)
+                            v.col("sec_acc_card", ui.Box { w: .Fixed { pt: 620.0 }, h: .Hug, style: card_st }) { mut v =>
+                                v.row("acc_gh_row", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: row_pad }) { mut v =>
+                                    v.col("acc_gh_m", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                        v.text("acc_gh_l", "GitHub", row_title_st)
+                                        v.text("acc_gh_s", "Pushes and pull requests use your authenticated gh CLI on each Machine.", muted_st)
+                                    }
+                                    v.text("acc_gh_v", s.settings.gh_account, body_st)
+                                }
+                            }
+                        }
+                        .Automations => {
+                            v.text("sec_auto_h", "Automations", sec_lbl_st)
+                            v.col("sec_auto_card", ui.Box { w: .Fixed { pt: 620.0 }, h: .Hug, style: card_st }) { mut v =>
+                                v.row("auto_open_row", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: row_pad }) { mut v =>
+                                    v.text("auto_open_l", "Manage scheduled wakes and PR watches in the Automations view.", body_st)
+                                    v.spacer("auto_open_sp", .Fill, .Fixed { pt: 1.0 })
+                                    v.button_styled("auto_open_btn", "Open Automations", btn_st, .SelectAutomations)
+                                }
+                            }
+                        }
+                        .Machines => {
+                            draw_machines_settings_content(s, p, mut v)
+                        }
+                        .Projects => {
+                            v.row("sec_proj_hdr", ui.Box { w: .Fixed { pt: 620.0 }, h: .Hug, align: .Center }) { mut v =>
+                                v.text("sec_proj_h", "Projects", sec_lbl_st)
+                                v.spacer("sec_proj_hsp", .Fill, .Fixed { pt: 1.0 })
+                                draw_button(mut v, "proj_add_btn", "+ Add project", .Secondary, .Small, p, .PickAddProjectFolder)
+                            }
+                            v.col("sec_proj_card", ui.Box { w: .Fixed { pt: 620.0 }, h: .Hug, style: card_st }) { mut v =>
+                                if s.settings.projects.is_empty() {
+                                    v.row("proj_empty", ui.Box { w: .Fill, h: .Hug, pad: row_pad }) { mut v =>
+                                        v.text("proj_empty_l", "No global projects registered yet. Click + Add project or assign folders per bot.", muted_st)
+                                    }
+                                } else {
+                                    for i in 0..s.settings.projects.len() {
+                                        if i > 0u64 {
+                                            v.rect("proj_sep_$i", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                                        }
+                                        let ppath = s.settings.projects[i]
+                                        v.row("proj_r_$i", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: row_pad }) { mut v =>
+                                            desktop.theme.draw_icon(mut v, "proj_ic_$i", 14.0, s.atlas.folder, "□", ic_fb)
+                                            v.text("proj_l_$i", ppath, row_title_st)
+                                            v.spacer("proj_sp_$i", .Fill, .Fixed { pt: 1.0 })
+                                            v.button_styled("proj_rm_$i", "Remove", btn_st, .RemoveSavedProject { path: ppath.clone() })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .Terminal => {
+                            v.text("sec_term_h", "Terminal", sec_lbl_st)
+                            v.col("sec_term_card", ui.Box { w: .Fixed { pt: 620.0 }, h: .Hug, style: card_st }) { mut v =>
+                                v.row("term_shell_row", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, pad: row_pad }) { mut v =>
+                                    v.text("term_shell_l", "Default shell", row_title_st)
+                                    v.spacer("term_shell_sp", .Fill, .Fixed { pt: 1.0 })
+                                    v.field("term_shell_in", "/bin/zsh", s.settings.default_shell, ui.FieldSpec { w: .Fixed { pt: 220.0 }, h: .Fixed { pt: 32.0 }, style: v.style(ui.Style {
+                                        bg: .Some(desktop.theme.color_of(p.fill_1)),
+                                        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+                                        pressed_bg: .Some(desktop.theme.color_of(p.fill_2)),
+                                        border: .Some(desktop.theme.color_of(p.hairline)),
+                                        border_w: 1.0,
+                                        radius: 8.0,
+                                        pad: ui.Insets.xy(10.0, 6.0),
+                                        color: .Some(desktop.theme.color_of(if s.settings.default_shell.is_empty() { p.text_3 } else { p.text })),
+                                        font: ui_font(12.5, ui.FACE_REGULAR, 1.25),
+                                    }) }, |move value| Msg.SetDefaultShell { value })
+                                }
+                            }
+                        }
+                        .SidebarAndInbox => {
+                            v.text("sec_sb_h", "Sidebar & Inbox", sec_lbl_st)
+                            v.col("sec_sb_card", ui.Box { w: .Fixed { pt: 620.0 }, h: .Hug, style: card_st }) { mut v =>
+                                v.row("sb_unread_row", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: row_pad }) { mut v =>
+                                    v.text("sb_unread_l", "Show unread counts on pinned bots and Inbox", row_title_st)
+                                    v.spacer("sb_unread_sp", .Fill, .Fixed { pt: 1.0 })
+                                    draw_toggle_btn(mut v, "sb_unread_sw", s.settings.show_unread_count, p, .ToggleShowUnreadCount)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+

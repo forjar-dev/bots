@@ -1,0 +1,731 @@
+namespace desktop.state
+
+// Knowledge changes (reflect / meditate / ruminate): reviewable edits the daemon proposes, applies and reverts.
+
+/// Fields of a `knowledge_diff` approval payload, shared by the Inbox and Chat cards and the Memory tab.
+@derive(std.Json, std.Eq, std.Show)
+pub struct KnowledgeDiffInfo {
+    pub change_id: str = ""
+    pub target: str = ""
+    pub review_kind: str = ""
+    pub reason: str = ""
+    pub diff: str = ""
+    pub base_hash: str = ""
+    pub proposed_hash: str = ""
+    pub evidence_ticket_ids: Vec<str> = []
+    pub bot_id: str = ""
+    /// `knowledge.change.get` is on its way for a card that arrived without its diff.
+    pub loading: bool = false
+    pub approval_id: str = ""
+    /// The daemon said `diff` is a preview; `total_lines` measures the whole diff.
+    pub truncated: bool = false
+    pub total_lines: u64 = 0u64
+    /// `diff` is the whole change, loaded because the owner asked for it.
+    pub full: bool = false
+    pub loading_full: bool = false
+}
+
+/// The owner has only seen a preview, so the card must not arm `Allow`. The marker covers payloads
+/// without the flag; a changed line always carries a `+`, `-` or space prefix, so it cannot forge it.
+pub fn needs_full_diff(info: KnowledgeDiffInfo) -> bool {
+    !info.full && (info.truncated || info.diff.ends_with("\n${protocol.KNOWLEDGE_DIFF_TRUNCATED_MARKER}"))
+}
+
+@derive(std.Eq, std.Show)
+pub struct KnowledgeChangeItem {
+    pub change_id: str
+    pub machine_id: str = "local"
+    pub bot_id: str = ""
+    pub approval_id: str = ""
+    pub target: str = ""
+    pub base_hash: str = ""
+    pub proposed_hash: str = ""
+    pub status: str = "proposed"
+    pub evidence_ticket_ids: Vec<str> = []
+    pub reason: str = ""
+    pub review_kind: str = ""
+    pub diff: str = ""
+    pub truncated: bool = false
+    pub total_lines: u64 = 0u64
+    pub created_at: str = ""
+    pub applied_at: str = ""
+}
+
+@derive(std.Eq, std.Show)
+pub struct KnowledgeFeedback {
+    pub bot_id: str
+    pub text: str
+    pub is_error: bool
+}
+
+/// Own revision so proposals never force a redraw of unrelated slices.
+pub struct KnowledgeSlice {
+    pub rev: u64 = 0u64
+    pub changes: Vec<KnowledgeChangeItem> = []
+    pub expanded_change_ids: Vec<str> = []
+    pub reviews_in_flight: Vec<str> = []
+    pub reverts_in_flight: Vec<str> = []
+    pub feedback: Option<KnowledgeFeedback> = .None
+    /// Whole diffs the owner loaded, by approval id, so a rebuilt card stays readable.
+    priv full_diffs: Map<str, str> = Map.new()
+}
+
+/// Review result as the daemon may shape it: wrapped (`change` + reason) or a bare change.
+@derive(std.Json)
+struct KnowledgeReviewResultDto {
+    pub change: Option<protocol.KnowledgeChangeDto> = .None
+    pub no_proposal_reason: str = ""
+    pub already_proposed: bool = false
+    pub requires_owner_approval: bool = false
+    pub approval_id: str = ""
+}
+
+/// Events carry only identity, status and hashes; every other field stays empty.
+@derive(std.Json)
+struct KnowledgeEventDto {
+    pub change_id: str = ""
+    pub bot_id: str = ""
+    pub approval_id: str = ""
+    pub target: str = ""
+    pub review_kind: str = ""
+    pub status: str = ""
+    pub base_hash: str = ""
+    pub proposed_hash: str = ""
+}
+
+pub fn knowledge_diff_info_of(item: KnowledgeChangeItem) -> KnowledgeDiffInfo {
+    KnowledgeDiffInfo {
+        change_id: item.change_id.clone(),
+        target: item.target.clone(),
+        review_kind: item.review_kind.clone(),
+        reason: item.reason.clone(),
+        diff: item.diff.clone(),
+        base_hash: item.base_hash.clone(),
+        proposed_hash: item.proposed_hash.clone(),
+        evidence_ticket_ids: item.evidence_ticket_ids.clone(),
+        bot_id: item.bot_id.clone(),
+        approval_id: item.approval_id.clone(),
+        truncated: item.truncated,
+        total_lines: item.total_lines,
+    }
+}
+
+/// An approval carries ids and hashes only. Until its diff arrives the card must not arm `Allow`.
+pub fn awaits_knowledge_diff(knowledge: Option<KnowledgeDiffInfo>) -> bool {
+    if knowledge is .Some(info) {
+        return !info.change_id.is_empty() && info.diff.is_empty()
+    }
+    false
+}
+
+/// Completes a card from the changes already known, or asks the daemon for its diff and marks it loading.
+pub fn AppState.hydrated_knowledge_info(mut s: AppState, machine_id: str, move info: KnowledgeDiffInfo) -> KnowledgeDiffInfo {
+    if info.change_id.is_empty() || !info.diff.is_empty() {
+        return info
+    }
+    if s.knowledge_change_index(machine_id, info.change_id) is .Some(ix) {
+        if !s.knowledge.changes[ix].diff.is_empty() {
+            info.diff = s.knowledge.changes[ix].diff.clone()
+            info.truncated = s.knowledge.changes[ix].truncated
+            info.total_lines = s.knowledge.changes[ix].total_lines
+            info.loading = false
+            return info
+        }
+    }
+    let params = protocol.KnowledgeChangeIdParams { change_id: info.change_id.clone(), bot_id: info.bot_id.clone() }
+    let before = s.pending_rpcs.len()
+    s.enqueue_host_rpc(machine_id, protocol.METHOD_KNOWLEDGE_CHANGE_GET, std.json.encode(params))
+    info.loading = s.pending_rpcs.len() > before
+    info
+}
+
+/// The diff of `change_id` arrived, is loading or cannot be had: updates every approval card waiting for it
+/// and arms the scroll-before-allow guard with the real height. Without a diff `Allow` stays closed.
+pub fn AppState.settle_knowledge_cards(mut s: AppState, change_id: str, diff: str, loading: bool) {
+    let arm: Vec<str> = []
+    for i in 0..s.inbox.needs_you.len() {
+        if s.inbox.needs_you[i].knowledge is .Some(info) {
+            if info.change_id != change_id || !info.diff.is_empty() {
+                continue
+            }
+            let next = info.clone()
+            next.diff = diff.clone()
+            next.loading = loading
+            s.inbox.needs_you[i].command = diff.clone()
+            s.inbox.needs_you[i].knowledge = .Some(next)
+            arm.push(s.inbox.needs_you[i].approval_id.clone())
+            s.inbox.rev += 1
+        }
+    }
+    let chat_ids: Vec<str> = [cid.clone() for cid in s.chat.windows.keys_view()]
+    let touched = false
+    for cid in chat_ids {
+        let .Some(idx) = s.chat.windows.index_of_opt(cid) else { continue }
+        s.chat.windows.with_value_mut(idx) { mut w =>
+            for i in 0..w.blocks.len() {
+                if w.blocks[i].knowledge is .Some(info) {
+                    if info.change_id != change_id || !info.diff.is_empty() {
+                        continue
+                    }
+                    let next = info.clone()
+                    next.diff = diff.clone()
+                    next.loading = loading
+                    w.blocks[i].text = diff.clone()
+                    w.blocks[i].text_rev += 1u64
+                    w.blocks[i].knowledge = .Some(next)
+                    touched = true
+                    if !w.blocks[i].answered {
+                        arm.push((w.blocks[i].approval_id ?? w.blocks[i].block_id).clone())
+                    }
+                }
+            }
+        }
+    }
+    if touched {
+        s.chat.rev += 1u64
+    }
+    if !diff.is_empty() {
+        let now_ns = std.perf.now_ns()
+        for aid in arm {
+            guard_restart_settle(mut s.guards, aid, now_ns)
+            guard_init_payload(mut s.guards, aid, estimate_payload_height(diff), COMPACT_PREVIEW_H)
+            s.sync_content_lock(aid, .Some(KnowledgeDiffInfo { diff: diff.clone() }))
+        }
+    }
+}
+
+/// Keeps `Allow` closed exactly while the card under `approval_id` shows a preview of its change.
+pub fn AppState.sync_content_lock(mut s: AppState, approval_id: str, knowledge: Option<KnowledgeDiffInfo>) {
+    let partial = match knowledge {
+        .Some(info) => needs_full_diff(info)
+        .None => false
+    }
+    if partial {
+        guard_lock_preview(mut s.guards, approval_id)
+    } else {
+        guard_unlock_preview(mut s.guards, approval_id)
+    }
+}
+
+/// A card rebuilt from a bounded payload gets back the whole diff the owner had already loaded.
+pub fn AppState.with_loaded_full_diff(s: AppState, move info: KnowledgeDiffInfo) -> KnowledgeDiffInfo {
+    if s.knowledge.full_diffs.get_view(info.approval_id) is .Some(full) {
+        info.diff = full.to_owned()
+        info.full = true
+        info.truncated = false
+        info.loading = false
+        info.loading_full = false
+    }
+    info
+}
+
+/// Every card of an approval, in the Inbox and in the chats.
+fn AppState.knowledge_card_of(s: AppState, approval_id: str) -> Option<(str, KnowledgeDiffInfo)> {
+    for item in s.inbox.needs_you {
+        if item.approval_id == approval_id {
+            if item.knowledge is .Some(info) {
+                return .Some((item.machine_id.clone(), info.clone()))
+            }
+        }
+    }
+    let chat_ids: Vec<str> = [cid.clone() for cid in s.chat.windows.keys_view()]
+    for cid in chat_ids {
+        if s.chat.windows.get_view_str(cid) is .Some(window) {
+            for block in window.blocks {
+                if block.approval_id == .Some(approval_id.clone()) {
+                    if block.knowledge is .Some(info) {
+                        return .Some((s.chat_machine_id(cid), info.clone()))
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn AppState.rewrite_knowledge_cards(mut s: AppState, approval_id: str, next: KnowledgeDiffInfo) {
+    for i in 0..s.inbox.needs_you.len() {
+        if s.inbox.needs_you[i].approval_id == approval_id && s.inbox.needs_you[i].knowledge is .Some(_) {
+            s.inbox.needs_you[i].command = next.diff.clone()
+            s.inbox.needs_you[i].knowledge = .Some(next.clone())
+            s.inbox.rev += 1
+            s.board.rev += 1
+        }
+    }
+    let chat_ids: Vec<str> = [cid.clone() for cid in s.chat.windows.keys_view()]
+    let touched = false
+    for cid in chat_ids {
+        let .Some(idx) = s.chat.windows.index_of_opt(cid) else { continue }
+        s.chat.windows.with_value_mut(idx) { mut w =>
+            for i in 0..w.blocks.len() {
+                if w.blocks[i].approval_id == .Some(approval_id.clone()) && w.blocks[i].knowledge is .Some(_) {
+                    w.blocks[i].text = next.diff.clone()
+                    w.blocks[i].text_rev += 1u64
+                    w.blocks[i].knowledge = .Some(next.clone())
+                    touched = true
+                }
+            }
+        }
+    }
+    if touched {
+        s.chat.rev += 1u64
+    }
+}
+
+/// `Load full diff to approve`: asks for the whole change behind a previewed card.
+pub fn AppState.request_full_knowledge_diff(mut s: AppState, approval_id: str) {
+    let .Some((machine_id, info)) = s.knowledge_card_of(approval_id) else { return }
+    if !needs_full_diff(info) {
+        return
+    }
+    let params = protocol.KnowledgeChangeIdParams {
+        change_id: info.change_id.clone(),
+        bot_id: info.bot_id.clone(),
+        approval_id: approval_id.clone(),
+        include_full: true,
+    }
+    let before = s.pending_rpcs.len()
+    s.enqueue_host_rpc(machine_id, protocol.METHOD_KNOWLEDGE_CHANGE_GET, std.json.encode(params))
+    info.loading_full = s.pending_rpcs.len() > before
+    s.rewrite_knowledge_cards(approval_id, info)
+}
+
+/// The whole diff arrived: the cards show it collapsed again, so `Allow` waits for the owner to reveal it.
+pub fn AppState.apply_full_knowledge_diff(mut s: AppState, approval_id: str, result_json: str) {
+    let dto = std.json.decode<protocol.KnowledgeChangeDto>(result_json) catch {
+        std.json.Bad { .. } => {
+            s.fail_full_knowledge_diff(approval_id, "Couldn't read the full diff")
+            return
+        }
+    }
+    // An older daemon ignores `include_full` and answers with a preview that has no flag, only the marker.
+    if needs_full_diff(KnowledgeDiffInfo { diff: dto.diff.clone(), truncated: dto.truncated }) || dto.diff.is_empty() {
+        s.fail_full_knowledge_diff(approval_id, "The full diff is not available; you can still deny")
+        return
+    }
+    s.knowledge.full_diffs.insert(approval_id.clone(), dto.diff.clone())
+    let .Some((_, info)) = s.knowledge_card_of(approval_id) else { return }
+    let next = s.with_loaded_full_diff(move info)
+    s.rewrite_knowledge_cards(approval_id, next)
+    guard_forget_payload(mut s.guards, approval_id)
+    guard_unlock_preview(mut s.guards, approval_id)
+    guard_restart_settle(mut s.guards, approval_id, std.perf.now_ns())
+    guard_init_payload(mut s.guards, approval_id, estimate_payload_height(dto.diff), COMPACT_PREVIEW_H)
+}
+
+pub fn AppState.fail_full_knowledge_diff(mut s: AppState, approval_id: str, message: str) {
+    if s.knowledge_card_of(approval_id) is .Some((_, info)) {
+        let next = info.clone()
+        next.loading_full = false
+        s.rewrite_knowledge_cards(approval_id, next)
+    }
+    s.push_toast(message, true)
+}
+
+/// Re-asks for the diffs that cards on `machine_id` still lack (connect and reconnect).
+pub fn AppState.request_missing_knowledge_diffs(mut s: AppState, machine_id: str) {
+    let missing: Vec<KnowledgeDiffInfo> = []
+    let seen: Vec<str> = []
+    for item in s.inbox.needs_you {
+        if item.machine_id == machine_id && awaits_knowledge_diff(item.knowledge) {
+            if item.knowledge is .Some(info) && !seen.contains(info.change_id) {
+                seen.push(info.change_id.clone())
+                missing.push(info.clone())
+            }
+        }
+    }
+    let chat_ids: Vec<str> = [cid.clone() for cid in s.chat.windows.keys_view()]
+    for cid in chat_ids {
+        if s.chat_machine_id(cid) != machine_id {
+            continue
+        }
+        if s.chat.windows.get_view_str(cid) is .Some(window) {
+            for block in window.blocks {
+                if awaits_knowledge_diff(block.knowledge) {
+                    if block.knowledge is .Some(info) && !seen.contains(info.change_id) {
+                        seen.push(info.change_id.clone())
+                        missing.push(info.clone())
+                    }
+                }
+            }
+        }
+    }
+    for info in missing {
+        let next = s.hydrated_knowledge_info(machine_id, info.clone())
+        s.settle_knowledge_cards(next.change_id, next.diff, next.loading)
+    }
+}
+
+pub fn knowledge_status_label(status: str) -> str {
+    match status.trim().lower() {
+        "proposed" => "Proposed"
+        "authorized" => "Authorized"
+        "applying" => "Applying"
+        "applied" => "Applied"
+        "reverted" => "Reverted"
+        "rejected" => "Rejected"
+        "conflict" => "Conflict"
+        "failed" => "Failed"
+        _ => "Unknown"
+    }
+}
+
+pub fn knowledge_review_kind_label(kind: str) -> str {
+    match kind.trim().lower() {
+        "reflect" => "Reflect"
+        "meditate" => "Meditate"
+        "ruminate" => "Ruminate"
+        "direct" => "Memory write"
+        _ => ""
+    }
+}
+
+pub fn short_content_hash(hash: str) -> str {
+    let clean = hash.trim()
+    if clean.len() <= 8u64 {
+        return clean
+    }
+    "${clean[0..clean.floor_char_boundary(8u64)]}"
+}
+
+fn knowledge_item_from_dto(dto: protocol.KnowledgeChangeDto, machine_id: str) -> KnowledgeChangeItem {
+    KnowledgeChangeItem {
+        change_id: dto.change_id.clone(),
+        machine_id: machine_id.clone(),
+        bot_id: dto.bot_id.clone(),
+        approval_id: dto.approval_id.clone(),
+        target: dto.target.clone(),
+        base_hash: dto.base_hash.clone(),
+        proposed_hash: dto.proposed_hash.clone(),
+        status: dto.status.trim().lower(),
+        evidence_ticket_ids: dto.evidence_ticket_ids.clone(),
+        reason: dto.reason.clone(),
+        review_kind: dto.review_kind.clone(),
+        diff: dto.diff.clone(),
+        truncated: dto.truncated,
+        total_lines: dto.total_lines,
+        created_at: dto.created_at.clone(),
+        applied_at: dto.applied_at.clone(),
+    }
+}
+
+pub fn AppState.knowledge_change_index(s: AppState, machine_id: str, change_id: str) -> Option<u64> {
+    for i in 0..s.knowledge.changes.len() {
+        if s.knowledge.changes[i].change_id == change_id && s.knowledge.changes[i].machine_id == machine_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Status of a change by id, or `.None` when this client has not seen it.
+pub fn AppState.knowledge_change_status(s: AppState, change_id: str) -> Option<str> {
+    for c in s.knowledge.changes {
+        if !change_id.is_empty() && c.change_id == change_id {
+            return .Some(c.status.clone())
+        }
+    }
+    .None
+}
+
+pub fn AppState.knowledge_changes_for_bot(s: AppState, bot_id: str) -> Vec<KnowledgeChangeItem> {
+    let machine_id = s.bot_machine_id(bot_id)
+    let out: Vec<KnowledgeChangeItem> = []
+    for c in s.knowledge.changes {
+        if c.bot_id == bot_id && c.machine_id == machine_id {
+            out.push(c.clone())
+        }
+    }
+    out.sort_by { a, b => b.created_at.cmp(a.created_at) }
+    out
+}
+
+/// Whether the visible chat has a `knowledge_diff` card for `change_id`, whose status pill is live.
+fn AppState.active_chat_shows_change(s: AppState, change_id: str) -> bool {
+    let .Some(chat_id) = s.chat.active_chat_id else { return false }
+    if s.chat.windows.get_view_str(chat_id) is .Some(window) {
+        for block in window.blocks {
+            if block.knowledge is .Some(info) {
+                if info.change_id == change_id {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Inserts or merges a change: empty incoming fields (event payloads) never erase known ones.
+pub fn AppState.upsert_knowledge_change(mut s: AppState, move item: KnowledgeChangeItem) {
+    if item.change_id.is_empty() {
+        return
+    }
+    if s.knowledge_change_index(item.machine_id, item.change_id) is .Some(ix) {
+        let prev = s.knowledge.changes[ix].clone()
+        if item.bot_id.is_empty() { item.bot_id = prev.bot_id.clone() }
+        if item.approval_id.is_empty() { item.approval_id = prev.approval_id.clone() }
+        if item.target.is_empty() { item.target = prev.target.clone() }
+        if item.base_hash.is_empty() { item.base_hash = prev.base_hash.clone() }
+        if item.proposed_hash.is_empty() { item.proposed_hash = prev.proposed_hash.clone() }
+        // Nothing ever goes back to `proposed`, so a late or replayed proposal never hides a resolved status.
+        if item.status.is_empty() || item.status == "proposed" { item.status = prev.status.clone() }
+        if item.evidence_ticket_ids.is_empty() { item.evidence_ticket_ids = prev.evidence_ticket_ids.clone() }
+        if item.reason.is_empty() { item.reason = prev.reason.clone() }
+        if item.review_kind.is_empty() { item.review_kind = prev.review_kind.clone() }
+        if item.diff.is_empty() {
+            item.diff = prev.diff.clone()
+            item.truncated = prev.truncated
+            item.total_lines = prev.total_lines
+        }
+        if item.created_at.is_empty() { item.created_at = prev.created_at.clone() }
+        if item.applied_at.is_empty() { item.applied_at = prev.applied_at.clone() }
+        let chat_shows = item.status != prev.status && s.active_chat_shows_change(item.change_id)
+        let change_id = item.change_id.clone()
+        let diff = item.diff.clone()
+        s.knowledge.changes[ix] = move item
+        if !diff.is_empty() {
+            s.settle_knowledge_cards(change_id, diff, false)
+        }
+        if chat_shows {
+            s.chat.rev += 1u64
+        }
+    } else {
+        if item.status.is_empty() { item.status = "proposed" }
+        let chat_shows = s.active_chat_shows_change(item.change_id)
+        let change_id = item.change_id.clone()
+        let diff = item.diff.clone()
+        s.knowledge.changes.push(move item)
+        if !diff.is_empty() {
+            s.settle_knowledge_cards(change_id, diff, false)
+        }
+        if chat_shows {
+            s.chat.rev += 1u64
+        }
+    }
+    s.knowledge.rev += 1u64
+}
+
+pub fn AppState.enqueue_knowledge_change_list(mut s: AppState, bot_id: str) {
+    if bot_id.trim().is_empty() {
+        return
+    }
+    let params = protocol.KnowledgeChangeListParams { bot_id: bot_id.clone() }
+    s.enqueue_host_rpc(s.bot_machine_id(bot_id), protocol.METHOD_KNOWLEDGE_CHANGE_LIST, std.json.encode(params))
+}
+
+/// Re-reads the proposals when Bot Settings → Memory is open on `machine_id` (connect and reconnect).
+pub fn AppState.refresh_open_knowledge(mut s: AppState, machine_id: str) {
+    if s.active_modal is .BotSettings { bot_id, tab: .Memory } {
+        let open_bot = bot_id.clone()
+        if s.bot_machine_id(open_bot) == machine_id {
+            s.enqueue_knowledge_change_list(open_bot)
+        }
+    }
+    s.request_missing_knowledge_diffs(machine_id)
+}
+
+fn AppState.memory_tab_is_open_for(s: AppState, machine_id: str, bot_id: str) -> bool {
+    if s.active_modal is .BotSettings { bot_id: open_bot, tab: .Memory } {
+        return open_bot == bot_id && s.bot_machine_id(bot_id) == machine_id
+    }
+    false
+}
+
+/// `forjar.knowledge.diff.*`: merges the partial payload and fetches what the open Memory tab is missing.
+pub fn AppState.apply_knowledge_event(mut s: AppState, machine_id: str, env: protocol.EventEnvelope) -> bool {
+    let dto = std.json.decode<KnowledgeEventDto>(env.payload_json) catch {
+        std.json.Bad { .. } => return false
+    }
+    let change_id = if dto.change_id.is_empty() { env.entity_id.clone() } else { dto.change_id.clone() }
+    if change_id.is_empty() {
+        return true
+    }
+    let fallback_status = if env.event_type == protocol.EVENT_KNOWLEDGE_DIFF_APPLIED {
+        "applied"
+    } else if env.event_type == protocol.EVENT_KNOWLEDGE_DIFF_REVERTED {
+        "reverted"
+    } else if env.event_type == protocol.EVENT_KNOWLEDGE_DIFF_REJECTED {
+        "rejected"
+    } else if env.event_type == protocol.EVENT_KNOWLEDGE_DIFF_CONFLICTED {
+        "conflict"
+    } else if env.event_type == protocol.EVENT_KNOWLEDGE_DIFF_FAILED {
+        "failed"
+    } else {
+        "proposed"
+    }
+    let proposed = env.event_type == protocol.EVENT_KNOWLEDGE_DIFF_PROPOSED
+    s.upsert_knowledge_change(KnowledgeChangeItem {
+        change_id: change_id.clone(),
+        machine_id: machine_id.clone(),
+        bot_id: dto.bot_id.clone(),
+        approval_id: dto.approval_id.clone(),
+        target: dto.target.clone(),
+        base_hash: dto.base_hash.clone(),
+        proposed_hash: dto.proposed_hash.clone(),
+        status: if dto.status.is_empty() { fallback_status } else { dto.status.trim().lower() },
+        review_kind: dto.review_kind.clone(),
+        created_at: if proposed { env.occurred_on.clone() } else { "" },
+        applied_at: if env.event_type == protocol.EVENT_KNOWLEDGE_DIFF_APPLIED { env.occurred_on.clone() } else { "" },
+    })
+    let .Some(ix) = s.knowledge_change_index(machine_id, change_id) else { return true }
+    let bot_id = s.knowledge.changes[ix].bot_id.clone()
+    if !s.memory_tab_is_open_for(machine_id, bot_id) {
+        return true
+    }
+    if s.knowledge.changes[ix].diff.is_empty() {
+        let params = protocol.KnowledgeChangeIdParams { change_id, bot_id: bot_id.clone() }
+        s.enqueue_host_rpc(machine_id, protocol.METHOD_KNOWLEDGE_CHANGE_GET, std.json.encode(params))
+    }
+    if !proposed && !s.settings.bot_memory_dirty {
+        let read = protocol.MemoryReadParams { bot_id, file: "MEMORY.md" }
+        s.enqueue_host_rpc(machine_id, protocol.METHOD_BOT_MEMORY_READ, std.json.encode(read))
+    }
+    true
+}
+
+/// `knowledge.change.list` response; accepts `{"changes": [...]}` or a bare array.
+pub fn AppState.apply_knowledge_change_list(mut s: AppState, machine_id: str, params_json: str, result_json: str) {
+    let params = std.json.decode<protocol.KnowledgeChangeListParams>(params_json) catch {
+        std.json.Bad { .. } => return
+    }
+    let dtos: Vec<protocol.KnowledgeChangeDto> = try {
+        std.json.decode<protocol.KnowledgeChangeListResult>(result_json)?.changes
+    } catch {
+        std.json.Bad { .. } => std.json.decode<Vec<protocol.KnowledgeChangeDto>>(result_json) catch {
+            std.json.Bad { .. } => return
+        }
+    }
+    if params.status.is_empty() {
+        s.knowledge.changes.retain(|c| !(c.machine_id == machine_id && c.bot_id == params.bot_id))
+        s.knowledge.rev += 1u64
+    }
+    for dto in dtos {
+        s.upsert_knowledge_change(knowledge_item_from_dto(dto, machine_id))
+    }
+}
+
+/// `knowledge.change.get` / `revert` response; accepts a bare change or `{"change": {...}}`.
+pub fn AppState.apply_knowledge_change_result(mut s: AppState, machine_id: str, result_json: str) {
+    let change: Option<protocol.KnowledgeChangeDto> = try {
+        .Some(std.json.decode<protocol.KnowledgeChangeDto>(result_json)?)
+    } catch {
+        std.json.Bad { .. } => try {
+            std.json.decode<KnowledgeReviewResultDto>(result_json)?.change
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+    }
+    if change is .Some(dto) {
+        s.upsert_knowledge_change(knowledge_item_from_dto(dto, machine_id))
+        if dto.diff.is_empty() {
+            s.settle_knowledge_cards(dto.change_id, "", false)
+        }
+    }
+}
+
+pub fn AppState.set_knowledge_feedback(mut s: AppState, bot_id: str, text: str, is_error: bool) {
+    s.knowledge.feedback = .Some(KnowledgeFeedback { bot_id: bot_id.clone(), text: text.clone(), is_error })
+    s.knowledge.rev += 1u64
+}
+
+/// `knowledge.review.run` response: records the proposal and says inline what happened.
+pub fn AppState.apply_knowledge_review_result(mut s: AppState, machine_id: str, params_json: str, result_json: str) {
+    let params = std.json.decode<protocol.KnowledgeReviewRunParams>(params_json) catch {
+        std.json.Bad { .. } => return
+    }
+    s.finish_knowledge_review(params.bot_id, params.kind)
+    let result = std.json.decode<KnowledgeReviewResultDto>(result_json) catch {
+        std.json.Bad { .. } => KnowledgeReviewResultDto {}
+    }
+    let change: Option<protocol.KnowledgeChangeDto> = if result.change is .Some(wrapped) {
+        .Some(wrapped.clone())
+    } else {
+        try {
+            .Some(std.json.decode<protocol.KnowledgeChangeDto>(result_json)?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+    }
+    let .Some(dto) = change else {
+        let why = if result.no_proposal_reason.is_empty() { "the review returned no change" } else { result.no_proposal_reason.clone() }
+        s.set_knowledge_feedback(params.bot_id, "No proposal: $why.", false)
+        return
+    }
+    s.upsert_knowledge_change(knowledge_item_from_dto(dto, machine_id))
+    let needs_owner = result.requires_owner_approval || !result.approval_id.is_empty() || !dto.approval_id.is_empty()
+    let text = if result.already_proposed {
+        "Already proposed for ${dto.target} (${knowledge_status_label(dto.status).lower()})."
+    } else if dto.status == "applied" {
+        "Applied to ${dto.target}."
+    } else if needs_owner {
+        "Approval created for ${dto.target}. Review it in Inbox."
+    } else {
+        "Proposal created for ${dto.target}."
+    }
+    s.set_knowledge_feedback(params.bot_id, text, false)
+}
+
+pub fn AppState.knowledge_review_in_flight(s: AppState, bot_id: str, kind: str) -> bool {
+    s.knowledge.reviews_in_flight.contains("$bot_id:$kind")
+}
+
+pub fn AppState.finish_knowledge_review(mut s: AppState, bot_id: str, kind: str) {
+    let key = "$bot_id:$kind"
+    s.knowledge.reviews_in_flight.retain(|k| k != key)
+    s.knowledge.rev += 1u64
+}
+
+/// Manual "Reflect now" / "Meditate now" / "Ruminate playbooks"; one in flight per bot and kind.
+pub fn AppState.request_knowledge_review(mut s: AppState, bot_id: str, kind: str) {
+    if s.knowledge_review_in_flight(bot_id, kind) {
+        return
+    }
+    let machine_id = s.bot_machine_id(bot_id)
+    let params = protocol.KnowledgeReviewRunParams { bot_id: bot_id.clone(), kind: kind.clone() }
+    let before = s.pending_rpcs.len()
+    s.enqueue_host_rpc(machine_id, protocol.METHOD_KNOWLEDGE_REVIEW_RUN, std.json.encode(params))
+    if s.pending_rpcs.len() == before {
+        s.set_knowledge_feedback(bot_id, "Machine not connected — review not started.", true)
+        return
+    }
+    s.knowledge.reviews_in_flight.push("$bot_id:$kind")
+    s.set_knowledge_feedback(bot_id, "Running ${knowledge_review_kind_label(kind).lower()}…", false)
+}
+
+pub fn AppState.finish_knowledge_revert(mut s: AppState, change_id: str) {
+    s.knowledge.reverts_in_flight.retain(|k| k != change_id)
+    s.knowledge.rev += 1u64
+}
+
+/// Only an `applied` change can be reverted; the daemon refuses if the file changed since.
+pub fn AppState.request_knowledge_revert(mut s: AppState, change_id: str) {
+    let found: Option<KnowledgeChangeItem> = .None
+    for c in s.knowledge.changes {
+        if c.change_id == change_id {
+            found = .Some(c.clone())
+            break
+        }
+    }
+    let .Some(change) = found else { return }
+    if change.status != "applied" || s.knowledge.reverts_in_flight.contains(change_id) {
+        return
+    }
+    let params = protocol.KnowledgeChangeIdParams { change_id: change_id.clone(), bot_id: change.bot_id.clone() }
+    let before = s.pending_rpcs.len()
+    s.enqueue_host_rpc(change.machine_id, protocol.METHOD_KNOWLEDGE_CHANGE_REVERT, std.json.encode(params))
+    if s.pending_rpcs.len() == before {
+        s.set_knowledge_feedback(change.bot_id, "Machine not connected — nothing was reverted.", true)
+        return
+    }
+    s.knowledge.reverts_in_flight.push(change_id.clone())
+    s.knowledge.rev += 1u64
+}
+
+pub fn AppState.toggle_knowledge_change_diff(mut s: AppState, change_id: str) {
+    if s.knowledge.expanded_change_ids.contains(change_id) {
+        s.knowledge.expanded_change_ids.retain(|k| k != change_id)
+    } else {
+        s.knowledge.expanded_change_ids.push(change_id.clone())
+    }
+    s.knowledge.rev += 1u64
+}

@@ -1,0 +1,473 @@
+namespace protocol
+
+// Tickets
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TicketDto {
+    pub ticket_id: str
+    pub number: u64
+    pub key_prefix: str = "FB"
+    pub display_key: str = ""
+    pub bot_id: str
+    pub chat_id: str
+    pub title: str
+    pub brief: str = ""
+    pub report: str = ""
+    pub close_note: str = ""
+    pub status: str = "todo"
+    pub priority: str = "none"
+    pub project: str = ""
+    pub created_by_kind: str = "owner"
+    pub created_by_name: str = ""
+    pub created_at: str = ""
+    pub updated_at: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TicketPrDto {
+    pub ticket_id: str
+    pub repo: str
+    pub number: u64
+    pub title: str = ""
+    pub worker_id: Option<str> = .None
+    pub merged: bool = false
+    pub created_at: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TicketCommentDto {
+    pub comment_id: str
+    pub ticket_id: str
+    pub author_kind: str
+    pub author_name: str = ""
+    pub body: str
+    pub created_at: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TicketHistoryItemDto {
+    pub kind: str
+    pub id: str
+    pub author_kind: str
+    pub author_name: str
+    pub title: str
+    pub body: str
+    pub occurred_on: str
+    pub payload_json: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkerDto {
+    pub worker_id: str
+    pub bot_id: str
+    pub chat_id: str
+    pub ticket_id: Option<str> = .None
+    pub batch_id: str = ""
+    pub title: str
+    pub repo_path: str = ""
+    pub worktree_path: str = ""
+    pub branch: str = ""
+    pub engine: str = "claude"
+    pub model: str = ""
+    pub effort: str = "medium"
+    pub brief: str = ""
+    pub summary: str = ""
+    pub status: str = "starting"
+    pub pid: Option<u64> = .None
+    pub proc_started_at: str = ""
+    /// Always redacted (`""`) in public DTOs and event payloads; daemon keeps only a SHA-256 fingerprint internally.
+    pub cmdline: str = ""
+    pub last_active_at: str = ""
+    pub archived: bool = false
+    pub created_at: str = ""
+    pub profile_id: str = ""
+    pub profile_snapshot_json: str = ""
+    pub retry_of_worker_id: str = ""
+    pub base_sha: str = ""
+    pub subject_sha: str = ""
+    pub effective_permission: str = ""
+    pub context_mode: str = "standard"
+    /// Verified source implementer worker of a blind review (`review_target.source_worker_id`), else `""`.
+    pub review_source_worker_id: str = ""
+    /// Optional `TicketStage` this worker runs for, else `""`.
+    pub stage_id: str = ""
+}
+
+// Optional ticket stages
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TicketStageDto {
+    pub stage_id: str
+    pub ticket_id: str
+    pub ordinal: u64
+    pub name: str
+    pub profile_id: str = ""
+    pub status: str = "pending"
+    pub summary: str = ""
+    pub outcome_reason: str = ""
+    pub revision: u64 = 1
+    pub started_at: str = ""
+    pub finished_at: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TicketStageInput {
+    pub stage_id: str
+    pub name: str
+    pub profile_id: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SetTicketStagesParams {
+    pub ticket_id: str
+    pub stages: Vec<TicketStageInput> = []
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct UpdateTicketStageParams {
+    pub ticket_id: str
+    pub stage_id: str
+    pub expected_revision: u64
+    pub status: str
+    pub summary: Option<str> = .None
+    pub outcome_reason: str = ""
+    pub worker_id: str = ""
+    /// `"owner"` may skip stages; any other actor (default `"bot"`) may not.
+    pub actor: str = "bot"
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RetryTicketStageParams {
+    pub ticket_id: str
+    pub stage_id: str
+    pub expected_revision: u64
+    pub actor: str = "bot"
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TicketStagesResult {
+    pub ticket_id: str
+    pub stages: Vec<TicketStageDto> = []
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TicketDetailDto {
+    pub ticket: TicketDto
+    pub prs: Vec<TicketPrDto>
+    pub comments: Vec<TicketCommentDto>
+    pub workers: Vec<WorkerDto>
+    pub history: Vec<TicketHistoryItemDto>
+    pub stages: Vec<TicketStageDto> = []
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CreateTicketParams {
+    pub ticket_id: Option<str> = .None
+    pub key_prefix: str = "FB"
+    pub bot_id: str
+    pub chat_id: Option<str> = .None
+    pub title: str
+    pub brief: str = ""
+    pub status: str = "todo"
+    pub priority: str = "none"
+    pub project: str = ""
+    pub created_by_kind: str = "owner"
+    pub created_by_name: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ListTicketsParams {
+    pub bot_id: Option<str> = .None
+    pub chat_id: Option<str> = .None
+    pub status: Option<str> = .None
+    pub priority: Option<str> = .None
+    pub project: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct GetTicketParams {
+    pub ticket_id: str
+    pub filter: str = "all"
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct UpdateTicketParams {
+    pub ticket_id: str
+    pub title: Option<str> = .None
+    pub brief: Option<str> = .None
+    pub report: Option<str> = .None
+    pub status: Option<str> = .None
+    pub priority: Option<str> = .None
+    pub project: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TicketCommentParams {
+    pub ticket_id: str
+    pub comment_id: Option<str> = .None
+    pub author_kind: str = "owner"
+    pub author_name: str = ""
+    pub body: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LinkPrParams {
+    pub ticket_id: str
+    pub repo: str
+    pub number: u64
+    pub title: str = ""
+    pub worker_id: Option<str> = .None
+    pub merged: bool = false
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TicketIdParams {
+    pub ticket_id: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TicketStartParams {
+    pub ticket_id: str
+    pub request_id: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkerProgressPayload {
+    pub worker_id: str
+    pub ticket_id: str = ""
+    pub kind: str
+    pub name: str = ""
+    pub detail: str = ""
+    pub text: str = ""
+    pub finished: bool = false
+    pub failed: bool = false
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorktreePendingDto {
+    pub worker_id: str
+    pub worktree_path: str
+    pub branch: str
+    pub dirty: bool
+    pub untracked: bool
+    pub unpushed_commits: u64
+    pub unreadable: bool
+    pub unreadable_reason: str = ""
+    pub seen: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TicketPendingResult {
+    pub ticket_id: str
+    pub has_active_workers: bool
+    pub active_worker_ids: Vec<str>
+    pub has_unreadable: bool
+    pub has_dirty: bool
+    pub worktrees: Vec<WorktreePendingDto>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorktreeSeenEntry {
+    pub worker_id: str
+    pub seen: str
+}
+
+/// Wire format matches `daemon.tickets.CloseTicketParams`.
+/// `seen_map` carries a JSON object string `{"<worker_id>":"<seen>"}` (daemon also accepts an inline JSON object).
+@derive(std.Json, std.Eq, std.Show)
+pub struct CloseTicketParams {
+    pub ticket_id: str
+    pub close_note: str = ""
+    pub stop_workers: bool = false
+    pub delete_worktrees: bool = false
+    pub seen_map: Option<str> = .None
+}
+
+/// Encodes `WorktreeSeenEntry` items as a JSON object string suitable for `CloseTicketParams.seen_map`.
+pub fn encode_seen_map_json(entries: Vec<WorktreeSeenEntry>) -> str {
+    let out = "{"
+    for i in 0..entries.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        let k = std.json.encode(entries[i].worker_id)
+        let v = std.json.encode(entries[i].seen)
+        out.push("$k:$v")
+    }
+    out.push("}")
+    out
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ReopenTicketParams {
+    pub ticket_id: str
+    pub note: str = ""
+    pub status: str = "todo"
+    pub author_kind: str = "owner"
+    pub author_name: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TransferTicketParams {
+    pub ticket_id: str
+    pub to_bot_id: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PrProofParams {
+    pub ticket_id: str
+    pub repo: str
+    pub number: u64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PrProofResult {
+    pub ticket_id: str
+    pub repo: str
+    pub number: u64
+    pub state: str
+    pub merged: bool
+    pub checks_passed: u64
+    pub checks_total: u64
+    pub head_sha: str
+    pub author: str = ""
+    pub head_branch: str = ""
+    pub url: str
+    pub summary: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PrMergeParams {
+    pub ticket_id: str
+    pub repo: str
+    pub number: u64
+    pub method: str = "squash"
+    pub expected_head_sha: str = ""
+}
+
+// Workers
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LaunchWorkerParams {
+    pub worker_id: Option<str> = .None
+    pub bot_id: str
+    pub chat_id: str
+    pub ticket_id: Option<str> = .None
+    pub batch_id: str = ""
+    pub title: str
+    pub repo_path: str = ""
+    pub engine: str = ""
+    pub model: str = ""
+    pub effort: str = ""
+    pub brief: str = ""
+    pub profile_id: Option<str> = .None
+    pub review_target: Option<ReviewTargetDto> = .None
+    pub stage_id: str = ""
+}
+
+/// `worker_launch` approval payload: the launch scope exactly as the owner reviews it. `allow` launches
+/// these values and fails closed when the profile or the effective permission no longer match them.
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkerLaunchApprovalDto {
+    pub worker_id: Option<str> = .None
+    pub bot_id: str
+    pub chat_id: str
+    pub ticket_id: Option<str> = .None
+    pub batch_id: str = ""
+    pub title: str
+    pub repo_path: str = ""
+    pub engine: str = ""
+    pub model: str = ""
+    pub effort: str = ""
+    pub brief: str = ""
+    pub profile_id: Option<str> = .None
+    pub profile_revision: u64 = 0
+    /// Digest of the whole profile: one deleted and recreated under the same id restarts at revision 1.
+    pub profile_fingerprint: str = ""
+    pub effective_permission: str = ""
+    pub review_target: Option<ReviewTargetDto> = .None
+    pub stage_id: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ListWorkersParams {
+    pub bot_id: Option<str> = .None
+    pub chat_id: Option<str> = .None
+    pub ticket_id: Option<str> = .None
+    pub batch_id: Option<str> = .None
+    pub status: Option<str> = .None
+    pub include_archived: bool = false
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkerIdParams {
+    pub worker_id: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkerSendParams {
+    pub worker_id: str
+    pub message: str
+    pub message_id: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RetryWorkerParams {
+    pub worker_id: str
+    pub new_worker_id: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkerFileChangeDto {
+    pub path: str
+    pub added: u64
+    pub deleted: u64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkerChangesDto {
+    pub worker_id: str
+    pub branch: str
+    pub worktree_path: str
+    pub files_changed: u64
+    pub additions: u64
+    pub deletions: u64
+    pub files: Vec<WorkerFileChangeDto>
+    pub diff_preview: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BatchWorkerItemDto {
+    pub worker_id: str
+    pub title: str
+    pub status: str
+    pub summary: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BatchSummaryPayload {
+    pub batch_id: str
+    pub total: u64
+    pub done: u64
+    pub failed: u64
+    pub stopped: u64
+    pub workers: Vec<BatchWorkerItemDto>
+}
+
+// Inbox
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct InboxItemDto {
+    pub seq: u64
+    pub event_type: str
+    pub entity_id: str
+    pub occurred_on: str
+    pub payload_json: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct InboxListResult {
+    pub needs_you: Vec<ApprovalDto>
+    pub updates: Vec<InboxItemDto>
+    pub needs_you_count: u64
+}

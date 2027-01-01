@@ -1,0 +1,588 @@
+namespace desktop.views
+
+fn ui_font(size_pt: f32, face: u8, lh_mul: f32) -> ui.Font {
+    ui.Font { size_pt, face, explicit_face: true, line_height: size_pt * lh_mul }
+}
+
+fn bot_smart_subtitle(bot: desktop.state.BotItem) -> str {
+    if bot.paused {
+        "Paused"
+    } else if bot.live_status == .NeedsYou {
+        "Needs you"
+    } else if bot.live_status == .Working {
+        "Working"
+    } else {
+        "Available"
+    }
+}
+
+fn draw_icon_btn(
+    mut v: ui.View<Msg>,
+    key: str,
+    btn_size: f32,
+    icon_size: f32,
+    id: ui.ImageId,
+    fallback: str,
+    active: bool,
+    p: desktop.theme.Palette,
+    move msg: Msg,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(if active { p.fill_3 } else { p.transparent })),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        pressed_bg: .Some(desktop.theme.color_of(p.fill_4)),
+        radius: 8.0,
+        color: .Some(if active { desktop.theme.color_of(p.text) } else { desktop.theme.color_of(p.text_2) }),
+        font: ui_font(13.0, ui.FACE_MEDIUM, 1.0),
+    })
+    v.row(key, ui.Box { w: .Fixed { pt: btn_size }, h: .Fixed { pt: btn_size }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        desktop.theme.draw_icon(mut v, "${key}_ic", icon_size, id, fallback, st)
+    }
+}
+
+fn draw_icon_btn_tip(
+    mut v: ui.View<Msg>,
+    key: str,
+    btn_size: f32,
+    icon_size: f32,
+    id: ui.ImageId,
+    fallback: str,
+    active: bool,
+    p: desktop.theme.Palette,
+    move msg: Msg,
+) {
+    draw_icon_btn(mut v, key, btn_size, icon_size, id, fallback, active, p, move msg)
+}
+
+fn draw_circle_icon_btn(
+    mut v: ui.View<Msg>,
+    key: str,
+    btn_size: f32,
+    icon_size: f32,
+    id: ui.ImageId,
+    fallback: str,
+    filled: bool,
+    p: desktop.theme.Palette,
+    move msg: Msg,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(if filled { p.fill_2 } else { p.transparent })),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_3)),
+        pressed_bg: .Some(desktop.theme.color_of(p.fill_4)),
+        corners: .Circle,
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(13.0, ui.FACE_MEDIUM, 1.0),
+    })
+    v.row(key, ui.Box { w: .Fixed { pt: btn_size }, h: .Fixed { pt: btn_size }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        desktop.theme.draw_icon(mut v, "${key}_ic", icon_size, id, fallback, st)
+    }
+}
+
+fn draw_pinned_strip(s: desktop.state.AppState, p: desktop.theme.Palette, mut v: ui.View<Msg>) {
+    let has_pinned = for bot in s.sidebar.bots {
+        if bot.pinned && s.bot_matches_machine_filter(bot) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_pinned {
+        return
+    }
+    let name_style = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(11.5, ui.FACE_MEDIUM, 1.25),
+    })
+    v.row("pinned_strip", ui.Box { w: .Fill, h: .Hug, gap: 4.0, justify: .SpaceEvenly, align: .Start, pad: ui.Insets.xy(4.0, 6.0) }) { mut v =>
+        for i in 0..s.sidebar.bots.len() {
+            let bot = s.sidebar.bots[i]
+            if !bot.pinned || !s.bot_matches_machine_filter(bot) {
+                continue
+            }
+            let pose = desktop.theme.auto_pose(if bot.paused { .Paused } else { bot.live_status })
+            let key = "pin_${bot.bot_id}"
+            let item_st = v.style(ui.Style {
+                bg: .Some(desktop.theme.color_of(p.transparent)),
+                hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+                radius: 10.0,
+                pad: ui.Insets.xy(6.0, 4.0),
+            })
+            v.col(key, ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center, style: item_st }) { mut v =>
+                v.on_click(.SelectBot { bot_id: bot.bot_id.clone() })
+                v.row("${key}_av_wrap", ui.Box { w: .Hug, h: .Hug, align: .Start }) { mut v =>
+                    let is_active = s.sidebar.selected_bot == .Some(bot.bot_id.clone())
+                    let now_ns = std.perf.now_ns()
+                    let (anim, phase_ns) = s.bot_anim_state(bot, is_active, now_ns)
+                    desktop.theme.draw_anvil_animated(
+                        mut v,
+                        "${key}_anvil_52",
+                        52.0,
+                        pose,
+                        anim,
+                        bot.avatar_color,
+                        p.mode,
+                        s.atlas,
+                        phase_ns,
+                        s.motion_pref,
+                        now_ns,
+                    )
+                    if bot.unread {
+                        let dot_st = v.style(ui.Style { bg: .Some(desktop.theme.color_of(p.unread_blue)), corners: .Circle })
+                        v.rect("${key}_unread_dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot_st })
+                    }
+                }
+                v.text("${key}_name", bot.name, name_style)
+            }
+        }
+    }
+}
+
+fn draw_bot_group(
+    s: desktop.state.AppState,
+    bot: desktop.state.BotItem,
+    key_prefix: str,
+    p: desktop.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let bot_name_style = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(13.5, ui.FACE_SEMIBOLD, 1.25),
+    })
+    let avail_sub_style = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.success_text)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.25),
+    })
+    let needs_sub_style = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.ember)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.25),
+    })
+    let bot_sub_style = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(12.0, ui.FACE_REGULAR, 1.25),
+    })
+    let ember_dot_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.ember)),
+        corners: .Circle,
+    })
+    let ic_fallback = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(11.0, ui.FACE_REGULAR, 1.0),
+    })
+
+    let bot_offline = s.is_machine_offline(bot.machine_id)
+    let is_sel = s.active_view != .Home && s.sidebar.selected_bot == .Some(bot.bot_id.clone())
+    let row_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(if is_sel { p.fill_2 } else { p.transparent })),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+        radius: 10.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+    })
+    let bkey = "${key_prefix}_${bot.bot_id}"
+    let pose = desktop.theme.auto_pose(if bot.paused { .Paused } else { bot.live_status })
+
+    v.col("${bkey}_group", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+        v.row(bkey, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: row_st }) { mut v =>
+            v.on_click(.SelectBot { bot_id: bot.bot_id.clone() })
+            v.on_right_click(.OpenBotMenu { bot_id: bot.bot_id.clone() })
+            let b_now_ns = std.perf.now_ns()
+            let (b_anim, b_phase) = s.bot_anim_state(bot, is_sel, b_now_ns)
+            desktop.theme.draw_anvil_animated(
+                mut v,
+                "${bkey}_anvil_38",
+                38.0,
+                pose,
+                b_anim,
+                bot.avatar_color,
+                p.mode,
+                s.atlas,
+                b_phase,
+                s.motion_pref,
+                b_now_ns,
+            )
+            v.col("${bkey}_meta", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                v.text("${bkey}_name", bot.name, bot_name_style)
+                if bot_offline {
+                    v.text("${bkey}_sub", "Offline", bot_sub_style)
+                } else if bot.live_status == .NeedsYou && !bot.paused {
+                    v.row("${bkey}_needs_row", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                        v.rect("${bkey}_needs_dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: ember_dot_st })
+                        v.text("${bkey}_sub", "Needs you", needs_sub_style)
+                    }
+                } else if bot.live_status == .Available && !bot.paused {
+                    v.text("${bkey}_sub", "Available", avail_sub_style)
+                } else {
+                    v.text("${bkey}_sub", bot_smart_subtitle(bot), bot_sub_style)
+                }
+            }
+            if bot.unread {
+                let dot_st = v.style(ui.Style { bg: .Some(desktop.theme.color_of(p.unread_blue)), corners: .Circle })
+                v.rect("${bkey}_unread", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot_st })
+            }
+            let hover_action_st = v.style(ui.Style {
+                bg: .Some(desktop.theme.color_of(p.transparent)),
+                hover_bg: .Some(desktop.theme.color_of(p.fill_3)),
+                radius: 6.0,
+                opacity: 0.0,
+                hover_opacity: .Some(1.0),
+                inherit_hover: true,
+                color: .Some(desktop.theme.color_of(p.text_2)),
+                font: ui_font(12.0, ui.FACE_MEDIUM, 1.0),
+            })
+            v.row("${bkey}_new_chat", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: hover_action_st }) { mut v =>
+                v.on_click(.NewChat { bot_id: bot.bot_id.clone() })
+                desktop.theme.draw_icon(mut v, "${bkey}_nc_ic", 12.0, s.atlas.plus, "+", hover_action_st)
+            }
+            v.row("${bkey}_fold_btn", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: hover_action_st }) { mut v =>
+                v.on_click(.ToggleBotExpanded { bot_id: bot.bot_id.clone() })
+                let chev_id = if bot.expanded { s.atlas.chevron_down } else { s.atlas.chevron_right }
+                let chev_fb = if bot.expanded { "▾" } else { "▸" }
+                desktop.theme.draw_icon(mut v, "${bkey}_fold_ic", 11.0, chev_id, chev_fb, hover_action_st)
+            }
+        }
+
+        // Nested Chats & Workers (context menus float on root_stack)
+        if bot.expanded {
+            for ci in 0..s.sidebar.chats.len() {
+                let chat = s.sidebar.chats[ci]
+                if chat.bot_id != bot.bot_id {
+                    continue
+                }
+                let csel = s.active_view == .Chat && s.sidebar.selected_chat == .Some(chat.chat_id.clone())
+                let chat_st = v.style(ui.Style {
+                    bg: .Some(desktop.theme.color_of(if csel { p.fill_2 } else { p.transparent })),
+                    hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+                    radius: 8.0,
+                    pad: ui.Insets { left: 22.0, top: 6.0, right: 8.0, bottom: 6.0, specified: true },
+                })
+                let c_title_st = v.style(ui.Style {
+                    color: .Some(if csel { desktop.theme.color_of(p.text) } else { desktop.theme.color_of(p.text_2) }),
+                    font: ui_font(12.5, if csel { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, 1.25),
+                })
+                let c_age_st = v.style(ui.Style {
+                    color: .Some(desktop.theme.color_of(p.text_4)),
+                    font: ui_font(11.0, ui.FACE_REGULAR, 1.2),
+                })
+                let ckey = "${key_prefix}_chat_${chat.chat_id}"
+                v.row(ckey, ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center, style: chat_st }) { mut v =>
+                    v.on_click(.SelectChatId { chat_id: chat.chat_id.clone() })
+                    v.on_right_click(.OpenChatMenu { chat_id: chat.chat_id.clone() })
+                    desktop.theme.draw_icon(mut v, "${ckey}_ic", 13.0, s.atlas.chat, "◦", ic_fallback)
+                    v.text("${ckey}_title", chat.title, c_title_st)
+                    v.spacer("${ckey}_sp", .Fill, .Fixed { pt: 1.0 })
+                    if !chat.age_label.is_empty() {
+                        v.text("${ckey}_age", chat.age_label, c_age_st)
+                    }
+                }
+                let chat_workers = s.workers_for_chat(chat.chat_id)
+                for wi in 0..chat_workers.len() {
+                    let w = chat_workers[wi]
+                    // Calm sidebar: auto-hide completed and archived workers so active/needs_you/failed stay scannable
+                    if w.status == "done" || w.archived {
+                        continue
+                    }
+                    let wsel = s.active_view == .Worker && s.board.selected_worker_id == .Some(w.worker_id.clone())
+                    let wkey = "${key_prefix}_wk_${w.worker_id}"
+                    let w_st = v.style(ui.Style {
+                        bg: .Some(desktop.theme.color_of(if wsel { p.fill_2 } else { p.transparent })),
+                        hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+                        radius: 8.0,
+                        pad: ui.Insets { left: 40.0, top: 5.0, right: 8.0, bottom: 5.0, specified: true },
+                    })
+                    let w_title_st = v.style(ui.Style {
+                        color: .Some(if wsel { desktop.theme.color_of(p.text) } else { desktop.theme.color_of(p.text_2) }),
+                        font: ui_font(12.0, if wsel { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, 1.25),
+                    })
+                    let w_age_st = v.style(ui.Style {
+                        color: .Some(desktop.theme.color_of(p.text_4)),
+                        font: ui_font(11.0, ui.FACE_REGULAR, 1.2),
+                    })
+                    v.row(wkey, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, style: w_st }) { mut v =>
+                        v.on_click(.OpenWorker { worker_id: w.worker_id.clone() })
+                        draw_worker_glyph_motion(mut v, "${wkey}_glyph", w.status, p, s.motion_pref)
+                        v.text("${wkey}_title", w.title, w_title_st)
+                        v.spacer("${wkey}_sp", .Fill, .Fixed { pt: 1.0 })
+                        v.text("${wkey}_age", w.age_label, w_age_st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_bot_tree(s: desktop.state.AppState, p: desktop.theme.Palette, mut v: ui.View<Msg>) {
+    let sec_hdr_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(11.5, ui.FACE_MEDIUM, 1.3),
+        pad: ui.Insets { left: 10.0, top: 8.0, right: 8.0, bottom: 2.0, specified: true },
+    })
+    let needs_hdr_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.ember)),
+        font: ui_font(11.5, ui.FACE_SEMIBOLD, 1.3),
+        pad: ui.Insets { left: 10.0, top: 8.0, right: 8.0, bottom: 2.0, specified: true },
+    })
+    let filtered = s.visible_bots()
+    if filtered.is_empty() {
+        let empty_t_st = v.style(ui.Style {
+            color: .Some(desktop.theme.color_of(p.text_2)),
+            font: ui_font(13.0, ui.FACE_SEMIBOLD, 1.3),
+        })
+        let empty_s_st = v.style(ui.Style {
+            color: .Some(desktop.theme.color_of(p.text_3)),
+            font: ui_font(12.0, ui.FACE_REGULAR, 1.35),
+        })
+        let pill_st = v.style(ui.Style {
+            bg: .Some(desktop.theme.color_of(p.fill_2)),
+            hover_bg: .Some(desktop.theme.color_of(p.fill_3)),
+            corners: .Capsule,
+            pad: ui.Insets.xy(12.0, 5.0),
+            color: .Some(desktop.theme.color_of(p.text)),
+            font: ui_font(12.0, ui.FACE_MEDIUM, 1.25),
+        })
+        v.col("sb_filter_empty", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 20.0) }) { mut v =>
+            v.text("sb_fe_t", "No bots on ${s.machine_filter_label()}", empty_t_st)
+            v.text("sb_fe_s", "Switch machines or create a bot.", empty_s_st)
+            v.button_styled("sb_fe_clear", "Show all machines", pill_st, .SetMachineFilter { machine_id: .None })
+        }
+        return
+    }
+    let has_needs = for b in filtered {
+        if !b.paused && b.live_status == .NeedsYou {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_needs {
+        v.col("sb_needs_sec", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+            v.text("sb_needs_hdr", "Needs you", needs_hdr_st)
+            for bi in 0..filtered.len() {
+                if !filtered[bi].paused && filtered[bi].live_status == .NeedsYou {
+                    draw_bot_group(s, filtered[bi], "needs", p, mut v)
+                }
+            }
+        }
+    }
+    v.col("sb_bots_flat", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+        if has_needs {
+            v.text("sb_all_hdr", "Bots", sec_hdr_st)
+        }
+        for bi in 0..filtered.len() {
+            if has_needs && !filtered[bi].paused && filtered[bi].live_status == .NeedsYou {
+                continue
+            }
+            draw_bot_group(s, filtered[bi], "bot", p, mut v)
+        }
+    }
+}
+
+pub fn draw_sidebar(s: desktop.state.AppState, p: desktop.theme.Palette, mut v: ui.View<Msg>) {
+    let side_style = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.window_solid)),
+    })
+    let topbar_style = v.style(ui.Style {
+        pad: ui.Insets { left: LIGHTS_CLEAR_LEFT, top: 0.0, right: 12.0, bottom: 0.0, specified: true },
+    })
+    let header_style = v.style(ui.Style {
+        pad: ui.Insets { left: 14.0, top: 6.0, right: 12.0, bottom: 4.0, specified: true },
+    })
+    let body_pad_style = v.style(ui.Style {
+        pad: ui.Insets { left: 6.0, top: 0.0, right: 6.0, bottom: 6.0, specified: true },
+    })
+    let rail_sep_style = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.separator)),
+    })
+    let rail_style = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 10.0, specified: true },
+    })
+    let machine_btn_style = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.transparent)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        pressed_bg: .Some(desktop.theme.color_of(p.fill_3)),
+        radius: 7.0,
+        pad: ui.Insets.xy(7.0, 4.0),
+    })
+    let machine_lbl_style = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(12.5, ui.FACE_SEMIBOLD, 1.25),
+    })
+    let brand_style = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(16.0, ui.FACE_SEMIBOLD, 1.25),
+    })
+    let home_active = s.active_view == .Home
+    let home_row_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(if home_active { p.fill_2 } else { p.transparent })),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+        pressed_bg: .Some(desktop.theme.color_of(p.fill_3)),
+        radius: 9.0,
+        pad: ui.Insets.xy(10.0, 7.0),
+    })
+    let home_lbl_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(if home_active { p.text } else { p.text_body })),
+        font: ui_font(13.0, if home_active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, 1.2),
+    })
+    let empty_title_style = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(13.5, ui.FACE_SEMIBOLD, 1.3),
+    })
+    let empty_sub_style = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(12.0, ui.FACE_REGULAR, 1.35),
+    })
+    let soft_capsule_btn = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_2)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_3)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(14.0, 7.0),
+    })
+    let soft_capsule_lbl = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(12.5, ui.FACE_MEDIUM, 1.25),
+    })
+    let badge_circle_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.text_2)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(3.0, 0.0),
+    })
+    let badge_txt_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_on)),
+        font: ui_font(9.5, ui.FACE_SEMIBOLD, 1.0),
+    })
+    let ic_fallback = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(13.0, ui.FACE_MEDIUM, 1.0),
+    })
+
+    let active_view_code: u64 = match s.active_view {
+        .Home => 1u64
+        .Chat => 2u64
+        .Board => 3u64
+        .Ticket => 4u64
+        .Worker => 5u64
+        .Automations => 6u64
+        .Terminals => 7u64
+        .Settings => 8u64
+        .Storybook => 9u64
+    }
+    let worker_sel_code: u64 = match s.board.selected_worker_id {
+        .Some(wid) => wid.len() + 1u64
+        .None => 0u64
+    }
+    let sb_rev = s.sidebar.rev * 3u64
+        + s.inbox.rev * 7u64
+        + s.settings.rev * 13u64
+        + s.board.rev * 5u64
+        + active_view_code * 17u64
+        + worker_sel_code * 29u64
+        + (if s.atlas.loaded { 101u64 } else { 0u64 })
+        + (if p.mode == .Dark { 53u64 } else { 0u64 })
+    v.col_rev(
+        "sidebar_col",
+        sb_rev,
+        ui.Box { w: .Fixed { pt: 280.0 }, h: .Fill, gap: 4.0, style: side_style },
+    ) { mut v =>
+        // Top bar (42 pt, left pad 76 pt for macOS traffic light clearance)
+        v.row("sidebar_topbar", ui.Box { w: .Fill, h: .Fixed { pt: TOPBAR_H }, gap: 4.0, align: .Center, style: topbar_style }) { mut v =>
+            draw_icon_btn_tip(mut v, "btn_collapse_sidebar", TOGGLE_SIZE, 15.0, s.atlas.sidebar_collapse, "◧", false, p, .ToggleSidebar)
+            v.row("btn_machine_filter", ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, gap: 4.0, align: .Center, style: machine_btn_style }) { mut v =>
+                v.on_click(.ToggleMachineMenu)
+                v.text("mf_lbl", s.machine_filter_label(), machine_lbl_style)
+                desktop.theme.draw_icon(mut v, "mf_chev", 11.0, s.atlas.chevron_down, "▾", ic_fallback)
+            }
+            v.spacer("sb_top_spacer", .Fill, .Fixed { pt: 1.0 })
+            v.stack("btn_inbox", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 30.0 }, style: v.style(ui.Style {
+                bg: .Some(desktop.theme.color_of(if s.inbox.open { p.fill_2 } else { p.transparent })),
+                hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+                radius: 8.0,
+            }) }) { mut v =>
+                v.on_click(.ToggleInbox)
+                v.row("inbox_ic_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    desktop.theme.draw_icon(mut v, "inbox_ic", 16.0, s.atlas.inbox, "▤", ic_fallback)
+                }
+                if s.inbox.needs_you_count > 0 && s.settings.show_unread_count {
+                    v.row("inbox_badge_wrap", ui.Box {
+                        w: .Fill,
+                        h: .Fill,
+                        align: .Start,
+                        justify: .End,
+                        pad: ui.Insets { left: 0.0, top: 2.0, right: 2.0, bottom: 0.0, specified: true },
+                    }) { mut v =>
+                        v.row("inbox_badge", ui.Box { w: .Hug, min_w: 14.0, h: .Fixed { pt: 14.0 }, align: .Center, justify: .Center, style: badge_circle_st }) { mut v =>
+                            let use_odo = s.motion_pref == .Full && s.inbox.needs_you_count < 100u64
+                            if use_odo {
+                                match s.inbox_odometer {
+                                    .Some(odo) => {
+                                        let num_t = ui.kit.NumberType {
+                                            column: 6.5,
+                                            height: 12.0,
+                                            size: 9.5,
+                                            color: desktop.theme.color_of(p.text_on),
+                                        }
+                                        ui.kit.rolling_number(mut v, "inbox_badge_odo", odo, num_t)
+                                    }
+                                    .None => v.text("inbox_badge_n", "${s.inbox.needs_you_count}", badge_txt_st)
+                                }
+                            } else {
+                                v.text("inbox_badge_n", "${s.inbox.needs_you_count}", badge_txt_st)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Header: "Forjar Bots" + Search, Add project (folder-plus), New bot (+)
+        v.row("sidebar_header", ui.Box { w: .Fill, h: .Fixed { pt: 46.0 }, gap: 2.0, align: .Center, style: header_style }) { mut v =>
+            v.text("sidebar_title", "Forjar Bots", brand_style)
+            v.spacer("sb_hdr_spacer", .Fill, .Fixed { pt: 1.0 })
+            draw_icon_btn_tip(mut v, "btn_search_palette", 28.0, 15.0, s.atlas.search, "⌕", false, p, .OpenCommandPalette)
+            draw_icon_btn_tip(mut v, "btn_add_project", 28.0, 15.0, s.atlas.folder_plus, "⊞", s.sidebar.add_project_menu_open, p, .ToggleAddProjectMenu)
+            draw_circle_icon_btn(mut v, "btn_new_bot", 28.0, 15.0, s.atlas.plus, "+", true, p, .OpenCreateBot)
+        }
+
+        // Home / New chat entry (⌘N)
+        v.row("sb_home_wrap", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(6.0, 2.0) }) { mut v =>
+            v.row("btn_home_nav", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, gap: 9.0, align: .Center, style: home_row_st }) { mut v =>
+                v.on_click(.SelectHome)
+                desktop.theme.draw_icon(mut v, "sb_home_ic", 15.0, s.atlas.home, "⌂", ic_fallback)
+                v.text("sb_home_lbl", "New chat", home_lbl_st)
+                v.spacer("sb_home_sp", .Fill, .Fixed { pt: 1.0 })
+                draw_kbd_chip(mut v, "sb_home_kbd", "⌘N", p)
+            }
+        }
+
+        // Pinned strip + Needs you + Flat Bot list OR clean Empty state
+        v.scroll("sidebar_scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0, style: body_pad_style }) { mut v =>
+            if s.sidebar.bots.is_empty() {
+                v.col("bots_empty", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, pad: ui.Insets { left: 16.0, top: 20.0, right: 16.0, bottom: 20.0, specified: true } }) { mut v =>
+                    desktop.theme.draw_anvil_img(mut v, "sb_empty_anvil", 54.0, .Idle, .Ink, p.mode, s.atlas)
+                    v.text("bots_empty_title", "No bots yet", empty_title_style)
+                    v.text("bots_empty_sub", "Create a bot to get started.", empty_sub_style)
+                    v.row("btn_create_first_bot", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: soft_capsule_btn }) { mut v =>
+                        v.on_click(.OpenCreateBot)
+                        desktop.theme.draw_icon(mut v, "btn_cfb_plus", 13.0, s.atlas.plus, "+", ic_fallback)
+                        v.text("btn_cfb_lbl", "New bot", soft_capsule_lbl)
+                    }
+                }
+            } else {
+                draw_pinned_strip(s, p, mut v)
+                draw_bot_tree(s, p, mut v)
+            }
+        }
+
+        // Bottom rail
+        v.row("rail_sep_wrap", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            v.rect("rail_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rail_sep_style })
+        }
+        v.row("sidebar_rail", ui.Box { w: .Fill, h: .Fixed { pt: 54.0 }, gap: 4.0, align: .Center, style: rail_style }) { mut v =>
+            draw_icon_btn_tip(mut v, "rail_settings", 36.0, 17.0, s.atlas.settings, "⚙", s.active_view == .Settings, p, .SelectSettings)
+            draw_icon_btn_tip(mut v, "rail_board", 36.0, 17.0, s.atlas.board, "▦", s.active_view == .Board || s.active_view == .Ticket, p, .SelectBoard)
+            draw_icon_btn_tip(mut v, "rail_automations", 36.0, 17.0, s.atlas.bolt, "⚡", s.active_view == .Automations, p, .SelectAutomations)
+            draw_icon_btn_tip(mut v, "rail_terminals", 36.0, 17.0, s.atlas.terminal, ">_", s.active_view == .Terminals, p, .SelectTerminals)
+            v.spacer("rail_sp", .Fill, .Fixed { pt: 1.0 })
+            draw_icon_btn_tip(mut v, "rail_theme", 36.0, 15.0, s.atlas.appearance, "◐", false, p, .ToggleTheme)
+        }
+    }
+}

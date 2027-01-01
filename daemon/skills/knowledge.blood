@@ -1,0 +1,1190 @@
+/// Reviewable and reversible knowledge changes: private snapshots, bounded diffs and a two-phase apply.
+/// `reflect` / `meditate` / `ruminate` propose over `MEMORY.md` or an approved `SKILL.md`; a bot's own
+/// `bot.memory.write` (`direct`) goes through the same apply over `SOUL.md`, `MEMORY.md` or `memory/*.md`.
+/// Generators never write the target; only an authorized apply (or an owner revert) does. Documents never
+/// enter `event_log`.
+namespace daemon.skills
+
+pub const MAX_KNOWLEDGE_DIFF_BYTES: u64 = 16_384
+const MAX_DIFF_LINES: u64 = 200
+const DIFF_CONTEXT_LINES: u64 = 3
+const MAX_LCS_CELLS: u64 = 250_000
+const MAX_KNOWLEDGE_DOC_BYTES: u64 = 262_144
+const SNAPSHOT_DIR: str = "memory/.snapshots"
+/// A full bot's memory has no size limit of its own; this only bounds a runaway file.
+const MAX_MEMORY_WRITE_DOC_BYTES: u64 = 33_554_432
+const MEMORY_TARGET: str = "MEMORY.md"
+const SOUL_TARGET: str = "SOUL.md"
+/// `review_kind` is CHECK-constrained in existing databases, so a `bot.memory.write` is stored as `reflect`
+/// with this `dedup_key` prefix and reported as `direct`.
+const MEMORY_WRITE_KEY_PREFIX: str = "memory_write:"
+const REVIEW_DIRECT: str = "direct"
+const REVIEW_REFLECT: str = "reflect"
+const REVIEW_MEDITATE: str = "meditate"
+const REVIEW_RUMINATE: str = "ruminate"
+const LEARNINGS_HEADING: str = "## Learnings"
+const PLAYBOOK_HEADING: str = "## Recurring failures to prevent"
+const CHANGE_COLUMNS: str = "change_id, bot_id, approval_id, target, base_hash, proposed_hash, status, snapshot_ref, evidence_json, reason, review_kind, dedup_key, created_at, applied_at"
+
+@derive(std.Eq, std.Show)
+pub struct KnowledgeChangeNotFoundError {
+    pub change_id: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct KnowledgeChangeConflictError {
+    pub change_id: str
+    pub reason: str
+}
+
+/// Input shared by the three review generators. `ticket_id` is used by `reflect`, `target` by `ruminate`
+/// (skill name or `skills/<name>/SKILL.md`), `dedup_key` overrides the derived one.
+pub struct KnowledgeReviewRequest {
+    pub bot_id: str
+    pub bot_home_dir: str
+    pub ticket_id: str = ""
+    pub target: str = ""
+    pub dedup_key: str = ""
+}
+
+/// Outcome of a review. `change == .None` means no proposal (`no_proposal_reason` says why).
+/// A non-empty `approval_payload_json` is a proposal still waiting to be routed: when
+/// `requires_owner_approval` create a `knowledge_diff` approval with it, otherwise it may be applied directly.
+pub struct KnowledgeReview {
+    pub change: Option<protocol.KnowledgeChangeDto> = .None
+    pub approval_payload_json: str = ""
+    pub requires_owner_approval: bool = false
+    pub already_proposed: bool = false
+    pub no_proposal_reason: str = ""
+    pub events: Vec<protocol.EventEnvelope> = []
+}
+
+/// A change after a state transition, plus the events to broadcast (empty for idempotent no-ops).
+pub struct KnowledgeTransition {
+    pub change: protocol.KnowledgeChangeDto
+    pub events: Vec<protocol.EventEnvelope> = []
+}
+
+struct ChangeRow {
+    change_id: str
+    bot_id: str
+    approval_id: str
+    target: str
+    base_hash: str
+    proposed_hash: str
+    status: str
+    snapshot_ref: str
+    evidence_json: str
+    reason: str
+    review_kind: str
+    dedup_key: str
+    created_at: str
+    applied_at: str
+}
+
+// --- Bounded unified diff ---
+
+struct DiffOp {
+    tag: str
+    line: str
+    old_no: u64
+    new_no: u64
+}
+
+fn split_doc_lines(doc: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if doc.is_empty() {
+        return out
+    }
+    for line in doc.split("\n") {
+        out.push(line.clone())
+    }
+    if doc.ends_with("\n") {
+        let trimmed: Vec<str> = []
+        for i in 0..out.len() - 1 {
+            trimmed.push(out[i].clone())
+        }
+        return trimmed
+    }
+    out
+}
+
+fn push_op(mut ops: Vec<DiffOp>, tag: str, line: str, pos: (u64, u64)) {
+    let (old_no, new_no) = pos
+    ops.push(DiffOp { tag: tag.clone(), line: line.clone(), old_no, new_no })
+}
+
+/// Line-level edit script: common prefix/suffix plus an LCS over the changed middle (bounded by `MAX_LCS_CELLS`).
+fn diff_ops(old: Vec<str>, new: Vec<str>) -> Vec<DiffOp> {
+    let n = old.len()
+    let m = new.len()
+    let prefix: u64 = 0
+    while prefix < n && prefix < m && old[prefix] == new[prefix] {
+        prefix += 1
+    }
+    let suffix: u64 = 0
+    while suffix < n - prefix && suffix < m - prefix && old[n - 1 - suffix] == new[m - 1 - suffix] {
+        suffix += 1
+    }
+    let ops: Vec<DiffOp> = []
+    for i in 0..prefix {
+        push_op(mut ops, " ", old[i], (i, i))
+    }
+    let a = n - prefix - suffix
+    let b = m - prefix - suffix
+    let i: u64 = 0
+    let j: u64 = 0
+    if (a + 1) * (b + 1) <= MAX_LCS_CELLS {
+        let width = b + 1
+        let table: Vec<u64> = Vec.filled((a + 1) * width, 0)
+        let r = a
+        while r > 0 {
+            r -= 1
+            let c = b
+            while c > 0 {
+                c -= 1
+                table[r * width + c] = if old[prefix + r] == new[prefix + c] {
+                    table[(r + 1) * width + c + 1] + 1
+                } else {
+                    std.num.max(table[(r + 1) * width + c], table[r * width + c + 1])
+                }
+            }
+        }
+        while i < a && j < b {
+            if old[prefix + i] == new[prefix + j] {
+                push_op(mut ops, " ", old[prefix + i], (prefix + i, prefix + j))
+                i += 1
+                j += 1
+            } else if table[(i + 1) * width + j] >= table[i * width + j + 1] {
+                push_op(mut ops, "-", old[prefix + i], (prefix + i, prefix + j))
+                i += 1
+            } else {
+                push_op(mut ops, "+", new[prefix + j], (prefix + i, prefix + j))
+                j += 1
+            }
+        }
+    }
+    while i < a {
+        push_op(mut ops, "-", old[prefix + i], (prefix + i, prefix + j))
+        i += 1
+    }
+    while j < b {
+        push_op(mut ops, "+", new[prefix + j], (prefix + i, prefix + j))
+        j += 1
+    }
+    for k in 0..suffix {
+        push_op(mut ops, " ", old[n - suffix + k], (n - suffix + k, m - suffix + k))
+    }
+    ops
+}
+
+/// A unified diff plus how complete `text` is; the totals always measure the whole diff.
+pub struct KnowledgeDiffText {
+    pub text: str
+    pub truncated: bool = false
+    pub total_bytes: u64
+    pub total_lines: u64
+}
+
+fn cap_diff(lines: Vec<str>) -> KnowledgeDiffText {
+    let marker = protocol.KNOWLEDGE_DIFF_TRUNCATED_MARKER
+    let total_lines = lines.len()
+    let kept: Vec<str> = []
+    for i in 0..std.num.min(total_lines, MAX_DIFF_LINES) {
+        kept.push(lines[i].clone())
+    }
+    let body = std.text.join(kept, "\n")
+    let total_bytes = std.text.join(lines, "\n").len()
+    let budget = MAX_KNOWLEDGE_DIFF_BYTES - marker.len() - 1
+    if body.len() > budget {
+        return KnowledgeDiffText { text: "${body[0..body.floor_char_boundary(budget)]}\n$marker", truncated: true, total_bytes, total_lines }
+    }
+    if total_lines > MAX_DIFF_LINES {
+        return KnowledgeDiffText { text: "$body\n$marker", truncated: true, total_bytes, total_lines }
+    }
+    KnowledgeDiffText { text: body, total_bytes, total_lines }
+}
+
+/// Unified diff of two documents, capped at `MAX_DIFF_LINES` lines and `MAX_KNOWLEDGE_DIFF_BYTES` bytes.
+pub fn bounded_knowledge_diff(path: str, old: str, new: str) -> KnowledgeDiffText {
+    cap_diff(unified_diff_lines(path, old, new))
+}
+
+/// The whole unified diff, for the owner who asked to read all of it.
+pub fn full_knowledge_diff(path: str, old: str, new: str) -> KnowledgeDiffText {
+    let lines = unified_diff_lines(path, old, new)
+    let text = std.text.join(lines, "\n")
+    KnowledgeDiffText { text: text.clone(), total_bytes: text.len(), total_lines: lines.len() }
+}
+
+fn unified_diff_lines(path: str, old: str, new: str) -> Vec<str> {
+    let ops = diff_ops(split_doc_lines(old), split_doc_lines(new))
+    let keep: Vec<bool> = Vec.filled(ops.len(), false)
+    for i in 0..ops.len() {
+        if ops[i].tag == " " {
+            continue
+        }
+        let lo = if i > DIFF_CONTEXT_LINES { i - DIFF_CONTEXT_LINES } else { 0 }
+        let hi = std.num.min(ops.len(), i + DIFF_CONTEXT_LINES + 1)
+        for k in lo..hi {
+            keep[k] = true
+        }
+    }
+    let out: Vec<str> = ["--- a/$path", "+++ b/$path"]
+    let i: u64 = 0
+    while i < ops.len() {
+        if !keep[i] {
+            i += 1
+            continue
+        }
+        let end = i
+        let old_count: u64 = 0
+        let new_count: u64 = 0
+        while end < ops.len() && keep[end] {
+            if ops[end].tag != "+" {
+                old_count += 1
+            }
+            if ops[end].tag != "-" {
+                new_count += 1
+            }
+            end += 1
+        }
+        let old_start = if old_count == 0 { ops[i].old_no } else { ops[i].old_no + 1 }
+        let new_start = if new_count == 0 { ops[i].new_no } else { ops[i].new_no + 1 }
+        out.push("@@ -$old_start,$old_count +$new_start,$new_count @@")
+        for k in i..end {
+            out.push("${ops[k].tag}${ops[k].line}")
+        }
+        i = end
+    }
+    out
+}
+
+// --- Private snapshots and guarded target access ---
+
+fn validate_change_id(raw: str) -> str fails { KnowledgeChangeNotFoundError } {
+    let ok = !raw.is_empty() && raw.len() <= 128
+    if ok {
+        for i in 0..raw.len() {
+            let b = raw.byte(i)
+            if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_') {
+                fail KnowledgeChangeNotFoundError { change_id: raw.clone() }
+            }
+        }
+        return raw.clone()
+    }
+    fail KnowledgeChangeNotFoundError { change_id: raw.clone() }
+}
+
+/// Strict allowlist: `reflect`/`meditate` edit `MEMORY.md`, `ruminate` edits one `skills/<name>/SKILL.md`.
+fn skill_name_of_target(target: str) -> Option<str> {
+    if !target.starts_with("skills/") || !target.ends_with("/SKILL.md") || target.len() <= "skills//SKILL.md".len() {
+        return .None
+    }
+    let name = target["skills/".len()..target.len() - "/SKILL.md".len()].clone()
+    let valid: Option<str> = try {
+        .Some(validate_skill_name(name)?)
+    } catch {
+        InvalidSkillInputError { .. } => .None
+    }
+    match valid {
+        .Some(v) if v == name => .Some(v)
+        _ => .None
+    }
+}
+
+fn is_memory_write(row: ChangeRow) -> bool {
+    row.dedup_key.starts_with(MEMORY_WRITE_KEY_PREFIX)
+}
+
+fn wire_kind(row: ChangeRow) -> str {
+    if is_memory_write(row) { REVIEW_DIRECT } else { row.review_kind.clone() }
+}
+
+/// The files a bot may write itself: never `skills/*`, and `memory/.snapshots/` is not a memory path.
+fn is_memory_write_target(target: str) -> bool {
+    let valid: Option<str> = try {
+        .Some(daemon.bots.validate_memory_rel_path(target)?)
+    } catch {
+        daemon.bots.InvalidMemoryPathError { .. } => .None
+    }
+    valid == .Some(target.clone()) && !target.starts_with("skills/")
+}
+
+fn target_allowed(row: ChangeRow) -> bool {
+    if is_memory_write(row) {
+        return is_memory_write_target(row.target)
+    }
+    if row.review_kind == REVIEW_RUMINATE {
+        return skill_name_of_target(row.target).is_some()
+    }
+    row.target == MEMORY_TARGET
+}
+
+fn target_limit(row: ChangeRow) -> u64 {
+    if is_memory_write(row) { MAX_MEMORY_WRITE_DOC_BYTES } else { MAX_KNOWLEDGE_DOC_BYTES }
+}
+
+/// A file under the bot home and the largest size worth reading from it.
+struct GuardedDoc {
+    rel: str
+    max_bytes: u64
+}
+
+/// `.None` when the target does not exist. Every path segment under the bot home is checked for symlinks.
+fn read_guarded(home_dir: str, doc: GuardedDoc) -> Option<str> needs { std.sys.Fs } fails { InvalidSkillInputError, std.sys.IoError, std.Malformed } {
+    ensure_safe_under(home_dir, doc.rel)?
+    let full = "$home_dir/${doc.rel}"
+    if lstat_maybe(full)?.is_none() {
+        return .None
+    }
+    .Some(read_document_nofollow(full, doc.max_bytes)?)
+}
+
+/// Content hash in the repository convention: `""` stands for a missing file.
+fn content_hash_of(content: Option<str>) -> str {
+    match content {
+        .Some(c) => daemon.storage.sha256_hex(c)
+        .None => ""
+    }
+}
+
+fn matches_base(content: Option<str>, base_hash: str) -> bool {
+    match content {
+        .Some(c) => daemon.storage.sha256_hex(c) == base_hash
+        .None => base_hash.is_empty() || base_hash == daemon.storage.sha256_hex("")
+    }
+}
+
+/// Atomic `0600` replace: temp file in the target directory, flushed, then renamed over the target.
+fn write_durable(path: str, contents: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(path, 0o600)?
+    let write_err: Option<std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(f, std.bytes.of_str(contents).view_of())?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if write_err is .Some(e) {
+        std.sys.AtomicFile.abort(move f)
+        fail e
+    }
+    std.sys.AtomicFile.commit_durable(move f, std.os.SyncMode.Stable)?
+}
+
+fn write_snapshot(home_dir: str, rel: str, contents: str) needs { std.sys.Fs } fails { InvalidSkillInputError, std.sys.IoError } {
+    ensure_safe_under(home_dir, rel)?
+    daemon.storage.make_private_dir("$home_dir/memory")?
+    daemon.storage.make_private_dir("$home_dir/$SNAPSHOT_DIR")?
+    ensure_safe_under(home_dir, rel)?
+    write_durable("$home_dir/$rel", contents)?
+}
+
+/// `.None` unless the snapshot is a plain file whose hash still equals the one recorded in the database.
+fn read_snapshot(home_dir: str, rel: str, expected_hash: str) -> Option<str> needs { std.sys.Fs } {
+    // Snapshots are verified by hash below, so the generous limit admits any memory write.
+    let content: Option<str> = try {
+        read_guarded(home_dir, GuardedDoc { rel: rel.clone(), max_bytes: MAX_MEMORY_WRITE_DOC_BYTES })?
+    } catch {
+        InvalidSkillInputError { .. } | std.sys.IoError { .. } | std.Malformed { .. } => return .None
+    }
+    match content {
+        .Some(c) if daemon.storage.sha256_hex(c) == expected_hash => .Some(c)
+        .None if expected_hash.is_empty() => .Some("")
+        _ => .None
+    }
+}
+
+// --- Rows, DTOs and events ---
+
+fn change_from_row(rows: bsqlite.RowSet, i: u64) -> ChangeRow {
+    ChangeRow {
+        change_id: daemon.storage.cell_text(rows, i, 0),
+        bot_id: daemon.storage.cell_text(rows, i, 1),
+        approval_id: daemon.storage.cell_text(rows, i, 2),
+        target: daemon.storage.cell_text(rows, i, 3),
+        base_hash: daemon.storage.cell_text(rows, i, 4),
+        proposed_hash: daemon.storage.cell_text(rows, i, 5),
+        status: daemon.storage.cell_text(rows, i, 6),
+        snapshot_ref: daemon.storage.cell_text(rows, i, 7),
+        evidence_json: daemon.storage.cell_text(rows, i, 8),
+        reason: daemon.storage.cell_text(rows, i, 9),
+        review_kind: daemon.storage.cell_text(rows, i, 10),
+        dedup_key: daemon.storage.cell_text(rows, i, 11),
+        created_at: daemon.storage.cell_text(rows, i, 12),
+        applied_at: daemon.storage.cell_text(rows, i, 13),
+    }
+}
+
+fn load_change(mut db: bsqlite.Database, change_id: str) -> ChangeRow needs { std.sys.Fs } fails { KnowledgeChangeNotFoundError, bsqlite.Error } {
+    let id = validate_change_id(change_id)?
+    let rows = db.query_params(
+        "SELECT $CHANGE_COLUMNS FROM knowledge_changes WHERE change_id = ?1 LIMIT 1",
+        [daemon.storage.text(id)],
+    )?
+    if rows.len() == 0 {
+        fail KnowledgeChangeNotFoundError { change_id: id }
+    }
+    change_from_row(rows, 0)
+}
+
+fn bot_home_of(mut db: bsqlite.Database, bot_id: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    try {
+        .Some(daemon.bots.get_bot(mut db, bot_id)?.home_dir)
+    } catch {
+        daemon.bots.BotNotFoundError { .. } => .None
+        _ => ?
+    }
+}
+
+fn evidence_ids(evidence_json: str) -> Vec<str> {
+    std.json.decode<Vec<str>>(evidence_json) catch {
+        std.json.Bad { .. } => []
+    }
+}
+
+/// The `(before, after)` documents of a change, or `.None` when a private snapshot is missing or altered.
+fn change_snapshots(mut db: bsqlite.Database, row: ChangeRow) -> Option<(str, str)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if bot_home_of(mut db, row.bot_id)? is .Some(home) {
+        let base = read_snapshot(home, "${row.snapshot_ref}.base", row.base_hash)
+        let proposed = read_snapshot(home, "${row.snapshot_ref}.proposed", row.proposed_hash)
+        if base is .Some(before) && proposed is .Some(after) {
+            return .Some((before.clone(), after.clone()))
+        }
+    }
+    .None
+}
+
+fn row_dto(mut db: bsqlite.Database, row: ChangeRow) -> protocol.KnowledgeChangeDto needs { std.sys.Fs } fails { bsqlite.Error } {
+    let diff = match change_snapshots(mut db, row)? {
+        .Some(docs) => {
+            let (before, after) = docs
+            bounded_knowledge_diff(row.target, before, after)
+        }
+        .None => KnowledgeDiffText { text: "", total_bytes: 0, total_lines: 0 }
+    }
+    change_dto(row, diff)
+}
+
+fn change_dto(row: ChangeRow, diff: KnowledgeDiffText) -> protocol.KnowledgeChangeDto {
+    protocol.KnowledgeChangeDto {
+        change_id: row.change_id.clone(),
+        bot_id: row.bot_id.clone(),
+        approval_id: row.approval_id.clone(),
+        target: row.target.clone(),
+        base_hash: row.base_hash.clone(),
+        proposed_hash: row.proposed_hash.clone(),
+        status: row.status.clone(),
+        evidence_ticket_ids: evidence_ids(row.evidence_json),
+        reason: row.reason.clone(),
+        review_kind: wire_kind(row),
+        diff: diff.text.clone(),
+        truncated: diff.truncated,
+        total_bytes: diff.total_bytes,
+        total_lines: diff.total_lines,
+        created_at: row.created_at.clone(),
+        applied_at: row.applied_at.clone(),
+    }
+}
+
+fn current_dto(mut db: bsqlite.Database, change_id: str) -> protocol.KnowledgeChangeDto needs { std.sys.Fs } fails { KnowledgeChangeNotFoundError, bsqlite.Error } {
+    let row = load_change(mut db, change_id)?
+    row_dto(mut db, row)?
+}
+
+fn append_change_event(
+    mut db: bsqlite.Database,
+    event_type: str,
+    change_id: str,
+    now: str,
+) -> protocol.EventEnvelope needs { std.sys.Fs } fails { KnowledgeChangeNotFoundError, bsqlite.Error } {
+    let row = load_change(mut db, change_id)?
+    let payload = "{\"change_id\":${std.json.encode(row.change_id)},\"bot_id\":${std.json.encode(row.bot_id)},\"target\":${std.json.encode(row.target)},\"review_kind\":${std.json.encode(wire_kind(row))},\"status\":${std.json.encode(row.status)},\"base_hash\":${std.json.encode(row.base_hash)},\"proposed_hash\":${std.json.encode(row.proposed_hash)}}"
+    let seq = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+        event_type: event_type.clone(),
+        entity_id: row.change_id.clone(),
+        occurred_on: now.clone(),
+        payload_json: payload.clone(),
+    })?
+    protocol.EventEnvelope {
+        seq,
+        event_type: event_type.clone(),
+        entity_id: row.change_id.clone(),
+        occurred_on: now.clone(),
+        payload_json: payload,
+    }
+}
+
+/// Compare-and-swap on `status`; returns whether this caller performed the transition.
+fn move_status(mut db: bsqlite.Database, change_id: str, from: str, to: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.exec_params(
+        "UPDATE knowledge_changes SET status = ?1 WHERE change_id = ?2 AND status = ?3",
+        [daemon.storage.text(to), daemon.storage.text(change_id), daemon.storage.text(from)],
+    )? == 1
+}
+
+// --- Queries ---
+
+/// Change of `params.bot_id`; another bot's change is reported as not found.
+pub fn get_knowledge_change(
+    mut db: bsqlite.Database,
+    params: protocol.KnowledgeChangeIdParams,
+) -> protocol.KnowledgeChangeDto needs { std.sys.Fs } fails { KnowledgeChangeNotFoundError, bsqlite.Error } {
+    let row = load_change(mut db, params.change_id)?
+    if row.bot_id != params.bot_id {
+        fail KnowledgeChangeNotFoundError { change_id: params.change_id.clone() }
+    }
+    row_dto(mut db, row)?
+}
+
+/// `get_knowledge_change` with the whole diff; unreadable snapshots are a conflict, never an empty diff.
+pub fn get_knowledge_change_full(
+    mut db: bsqlite.Database,
+    params: protocol.KnowledgeChangeIdParams,
+) -> protocol.KnowledgeChangeDto needs { std.sys.Fs } fails { KnowledgeChangeNotFoundError, KnowledgeChangeConflictError, bsqlite.Error } {
+    let row = load_change(mut db, params.change_id)?
+    if row.bot_id != params.bot_id {
+        fail KnowledgeChangeNotFoundError { change_id: params.change_id.clone() }
+    }
+    // The owner reads a memory write's whole diff to approve it, so it must still apply to the live file.
+    if is_memory_write(row) && row.status == "proposed" {
+        let live: Option<str> = match bot_home_of(mut db, row.bot_id)? {
+            .Some(home) => target_hash_quiet(home, row)
+            .None => .None
+        }
+        if live != .Some(row.base_hash.clone()) {
+            fail KnowledgeChangeConflictError { change_id: row.change_id.clone(), reason: "'${row.target}' changed on disk since approval was requested" }
+        }
+    }
+    let .Some(docs) = change_snapshots(mut db, row)? else {
+        fail KnowledgeChangeConflictError { change_id: row.change_id.clone(), reason: "the change snapshots are missing or were modified" }
+    }
+    let (before, after) = docs
+    change_dto(row, full_knowledge_diff(row.target, before, after))
+}
+
+/// Newest first (at most 100), optionally filtered by `status`.
+pub fn list_knowledge_changes(
+    mut db: bsqlite.Database,
+    params: protocol.KnowledgeChangeListParams,
+) -> Vec<protocol.KnowledgeChangeDto> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT $CHANGE_COLUMNS FROM knowledge_changes WHERE bot_id = ?1 AND (?2 = '' OR status = ?2) ORDER BY created_at DESC, change_id DESC LIMIT 100",
+        [daemon.storage.text(params.bot_id), daemon.storage.text(params.status)],
+    )?
+    let out: Vec<protocol.KnowledgeChangeDto> = []
+    for i in 0..rows.len() {
+        out.push(row_dto(mut db, change_from_row(rows, i))?)
+    }
+    out
+}
+
+// --- Owner decision ---
+
+fn decision_is_allow(decision_json: str) -> bool {
+    let doc = std.json.decode<std.json.Value>(decision_json) catch {
+        std.json.Bad { .. } => return false
+    }
+    let .Object { keys, values } = doc else { return false }
+    for i in 0..keys.len() {
+        if keys.get(i) == "decision" {
+            if values.get(i) is .Str { value } {
+                return value == "allow"
+            }
+        }
+    }
+    false
+}
+
+fn payload_binds_change(payload_json: str, row: ChangeRow) -> bool {
+    let doc = std.json.decode<std.json.Value>(payload_json) catch {
+        std.json.Bad { .. } => return false
+    }
+    let .Object { keys, values } = doc else { return false }
+    let same_change = false
+    let same_content = false
+    for i in 0..keys.len() {
+        if values.get(i) is .Str { value } {
+            if keys.get(i) == "change_id" {
+                same_change = value == row.change_id
+            } else if keys.get(i) == "proposed_hash" {
+                same_content = value == row.proposed_hash
+            }
+        }
+    }
+    same_change && same_content
+}
+
+/// True only for an `answered` + `allow` `knowledge_diff` approval of this bot bound to this exact change.
+fn owner_allowed(mut db: bsqlite.Database, row: ChangeRow, approval_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if approval_id.is_empty() {
+        return false
+    }
+    let answered = daemon.approvals.list_approvals(mut db, daemon.approvals.ListApprovalsParams {
+        bot_id: .Some(row.bot_id.clone()),
+        status: .Some("answered"),
+    })?
+    for apr in answered {
+        if apr.approval_id == approval_id {
+            return apr.kind == protocol.APPROVAL_KIND_KNOWLEDGE_DIFF && decision_is_allow(apr.decision_json) && payload_binds_change(apr.payload_json, row)
+        }
+    }
+    false
+}
+
+/// Records which approval is reviewing a `proposed` change. Single statement: safe inside the caller's transaction.
+pub fn attach_knowledge_change_approval(
+    mut db: bsqlite.Database,
+    change_id: str,
+    approval_id: str,
+) needs { std.sys.Fs } fails { KnowledgeChangeNotFoundError, KnowledgeChangeConflictError, bsqlite.Error } {
+    let affected = db.exec_params(
+        "UPDATE knowledge_changes SET approval_id = ?1 WHERE change_id = ?2 AND status = 'proposed' AND approval_id IN ('', ?1)",
+        [daemon.storage.text(approval_id), daemon.storage.text(change_id)],
+    )?
+    if affected != 1 {
+        let row = load_change(mut db, change_id)?
+        fail KnowledgeChangeConflictError { change_id: row.change_id.clone(), reason: "change is '${row.status}' or already has another approval" }
+    }
+}
+
+/// `proposed -> authorized`, meant to commit together with the approval resolution (call inside that transaction).
+pub fn authorize_knowledge_change_in_tx(
+    mut db: bsqlite.Database,
+    change_id: str,
+    approval_id: str,
+) needs { std.sys.Fs } fails { KnowledgeChangeNotFoundError, KnowledgeChangeConflictError, bsqlite.Error } {
+    let row = load_change(mut db, change_id)?
+    if row.approval_id != approval_id {
+        fail KnowledgeChangeConflictError { change_id: row.change_id.clone(), reason: "approval '$approval_id' is not the one reviewing this change" }
+    }
+    if !owner_allowed(mut db, row, approval_id)? {
+        fail KnowledgeChangeConflictError { change_id: row.change_id.clone(), reason: "approval '$approval_id' is not an allowed knowledge_diff for this change" }
+    }
+    let affected = db.exec_params(
+        "UPDATE knowledge_changes SET status = 'authorized', approval_id = ?1 WHERE change_id = ?2 AND status = 'proposed'",
+        [daemon.storage.text(approval_id), daemon.storage.text(row.change_id)],
+    )?
+    if affected != 1 {
+        fail KnowledgeChangeConflictError { change_id: row.change_id.clone(), reason: "change is '${row.status}', not 'proposed'" }
+    }
+}
+
+/// `proposed -> rejected` (idempotent: `.None` when it already was). Never touches the target.
+/// Opens no transaction of its own: safe inside the caller's.
+pub fn mark_knowledge_change_rejected(
+    mut db: bsqlite.Database,
+    change_id: str,
+    now: str,
+) -> Option<protocol.EventEnvelope> needs { std.sys.Fs } fails { KnowledgeChangeNotFoundError, KnowledgeChangeConflictError, bsqlite.Error } {
+    if move_status(mut db, change_id, "proposed", "rejected")? {
+        return .Some(append_change_event(mut db, protocol.EVENT_KNOWLEDGE_DIFF_REJECTED, change_id, now)?)
+    }
+    let row = load_change(mut db, change_id)?
+    if row.status != "rejected" {
+        fail KnowledgeChangeConflictError { change_id: row.change_id.clone(), reason: "cannot reject a '${row.status}' change" }
+    }
+    .None
+}
+
+/// `applying -> conflict|failed` together with its event, so no client is left showing a stale status.
+fn settle_unapplied(
+    mut db: bsqlite.Database,
+    change_id: str,
+    status: str,
+    now: str,
+) -> protocol.EventEnvelope needs { std.sys.Fs } fails { KnowledgeChangeNotFoundError, bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    defer daemon.storage.rollback_quiet(mut db)
+    let _ = move_status(mut db, change_id, "applying", status)?
+    let event_type = if status == "failed" { protocol.EVENT_KNOWLEDGE_DIFF_FAILED } else { protocol.EVENT_KNOWLEDGE_DIFF_CONFLICTED }
+    let event = append_change_event(mut db, event_type, change_id, now)?
+    let _ = db.exec("COMMIT;")?
+    event
+}
+
+/// The event that left `change_id` in `conflict` or `failed`, for callers of an apply that only got an error.
+pub fn unapplied_knowledge_event(
+    mut db: bsqlite.Database,
+    change_id: str,
+) -> Option<protocol.EventEnvelope> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let found: Option<protocol.EventEnvelope> = .None
+    for ev in daemon.storage.list_events_for_entity(mut db, change_id)? {
+        if ev.event_type == protocol.EVENT_KNOWLEDGE_DIFF_CONFLICTED || ev.event_type == protocol.EVENT_KNOWLEDGE_DIFF_FAILED {
+            found = .Some(ev.clone())
+        }
+    }
+    found
+}
+
+// --- Two-phase apply ---
+
+/// The caller's `bot_home_dir` must be the recorded one, so a change can never be replayed onto another home.
+fn require_bot_home(mut db: bsqlite.Database, row: ChangeRow, bot_home_dir: str) needs { std.sys.Fs } fails { KnowledgeChangeConflictError, bsqlite.Error } {
+    let recorded = bot_home_of(mut db, row.bot_id)?
+    if recorded != .Some(bot_home_dir.clone()) {
+        fail KnowledgeChangeConflictError { change_id: row.change_id.clone(), reason: "bot home directory does not match the change's bot" }
+    }
+}
+
+/// Commits the intent (`applying`) before any filesystem write. Returns the row as it was before claiming.
+fn claim_apply(
+    mut db: bsqlite.Database,
+    bot_home_dir: str,
+    change_id: str,
+) -> ChangeRow needs { std.sys.Fs } fails { KnowledgeChangeNotFoundError, KnowledgeChangeConflictError, bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    defer daemon.storage.rollback_quiet(mut db)
+    let row = load_change(mut db, change_id)?
+    require_bot_home(mut db, row, bot_home_dir)?
+    if row.status == "applied" {
+        return row
+    }
+    if row.status != "proposed" && row.status != "authorized" {
+        fail KnowledgeChangeConflictError { change_id: row.change_id.clone(), reason: "cannot apply a '${row.status}' change" }
+    }
+    let full_bot = try {
+        daemon.bots.get_bot(mut db, row.bot_id)?.permission == "full"
+    } catch {
+        daemon.bots.BotNotFoundError { .. } => false
+        _ => ?
+    }
+    // Playbooks and `SOUL.md` always need the owner; so does any change of an `ask` bot or one already sent
+    // for approval.
+    let needs_owner = row.review_kind == REVIEW_RUMINATE || row.target == SOUL_TARGET || !full_bot || !row.approval_id.is_empty()
+    if needs_owner && !owner_allowed(mut db, row, row.approval_id)? {
+        fail KnowledgeChangeConflictError { change_id: row.change_id.clone(), reason: "requires an allowed knowledge_diff approval from the owner" }
+    }
+    let _ = move_status(mut db, row.change_id, row.status, "applying")?
+    let _ = db.exec("COMMIT;")?
+    row
+}
+
+fn finish_transition(
+    mut db: bsqlite.Database,
+    change_id: str,
+    event_type: str,
+    now: str,
+) -> protocol.EventEnvelope needs { std.sys.Fs } fails { KnowledgeChangeNotFoundError, bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    defer daemon.storage.rollback_quiet(mut db)
+    if event_type == protocol.EVENT_KNOWLEDGE_DIFF_APPLIED {
+        let _ = db.exec_params(
+            "UPDATE knowledge_changes SET status = 'applied', applied_at = ?1 WHERE change_id = ?2 AND status = 'applying'",
+            [daemon.storage.text(now), daemon.storage.text(change_id)],
+        )?
+    } else {
+        let _ = move_status(mut db, change_id, "applying", "reverted")?
+    }
+    let event = append_change_event(mut db, event_type, change_id, now)?
+    let _ = db.exec("COMMIT;")?
+    event
+}
+
+/// Validates the target and snapshot; returns the content to write and, for playbooks, checks the approval hash.
+fn prepare_apply(home_dir: str, row: ChangeRow) -> str needs { std.sys.Fs } fails { KnowledgeChangeConflictError, InvalidSkillInputError, std.sys.IoError, std.Malformed } {
+    if !target_allowed(row) {
+        fail KnowledgeChangeConflictError { change_id: row.change_id.clone(), reason: "target '${row.target}' is not allowed for ${wire_kind(row)}" }
+    }
+    let live = read_guarded(home_dir, GuardedDoc { rel: row.target.clone(), max_bytes: target_limit(row) })?
+    if !matches_base(live, row.base_hash) {
+        fail KnowledgeChangeConflictError { change_id: row.change_id.clone(), reason: "'${row.target}' changed on disk since the proposal" }
+    }
+    let .Some(proposed) = read_snapshot(home_dir, "${row.snapshot_ref}.proposed", row.proposed_hash) else {
+        fail KnowledgeChangeConflictError { change_id: row.change_id.clone(), reason: "proposed snapshot is missing or was modified" }
+    }
+    if skill_name_of_target(row.target) is .Some(name) {
+        if approved_skill_hash(home_dir, name)? != .Some(row.base_hash.clone()) {
+            fail KnowledgeChangeConflictError { change_id: row.change_id.clone(), reason: "skill '$name' is no longer approved at the proposal's base" }
+        }
+    }
+    proposed
+}
+
+/// Re-blesses the playbook after an authorized write. No-op for `MEMORY.md`.
+fn rebind_for_target(home_dir: str, target: str, hashes: (str, str), now: str) needs { std.sys.Fs } fails { KnowledgeChangeConflictError, InvalidSkillInputError, std.sys.IoError, std.Malformed } {
+    let (from_hash, to_hash) = hashes
+    if skill_name_of_target(target) is .Some(name) {
+        if !rebind_approved_skill_hash(home_dir, SkillHashRebind { name: name.clone(), from_hash: from_hash.clone(), to_hash: to_hash.clone(), now: now.clone() })? {
+            fail KnowledgeChangeConflictError { change_id: "", reason: "skill '$name' is no longer approved; its hash was not updated" }
+        }
+    }
+}
+
+/// Writes an authorized change (`proposed|authorized -> applying -> applied|conflict|failed`); re-applying an
+/// `applied` change is a no-op. Must be called outside any transaction. If the write succeeds but the playbook
+/// hash cannot be updated, the row stays `applying` for `reconcile_applying_knowledge_changes` (the skill fails
+/// closed meanwhile).
+pub fn apply_authorized_knowledge_change(
+    mut db: bsqlite.Database,
+    bot_home_dir: str,
+    change_id: str,
+    now: str,
+) -> KnowledgeTransition needs { std.sys.Fs } fails { KnowledgeChangeNotFoundError, KnowledgeChangeConflictError, bsqlite.Error, std.sys.IoError } {
+    let row = claim_apply(mut db, bot_home_dir, change_id)?
+    if row.status == "applied" {
+        return KnowledgeTransition { change: row_dto(mut db, row)? }
+    }
+    let proposed = try {
+        prepare_apply(bot_home_dir, row)?
+    } catch {
+        KnowledgeChangeConflictError { reason, .. } => {
+            let _ = settle_unapplied(mut db, row.change_id, "conflict", now)?
+            fail KnowledgeChangeConflictError { change_id: row.change_id.clone(), reason }
+        }
+        InvalidSkillInputError { reason } => {
+            let _ = settle_unapplied(mut db, row.change_id, "conflict", now)?
+            fail KnowledgeChangeConflictError { change_id: row.change_id.clone(), reason }
+        }
+        std.Malformed { .. } => {
+            let _ = settle_unapplied(mut db, row.change_id, "conflict", now)?
+            fail KnowledgeChangeConflictError { change_id: row.change_id.clone(), reason: "'${row.target}' is not valid UTF-8" }
+        }
+        std.sys.IoError { kind, path } => {
+            let _ = settle_unapplied(mut db, row.change_id, "failed", now)?
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    try {
+        write_durable("$bot_home_dir/${row.target}", proposed)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            // A failure after the rename leaves the new bytes in place: keep `applying` for reconciliation.
+            if target_hash_quiet(bot_home_dir, row) != .Some(row.proposed_hash.clone()) {
+                let _ = settle_unapplied(mut db, row.change_id, "failed", now)?
+            }
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    try {
+        rebind_for_target(bot_home_dir, row.target, (row.base_hash.clone(), row.proposed_hash.clone()), now)?
+    } catch {
+        KnowledgeChangeConflictError { reason, .. } => fail KnowledgeChangeConflictError { change_id: row.change_id.clone(), reason }
+        InvalidSkillInputError { reason } => fail KnowledgeChangeConflictError { change_id: row.change_id.clone(), reason }
+        std.Malformed { .. } => fail KnowledgeChangeConflictError { change_id: row.change_id.clone(), reason: "skills metadata is not valid UTF-8" }
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+    }
+    let event = finish_transition(mut db, row.change_id, protocol.EVENT_KNOWLEDGE_DIFF_APPLIED, now)?
+    KnowledgeTransition { change: current_dto(mut db, row.change_id)?, events: [event] }
+}
+
+/// Hash of the live target (`""` when missing), or `.None` when it cannot be read safely.
+fn target_hash_quiet(home_dir: str, row: ChangeRow) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(content_hash_of(read_guarded(home_dir, GuardedDoc { rel: row.target.clone(), max_bytes: target_limit(row) })?))
+    } catch {
+        InvalidSkillInputError { .. } | std.sys.IoError { .. } | std.Malformed { .. } => .None
+    }
+}
+
+// --- Revert ---
+
+/// Commits the revert intent (`applying` with `applied_at` set) once the live target is known to be ours.
+/// Returns the row and whether the base bytes still have to be written.
+fn claim_revert(
+    mut db: bsqlite.Database,
+    bot_home_dir: str,
+    change_id: str,
+) -> (ChangeRow, bool) needs { std.sys.Fs } fails { KnowledgeChangeNotFoundError, KnowledgeChangeConflictError, bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    defer daemon.storage.rollback_quiet(mut db)
+    let row = load_change(mut db, change_id)?
+    require_bot_home(mut db, row, bot_home_dir)?
+    if row.status != "applied" {
+        fail KnowledgeChangeConflictError { change_id: row.change_id.clone(), reason: "only an 'applied' change can be reverted (status '${row.status}')" }
+    }
+    let live = target_hash_quiet(bot_home_dir, row)
+    let needs_write = live == .Some(row.proposed_hash.clone())
+    if !needs_write && live != .Some(row.base_hash.clone()) {
+        fail KnowledgeChangeConflictError { change_id: row.change_id.clone(), reason: "'${row.target}' was edited after this change; not overwriting it" }
+    }
+    let _ = move_status(mut db, row.change_id, "applied", "applying")?
+    let _ = db.exec("COMMIT;")?
+    (row, needs_write)
+}
+
+fn restore_base(home_dir: str, row: ChangeRow, needs_write: bool, now: str) needs { std.sys.Fs } fails { KnowledgeChangeConflictError, InvalidSkillInputError, std.sys.IoError, std.Malformed } {
+    if skill_name_of_target(row.target) is .Some(name) {
+        let current = approved_skill_hash(home_dir, name)?
+        if current != .Some(row.proposed_hash.clone()) && current != .Some(row.base_hash.clone()) {
+            fail KnowledgeChangeConflictError { change_id: row.change_id.clone(), reason: "skill '$name' is no longer approved at this change" }
+        }
+    }
+    if needs_write {
+        ensure_safe_under(home_dir, row.target)?
+        if row.base_hash.is_empty() {
+            std.sys.Fs.remove("$home_dir/${row.target}")?
+        } else {
+            let .Some(base) = read_snapshot(home_dir, "${row.snapshot_ref}.base", row.base_hash) else {
+                fail KnowledgeChangeConflictError { change_id: row.change_id.clone(), reason: "base snapshot is missing or was modified" }
+            }
+            write_durable("$home_dir/${row.target}", base)?
+        }
+    }
+    rebind_for_target(home_dir, row.target, (row.proposed_hash.clone(), row.base_hash.clone()), now)?
+}
+
+/// Owner action: restores the base bytes of an `applied` change. Refuses (leaving the file alone) if the target
+/// was edited afterwards. Must be called outside any transaction.
+pub fn revert_knowledge_change(
+    mut db: bsqlite.Database,
+    bot_home_dir: str,
+    change_id: str,
+    now: str,
+) -> KnowledgeTransition needs { std.sys.Fs } fails { KnowledgeChangeNotFoundError, KnowledgeChangeConflictError, bsqlite.Error, std.sys.IoError } {
+    let (row, needs_write) = claim_revert(mut db, bot_home_dir, change_id)?
+    try {
+        restore_base(bot_home_dir, row, needs_write, now)?
+    } catch {
+        KnowledgeChangeConflictError { reason, .. } => {
+            release_revert(mut db, bot_home_dir, row)?
+            fail KnowledgeChangeConflictError { change_id: row.change_id.clone(), reason }
+        }
+        InvalidSkillInputError { reason } => {
+            release_revert(mut db, bot_home_dir, row)?
+            fail KnowledgeChangeConflictError { change_id: row.change_id.clone(), reason }
+        }
+        std.Malformed { .. } => {
+            release_revert(mut db, bot_home_dir, row)?
+            fail KnowledgeChangeConflictError { change_id: row.change_id.clone(), reason: "skills metadata is not valid UTF-8" }
+        }
+        std.sys.IoError { kind, path } => {
+            release_revert(mut db, bot_home_dir, row)?
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    let event = finish_transition(mut db, row.change_id, protocol.EVENT_KNOWLEDGE_DIFF_REVERTED, now)?
+    KnowledgeTransition { change: current_dto(mut db, row.change_id)?, events: [event] }
+}
+
+/// A revert that did not touch the file goes back to `applied`; otherwise reconciliation finishes it.
+fn release_revert(mut db: bsqlite.Database, home_dir: str, row: ChangeRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if target_hash_quiet(home_dir, row) == .Some(row.proposed_hash.clone()) {
+        let _ = move_status(mut db, row.change_id, "applying", "applied")?
+    }
+}
+
+// --- Startup reconciliation ---
+
+/// Resolves rows left `applying` by a crash, from the live file hash. An interrupted apply becomes `applied`
+/// (target == proposed), `failed` (== base) or `conflict`; an interrupted revert (`applied_at` set) becomes
+/// `reverted` (== base), `applied` again (== proposed) or `conflict`. A playbook whose metadata cannot be
+/// re-hashed is left `applying` and fails closed.
+pub fn reconcile_applying_knowledge_changes(
+    mut db: bsqlite.Database,
+    now: str,
+) -> Vec<KnowledgeTransition> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT $CHANGE_COLUMNS FROM knowledge_changes WHERE status = 'applying' ORDER BY created_at ASC, change_id ASC")?
+    let out: Vec<KnowledgeTransition> = []
+    for i in 0..rows.len() {
+        let row = change_from_row(rows, i)
+        let resolved: Option<KnowledgeTransition> = try {
+            .Some(reconcile_one(mut db, row, now)?)
+        } catch {
+            KnowledgeChangeNotFoundError { .. } | KnowledgeChangeConflictError { .. } | InvalidSkillInputError { .. }
+            | std.sys.IoError { .. } | std.Malformed { .. } => .None
+            _ => ?
+        }
+        if resolved is .Some(transition) {
+            out.push(transition)
+        }
+    }
+    out
+}
+
+fn reconcile_one(
+    mut db: bsqlite.Database,
+    row: ChangeRow,
+    now: str,
+) -> KnowledgeTransition needs { std.sys.Fs } fails { KnowledgeChangeNotFoundError, KnowledgeChangeConflictError, InvalidSkillInputError, bsqlite.Error, std.sys.IoError, std.Malformed } {
+    let reverting = !row.applied_at.is_empty()
+    let home = bot_home_of(mut db, row.bot_id)?
+    let live: Option<str> = match home {
+        .Some(h) if target_allowed(row) => target_hash_quiet(h, row)
+        _ => .None
+    }
+    let wrote_proposed = live == .Some(row.proposed_hash.clone())
+    let holds_base = live == .Some(row.base_hash.clone())
+    let events: Vec<protocol.EventEnvelope> = []
+    if wrote_proposed && !reverting {
+        rebind_for_target(home ?? "", row.target, (row.base_hash.clone(), row.proposed_hash.clone()), now)?
+        events.push(finish_transition(mut db, row.change_id, protocol.EVENT_KNOWLEDGE_DIFF_APPLIED, now)?)
+    } else if holds_base && reverting {
+        rebind_for_target(home ?? "", row.target, (row.proposed_hash.clone(), row.base_hash.clone()), now)?
+        events.push(finish_transition(mut db, row.change_id, protocol.EVENT_KNOWLEDGE_DIFF_REVERTED, now)?)
+    } else if wrote_proposed {
+        let _ = move_status(mut db, row.change_id, "applying", "applied")?
+    } else if holds_base {
+        events.push(settle_unapplied(mut db, row.change_id, "failed", now)?)
+    } else {
+        events.push(settle_unapplied(mut db, row.change_id, "conflict", now)?)
+    }
+    KnowledgeTransition { change: current_dto(mut db, row.change_id)?, events }
+}
+
+// --- Proposal storage ---
+
+struct Proposal {
+    bot_id: str
+    home_dir: str
+    requires_owner_approval: bool
+    target: str
+    review_kind: str
+    base: Option<str>
+    proposed: str
+    reason: str
+    evidence: Vec<str>
+    dedup_key: str
+    /// `proposed` waits for a decision; `authorized` records that none was needed when it was stored.
+    stored_status: str
+}
+
+/// Stored in the approval, its chat block and `event_log`, so it never carries document text: the diff
+/// is read with `knowledge.change.get`.
+fn approval_payload(row: ChangeRow, dto: protocol.KnowledgeChangeDto, requires_owner_approval: bool) -> str {
+    "{\"change_id\":${std.json.encode(row.change_id)},\"bot_id\":${std.json.encode(row.bot_id)},\"target\":${std.json.encode(row.target)},\"review_kind\":${std.json.encode(wire_kind(row))},\"base_hash\":${std.json.encode(row.base_hash)},\"proposed_hash\":${std.json.encode(row.proposed_hash)},\"reason\":${std.json.encode(row.reason)},\"evidence_ticket_ids\":${std.json.encode(evidence_ids(row.evidence_json))},\"truncated\":${dto.truncated},\"total_bytes\":${dto.total_bytes},\"total_lines\":${dto.total_lines},\"requires_owner_approval\":$requires_owner_approval}"
+}
+
+fn review_of(mut db: bsqlite.Database, row: ChangeRow, requires_owner_approval: bool) -> KnowledgeReview needs { std.sys.Fs } fails { bsqlite.Error } {
+    let dto = row_dto(mut db, row)?
+    let unrouted = row.status == "proposed" && row.approval_id.is_empty()
+    let payload = if unrouted { approval_payload(row, dto, requires_owner_approval) } else { "" }
+    KnowledgeReview { change: .Some(dto), approval_payload_json: payload, requires_owner_approval }
+}
+
+/// Latest reusable change for `(bot, kind, dedup_key)`; `conflict`/`failed` rows do not block a new attempt.
+fn find_duplicate(mut db: bsqlite.Database, bot_id: str, key: (str, str)) -> Option<ChangeRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (review_kind, dedup_key) = key
+    let rows = db.query_params(
+        "SELECT $CHANGE_COLUMNS FROM knowledge_changes WHERE bot_id = ?1 AND review_kind = ?2 AND dedup_key = ?3 AND status NOT IN ('conflict', 'failed') ORDER BY created_at DESC, change_id DESC LIMIT 1",
+        [daemon.storage.text(bot_id), daemon.storage.text(review_kind), daemon.storage.text(dedup_key)],
+    )?
+    if rows.len() == 0 {
+        return .None
+    }
+    .Some(change_from_row(rows, 0))
+}
+
+fn duplicate_review(mut db: bsqlite.Database, row: ChangeRow, requires_owner_approval: bool) -> KnowledgeReview needs { std.sys.Fs } fails { bsqlite.Error } {
+    let review = review_of(mut db, row, requires_owner_approval)?
+    KnowledgeReview {
+        change: review.change.clone(),
+        approval_payload_json: review.approval_payload_json.clone(),
+        requires_owner_approval,
+        already_proposed: true,
+    }
+}
+
+fn no_proposal(reason: str) -> KnowledgeReview {
+    KnowledgeReview { no_proposal_reason: reason.clone() }
+}
+
+fn store_proposal(
+    mut db: bsqlite.Database,
+    proposal: Proposal,
+    now: str,
+) -> KnowledgeReview needs { std.sys.Fs, std.sys.Random } fails { KnowledgeChangeNotFoundError, InvalidSkillInputError, bsqlite.Error, std.sys.IoError } {
+    let base_hash = content_hash_of(proposal.base)
+    let proposed_hash = daemon.storage.sha256_hex(proposal.proposed)
+    let dedup_key = if proposal.dedup_key.is_empty() {
+        "${proposal.target}:$base_hash:$proposed_hash"
+    } else {
+        proposal.dedup_key.clone()
+    }
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    defer daemon.storage.rollback_quiet(mut db)
+    if find_duplicate(mut db, proposal.bot_id, (proposal.review_kind.clone(), dedup_key.clone()))? is .Some(existing) {
+        let _ = db.exec("COMMIT;")?
+        return duplicate_review(mut db, existing, proposal.requires_owner_approval)?
+    }
+    let change_id = daemon.bots.new_id("kc")
+    let snapshot_ref = "$SNAPSHOT_DIR/$change_id"
+    write_snapshot(proposal.home_dir, "$snapshot_ref.base", proposal.base ?? "")?
+    write_snapshot(proposal.home_dir, "$snapshot_ref.proposed", proposal.proposed)?
+    let _ = db.exec_params(
+        "INSERT INTO knowledge_changes ($CHANGE_COLUMNS) VALUES (?1, ?2, '', ?3, ?4, ?5, ?12, ?6, ?7, ?8, ?9, ?10, ?11, NULL)",
+        [
+            daemon.storage.text(change_id),
+            daemon.storage.text(proposal.bot_id),
+            daemon.storage.text(proposal.target),
+            daemon.storage.text(base_hash),
+            daemon.storage.text(proposed_hash),
+            daemon.storage.text(snapshot_ref),
+            daemon.storage.text(std.json.encode(proposal.evidence)),
+            daemon.storage.text(proposal.reason),
+            daemon.storage.text(proposal.review_kind),
+            daemon.storage.text(dedup_key),
+            daemon.storage.text(now),
+            daemon.storage.text(proposal.stored_status),
+        ],
+    )?
+    let event = append_change_event(mut db, protocol.EVENT_KNOWLEDGE_DIFF_PROPOSED, change_id, now)?
+    let _ = db.exec("COMMIT;")?
+    let review = review_of(mut db, load_change(mut db, change_id)?, proposal.requires_owner_approval)?
+    KnowledgeReview {
+        change: review.change.clone(),
+        approval_payload_json: review.approval_payload_json.clone(),
+        requires_owner_approval: proposal.requires_owner_approval,
+        events: [event],
+    }
+}
+
+// --- Bot memory writes ---
+
+pub struct MemoryWriteRequest {
+    pub bot_id: str
+    pub bot_home_dir: str
+    /// `SOUL.md`, `MEMORY.md` or `memory/*.md`.
+    pub target: str
+    pub content: str
+    /// The bot's permission at the time of the write.
+    pub permission: str
+}
+
+/// A stored `bot.memory.write` and the content-free payload of its `knowledge_diff` approval.
+pub struct StoredMemoryWrite {
+    pub change: protocol.KnowledgeChangeDto
+    pub requires_owner_approval: bool
+    pub approval_payload_json: str
+    pub events: Vec<protocol.EventEnvelope>
+}
+
+/// Records a bot's write as a change with private snapshots, before the file is touched, so it survives a
+/// crash and can be reverted. It is `proposed` when the owner must decide (`ask`, and anyone's `SOUL.md`) and
+/// `authorized` otherwise. Requesting the approval or applying it is the caller's next step.
+pub fn store_memory_write(
+    mut db: bsqlite.Database,
+    req: MemoryWriteRequest,
+    now: str,
+) -> StoredMemoryWrite needs { std.sys.Fs, std.sys.Random } fails { KnowledgeChangeNotFoundError, KnowledgeChangeConflictError, InvalidSkillInputError, bsqlite.Error, std.sys.IoError } {
+    let base = try {
+        read_guarded(req.bot_home_dir, GuardedDoc { rel: req.target.clone(), max_bytes: MAX_MEMORY_WRITE_DOC_BYTES })?
+    } catch {
+        std.Malformed { .. } => fail KnowledgeChangeConflictError { change_id: "", reason: "'${req.target}' is not valid UTF-8" }
+        InvalidSkillInputError { reason } => fail InvalidSkillInputError { reason }
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+    }
+    let requires_owner_approval = req.permission != "full" || req.target == SOUL_TARGET
+    let review = store_proposal(mut db, Proposal {
+        bot_id: req.bot_id.clone(),
+        home_dir: req.bot_home_dir.clone(),
+        requires_owner_approval,
+        target: req.target.clone(),
+        review_kind: REVIEW_REFLECT,
+        base,
+        proposed: req.content.clone(),
+        reason: if requires_owner_approval { "Bot proposed memory update" } else { "Bot updated its memory" },
+        evidence: [],
+        dedup_key: "$MEMORY_WRITE_KEY_PREFIX${daemon.bots.new_id("mw")}",
+        stored_status: if requires_owner_approval { "proposed" } else { "authorized" },
+    }, now)?
+    let .Some(change) = review.change else {
+        fail KnowledgeChangeConflictError { change_id: "", reason: "the memory write was not stored" }
+    }
+    StoredMemoryWrite {
+        change: change.clone(),
+        requires_owner_approval,
+        approval_payload_json: review.approval_payload_json.clone(),
+        events: review.events.clone(),
+    }
+}

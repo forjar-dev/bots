@@ -1,0 +1,1643 @@
+/// RPC request dispatcher core: system, bot, chat, skills/connectors/secrets, inter-bot messaging, and engine action routing.
+namespace daemon.server
+
+fn live_turn_batch_candidate(state: ServerState, chat_id: str) -> str needs { std.sys.Random } {
+    let cid = chat_id.trim()
+    if cid.is_empty() {
+        return ""
+    }
+    let .Some(eng) = state.engines.get_view(cid) else { return "" }
+    if !eng.turn_active {
+        return ""
+    }
+    match eng.active_batch_id {
+        .Some(bid) if !bid.trim().is_empty() => bid.trim()
+        _ => match eng.active_turn_id {
+            .Some(tid) if !tid.trim().is_empty() => "batch-${tid.trim()}"
+            _ => daemon.bots.new_id("batch")
+        }
+    }
+}
+
+fn live_turn_id(state: ServerState, chat_id: str) -> str {
+    let cid = chat_id.trim()
+    if cid.is_empty() {
+        return ""
+    }
+    let .Some(eng) = state.engines.get_view(cid) else { return "" }
+    if !eng.turn_active {
+        return ""
+    }
+    match eng.active_turn_id {
+        .Some(tid) if !tid.trim().is_empty() => tid.trim()
+        _ => ""
+    }
+}
+
+fn record_active_batch_id(mut state: ServerState, chat_id: str, batch_id: str) {
+    let cid = chat_id.trim()
+    let bid = batch_id.trim()
+    if cid.is_empty() || bid.is_empty() {
+        return
+    }
+    if state.engines.remove(cid) is .Some(eng) {
+        if eng.turn_active && eng.active_batch_id.is_none() {
+            eng.active_batch_id = .Some(bid)
+        }
+        state.engines.insert(cid, eng)
+    }
+}
+
+pub fn dispatch_rpc_live(
+    mut state: ServerState,
+    mut db: bsqlite.Database,
+    req: protocol.RpcRequest,
+) -> DispatchResult needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
+    let batch_chat_id = ""
+    let live_batch_id = ""
+    let effective_turn_id = ""
+    let has_active_turn = false
+    if req.method == protocol.METHOD_WORKER_LAUNCH {
+        let params_opt: Option<protocol.LaunchWorkerParams> = try {
+            .Some(std.json.decode<protocol.LaunchWorkerParams>(req.params_json)?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        if params_opt is .Some(p) {
+            let cand = live_turn_batch_candidate(state, p.chat_id)
+            if !cand.is_empty() {
+                has_active_turn = true
+                batch_chat_id = p.chat_id.trim()
+                let tid = live_turn_id(state, p.chat_id)
+                effective_turn_id = if !tid.is_empty() { tid } else { cand.clone() }
+                live_batch_id = cand
+            }
+        }
+    } else if req.method == protocol.METHOD_APPROVAL_RESOLVE {
+        let params_opt: Option<daemon.approvals.ResolveApprovalParams> = try {
+            .Some(std.json.decode<daemon.approvals.ResolveApprovalParams>(req.params_json)?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        if params_opt is .Some(p) && is_decision_allow(p.decision_json) {
+            let all = daemon.approvals.list_approvals(mut db, daemon.approvals.ListApprovalsParams {})?
+            for a in all {
+                if a.approval_id == p.approval_id && a.kind == "worker_launch" {
+                    let lp_opt: Option<protocol.WorkerLaunchApprovalDto> = try {
+                        .Some(std.json.decode<protocol.WorkerLaunchApprovalDto>(a.payload_json)?)
+                    } catch {
+                        std.json.Bad { .. } => .None
+                    }
+                    if lp_opt is .Some(lp) {
+                        let cand = live_turn_batch_candidate(state, lp.chat_id)
+                        if !cand.is_empty() {
+                            has_active_turn = true
+                            batch_chat_id = lp.chat_id.trim()
+                            let tid = live_turn_id(state, lp.chat_id)
+                            effective_turn_id = if !tid.is_empty() { tid } else { cand.clone() }
+                            live_batch_id = cand
+                        }
+                    }
+                    break
+                }
+            }
+        }
+    }
+    let is_batch_rpc = req.method == protocol.METHOD_WORKER_LAUNCH || req.method == protocol.METHOD_APPROVAL_RESOLVE
+    if !is_batch_rpc {
+        return dispatch_rpc_with_batch_at(mut db, state.paths, state.machine_name, state.effective_path, req, "")?
+    }
+    let close_batch_on_insert = !has_active_turn
+    let res = dispatch_rpc_with_turn_at(mut db, state.paths, state.machine_name, state.effective_path, req, live_batch_id, effective_turn_id, close_batch_on_insert)?
+    if has_active_turn && !live_batch_id.is_empty() {
+        if res.action is .LaunchWorker { .. } {
+            record_active_batch_id(mut state, batch_chat_id, live_batch_id)
+        }
+    }
+    res
+}
+
+fn dispatch_rpc_with_batch_at(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    machine_name: str,
+    effective_path: str,
+    req: protocol.RpcRequest,
+    live_batch_id: str,
+) -> DispatchResult needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
+    dispatch_rpc_with_turn_at(mut db, paths, machine_name, effective_path, req, live_batch_id, "", false)?
+}
+
+fn dispatch_rpc_with_turn_at(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    machine_name: str,
+    effective_path: str,
+    req: protocol.RpcRequest,
+    live_batch_id: str,
+    live_turn_id: str,
+    close_batch_on_insert: bool,
+) -> DispatchResult needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
+    let res = route_rpc(mut db, paths, machine_name, effective_path, req, live_batch_id, live_turn_id, close_batch_on_insert)?
+    res.broadcasts = with_wake_stats_in_events(mut db, res.broadcasts, daemon.storage.now_rfc3339())?
+    res
+}
+
+fn route_rpc(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    machine_name: str,
+    effective_path: str,
+    req: protocol.RpcRequest,
+    live_batch_id: str,
+    live_turn_id: str,
+    close_batch_on_insert: bool,
+) -> DispatchResult needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
+    let now = daemon.storage.now_rfc3339()
+
+    if dispatch_system_rpc(mut db, machine_name, effective_path, req)? is .Some(res) {
+        return res
+    }
+    if dispatch_bot_rpc(mut db, paths, req, now)? is .Some(res) {
+        return res
+    }
+    if dispatch_chat_rpc(mut db, req, now)? is .Some(res) {
+        return res
+    }
+    if dispatch_approval_rpc(mut db, paths, effective_path, req, live_batch_id, live_turn_id, close_batch_on_insert, now)? is .Some(res) {
+        return res
+    }
+    if dispatch_ticket_rpc(mut db, paths, effective_path, req, now)? is .Some(res) {
+        return res
+    }
+    if dispatch_worker_rpc(mut db, paths, req, live_batch_id, live_turn_id, close_batch_on_insert, now)? is .Some(res) {
+        return res
+    }
+    if dispatch_worker_profile_rpc(mut db, req, now)? is .Some(res) {
+        return res
+    }
+    if dispatch_team_template_rpc(mut db, paths, req, now)? is .Some(res) {
+        return res
+    }
+    if dispatch_skills_connectors_secrets_rpc(mut db, paths, req, now)? is .Some(res) {
+        return res
+    }
+    if dispatch_wake_rpc(mut db, paths, effective_path, req, now)? is .Some(res) {
+        return res
+    }
+    if dispatch_knowledge_rpc(mut db, req, now)? is .Some(res) {
+        return res
+    }
+
+    plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_UNKNOWN_METHOD, "unknown RPC method: ${req.method}"))
+}
+
+fn dispatch_system_hello_with_terminals(
+    mut db: bsqlite.Database,
+    machine_name: str,
+    effective_path: str,
+    terminals_json: str,
+    req: protocol.RpcRequest,
+) -> DispatchResult needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let followups: Vec<Vec<u8>> = []
+    let broadcasts: Vec<protocol.EventEnvelope> = []
+    let hello = std.json.decode<protocol.Hello>(req.params_json) catch {
+        std.json.Bad { .. } => {
+            return plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid hello params JSON"))
+        }
+    }
+    let version_ok: Option<protocol.ProtocolVersionMismatchError> = try {
+        protocol.check_protocol_version(hello.protocol_version)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if version_ok is .Some(err) {
+        return plain_result(protocol.RpcResponse.failure(
+            req.id,
+            protocol.ERR_PROTOCOL_VERSION_MISMATCH,
+            "protocol version mismatch: expected ${err.expected}, received ${err.received}",
+        ))
+    }
+    let seq = daemon.storage.current_seq(mut db)?
+    let welcome = protocol.Welcome {
+        protocol_version: protocol.PROTOCOL_VERSION,
+        daemon_version: daemon.storage.DAEMON_VERSION,
+        machine_name: machine_name.clone(),
+        detected_clis: detect_clis_in_path(effective_path),
+        current_seq: seq,
+    }
+    let earliest = daemon.storage.earliest_seq(mut db)?
+    let min_prev = std.u64.saturating_sub(earliest, 1)
+    let needs_snapshot = hello.since_seq == 0
+        || hello.since_seq > seq
+        || (earliest == 0 && hello.since_seq > 0)
+        || (earliest > 0 && hello.since_seq < min_prev)
+    if needs_snapshot {
+        let snap = build_live_snapshot_with_terminals(mut db, terminals_json)?
+        if try_encode_json(snap) is .Some(frame) {
+            followups.push(move frame)
+        }
+    } else if earliest > 0 && hello.since_seq < seq {
+        let replayed = daemon.storage.events_since(mut db, hello.since_seq)?
+        let missed = with_wake_stats_in_events(mut db, replayed, daemon.storage.now_rfc3339())?
+        for ev in missed {
+            if try_encode_json(ev) is .Some(frame) {
+                followups.push(move frame)
+            }
+        }
+    }
+    DispatchResult {
+        response: protocol.RpcResponse.success(req.id, std.json.encode(welcome)),
+        followups,
+        broadcasts,
+        action: .None,
+        should_stop: false,
+    }
+}
+
+fn dispatch_system_rpc(
+    mut db: bsqlite.Database,
+    machine_name: str,
+    effective_path: str,
+    req: protocol.RpcRequest,
+) -> Option<DispatchResult> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let followups: Vec<Vec<u8>> = []
+    let broadcasts: Vec<protocol.EventEnvelope> = []
+    if req.method == protocol.METHOD_SYSTEM_HELLO {
+        return .Some(dispatch_system_hello_with_terminals(mut db, machine_name, effective_path, "[]", req)?)
+    }
+    if req.method == protocol.METHOD_SYSTEM_PING {
+        let counts = daemon.storage.snapshot_counts(mut db)?
+        let body = "{\"ok\":true,\"seq\":${counts.current_seq},\"daemon_version\":\"${daemon.storage.DAEMON_VERSION}\",\"bots\":${counts.bots},\"tickets\":${counts.tickets}}"
+        return .Some(plain_result(protocol.RpcResponse.success(req.id, body)))
+    }
+    if req.method == protocol.METHOD_SYSTEM_SNAPSHOT {
+        let snap = build_live_snapshot(mut db)?
+        return .Some(plain_result(protocol.RpcResponse.success(req.id, std.json.encode(snap))))
+    }
+    if req.method == protocol.METHOD_MACHINE_INFO {
+        let info = build_machine_info_with_terminals_in_path(mut db, machine_name, 0, effective_path)?
+        return .Some(plain_result(protocol.RpcResponse.success(req.id, std.json.encode(info))))
+    }
+    if req.method == protocol.METHOD_SYSTEM_SHUTDOWN {
+        return .Some(DispatchResult {
+            response: protocol.RpcResponse.success(req.id, "{\"ok\":true}"),
+            followups,
+            broadcasts,
+            action: .None,
+            should_stop: true,
+        })
+    }
+    .None
+}
+
+fn dispatch_bot_rpc(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    req: protocol.RpcRequest,
+    now: str,
+) -> Option<DispatchResult> needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
+    let followups: Vec<Vec<u8>> = []
+    if req.method == protocol.METHOD_BOT_CREATE {
+        let params = std.json.decode<daemon.bots.CreateBotParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid bot.create params JSON")))
+        }
+        return .Some(try {
+            let created = daemon.bots.create_bot(mut db, paths, params, now)?
+            let body = "{\"bot\":${std.json.encode(created.bot)},\"home_chat_id\":${std.json.encode(created.home_chat_id)}}"
+            DispatchResult {
+                response: protocol.RpcResponse.success(req.id, body),
+                followups,
+                broadcasts: created.events,
+                action: .None,
+                should_stop: false,
+            }
+        } catch {
+            daemon.bots.BotAlreadyExistsError { bot_id, name } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_BOT_ALREADY_EXISTS, "bot already exists ($bot_id / $name)"))
+            daemon.bots.InvalidBotInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_BOT_INPUT, reason))
+            std.sys.IoError { path, .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_IO, "filesystem error ($path)"))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_BOT_LIST {
+        let bots = daemon.bots.list_bots(mut db)?
+        return .Some(plain_result(protocol.RpcResponse.success(req.id, std.json.encode(bots))))
+    }
+    if req.method == protocol.METHOD_BOT_GET {
+        let params = std.json.decode<daemon.bots.BotIdParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid bot.get params JSON")))
+        }
+        return .Some(try {
+            let bot = daemon.bots.get_bot(mut db, params.bot_id)?
+            plain_result(protocol.RpcResponse.success(req.id, std.json.encode(bot)))
+        } catch {
+            daemon.bots.BotNotFoundError { bot_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_BOT_NOT_FOUND, "bot not found: $bot_id"))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_BOT_UPDATE {
+        let params = std.json.decode<daemon.bots.UpdateBotParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid bot.update params JSON")))
+        }
+        return .Some(try {
+            // Forgotten before the new permission commits: if this fails the bot is still `Full`.
+            let current = daemon.bots.get_bot(mut db, params.bot_id)?
+            if current.permission == "full" && params.permission == .Some("ask") {
+                forget_acp_sessions(mut db, current, now)?
+            }
+            let updated = daemon.bots.update_bot(mut db, params, now)?
+            let action = if params.permission.is_some() {
+                EngineAction.BotPermissionUpdated {
+                    bot_id: updated.bot.bot_id.clone(),
+                    permission: updated.bot.permission.clone(),
+                }
+            } else {
+                EngineAction.None
+            }
+            DispatchResult {
+                response: protocol.RpcResponse.success(req.id, std.json.encode(updated.bot)),
+                followups,
+                broadcasts: [updated.event],
+                action,
+                should_stop: false,
+            }
+        } catch {
+            daemon.bots.BotNotFoundError { bot_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_BOT_NOT_FOUND, "bot not found: $bot_id"))
+            daemon.bots.BotAlreadyExistsError { bot_id, name } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_BOT_ALREADY_EXISTS, "bot already exists ($bot_id / $name)"))
+            daemon.bots.InvalidBotInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_BOT_INPUT, reason))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_BOT_PAUSE || req.method == protocol.METHOD_BOT_RESUME {
+        let paused = req.method == protocol.METHOD_BOT_PAUSE
+        let params = std.json.decode<daemon.bots.BotIdParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid bot pause/resume params JSON")))
+        }
+        return .Some(try {
+            let updated = daemon.bots.set_paused(mut db, params.bot_id, paused, now)?
+            if !paused {
+                let _ = daemon.storage.reset_pending_deliveries_for_bot(mut db, params.bot_id)?
+            }
+            DispatchResult {
+                response: protocol.RpcResponse.success(req.id, std.json.encode(updated.bot)),
+                followups,
+                broadcasts: [updated.event],
+                action: .None,
+                should_stop: false,
+            }
+        } catch {
+            daemon.bots.BotNotFoundError { bot_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_BOT_NOT_FOUND, "bot not found: $bot_id"))
+            daemon.bots.BotAlreadyExistsError { bot_id, name } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_BOT_ALREADY_EXISTS, "bot already exists ($bot_id / $name)"))
+            daemon.bots.InvalidBotInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_BOT_INPUT, reason))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_BOT_DELETE_CHECK {
+        let params = std.json.decode<protocol.BotDeleteCheckParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid bot.delete_check params JSON")))
+        }
+        return .Some(try {
+            let _ = daemon.bots.get_bot(mut db, params.bot_id)?
+            let open_t = daemon.tickets.count_open_tickets_for_bot(mut db, params.bot_id)?
+            let active_w = daemon.workers.count_active_workers_for_bot(mut db, params.bot_id)?
+            let wts = daemon.workers.count_worktrees_for_bot(mut db, params.bot_id)?
+            let res = protocol.BotDeleteCheckResult {
+                bot_id: params.bot_id.clone(),
+                open_tickets: open_t,
+                active_workers: active_w,
+                worktrees: wts,
+            }
+            plain_result(protocol.RpcResponse.success(req.id, std.json.encode(res)))
+        } catch {
+            daemon.bots.BotNotFoundError { bot_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_BOT_NOT_FOUND, "bot not found: $bot_id"))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_BOT_DELETE {
+        let params = std.json.decode<daemon.bots.DeleteBotParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid bot.delete params JSON")))
+        }
+        let stop_workers_flag = (try {
+            std.json.decode<protocol.DeleteBotParams>(req.params_json)?.stop_workers
+        } catch {
+            std.json.Bad { .. } => false
+        })
+        let active_workers = daemon.workers.list_active_workers_for_bot(mut db, params.bot_id)?
+        let has_transfer = match params.transfer_to_bot_id {
+            .Some(tid) => !tid.trim().is_empty()
+            .None => false
+        }
+        if !active_workers.is_empty() && !stop_workers_flag && !has_transfer {
+            return .Some(plain_result(protocol.RpcResponse.failure(
+                req.id,
+                protocol.ERR_BOT_HAS_OPEN_WORK,
+                "bot ${params.bot_id} has ${active_workers.len()} active worker(s); pass stop_workers: true to stop them before deleting",
+            )))
+        }
+        let stopped_ids: Vec<str> = []
+        let pending_kills: Vec<daemon.workers.ProcIdentity> = []
+        let stopped_events: Vec<protocol.EventEnvelope> = []
+        let bot_chat_ids = daemon.chats.list_ids_for_bot_in_tx(mut db, params.bot_id)?
+        if !active_workers.is_empty() && stop_workers_flag && !has_transfer {
+            for w in active_workers {
+                let wid = w.worker_id.clone()
+                stopped_ids.push(wid.clone())
+                let _ = try {
+                    let (stopped, maybe_kill) = daemon.workers.stop_worker_nonblocking(mut db, wid, now)?
+                    if maybe_kill is .Some(pk) {
+                        pending_kills.push(pk)
+                    }
+                    for ev in stopped.events {
+                        stopped_events.push(ev.clone())
+                    }
+                    true
+                } catch {
+                    daemon.workers.WorkerNotFoundError { .. } | daemon.workers.InvalidWorkerInputError { .. } => false
+                    err => fail err
+                }
+            }
+        }
+        return .Some(try {
+            let deleted = daemon.bots.delete_bot(mut db, params, now)?
+            let t_json = match deleted.transferred_to_bot_id {
+                .Some(tid) => std.json.encode(tid)
+                .None => "null"
+            }
+            let all_events: Vec<protocol.EventEnvelope> = stopped_events
+            for ev in deleted.withdrawn_events {
+                all_events.push(ev.clone())
+            }
+            all_events.push(deleted.event)
+            let body = "{\"bot_id\":${std.json.encode(deleted.bot_id)},\"transferred_to_bot_id\":$t_json,\"transferred_tickets\":${deleted.transferred_tickets}}"
+            DispatchResult {
+                response: protocol.RpcResponse.success(req.id, body),
+                followups,
+                broadcasts: all_events,
+                action: EngineAction.EvictChatsAndWorkers {
+                    chat_ids: bot_chat_ids,
+                    worker_ids: stopped_ids,
+                    pending_kills,
+                },
+                should_stop: false,
+            }
+        } catch {
+            daemon.bots.BotNotFoundError { bot_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_BOT_NOT_FOUND, "bot not found: $bot_id"))
+            daemon.bots.BotHasOpenWorkError { bot_id, open_tickets } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_BOT_HAS_OPEN_WORK, "bot $bot_id has $open_tickets open ticket(s); transfer or close them first"))
+            daemon.bots.CannotDeleteLastBotWithOpenTicketsError { bot_id, open_tickets } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_CANNOT_DELETE_LAST_BOT_WITH_OPEN_TICKETS, "cannot delete last bot $bot_id while $open_tickets ticket(s) remain open"))
+            daemon.bots.InvalidBotInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_BOT_INPUT, reason))
+            bsqlite.Error.Constraint =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_DATABASE, "cannot delete bot due to database constraint"))
+            bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader
+            | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage
+            | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full
+            | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Mismatch
+            | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_DATABASE, "failed to delete bot due to database error"))
+        })
+    }
+    if req.method == protocol.METHOD_BOT_MEMORY_READ {
+        let params = std.json.decode<daemon.bots.MemoryReadParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid bot.memory.read params JSON")))
+        }
+        return .Some(try {
+            let file = daemon.bots.read_memory_file(mut db, params.bot_id, params.file)?
+            plain_result(protocol.RpcResponse.success(req.id, std.json.encode(file)))
+        } catch {
+            daemon.bots.BotNotFoundError { bot_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_BOT_NOT_FOUND, "bot not found: $bot_id"))
+            daemon.bots.InvalidMemoryPathError { path, reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_MEMORY_PATH, "invalid memory path '$path': $reason"))
+            std.sys.IoError { path, .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_IO, "filesystem error ($path)"))
+            std.Malformed { .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_ENCODING, "memory file is not valid UTF-8"))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_BOT_MEMORY_WRITE {
+        let params = std.json.decode<daemon.bots.MemoryWriteParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid bot.memory.write params JSON")))
+        }
+        let actor = params.actor.trim()
+        if actor == "owner" {
+            return .Some(try {
+                let file = daemon.bots.save_owner_memory_file(mut db, params)?
+                plain_result(protocol.RpcResponse.success(req.id, std.json.encode(file)))
+            } catch {
+                daemon.bots.MemoryConflictError { file } =>
+                    plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_MEMORY_CONFLICT, "$file changed on disk since it was loaded (the bot may have updated it). Nothing was saved and your text is still here. Check the change under Review proposals; saving again replaces it."))
+                std.Malformed { .. } =>
+                    plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_ENCODING, "memory file is not valid UTF-8"))
+                daemon.bots.BotNotFoundError { bot_id } =>
+                    plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_BOT_NOT_FOUND, "bot not found: $bot_id"))
+                daemon.bots.InvalidMemoryPathError { path, reason } =>
+                    plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_MEMORY_PATH, "invalid memory path '$path': $reason"))
+                std.sys.IoError { path, .. } =>
+                    plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_IO, "filesystem error ($path)"))
+                err => fail err
+            })
+        }
+        if actor != "bot" {
+            return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_MEMORY_PATH, "invalid actor '$actor' for bot.memory.write (expected owner|bot)")))
+        }
+        return .Some(try {
+            let bot = daemon.bots.get_bot(mut db, params.bot_id)?
+            let rel_path = daemon.bots.validate_memory_rel_path(params.file)?
+            if rel_path.starts_with("skills/") {
+                return .Some(plain_result(protocol.RpcResponse.failure(
+                    req.id,
+                    protocol.ERR_INVALID_MEMORY_PATH,
+                    "bots cannot directly modify skills/*; propose a knowledge diff instead",
+                )))
+            }
+            // Rejects symlinks and non-UTF-8 files before anything is recorded.
+            let _ = daemon.bots.read_memory_file_if_present(mut db, bot.bot_id, rel_path)?
+            dispatch_bot_memory_write(mut db, paths, req.id, BotMemoryWrite { bot, rel_path, content: params.content.clone() }, now)?
+        } catch {
+            daemon.bots.BotNotFoundError { bot_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_BOT_NOT_FOUND, "bot not found: $bot_id"))
+            daemon.bots.InvalidMemoryPathError { path, reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_MEMORY_PATH, "invalid memory path '$path': $reason"))
+            std.sys.IoError { path, .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_IO, "filesystem error ($path)"))
+            std.Malformed { .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_ENCODING, "memory file is not valid UTF-8"))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_BOT_MESSAGE {
+        let params = std.json.decode<daemon.bots.BotMessageParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid bot.message params JSON")))
+        }
+        return .Some(handle_bot_message(mut db, req.id, params, now)?)
+    }
+    .None
+}
+
+fn dispatch_chat_rpc(
+    mut db: bsqlite.Database,
+    req: protocol.RpcRequest,
+    now: str,
+) -> Option<DispatchResult> needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let followups: Vec<Vec<u8>> = []
+    let broadcasts: Vec<protocol.EventEnvelope> = []
+    if req.method == protocol.METHOD_CHAT_CREATE {
+        let params = std.json.decode<daemon.chats.CreateChatParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid chat.create params JSON")))
+        }
+        return .Some(try {
+            let created = daemon.chats.create_chat(mut db, params, now)?
+            DispatchResult {
+                response: protocol.RpcResponse.success(req.id, std.json.encode(created.chat)),
+                followups,
+                broadcasts: [created.event],
+                action: .None,
+                should_stop: false,
+            }
+        } catch {
+            daemon.bots.BotNotFoundError { bot_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_BOT_NOT_FOUND, "bot not found: $bot_id"))
+            daemon.chats.ChatAlreadyExistsError { chat_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_CHAT_ALREADY_EXISTS, "chat already exists: $chat_id"))
+            daemon.chats.InvalidChatInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_CHAT_INPUT, reason))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_CHAT_LIST {
+        let params = if req.params_json.trim().is_empty() {
+            daemon.chats.ListChatsParams {}
+        } else {
+            std.json.decode<daemon.chats.ListChatsParams>(req.params_json) catch {
+                std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid chat.list params JSON")))
+            }
+        }
+        let chats = daemon.chats.list_chats(mut db, params.bot_id)?
+        return .Some(plain_result(protocol.RpcResponse.success(req.id, std.json.encode(chats))))
+    }
+    if req.method == protocol.METHOD_CHAT_RENAME {
+        let params = std.json.decode<daemon.chats.RenameChatParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid chat.rename params JSON")))
+        }
+        return .Some(try {
+            let renamed = daemon.chats.rename_chat(mut db, params.chat_id, params.title, now)?
+            DispatchResult {
+                response: protocol.RpcResponse.success(req.id, std.json.encode(renamed.chat)),
+                followups,
+                broadcasts: [renamed.event],
+                action: .None,
+                should_stop: false,
+            }
+        } catch {
+            daemon.chats.ChatNotFoundError { chat_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_CHAT_NOT_FOUND, "chat not found: $chat_id"))
+            daemon.chats.InvalidChatInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_CHAT_INPUT, reason))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_CHAT_DELETE {
+        let params = std.json.decode<daemon.chats.DeleteChatParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid chat.delete params JSON")))
+        }
+        return .Some(try {
+            let deleted = daemon.chats.delete_chat(mut db, params.chat_id, now)?
+            let body = "{\"chat_id\":${std.json.encode(deleted.chat_id)},\"reassigned_to_chat_id\":${std.json.encode(deleted.reassigned_to_chat_id)},\"reassigned_tickets\":${deleted.reassigned_tickets}}"
+            DispatchResult {
+                response: protocol.RpcResponse.success(req.id, body),
+                followups,
+                broadcasts: [deleted.event],
+                action: EngineAction.EvictChatAndReassignWorkers {
+                    chat_id: deleted.chat_id.clone(),
+                    to_chat_id: deleted.reassigned_to_chat_id.clone(),
+                },
+                should_stop: false,
+            }
+        } catch {
+            daemon.chats.ChatNotFoundError { chat_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_CHAT_NOT_FOUND, "chat not found: $chat_id"))
+            daemon.chats.CannotDeleteHomeChatError { chat_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_CANNOT_DELETE_HOME_CHAT, "cannot delete Home Chat: $chat_id"))
+            daemon.bots.BotNotFoundError { bot_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_BOT_NOT_FOUND, "bot not found: $bot_id"))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_CHAT_BLOCKS {
+        let params = std.json.decode<daemon.chats.ChatBlocksParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid chat.blocks params JSON")))
+        }
+        return .Some(try {
+            let blocks = if params.before_seq > 0 {
+                daemon.chats.list_blocks_before(mut db, params.chat_id, params.before_seq, params.since_seq, params.limit)?
+            } else {
+                daemon.chats.list_blocks(mut db, params.chat_id, params.since_seq, params.limit)?
+            }
+            plain_result(protocol.RpcResponse.success(req.id, std.json.encode(blocks)))
+        } catch {
+            daemon.chats.ChatNotFoundError { chat_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_CHAT_NOT_FOUND, "chat not found: $chat_id"))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_CHAT_SEND {
+        let params = std.json.decode<daemon.chats.SendChatParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid chat.send params JSON")))
+        }
+        return .Some(try {
+            let chat = daemon.chats.get_chat(mut db, params.chat_id)?
+            let bot_paused = try {
+                daemon.bots.get_bot(mut db, chat.bot_id)?.paused
+            } catch {
+                daemon.bots.BotNotFoundError { .. } => false
+                err => fail err
+            }
+            if bot_paused {
+                return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_BOT_INPUT, "bot is paused; resume it before sending messages")))
+            }
+            let (block, duplicate, maybe_ev) = daemon.chats.send_user_message(mut db, params, now)?
+            let result = daemon.chats.SendChatResult {
+                chat_id: chat.chat_id.clone(),
+                block,
+                duplicate,
+            }
+            if maybe_ev is .Some(ev) {
+                broadcasts.push(ev)
+            }
+            let action = if duplicate {
+                EngineAction.None
+            } else {
+                EngineAction.SendMessage {
+                    chat_id: chat.chat_id.clone(),
+                    bot_id: chat.bot_id.clone(),
+                    message_id: params.message_id.trim(),
+                    text: params.text.clone(),
+                }
+            }
+            DispatchResult {
+                response: protocol.RpcResponse.success(req.id, std.json.encode(result)),
+                followups,
+                broadcasts,
+                action,
+                should_stop: false,
+            }
+        } catch {
+            daemon.chats.ChatNotFoundError { chat_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_CHAT_NOT_FOUND, "chat not found: $chat_id"))
+            daemon.chats.InvalidChatInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_CHAT_INPUT, reason))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_CHAT_INTERRUPT {
+        let params = std.json.decode<daemon.chats.InterruptChatParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid chat.interrupt params JSON")))
+        }
+        return .Some(try {
+            let _ = daemon.chats.get_chat(mut db, params.chat_id)?
+            DispatchResult {
+                response: protocol.RpcResponse.success(req.id, "{\"ok\":true}"),
+                followups,
+                broadcasts,
+                action: EngineAction.Interrupt { chat_id: params.chat_id.clone() },
+                should_stop: false,
+            }
+        } catch {
+            daemon.chats.ChatNotFoundError { chat_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_CHAT_NOT_FOUND, "chat not found: $chat_id"))
+            err => fail err
+        })
+    }
+    .None
+}
+
+fn dispatch_skills_connectors_secrets_rpc(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    req: protocol.RpcRequest,
+    now: str,
+) -> Option<DispatchResult> needs { std.sys.Env, std.sys.Fs } fails { bsqlite.Error } {
+    if req.method == protocol.METHOD_SKILLS_LIST {
+        let params = std.json.decode<daemon.skills.SkillBotParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid skills.list params JSON")))
+        }
+        return .Some(try {
+            let items = daemon.skills.list_skill_previews(mut db, params.bot_id)?
+            plain_result(protocol.RpcResponse.success(req.id, std.json.encode(items)))
+        } catch {
+            daemon.bots.BotNotFoundError { bot_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_BOT_NOT_FOUND, "bot not found: $bot_id"))
+            daemon.skills.InvalidSkillInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_SKILL_INPUT, reason))
+            std.sys.IoError { path, .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_IO, "filesystem error ($path)"))
+            std.Malformed { .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_ENCODING, "invalid UTF-8 in skill file"))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_SKILLS_DISCOVER_MAC {
+        let params = if req.params_json.trim().is_empty() {
+            daemon.skills.DiscoverSkillsParams {}
+        } else {
+            std.json.decode<daemon.skills.DiscoverSkillsParams>(req.params_json) catch {
+                std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid skills.discover_mac params JSON")))
+            }
+        }
+        let found = daemon.skills.discover_mac_skills(params.extra_dirs)
+        return .Some(plain_result(protocol.RpcResponse.success(req.id, std.json.encode(found))))
+    }
+    if req.method == protocol.METHOD_SKILLS_IMPORT {
+        let params = std.json.decode<daemon.skills.ImportSkillParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid skills.import params JSON")))
+        }
+        return .Some(try {
+            let rec = daemon.skills.import_skill(mut db, params, now)?
+            plain_result(protocol.RpcResponse.success(req.id, std.json.encode(rec)))
+        } catch {
+            daemon.bots.BotNotFoundError { bot_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_BOT_NOT_FOUND, "bot not found: $bot_id"))
+            daemon.skills.InvalidSkillInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_SKILL_INPUT, reason))
+            std.sys.IoError { path, .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_IO, "filesystem error ($path)"))
+            std.Malformed { .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_ENCODING, "invalid UTF-8 in skill file"))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_SKILLS_APPROVE || req.method == protocol.METHOD_SKILLS_REJECT {
+        let approve = req.method == protocol.METHOD_SKILLS_APPROVE
+        let params = std.json.decode<daemon.skills.SkillNameParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid skills approve/reject params JSON")))
+        }
+        return .Some(try {
+            let rec = if approve {
+                daemon.skills.approve_reviewed_skill(mut db, params, now)?
+            } else {
+                daemon.skills.reject_skill(mut db, params.bot_id, params.name, now)?
+            }
+            plain_result(protocol.RpcResponse.success(req.id, std.json.encode(rec)))
+        } catch {
+            daemon.skills.SkillContentConflictError { name } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_SKILL_CONTENT_CONFLICT, "SKILL.md of '$name' changed since it was previewed; review it again before approving"))
+            daemon.bots.BotNotFoundError { bot_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_BOT_NOT_FOUND, "bot not found: $bot_id"))
+            daemon.skills.SkillNotFoundError { name, .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_SKILL_NOT_FOUND, "skill not found: $name"))
+            daemon.skills.InvalidSkillInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_SKILL_INPUT, reason))
+            std.sys.IoError { path, .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_IO, "filesystem error ($path)"))
+            std.Malformed { .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_ENCODING, "invalid UTF-8 in skill metadata"))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_SKILLS_REMOVE {
+        let params = std.json.decode<daemon.skills.SkillNameParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid skills.remove params JSON")))
+        }
+        return .Some(try {
+            let res = daemon.skills.remove_skill(mut db, params.bot_id, params.name)?
+            plain_result(protocol.RpcResponse.success(req.id, std.json.encode(res)))
+        } catch {
+            daemon.bots.BotNotFoundError { bot_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_BOT_NOT_FOUND, "bot not found: $bot_id"))
+            daemon.skills.InvalidSkillInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_SKILL_INPUT, reason))
+            std.sys.IoError { path, .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_IO, "filesystem error ($path)"))
+            std.Malformed { .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_ENCODING, "invalid UTF-8 in skill metadata"))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_CONNECTORS_DISCOVER_MAC {
+        let found = daemon.skills.discover_mac_connectors()
+        return .Some(plain_result(protocol.RpcResponse.success(req.id, std.json.encode(found))))
+    }
+    if req.method == protocol.METHOD_CONNECTORS_LIST {
+        let params = std.json.decode<daemon.skills.SkillBotParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid connectors.list params JSON")))
+        }
+        return .Some(try {
+            let items = daemon.skills.list_connectors(mut db, params.bot_id)?
+            let resolved_env = daemon.skills.resolve_connector_env(mut db, paths, params.bot_id)
+            let dtos: Vec<protocol.ConnectorDto> = []
+            for c in items {
+                let missing = daemon.skills.connector_missing_keys(c, resolved_env.view_of())
+                dtos.push(protocol.ConnectorDto {
+                    name: c.name.clone(),
+                    command: c.command.clone(),
+                    args: c.args.clone(),
+                    url: c.url.clone(),
+                    env_refs: c.env_refs.clone(),
+                    secret_refs: c.secret_refs.clone(),
+                    has_secret: !c.secret_refs.is_empty(),
+                    missing_keys: missing,
+                    created_at: c.created_at.clone(),
+                })
+            }
+            plain_result(protocol.RpcResponse.success(req.id, std.json.encode(dtos)))
+        } catch {
+            daemon.bots.BotNotFoundError { bot_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_BOT_NOT_FOUND, "bot not found: $bot_id"))
+            daemon.skills.InvalidConnectorInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_CONNECTOR_INPUT, reason))
+            std.sys.IoError { path, .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_IO, "filesystem error ($path)"))
+            std.Malformed { .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_ENCODING, "invalid UTF-8 in connectors file"))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_CONNECTORS_ADD {
+        let params = std.json.decode<daemon.skills.AddConnectorParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid connectors.add params JSON")))
+        }
+        // Split single command lines like `npx -y "@scope/pkg"` when args array is empty.
+        if params.url.trim().is_empty() && params.args.is_empty() && params.command.contains(" ") {
+            let (split_cmd, split_args) = daemon.skills.split_command_args(params.command)
+            if !split_cmd.is_empty() {
+                params.command = split_cmd
+                params.args = split_args
+            }
+        }
+        return .Some(try {
+            let rec = daemon.skills.add_connector(mut db, paths, params, now)?
+            plain_result(protocol.RpcResponse.success(req.id, std.json.encode(rec)))
+        } catch {
+            daemon.bots.BotNotFoundError { bot_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_BOT_NOT_FOUND, "bot not found: $bot_id"))
+            daemon.skills.InvalidConnectorInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_CONNECTOR_INPUT, reason))
+            daemon.skills.InvalidSecretKeyError { key, reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_SECRET_KEY, "invalid secret key '$key': $reason"))
+            daemon.skills.InvalidSecretValueError { key, reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_SECRET_VALUE, "invalid secret value for '$key': $reason"))
+            daemon.skills.SecretSymlinkError { path } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_SECRET_SYMLINK, "secrets path must not be a symlink: $path"))
+            std.sys.IoError { path, .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_IO, "filesystem error ($path)"))
+            std.Malformed { .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_ENCODING, "invalid UTF-8 in secrets/connectors file"))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_CONNECTORS_REMOVE {
+        let params = std.json.decode<daemon.skills.ConnectorNameParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid connectors.remove params JSON")))
+        }
+        return .Some(try {
+            let res = daemon.skills.remove_connector(mut db, params.bot_id, params.name)?
+            plain_result(protocol.RpcResponse.success(req.id, std.json.encode(res)))
+        } catch {
+            daemon.bots.BotNotFoundError { bot_id } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_BOT_NOT_FOUND, "bot not found: $bot_id"))
+            daemon.skills.InvalidConnectorInputError { reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_CONNECTOR_INPUT, reason))
+            std.sys.IoError { path, .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_IO, "filesystem error ($path)"))
+            std.Malformed { .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_ENCODING, "invalid UTF-8 in connectors file"))
+            err => fail err
+        })
+    }
+    if req.method == protocol.METHOD_SECRETS_SET {
+        let params = std.json.decode<daemon.skills.SetSecretParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid secrets.set params JSON")))
+        }
+        return .Some(try {
+            daemon.skills.set_secret(paths, params.key, params.value)?
+            let res = daemon.skills.SetSecretResult { key: params.key.clone(), stored: true }
+            plain_result(protocol.RpcResponse.success(req.id, std.json.encode(res)))
+        } catch {
+            daemon.skills.InvalidSecretKeyError { key, reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_SECRET_KEY, "invalid secret key '$key': $reason"))
+            daemon.skills.InvalidSecretValueError { key, reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_SECRET_VALUE, "invalid secret value for '$key': $reason"))
+            daemon.skills.SecretSymlinkError { path } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_SECRET_SYMLINK, "secrets path must not be a symlink: $path"))
+            std.sys.IoError { path, .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_IO, "filesystem error ($path)"))
+            std.Malformed { .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_ENCODING, "invalid UTF-8 in secrets file"))
+        })
+    }
+    if req.method == protocol.METHOD_SECRETS_DELETE {
+        let params = std.json.decode<daemon.skills.DeleteSecretParams>(req.params_json) catch {
+            std.json.Bad { .. } => return .Some(plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_FRAME, "invalid secrets.delete params JSON")))
+        }
+        return .Some(try {
+            let deleted = daemon.skills.delete_secret(paths, params.key)?
+            let res = daemon.skills.DeleteSecretResult { key: params.key.clone(), deleted }
+            plain_result(protocol.RpcResponse.success(req.id, std.json.encode(res)))
+        } catch {
+            daemon.skills.InvalidSecretKeyError { key, reason } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_SECRET_KEY, "invalid secret key '$key': $reason"))
+            daemon.skills.SecretSymlinkError { path } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_SECRET_SYMLINK, "secrets path must not be a symlink: $path"))
+            std.sys.IoError { path, .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_IO, "filesystem error ($path)"))
+            std.Malformed { .. } =>
+                plain_result(protocol.RpcResponse.failure(req.id, protocol.ERR_INVALID_ENCODING, "invalid UTF-8 in secrets file"))
+        })
+    }
+    .None
+}
+
+fn is_decision_allow(decision_json: str) -> bool {
+    let parsed = std.json.decode<DecisionWire>(decision_json) catch {
+        std.json.Bad { .. } => return false
+    }
+    parsed.decision == "allow"
+}
+
+fn extract_json_str(raw: str, key: str) -> Option<str> {
+    let doc = std.json.decode<std.json.Value>(raw) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let .Object { keys, values } = doc else { return .None }
+    for i in 0..keys.len() {
+        if keys.get(i) == key {
+            if values.get(i) is .Str { value } {
+                return .Some(value.clone())
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+fn extract_json_u64(raw: str, key: str) -> Option<u64> {
+    let doc = std.json.decode<std.json.Value>(raw) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let .Object { keys, values } = doc else { return .None }
+    for i in 0..keys.len() {
+        if keys.get(i) == key {
+            if values.get(i).as_u64() is .Some(n) && n > 0 {
+                return .Some(n)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+fn handle_bot_message(
+    mut db: bsqlite.Database,
+    req_id: str,
+    params: daemon.bots.BotMessageParams,
+    now: str,
+) -> DispatchResult needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let type_err: Option<str> = try {
+        daemon.bots.validate_bot_message_type(params.message_type)?
+        .None
+    } catch {
+        daemon.bots.InvalidBotInputError { reason } => .Some(reason)
+    }
+    if type_err is .Some(msg) {
+        return plain_result(protocol.RpcResponse.failure(req_id, protocol.ERR_INVALID_BOT_INPUT, msg))
+    }
+    if params.text.trim().is_empty() {
+        return plain_result(protocol.RpcResponse.failure(req_id, protocol.ERR_INVALID_BOT_INPUT, "message text must not be empty"))
+    }
+    let from_bot = try {
+        daemon.bots.resolve_bot(mut db, params.from_bot_id)?
+    } catch {
+        daemon.bots.BotNotFoundError { bot_id } => {
+            return plain_result(protocol.RpcResponse.failure(req_id, protocol.ERR_BOT_NOT_FOUND, "sender bot not found: $bot_id"))
+        }
+        err => fail err
+    }
+    let to_bot = try {
+        daemon.bots.resolve_bot(mut db, params.to_bot_id)?
+    } catch {
+        daemon.bots.BotNotFoundError { bot_id } => {
+            return plain_result(protocol.RpcResponse.failure(req_id, protocol.ERR_BOT_NOT_FOUND, "target bot not found: $bot_id"))
+        }
+        err => fail err
+    }
+    let sender_chat_id = match params.chat_id {
+        .Some(cid) if !cid.trim().is_empty() => {
+            let trimmed = cid.trim()
+            let chat = try {
+                daemon.chats.get_chat(mut db, trimmed)?
+            } catch {
+                daemon.chats.ChatNotFoundError { chat_id } => {
+                    return plain_result(protocol.RpcResponse.failure(req_id, protocol.ERR_CHAT_NOT_FOUND, "sender chat not found: $chat_id"))
+                }
+                err => fail err
+            }
+            if chat.bot_id != from_bot.bot_id {
+                return plain_result(protocol.RpcResponse.failure(req_id, protocol.ERR_INVALID_BOT_INPUT, "chat_id '$trimmed' does not belong to sender bot '${from_bot.bot_id}'"))
+            }
+            trimmed
+        }
+        _ => try {
+            daemon.bots.home_chat_id(mut db, from_bot.bot_id)?
+        } catch {
+            daemon.bots.BotNotFoundError { bot_id } => {
+                return plain_result(protocol.RpcResponse.failure(req_id, protocol.ERR_BOT_NOT_FOUND, "sender Home Chat not found: $bot_id"))
+            }
+            err => fail err
+        }
+    }
+    let message = protocol.BotMessageApprovalDto {
+        message_id: daemon.bots.new_id("bmsg"),
+        from_bot_id: from_bot.bot_id.clone(),
+        from_bot_name: from_bot.name.clone(),
+        to_bot_id: to_bot.bot_id.clone(),
+        to_bot_name: to_bot.name.clone(),
+        message_type: params.message_type.clone(),
+        text: params.text.clone(),
+        ticket_id: match params.ticket_id {
+            .Some(tid) if !tid.is_empty() => .Some(tid.clone())
+            _ => .None
+        },
+        sender_chat_id,
+        reason: "Ask bot requesting action from Full bot",
+    }
+    // An `ask` bot must not get through a `full` one what it would need approval to do itself. `status`
+    // only leaves a notice no engine reads, so it asks nothing of the target.
+    let escalates = from_bot.permission != "full" && to_bot.permission == "full" && daemon.bots.bot_message_wakes_target(params.message_type)
+    if escalates {
+        return request_bot_message_approval(mut db, req_id, message, now)?
+    }
+    deliver_bot_message(mut db, req_id, message, to_bot, now)?
+}
+
+fn request_bot_message_approval(
+    mut db: bsqlite.Database,
+    req_id: str,
+    message: protocol.BotMessageApprovalDto,
+    now: str,
+) -> DispatchResult needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+    defer daemon.storage.rollback_quiet(mut db)
+    if pending_bot_message(mut db, message)? is .Some(waiting) {
+        return needs_approval_result(req_id, waiting, [])
+    }
+    let created = try {
+        daemon.approvals.request_approval_in_tx(mut db, daemon.approvals.CreateApprovalParams {
+            bot_id: message.from_bot_id.clone(),
+            chat_id: message.sender_chat_id.clone(),
+            ticket_id: .None,
+            worker_id: .None,
+            kind: protocol.APPROVAL_KIND_BOT_MESSAGE,
+            payload_json: std.json.encode(message),
+        }, now)?
+    } catch {
+        daemon.approvals.ApprovalAlreadyExistsError { approval_id } => {
+            return plain_result(protocol.RpcResponse.failure(req_id, protocol.ERR_DATABASE, "approval already exists: $approval_id"))
+        }
+        err => fail err
+    }
+    let appended = try {
+        daemon.chats.append_block_in_tx(mut db, daemon.chats.NewBlock {
+            chat_id: message.sender_chat_id.clone(),
+            block_id: daemon.bots.new_id("blk"),
+            kind: "Approval",
+            payload_json: std.json.encode(created.approval),
+            created_at: now.clone(),
+        })?
+    } catch {
+        daemon.chats.InvalidChatInputError { reason } => {
+            return plain_result(protocol.RpcResponse.failure(req_id, protocol.ERR_INVALID_CHAT_INPUT, reason))
+        }
+        err => fail err
+    }
+    let _ = db.exec("COMMIT;")?
+    needs_approval_result(req_id, created.approval, [created.event.clone(), appended.event.clone()])
+}
+
+/// The card already waiting for this exact message, so a retry does not stack another one.
+fn pending_bot_message(
+    mut db: bsqlite.Database,
+    message: protocol.BotMessageApprovalDto,
+) -> Option<daemon.approvals.Approval> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let pending = daemon.approvals.list_approvals(mut db, daemon.approvals.ListApprovalsParams {
+        status: .Some("pending"),
+        bot_id: .Some(message.from_bot_id.clone()),
+    })?
+    for approval in pending {
+        if approval.kind != protocol.APPROVAL_KIND_BOT_MESSAGE {
+            continue
+        }
+        let waiting: Option<protocol.BotMessageApprovalDto> = try {
+            .Some(std.json.decode<protocol.BotMessageApprovalDto>(approval.payload_json)?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        if waiting is .Some(other)
+            && other.to_bot_id == message.to_bot_id
+            && other.message_type == message.message_type
+            && other.text == message.text
+        {
+            return .Some(approval.clone())
+        }
+    }
+    .None
+}
+
+fn needs_approval_result(
+    req_id: str,
+    approval: daemon.approvals.Approval,
+    broadcasts: Vec<protocol.EventEnvelope>,
+) -> DispatchResult {
+    let body = "{\"status\":\"needs_approval\",\"approval_id\":${std.json.encode(approval.approval_id)},\"approval\":${std.json.encode(approval)}}"
+    DispatchResult {
+        response: protocol.RpcResponse.success(req_id, body),
+        followups: [],
+        broadcasts: broadcasts.clone(),
+        action: .None,
+        should_stop: false,
+    }
+}
+
+/// The owner's answer to a `bot_message` approval: `allow` delivers the reviewed message, anything else
+/// leaves a notice in the sender's chat. A delivery that fails is reported there too.
+fn settle_bot_message(
+    mut db: bsqlite.Database,
+    req_id: str,
+    approval: daemon.approvals.Approval,
+    decision_json: str,
+    now: str,
+) -> DispatchResult needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let decoded: Option<protocol.BotMessageApprovalDto> = try {
+        .Some(std.json.decode<protocol.BotMessageApprovalDto>(approval.payload_json)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let failure = "Message not sent: invalid approval payload"
+    if decoded is .Some(message) {
+        if !is_decision_allow(decision_json) {
+            failure = "Message to ${message.to_bot_name} was denied; nothing was sent."
+        } else {
+            let target: Option<daemon.bots.Bot> = try {
+                .Some(daemon.bots.get_bot(mut db, message.to_bot_id)?)
+            } catch {
+                daemon.bots.BotNotFoundError { .. } => .None
+                err => fail err
+            }
+            if target is .Some(to_bot) {
+                let delivered = deliver_bot_message(mut db, req_id, message, to_bot, now)?
+                if delivered.response.ok {
+                    return delivered
+                }
+                failure = "Message to ${message.to_bot_name} was not sent: ${delivered.response.error_message ?? "delivery failed"}"
+            } else {
+                failure = "Message to ${message.to_bot_name} was not sent: that bot no longer exists."
+            }
+        }
+    }
+    let notice: Option<daemon.chats.BlockAppended> = try {
+        .Some(daemon.chats.append_block(mut db, daemon.chats.NewBlock {
+            chat_id: approval.chat_id.clone(),
+            block_id: daemon.bots.new_id("blk"),
+            kind: "SystemNotice",
+            payload_json: "{\"text\":${std.json.encode(failure)},\"approval_id\":${std.json.encode(approval.approval_id)}}",
+            created_at: now.clone(),
+        })?)
+    } catch {
+        daemon.chats.ChatNotFoundError { .. } | daemon.chats.InvalidChatInputError { .. } => .None
+        err => fail err
+    }
+    let broadcasts: Vec<protocol.EventEnvelope> = []
+    if notice is .Some(appended) {
+        broadcasts.push(appended.event)
+    }
+    DispatchResult {
+        response: protocol.RpcResponse.success(req_id, "{}"),
+        followups: [],
+        broadcasts,
+        action: .None,
+        should_stop: false,
+    }
+}
+
+/// The durable delivery that wakes a `bot_message` target; its id makes enqueueing it twice harmless.
+fn bot_message_delivery(message: protocol.BotMessageApprovalDto, to_bot_id: str, target_chat_id: str) -> OutboundMessage {
+    OutboundMessage {
+        chat_id: target_chat_id.clone(),
+        bot_id: to_bot_id.clone(),
+        message_id: message.message_id.clone(),
+        text: "[${message.message_type} from ${message.from_bot_name}] ${message.text}",
+        delivery_id: chat_delivery_id(target_chat_id, message.message_id),
+    }
+}
+
+/// Queues an allowed `bot_message` inside the transaction that answers its approval, so a crash before it
+/// is settled cannot lose it. `deliver_bot_message` enqueues the same delivery again, which is ignored.
+fn enqueue_approved_bot_message(
+    mut db: bsqlite.Database,
+    approval: daemon.approvals.Approval,
+    decision_json: str,
+    now: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !is_decision_allow(decision_json) {
+        return
+    }
+    let message = try {
+        std.json.decode<protocol.BotMessageApprovalDto>(approval.payload_json)?
+    } catch {
+        std.json.Bad { .. } => return
+    }
+    if !daemon.bots.bot_message_wakes_target(message.message_type) {
+        return
+    }
+    // The same checks that would refuse the delivery when it is settled.
+    let target_chat_id = try {
+        let _ = daemon.chats.get_chat(mut db, message.sender_chat_id)?
+        daemon.bots.home_chat_id(mut db, message.to_bot_id)?
+    } catch {
+        daemon.chats.ChatNotFoundError { .. } => return
+        daemon.bots.BotNotFoundError { .. } => return
+        err => fail err
+    }
+    enqueue_chat_delivery(mut db, bot_message_delivery(message, message.to_bot_id, target_chat_id), "", now)?
+}
+
+fn deliver_bot_message(
+    mut db: bsqlite.Database,
+    req_id: str,
+    message: protocol.BotMessageApprovalDto,
+    to_bot: daemon.bots.Bot,
+    now: str,
+) -> DispatchResult needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sender_chat_id = message.sender_chat_id.clone()
+    let target_chat_id = try {
+        daemon.bots.home_chat_id(mut db, to_bot.bot_id)?
+    } catch {
+        daemon.bots.BotNotFoundError { bot_id } => {
+            return plain_result(protocol.RpcResponse.failure(req_id, protocol.ERR_BOT_NOT_FOUND, "target Home Chat not found: $bot_id"))
+        }
+        err => fail err
+    }
+    let msg_id = message.message_id.clone()
+    let wakes = daemon.bots.bot_message_wakes_target(message.message_type) && !to_bot.paused
+    let is_handoff_or_question = daemon.bots.bot_message_wakes_target(message.message_type)
+    let tkt_json = match message.ticket_id {
+        .Some(tid) => std.json.encode(tid)
+        .None => "null"
+    }
+    let payload = "{\"message_id\":${std.json.encode(msg_id)},\"from_bot_id\":${std.json.encode(message.from_bot_id)},\"from_bot_name\":${std.json.encode(message.from_bot_name)},\"to_bot_id\":${std.json.encode(to_bot.bot_id)},\"to_bot_name\":${std.json.encode(to_bot.name)},\"message_type\":${std.json.encode(message.message_type)},\"text\":${std.json.encode(message.text)},\"ticket_id\":$tkt_json}"
+    let broadcasts: Vec<protocol.EventEnvelope> = []
+
+    if is_handoff_or_question {
+        let sender_appended = try {
+            daemon.chats.append_block(mut db, daemon.chats.NewBlock {
+                chat_id: sender_chat_id.clone(),
+                block_id: "$msg_id-sender",
+                kind: "HelperReply",
+                payload_json: payload.clone(),
+                created_at: now.clone(),
+            })?
+        } catch {
+            daemon.chats.ChatNotFoundError { chat_id } => {
+                return plain_result(protocol.RpcResponse.failure(req_id, protocol.ERR_CHAT_NOT_FOUND, "sender chat not found: $chat_id"))
+            }
+            daemon.chats.InvalidChatInputError { reason } => {
+                return plain_result(protocol.RpcResponse.failure(req_id, protocol.ERR_INVALID_CHAT_INPUT, reason))
+            }
+            err => fail err
+        }
+        broadcasts.push(sender_appended.event)
+        let target_appended = try {
+            daemon.chats.append_block(mut db, daemon.chats.NewBlock {
+                chat_id: target_chat_id.clone(),
+                block_id: "$msg_id-target",
+                kind: "HelperReply",
+                payload_json: payload.clone(),
+                created_at: now.clone(),
+            })?
+        } catch {
+            daemon.chats.ChatNotFoundError { chat_id } => {
+                return plain_result(protocol.RpcResponse.failure(req_id, protocol.ERR_CHAT_NOT_FOUND, "target chat not found: $chat_id"))
+            }
+            daemon.chats.InvalidChatInputError { reason } => {
+                return plain_result(protocol.RpcResponse.failure(req_id, protocol.ERR_INVALID_CHAT_INPUT, reason))
+            }
+            err => fail err
+        }
+        broadcasts.push(target_appended.event)
+        // Stored before any send, so a busy, paused or restarted target still gets it.
+        let delivery = bot_message_delivery(message, to_bot.bot_id, target_chat_id)
+        let wake_text = delivery.text.clone()
+        enqueue_chat_delivery(mut db, delivery, "", now)?
+        let body = "{\"message_id\":${std.json.encode(msg_id)},\"from_bot_id\":${std.json.encode(message.from_bot_id)},\"to_bot_id\":${std.json.encode(to_bot.bot_id)},\"message_type\":${std.json.encode(message.message_type)},\"text\":${std.json.encode(message.text)},\"sender_chat_id\":${std.json.encode(sender_chat_id)},\"target_chat_id\":${std.json.encode(target_chat_id)},\"woke_target\":$wakes}"
+        let action = if wakes {
+            EngineAction.SendMessage {
+                chat_id: target_chat_id,
+                bot_id: to_bot.bot_id.clone(),
+                message_id: msg_id,
+                text: wake_text,
+            }
+        } else {
+            EngineAction.None
+        }
+        DispatchResult {
+            response: protocol.RpcResponse.success(req_id, body),
+            followups: [],
+            broadcasts,
+            action,
+            should_stop: false,
+        }
+    } else {
+        let target_appended = try {
+            daemon.chats.append_block(mut db, daemon.chats.NewBlock {
+                chat_id: target_chat_id.clone(),
+                block_id: "$msg_id-status",
+                kind: "SystemNotice",
+                payload_json: payload,
+                created_at: now.clone(),
+            })?
+        } catch {
+            daemon.chats.ChatNotFoundError { chat_id } => {
+                return plain_result(protocol.RpcResponse.failure(req_id, protocol.ERR_CHAT_NOT_FOUND, "target chat not found: $chat_id"))
+            }
+            daemon.chats.InvalidChatInputError { reason } => {
+                return plain_result(protocol.RpcResponse.failure(req_id, protocol.ERR_INVALID_CHAT_INPUT, reason))
+            }
+            err => fail err
+        }
+        broadcasts.push(target_appended.event)
+        let body = "{\"message_id\":${std.json.encode(msg_id)},\"from_bot_id\":${std.json.encode(message.from_bot_id)},\"to_bot_id\":${std.json.encode(to_bot.bot_id)},\"message_type\":\"status\",\"text\":${std.json.encode(message.text)},\"sender_chat_id\":${std.json.encode(sender_chat_id)},\"target_chat_id\":${std.json.encode(target_chat_id)},\"woke_target\":false}"
+        DispatchResult {
+            response: protocol.RpcResponse.success(req_id, body),
+            followups: [],
+            broadcasts,
+            action: .None,
+            should_stop: false,
+        }
+    }
+}
+
+fn attach_delivery_status(result_json: str, outcome: DeliveryOutcome) -> str {
+    let trimmed = result_json.trim_end()
+    if !trimmed.ends_with("}") {
+        return result_json.clone()
+    }
+    let open = trimmed[0..trimmed.len() - 1].trim_end()
+    let comma = if open.ends_with("{") { "" } else { "," }
+    if outcome.delivered {
+        "$open$comma\"delivered\":true}"
+    } else {
+        "$open$comma\"delivered\":false,\"delivery_warning\":${std.json.encode(outcome.warning)}}"
+    }
+}
+
+fn attach_merge_error(result_json: str, merge_error: str) -> str {
+    let trimmed = result_json.trim_end()
+    if !trimmed.ends_with("}") {
+        return result_json.clone()
+    }
+    let open = trimmed[0..trimmed.len() - 1].trim_end()
+    let comma = if open.ends_with("{") { "" } else { "," }
+    "$open$comma\"delivered\":false,\"merge_error\":${std.json.encode(merge_error)}}"
+}
+
+fn attach_launch_error(result_json: str, launch_error: str) -> str {
+    let trimmed = result_json.trim_end()
+    if !trimmed.ends_with("}") {
+        return result_json.clone()
+    }
+    let open = trimmed[0..trimmed.len() - 1].trim_end()
+    let comma = if open.ends_with("{") { "" } else { "," }
+    "$open$comma\"delivered\":false,\"launch_error\":${std.json.encode(launch_error)}}"
+}
+
+@derive(std.Json)
+struct OutboundMessage {
+    chat_id: str
+    bot_id: str
+    message_id: str
+    text: str
+    delivery_id: str = ""
+}
+
+/// Why an engine did not take a message that has no pending delivery to retry it from.
+fn engine_send_failure(outcome: EngineSendOutcome) -> Option<str> {
+    match outcome {
+        .Accepted | .QueuedInMemory => .None
+        .DeferredPaused => .Some("the bot is paused")
+        .RetryableError { reason } => .Some(reason.clone())
+        .PermanentError { reason } => .Some(reason.clone())
+        .Uncertain { reason } => .Some(reason.clone())
+    }
+}
+
+fn execute_engine_action(
+    mut state: ServerState,
+    mut children: Vec<daemon.engines.ChildProcess>,
+    mut db: bsqlite.Database,
+    mut poll: std.sys.Poller,
+    action: EngineAction,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { bsqlite.Error } {
+    match action {
+        .None => {}
+        .SendMessage { chat_id, bot_id, message_id, text } => {
+            // A bot message was stored when it was accepted; this send settles that delivery.
+            let stored_id = chat_delivery_id(chat_id, message_id)
+            let (delivery_id, attempts) = match daemon.storage.get_pending_delivery(mut db, stored_id)? {
+                .Some(d) if d.status == "pending" => (stored_id.clone(), d.attempts)
+                _ => ("", 0u64)
+            }
+            let outcome = start_or_send_engine(mut state, mut children, mut db, mut poll, OutboundMessage {
+                chat_id: chat_id.clone(),
+                bot_id: bot_id.clone(),
+                message_id: message_id.clone(),
+                text: text.clone(),
+                delivery_id: delivery_id.clone(),
+            })?
+            if !delivery_id.is_empty() {
+                apply_delivery_outcome(mut state, mut db, delivery_id, attempts, std.sys.Clock.wall(), outcome)?
+            } else if engine_send_failure(outcome) is .Some(reason) {
+                // The chat notice comes from the send itself; this records which message was lost.
+                daemon.storage.append_log(state.paths, "message=$message_id chat=$chat_id not delivered to engine: $reason")
+            }
+        }
+        .DeliverDecision { approval_id, chat_id, decision_json } => {
+            let outcome = deliver_decision_to_engine(mut state, mut children, mut db, mut poll, approval_id, decision_json)?
+            if !outcome.delivered && !outcome.warning.is_empty() {
+                emit_system_notice(mut state, mut db, chat_id, outcome.warning)?
+            }
+        }
+        .Interrupt { chat_id } => {
+            if state.engines.get_view(chat_id) is .Some(eng) && eng.turn_active {
+                let _ = try {
+                    daemon.storage.append_bot_turn_note(mut db, daemon.storage.BotTurnNote {
+                        note_id: daemon.bots.new_id("note"),
+                        bot_id: eng.bot_id.clone(),
+                        chat_id: chat_id.clone(),
+                        kind: "owner_stop",
+                        body: "[System note: the owner stopped your previous turn early.]",
+                        created_at: daemon.storage.now_rfc3339(),
+                    })?
+                    true
+                } catch {
+                    bsqlite.Error.Constraint | bsqlite.Error.Busy | bsqlite.Error.Io => false
+                    e => fail e
+                }
+            }
+            interrupt_engine(mut state, mut children, chat_id)
+        }
+        .LaunchWorker { worker } => {
+            start_or_send_worker_engine(mut state, mut children, mut db, mut poll, worker, "")?
+        }
+        .SendWorker { worker, message } => {
+            start_or_send_worker_engine(mut state, mut children, mut db, mut poll, worker, message)?
+        }
+        .StopWorker { worker, pending_kill, batch_completed, summary_json, batch_completion } => {
+            stop_live_worker_engine(mut state, mut children, mut db, mut poll, worker.worker_id)
+            if pending_kill is .Some(identity) {
+                state.pending_kills.push(PendingKill {
+                    identity: identity.clone(),
+                    deadline_ns: std.sys.Clock.now() + daemon.workers.KILL_GRACE_NS,
+                })
+            }
+            if !worker.chat_id.is_empty() {
+                let stop_note = "[System note: The owner manually stopped worker '${worker.title}' (${worker.worker_id}). Do not spawn a replacement unless asked.]"
+                let _ = try {
+                    daemon.storage.append_bot_turn_note(mut db, daemon.storage.BotTurnNote {
+                        note_id: daemon.bots.new_id("note"),
+                        bot_id: worker.bot_id.clone(),
+                        chat_id: worker.chat_id.clone(),
+                        kind: "owner_worker_stop",
+                        body: stop_note,
+                        created_at: daemon.storage.now_rfc3339(),
+                    })?
+                    true
+                } catch {
+                    bsqlite.Error.Constraint | bsqlite.Error.Busy | bsqlite.Error.Io => false
+                    e => fail e
+                }
+            }
+            let _ = batch_completed
+            let _ = summary_json
+            if batch_completion is .Some(bc) {
+                deliver_batch_completion_now(mut state, mut children, mut db, mut poll, bc)?
+            }
+        }
+        .StopWorkers { worker_ids, pending_kills } => {
+            for wid in worker_ids {
+                stop_live_worker_engine(mut state, mut children, mut db, mut poll, wid)
+            }
+            let deadline_ns = std.sys.Clock.now() + daemon.workers.KILL_GRACE_NS
+            for identity in pending_kills {
+                state.pending_kills.push(PendingKill {
+                    identity: identity.clone(),
+                    deadline_ns,
+                })
+            }
+        }
+        .EvictChatsAndWorkers { chat_ids, worker_ids, pending_kills } => {
+            for cid in chat_ids {
+                evict_engine_quiet(mut state, mut children, mut db, mut poll, cid, "entity_deleted")
+            }
+            for wid in worker_ids {
+                stop_live_worker_engine(mut state, mut children, mut db, mut poll, wid)
+            }
+            let deadline_ns = std.sys.Clock.now() + daemon.workers.KILL_GRACE_NS
+            for identity in pending_kills {
+                state.pending_kills.push(PendingKill {
+                    identity: identity.clone(),
+                    deadline_ns,
+                })
+            }
+        }
+        .EvictChatAndReassignWorkers { chat_id, to_chat_id } => {
+            evict_engine_quiet(mut state, mut children, mut db, mut poll, chat_id, "entity_deleted")
+            let keys: Vec<str> = [k.clone() for k in state.engines.keys_view()]
+            for k in keys {
+                let matches = match state.engines.get_view(k) {
+                    .Some(eng) => eng.worker_id.is_some() && eng.chat_id == chat_id
+                    .None => false
+                }
+                if matches {
+                    if state.engines.remove(k) is .Some(mut_eng) {
+                        mut_eng.chat_id = to_chat_id.clone()
+                        state.engines.insert(k.clone(), mut_eng)
+                    }
+                }
+            }
+        }
+        .ReassignTicketEngines { ticket_id, to_bot_id, to_chat_id } => {
+            let keys: Vec<str> = [k.clone() for k in state.engines.keys_view()]
+            for k in keys {
+                let matches = match state.engines.get_view(k) {
+                    .Some(eng) => eng.ticket_id == ticket_id
+                    .None => false
+                }
+                if matches {
+                    if state.engines.remove(k) is .Some(mut_eng) {
+                        mut_eng.bot_id = to_bot_id.clone()
+                        mut_eng.chat_id = to_chat_id.clone()
+                        state.engines.insert(k.clone(), mut_eng)
+                    }
+                }
+            }
+        }
+        .BotPermissionUpdated { bot_id, permission } => {
+            handle_bot_permission_updated(mut state, mut children, mut db, mut poll, bot_id, permission)
+        }
+    }
+}

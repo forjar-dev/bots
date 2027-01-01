@@ -1,0 +1,159 @@
+/// Bot Settings → Memory: `Automatic review` and `Review proposals`. No seventh settings tab.
+namespace desktop.views
+
+const MAX_VISIBLE_PROPOSALS: u64 = 20u64
+const PROPOSAL_DIFF_H: f32 = 240.0
+
+fn review_button_label(s: desktop.state.AppState, bot_id: str, kind: str, idle: str) -> str {
+    if s.knowledge_review_in_flight(bot_id, kind) { "Running…" } else { idle.clone() }
+}
+
+fn draw_memory_review_sections(
+    s: desktop.state.AppState,
+    bot: desktop.state.BotItem,
+    p: desktop.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    draw_automatic_review_card(s, bot, p, mut v)
+    draw_review_proposals_card(s, bot.bot_id, p, mut v)
+}
+
+fn draw_automatic_review_card(
+    s: desktop.state.AppState,
+    bot: desktop.state.BotItem,
+    p: desktop.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.surface)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 12.0,
+        pad: ui.Insets.all(18.0),
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(13.0, ui.FACE_SEMIBOLD, 1.3),
+    })
+    let row_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(13.0, ui.FACE_MEDIUM, 1.35),
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(12.0, ui.FACE_REGULAR, 1.35),
+    })
+    let btn_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        corners: .Capsule,
+        pad: ui.Insets.xy(12.0, 5.0),
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.25),
+    })
+    let bot_id = bot.bot_id
+    v.col("bs_review_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+        v.text("bs_review_t", "Automatic review", title_st)
+        v.row("bs_review_nightly_r", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            v.text("bs_review_nightly_l", "Automatic memory review (Reflect + Meditate)", row_st)
+            v.spacer("bs_review_nightly_sp", .Fill, .Fixed { pt: 1.0 })
+            draw_toggle_btn(mut v, "bs_review_nightly_sw", bot.nightly_memory_review, p, .ToggleBotNightlyReview { bot_id: bot_id.clone() })
+        }
+        v.text("bs_review_note", "Reflects when a ticket closes and meditates nightly. Full bots may apply MEMORY.md updates on their own.", sub_st)
+        v.text("bs_review_gate", "Ask bots and Ruminate (SKILL.md) always need your approval.", sub_st)
+        v.row("bs_review_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.button_styled("bs_review_reflect", review_button_label(s, bot_id, "reflect", "Reflect now"), btn_st, .RunKnowledgeReview { bot_id: bot_id.clone(), kind: "reflect" })
+            v.button_styled("bs_review_meditate", review_button_label(s, bot_id, "meditate", "Meditate now"), btn_st, .RunKnowledgeReview { bot_id: bot_id.clone(), kind: "meditate" })
+            v.button_styled("bs_review_ruminate", review_button_label(s, bot_id, "ruminate", "Ruminate playbooks"), btn_st, .RunKnowledgeReview { bot_id: bot_id.clone(), kind: "ruminate" })
+        }
+        if s.knowledge.feedback is .Some(feedback) {
+            if feedback.bot_id == bot_id {
+                let feedback_st = v.style(ui.Style {
+                    color: .Some(desktop.theme.color_of(if feedback.is_error { p.failed_text } else { p.text_2 })),
+                    font: ui_font(12.0, ui.FACE_MEDIUM, 1.35),
+                })
+                v.text("bs_review_feedback", desktop.text.visible(feedback.text).text.clone(), feedback_st)
+            }
+        }
+    }
+}
+
+fn draw_review_proposals_card(
+    s: desktop.state.AppState,
+    bot_id: str,
+    p: desktop.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.surface)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 12.0,
+        clip_children: true,
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(13.0, ui.FACE_SEMIBOLD, 1.3),
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(12.0, ui.FACE_REGULAR, 1.35),
+    })
+    let link_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.transparent)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(8.0, 4.0),
+        color: .Some(desktop.theme.color_of(p.markdown_link)),
+        font: ui_font(11.5, ui.FACE_MEDIUM, 1.2),
+    })
+    let btn_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        corners: .Capsule,
+        pad: ui.Insets.xy(12.0, 5.0),
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.25),
+    })
+    let sep_st = sep_st(mut v, p)
+    let changes = s.knowledge_changes_for_bot(bot_id)
+    v.col("bs_proposals_card", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: card_st }) { mut v =>
+        v.row("bs_proposals_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: ui.Insets.all(18.0) }) { mut v =>
+            v.text("bs_proposals_t", "Review proposals", title_st)
+        }
+        if changes.is_empty() {
+            v.row("bs_proposals_empty", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(18.0, 12.0) }) { mut v =>
+                v.text("bs_proposals_empty_l", "No proposals yet.", sub_st)
+            }
+        }
+        let shown = std.num.min(changes.len(), MAX_VISIBLE_PROPOSALS)
+        for i in 0..shown {
+            let change = changes[i]
+            let key = "bs_kc_${change.change_id}"
+            let expanded = s.knowledge.expanded_change_ids.contains(change.change_id)
+            let info = desktop.state.knowledge_diff_info_of(change)
+            let diff_h: ui.Sizing = if desktop.state.estimate_payload_height(info.diff) > PROPOSAL_DIFF_H { .Fixed { pt: PROPOSAL_DIFF_H } } else { .Hug }
+            v.rect("${key}_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+            v.col("${key}_item", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets.xy(18.0, 12.0) }) { mut v =>
+                draw_knowledge_diff_card(mut v, key, KnowledgeDiffCardProps {
+                    info,
+                    status: change.status.clone(),
+                    show_diff: expanded,
+                    diff_height: diff_h,
+                }, p)
+                v.row("${key}_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.button_styled("${key}_toggle", if expanded { "Hide diff" } else { "Show diff" }, link_st, .ToggleKnowledgeChange { change_id: change.change_id.clone() })
+                    v.spacer("${key}_sp", .Fill, .Fixed { pt: 1.0 })
+                    if change.status == "applied" {
+                        let label = if s.knowledge.reverts_in_flight.contains(change.change_id) { "Reverting…" } else { "Revert" }
+                        v.button_styled("${key}_revert", label, btn_st, .RevertKnowledgeChange { change_id: change.change_id.clone() })
+                    }
+                }
+            }
+        }
+    }
+}

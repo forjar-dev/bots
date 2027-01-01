@@ -1,0 +1,824 @@
+namespace desktop.state
+
+pub fn AppState.apply_chat_blocks(
+    mut s: AppState,
+    machine_id: str,
+    chat_id: str,
+    blocks: Vec<protocol.BlockDto>,
+    now_ns: u64,
+) {
+    let (had_prev, prev_sticky, prev_off, prev_view_h): (bool, bool, i64, f32) = match s.chat.windows.get_view_str(chat_id) {
+        .Some(prev) => (true, prev.sticky_bottom, if prev.vlist_ready { prev.vlist.offset() } else { 0i64 }, prev.view_height)
+        .None => (false, true, 0i64, 600.0)
+    }
+    let min_seq: u64 = 0u64
+    for blk in blocks {
+        if blk.seq > 0u64 && (min_seq == 0u64 || blk.seq < min_seq) {
+            min_seq = blk.seq
+        }
+    }
+    let win = ChatBlockWindow.new()
+    s.chat.windows.insert(chat_id.clone(), move win)
+    for blk in blocks {
+        append_block_dto_for_machine_at(mut s, machine_id, chat_id, blk, now_ns)
+    }
+    if had_prev {
+        if s.chat.windows.index_of_opt(chat_id) is .Some(idx) {
+            s.chat.windows.with_value_mut(idx) { mut w =>
+                w.sticky_bottom = prev_sticky
+                w.view_height = prev_view_h
+            }
+        }
+    }
+    s.ensure_chat_window_vlist(chat_id)
+    if had_prev && !prev_sticky {
+        if s.chat.windows.index_of_opt(chat_id) is .Some(idx) {
+            s.chat.windows.with_value_mut(idx) { mut w =>
+                let _ = w.vlist.scroll_to(prev_off)
+            }
+        }
+    }
+    if s.chat.active_chat_id == .Some(chat_id.clone()) {
+        s.chat.oldest_seq = min_seq
+        s.chat.has_more_older = blocks.len() >= 500u64
+        if prev_sticky {
+            s.chat.unseen_count = 0u64
+        }
+    }
+    s.chat.load_state = .Ready
+    s.sync_chat_message_count()
+    s.chat.rev += 1
+}
+
+/// Prepends an older page of blocks returned by `chat.blocks` (`before_seq > 0`), deduplicating by `block_id`.
+pub fn AppState.apply_chat_blocks_older(
+    mut s: AppState,
+    machine_id: str,
+    chat_id: str,
+    blocks: Vec<protocol.BlockDto>,
+    now_ns: u64,
+) {
+    if blocks.is_empty() {
+        if s.chat.active_chat_id == .Some(chat_id.clone()) {
+            s.chat.has_more_older = false
+            s.chat.rev += 1u64
+        }
+        return
+    }
+    let min_seq: u64 = 0u64
+    for blk in blocks {
+        if blk.seq > 0u64 && (min_seq == 0u64 || blk.seq < min_seq) {
+            min_seq = blk.seq
+        }
+    }
+    let existing_win = s.chat.windows.take_or(chat_id.clone(), ChatBlockWindow.new())
+    let prev_blocks = move existing_win.blocks
+    let prev_sticky = existing_win.sticky_bottom
+    let prev_view_h = existing_win.view_height
+    let fresh = ChatBlockWindow.new()
+    s.chat.windows.insert(chat_id.clone(), move fresh)
+    for blk in blocks {
+        append_block_dto_for_machine_at(mut s, machine_id, chat_id, blk, now_ns)
+    }
+    let merged_win = s.chat.windows.take_or(chat_id.clone(), ChatBlockWindow.new())
+    for old in move prev_blocks {
+        let already = !old.block_id.is_empty() && (merged_win.block_index.get_view_str(old.block_id) is .Some(_))
+        if !already {
+            merged_win.push_block(move old)
+        }
+    }
+    merged_win.sticky_bottom = prev_sticky
+    merged_win.view_height = prev_view_h
+    merged_win.rebuild_display_rows()
+    merged_win.vlist_ready = false
+    s.chat.windows.insert(chat_id.clone(), move merged_win)
+    s.ensure_chat_window_vlist(chat_id)
+    if s.chat.active_chat_id == .Some(chat_id.clone()) {
+        if min_seq > 0u64 && (s.chat.oldest_seq == 0u64 || min_seq < s.chat.oldest_seq) {
+            s.chat.oldest_seq = min_seq
+        }
+        s.chat.has_more_older = blocks.len() >= 100u64
+    }
+    s.sync_chat_message_count()
+    s.chat.rev += 1u64
+}
+
+pub fn AppState.toggle_block_expanded(mut s: AppState, block_id: str) {
+    let .Some(cid) = s.chat.active_chat_id.clone() else { return }
+    let changed = false
+    if s.chat.windows.index_of_opt(cid) is .Some(idx) {
+        s.chat.windows.with_value_mut(idx) { mut w =>
+            if w.block_index.get_cloned_str(block_id) is .Some(bix) && bix < w.blocks.len() {
+                w.blocks[bix].expanded = !w.blocks[bix].expanded
+                if w.display_row_for_block(bix) is .Some(rix) && rix < w.display_rows.len() {
+                    let rk = display_row_key(w, w.display_rows[rix])
+                    let _ = w.measured_heights.remove(rk)
+                }
+                changed = true
+            }
+        }
+    }
+    if changed {
+        s.chat.rev += 1u64
+    }
+}
+
+pub fn AppState.toggle_work_cluster(mut s: AppState, cluster_id: str) {
+    if s.chat.expanded_work_clusters.contains(cluster_id) {
+        s.chat.expanded_work_clusters.retain(|id| id != cluster_id)
+    } else {
+        s.chat.expanded_work_clusters.push(cluster_id.clone())
+    }
+    if s.chat.active_chat_id is .Some(cid) {
+        if s.chat.windows.index_of_opt(cid) is .Some(idx) {
+            s.chat.windows.with_value_mut(idx) { mut w =>
+                let _ = w.measured_heights.remove(cluster_id)
+            }
+        }
+    }
+    s.chat.rev += 1u64
+}
+
+pub fn AppState.toggle_tool_group(mut s: AppState, group_id: str) {
+    if s.chat.expanded_tool_groups.contains(group_id) {
+        s.chat.expanded_tool_groups.retain(|id| id != group_id)
+    } else {
+        s.chat.expanded_tool_groups.push(group_id.clone())
+    }
+    if s.chat.active_chat_id is .Some(cid) {
+        if s.chat.windows.index_of_opt(cid) is .Some(idx) {
+            s.chat.windows.with_value_mut(idx) { mut w =>
+                // Clear cached cluster heights so the parent WorkCluster remeasures smoothly.
+                for row in w.display_rows {
+                    if row is .WorkCluster { cluster_id, .. } {
+                        if group_id.starts_with(cluster_id) {
+                            let _ = w.measured_heights.remove(cluster_id)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    s.chat.rev += 1u64
+}
+
+/// Returns total block count for `chat_id` in O(1).
+pub fn AppState.chat_block_count(s: AppState, chat_id: str) -> u64 {
+    match s.chat.windows.get_view_str(chat_id) {
+        .Some(w) => w.blocks.len()
+        .None => 0u64
+    }
+}
+
+/// Clears all per-chat block windows, caches, and active selection.
+pub fn AppState.clear_chat_blocks(mut s: AppState) {
+    s.chat.windows.clear()
+    s.chat.approval_chat_index.clear()
+    s.chat.md_cache.clear()
+    s.chat.selection.clear()
+    s.chat.message_count = 0u64
+    s.chat.streaming_chats.clear()
+    s.chat.is_streaming = false
+    s.chat.rev += 1u64
+}
+
+pub fn AppState.is_chat_streaming(s: AppState, chat_id: str) -> bool {
+    match s.chat.streaming_chats.get_view_str(chat_id) {
+        .Some(flag) => flag
+        .None => false
+    }
+}
+
+pub fn AppState.set_chat_streaming(mut s: AppState, chat_id: str, streaming: bool) {
+    if streaming {
+        s.chat.streaming_chats.insert(chat_id.clone(), true)
+    } else {
+        let _ = s.chat.streaming_chats.remove(chat_id)
+    }
+    if s.chat.active_chat_id is .None || s.chat.active_chat_id == .Some(chat_id.clone()) {
+        s.chat.is_streaming = streaming
+    }
+    if s.chat_index(chat_id) is .Some(cix) {
+        let bid = s.sidebar.chats[cix].bot_id.clone()
+        s.recompute_bot_live_status(bid)
+    }
+}
+
+/// Derives `bot.live_status` from live approvals, streaming chats, active workers, and `paused`:
+/// `.NeedsYou` > `.Working` > `.Paused` > `.Available`.
+/// Bumps `sidebar.rev` and `right_panel.rev` only when the computed status actually changes.
+pub fn AppState.seed_chat_blocks(mut s: AppState, blocks: Vec<StreamBlock>) {
+    s.clear_chat_blocks()
+    let now_ns = std.perf.now_ns()
+    for blk in blocks {
+        s.append_block_at(blk.clone(), now_ns)
+    }
+    let keys = s.chat.windows.keys()
+    for cid in keys {
+        s.ensure_chat_window_vlist(cid)
+    }
+}
+
+pub fn AppState.sync_chat_message_count(mut s: AppState) {
+    let total: u64 = 0u64
+    for w in s.chat.windows.values_view() {
+        total += w.blocks.len()
+    }
+    s.chat.message_count = total
+}
+
+pub fn AppState.ensure_chat_window_vlist(mut s: AppState, chat_id: str) {
+    if s.chat.windows.index_of_opt(chat_id) is .Some(idx) {
+        s.chat.windows.with_value_mut(idx) { mut w =>
+            w.ensure_vlist()
+        }
+    }
+}
+
+/// Warms `md_cache` strictly for the currently visible `VList` window (max ~20 display rows).
+pub fn AppState.warm_active_markdown_cache(mut s: AppState) {
+    let .Some(cid) = s.chat.active_chat_id.clone() else { return }
+    let to_parse: Vec<(str, str, u64, u64, bool)> = []
+    if s.chat.windows.get_view_str(cid) is .Some(w) {
+        if w.display_rows.is_empty() {
+            return
+        }
+        let first: u64 = 0u64
+        let end: u64 = w.display_rows.len()
+        if w.vlist_ready {
+            let shown = w.vlist.shown()
+            first = shown.first
+            end = std.num.min(shown.end, w.display_rows.len())
+        }
+        for rix in first..end {
+            let .Single { block_ix } = w.display_rows[rix] else { continue }
+            if block_ix >= w.blocks.len() {
+                continue
+            }
+            let blk = w.blocks[block_ix]
+            if blk.kind != .AssistantText {
+                continue
+            }
+            let hit = match s.chat.md_cache.get_view_str(blk.block_id) {
+                .Some(entry) => entry.text_rev == blk.text_rev && entry.text_len == blk.text.len() && entry.streaming == blk.streaming
+                .None => false
+            }
+            if !hit {
+                to_parse.push((blk.block_id.clone(), blk.text.clone(), blk.text_rev, blk.text.len(), blk.streaming))
+            }
+        }
+    }
+    if !to_parse.is_empty() && s.chat.md_cache.len() + to_parse.len() > 256u64 {
+        s.chat.md_cache.clear()
+    }
+    for item in move to_parse {
+        let (bid, text, trev, tlen, streaming) = move item
+        let source = if streaming { desktop.text.without_loose_mark(text) } else { text }
+        let doc = desktop.text.parse(source)
+        s.chat.md_cache.insert(bid, CachedMarkdown {
+            text_rev: trev,
+            text_len: tlen,
+            streaming,
+            doc: move doc,
+        })
+    }
+}
+
+/// Scrolls the active chat's persistent `ui.VList` by `dy` logical points.
+pub fn AppState.scroll_active_chat_by(mut s: AppState, dy: f32) {
+    let .Some(cid) = s.chat.active_chat_id.clone() else { return }
+    let moved = false
+    let at_bottom = true
+    if s.chat.windows.index_of_opt(cid) is .Some(idx) {
+        s.chat.windows.with_value_mut(idx) { mut w =>
+            w.ensure_vlist()
+            let prev = w.vlist.offset()
+            let _ = w.vlist.scroll_by(dy)
+            let next = w.vlist.offset()
+            if next != prev {
+                moved = true
+            }
+            let max_off = vlist_max_offset(mut w.vlist)
+            at_bottom = max_off <= 0i64 || max_off.saturating_sub(next) <= ui.engine.units(16.0)
+            w.sticky_bottom = at_bottom
+        }
+    }
+    let show_pill = !at_bottom
+    if moved || at_bottom != s.chat.sticky_bottom || show_pill != s.chat.show_scroll_pill {
+        s.chat.sticky_bottom = at_bottom
+        s.chat.auto_scroll_bottom = at_bottom
+        s.chat.show_scroll_pill = show_pill
+        if at_bottom {
+            s.chat.unseen_count = 0u64
+        }
+        s.warm_active_markdown_cache()
+        s.chat.rev += 1u64
+    }
+}
+
+/// Feeds real presented row heights and viewport height back into the active chat's `ui.VList`
+/// using only public `Scene.rect_of` measurements. Returns `true` when the chat must re-draw.
+pub fn AppState.sync_active_chat_vlist_rects(
+    mut s: AppState,
+    real_vh: f32,
+    row_updates: [(u64, str, f32)],
+) -> bool {
+    let .Some(cid) = s.chat.active_chat_id.clone() else { return false }
+    let changed = false
+    let sticky = s.chat.sticky_bottom
+    let show_pill = s.chat.show_scroll_pill
+    if s.chat.windows.index_of_opt(cid) is .Some(idx) {
+        s.chat.windows.with_value_mut(idx) { mut w =>
+            if real_vh >= 120.0 && (w.view_height - real_vh).abs() > 2.0 {
+                w.view_height = real_vh
+                w.vlist_ready = false
+                w.ensure_vlist()
+                changed = true
+            } else {
+                w.ensure_vlist()
+            }
+            for (rix, row_key, measured_h) in row_updates {
+                if measured_h >= 8.0 && rix < w.vlist.len() {
+                    let prev_h: f32 = match w.measured_heights.get_view_str(row_key) {
+                        .Some(mh) => mh
+                        .None => -1.0
+                    }
+                    if prev_h < 0.0 || (measured_h - prev_h).abs() > 0.75 {
+                        w.measured_heights.insert(row_key.clone(), measured_h)
+                        if w.vlist.resize(rix, measured_h) {
+                            changed = true
+                        }
+                    }
+                }
+            }
+            let max_off = vlist_max_offset(mut w.vlist)
+            if changed && (w.sticky_bottom || max_off <= 0i64) {
+                let _ = w.vlist.scroll_to(std.i64.MAX)
+                w.sticky_bottom = true
+            } else if max_off <= 0i64 && !w.sticky_bottom {
+                let _ = w.vlist.scroll_to(0i64)
+                w.sticky_bottom = true
+                changed = true
+            }
+            let cur = w.vlist.offset()
+            sticky = w.sticky_bottom
+            show_pill = max_off > 0i64 && max_off.saturating_sub(cur) > ui.engine.units(16.0)
+        }
+    }
+    if changed || sticky != s.chat.sticky_bottom || show_pill != s.chat.show_scroll_pill {
+        s.chat.sticky_bottom = sticky
+        s.chat.auto_scroll_bottom = sticky
+        s.chat.show_scroll_pill = show_pill
+        if sticky {
+            s.chat.unseen_count = 0u64
+        }
+        s.chat.rev += 1u64
+        true
+    } else {
+        false
+    }
+}
+
+/// Updates the active chat's `VList` viewport height when the window resizes.
+pub fn AppState.resize_active_chat_view(mut s: AppState, height_pt: f32) {
+    let .Some(cid) = s.chat.active_chat_id.clone() else { return }
+    let clamped = std.num.max(height_pt, 160.0)
+    if s.chat.windows.index_of_opt(cid) is .Some(idx) {
+        let changed = false
+        s.chat.windows.with_value_mut(idx) { mut w =>
+            if (w.view_height - clamped).abs() > 24.0 {
+                w.view_height = clamped
+                w.vlist_ready = false
+                w.ensure_vlist()
+                changed = true
+            }
+        }
+        if changed {
+            s.chat.rev += 1u64
+        }
+    }
+}
+
+pub fn AppState.add_chat_attachments(mut s: AppState, paths: [str]) {
+    for p in paths {
+        let clean = p.trim()
+        if !clean.is_empty() && !s.chat.attachments.contains(clean) {
+            s.chat.attachments.push(clean)
+        }
+    }
+    s.chat.rev += 1u64
+}
+
+pub fn AppState.remove_chat_attachment(mut s: AppState, path: str) {
+    s.chat.attachments.retain(|p| p != path)
+    s.chat.rev += 1u64
+}
+
+pub fn AppState.clear_chat_attachments(mut s: AppState) {
+    if !s.chat.attachments.is_empty() {
+        s.chat.attachments.clear()
+        s.chat.rev += 1u64
+    }
+}
+
+/// Joins message text with attached file paths when sending.
+pub fn AppState.compose_message_with_attachments(s: AppState, body: str) -> str {
+    let out = body.trim()
+    if s.chat.attachments.is_empty() {
+        return out
+    }
+    if !out.is_empty() {
+        out.push("\n\n")
+    }
+    out.push("Attachments:")
+    for path in s.chat.attachments {
+        out.push("\n- $path")
+    }
+    out
+}
+
+/// Copies the currently selected cross-block text in the active chat via `desktop.text.selected_text`.
+pub fn AppState.copy_selected_chat_text(mut s: AppState) -> bool {
+    let .Some(cid) = s.chat.active_chat_id.clone() else { return false }
+    let (.Some(from), .Some(to)) = (s.chat.selection.anchor.clone(), s.chat.selection.head.clone()) else {
+        return false
+    }
+    if !s.chat.selection.has_range() {
+        return false
+    }
+    let selectable: Vec<desktop.text.SelectableBlock> = []
+    if s.chat.windows.get_view_str(cid) is .Some(w) {
+        let lo = std.num.min(s.chat.selection.anchor_ix, s.chat.selection.head_ix)
+        let hi = std.num.min(std.num.max(s.chat.selection.anchor_ix, s.chat.selection.head_ix) + 1u64, w.blocks.len())
+        for i in lo..hi {
+            let blk = w.blocks[i]
+            let kind_str = match blk.kind {
+                .UserText => "user_text"
+                .SystemNotice => "system_notice"
+                .ToolCall => "tool_call"
+                _ => "assistant_text"
+            }
+            selectable.push(desktop.text.SelectableBlock {
+                id: blk.block_id.clone(),
+                kind: kind_str,
+                body: blk.text.clone(),
+                streaming: blk.streaming,
+            })
+        }
+    }
+    let text = desktop.text.selected_text(selectable, from, to)
+    if text.is_empty() {
+        return false
+    }
+    s.chat.pending_clipboard_copy = .Some(text)
+    s.push_toast("Copied", false)
+    s.chat.rev += 1u64
+    true
+}
+
+pub fn AppState.append_block(mut s: AppState, move block: StreamBlock) {
+    s.append_block_at(move block, std.perf.now_ns())
+}
+
+pub fn AppState.append_block_at(mut s: AppState, move block: StreamBlock, now_ns: u64) {
+    let chat_id = block.chat_id.clone()
+    if !block.answered && (block.kind == .Permission || block.kind == .Question) {
+        let aid = match block.approval_id {
+            .Some(id) => id.clone()
+            .None => block.block_id.clone()
+        }
+        guard_observe_visible(mut s.guards, aid, now_ns)
+        if awaits_knowledge_diff(block.knowledge) {
+            guard_forget_payload(mut s.guards, aid)
+        }
+        s.sync_content_lock(aid, block.knowledge)
+        if block.kind == .Permission && !awaits_knowledge_diff(block.knowledge) {
+            guard_init_payload(mut s.guards, aid, estimate_payload_height(block.text), COMPACT_PREVIEW_H)
+        }
+    }
+    if block.kind == .Permission || block.kind == .Question {
+        let aid_map = match block.approval_id {
+            .Some(id) => id.clone()
+            .None => block.block_id.clone()
+        }
+        if !aid_map.is_empty() {
+            s.chat.approval_chat_index.insert(aid_map, chat_id.clone())
+        }
+    }
+    let clears_streaming = block.kind == .SystemNotice
+        || block.kind == .Permission
+        || block.kind == .Question
+    let notify_unread = block.kind != .UserText
+    let prev_len = s.chat_block_count(chat_id)
+    let added_new = false
+    let any_streaming = false
+    let is_active_chat = s.chat.active_chat_id == .Some(chat_id.clone())
+    let auto_scroll = s.chat.auto_scroll_bottom
+    let w = s.chat.windows.take_or(chat_id.clone(), ChatBlockWindow.new())
+    if is_active_chat {
+        w.sticky_bottom = w.sticky_bottom && auto_scroll
+    }
+    let existing_ix: Option<u64> = if !block.block_id.is_empty() {
+        w.block_index.get_cloned_str(block.block_id)
+    } else {
+        .None
+    }
+    if existing_ix is .Some(ix) && ix < w.blocks.len() {
+        let next_rev = w.blocks[ix].text_rev + 1u64
+        let keep_expanded = w.blocks[ix].expanded
+        let est_h = estimate_block_height(block) + 18.0
+        block.text_rev = next_rev
+        block.expanded = keep_expanded
+        w.blocks[ix] = move block
+        if w.display_row_for_block(ix) is .Some(rix) && rix < w.display_rows.len() {
+            let rk = display_row_key(w, w.display_rows[rix])
+            let _ = w.measured_heights.remove(rk)
+            if w.vlist_ready && rix < w.vlist.len() {
+                let resize_h = if w.display_rows[rix] is .Single { .. } { est_h } else { estimate_display_row_height(w, w.display_rows[rix]) }
+                let _ = w.vlist.resize(rix, resize_h)
+                if w.sticky_bottom {
+                    let _ = w.vlist.scroll_to(std.i64.MAX)
+                }
+            }
+        }
+    } else {
+        w.push_block(move block)
+        added_new = true
+    }
+    if clears_streaming {
+        let tail_from = if w.blocks.len() > 8u64 { w.blocks.len() - 8u64 } else { 0u64 }
+        for i in tail_from..w.blocks.len() {
+            if w.blocks[i].streaming {
+                any_streaming = true
+                break
+            }
+        }
+    }
+    s.chat.windows.insert(chat_id.clone(), move w)
+    if is_active_chat {
+        s.ensure_chat_window_vlist(chat_id)
+    }
+    if clears_streaming && !any_streaming {
+        s.set_chat_streaming(chat_id, false)
+        s.drain_queued_chat_message(chat_id)
+    }
+    if added_new {
+        let next_len = s.chat_block_count(chat_id)
+        if next_len > prev_len {
+            s.chat.message_count += next_len - prev_len
+        }
+        if notify_unread {
+            if s.chat.active_chat_id == .Some(chat_id.clone()) {
+                if !s.chat.sticky_bottom {
+                    s.chat.unseen_count += 1u64
+                }
+            } else {
+                s.mark_bot_unread_for_chat(chat_id)
+            }
+        }
+    }
+    s.chat.rev += 1
+}
+
+pub fn AppState.append_chat_delta_for_block(mut s: AppState, chat_id: str, block_id: str, delta: str) {
+    let fallback_id = if block_id.is_empty() { s.next_id("blk-stream") } else { block_id.clone() }
+    let is_active_chat = s.chat.active_chat_id == .Some(chat_id.clone())
+    let auto_scroll = s.chat.auto_scroll_bottom
+    let idx = s.chat.windows.ensure_str(chat_id, ChatBlockWindow.new())
+    let added_new = false
+    s.chat.windows.with_value_mut(idx) { mut w =>
+        if is_active_chat {
+            w.sticky_bottom = w.sticky_bottom && auto_scroll
+        }
+        let len = w.blocks.len()
+        if len > 0u64 && w.blocks[len - 1u64].streaming {
+            let last_bix = len - 1u64
+            w.blocks[last_bix].text.push(delta)
+            w.blocks[last_bix].text_rev += 1u64
+            if w.display_row_for_block(last_bix) is .Some(rix) && rix < w.display_rows.len() {
+                let rk = display_row_key(w, w.display_rows[rix])
+                let _ = w.measured_heights.remove(rk)
+                if w.vlist_ready && rix < w.vlist.len() {
+                    let _ = w.vlist.resize(rix, estimate_display_row_height(w, w.display_rows[rix]))
+                    if w.sticky_bottom {
+                        let _ = w.vlist.scroll_to(std.i64.MAX)
+                    }
+                }
+            }
+        } else {
+            w.push_block(StreamBlock {
+                block_id: fallback_id.clone(),
+                chat_id: chat_id.clone(),
+                kind: .AssistantText,
+                text: delta.clone(),
+                text_rev: 1u64,
+                streaming: true,
+            })
+            added_new = true
+        }
+    }
+    if is_active_chat {
+        s.ensure_chat_window_vlist(chat_id)
+    }
+    if added_new {
+        s.chat.message_count += 1u64
+    }
+    let was_streaming = s.chat.is_streaming
+    s.set_chat_streaming(chat_id, true)
+    s.chat.rev += 1
+    if !was_streaming && s.chat.active_chat_id == .Some(chat_id.clone()) {
+        s.end_anvil_blink()
+    }
+}
+
+pub fn AppState.finish_chat_streaming(mut s: AppState, chat_id: str) {
+    if s.chat.windows.index_of_opt(chat_id) is .Some(idx) {
+        s.chat.windows.with_value_mut(idx) { mut w =>
+            let tail_from = if w.blocks.len() > 16u64 { w.blocks.len() - 16u64 } else { 0u64 }
+            for i in tail_from..w.blocks.len() {
+                if w.blocks[i].streaming {
+                    w.blocks[i].streaming = false
+                    w.blocks[i].text_rev += 1u64
+                }
+            }
+        }
+    }
+    s.set_chat_streaming(chat_id, false)
+    s.drain_queued_chat_message(chat_id)
+    s.chat.rev += 1
+    if s.chat_index(chat_id) is .Some(cix) {
+        let bid = s.sidebar.chats[cix].bot_id.clone()
+        s.mark_bot_done(bid, std.perf.now_ns())
+    }
+}
+
+pub fn AppState.queued_message_count(s: AppState, chat_id: str) -> u64 {
+    match s.chat.queued_messages.get_view(chat_id) {
+        .Some(queue) => queue.len()
+        .None => 0u64
+    }
+}
+
+pub fn AppState.queue_chat_message(mut s: AppState, chat_id: str, body: str) {
+    let queue: Vec<str> = s.chat.queued_messages.remove(chat_id) ?? []
+    queue.push(body.clone())
+    s.chat.queued_messages.insert(chat_id.clone(), queue)
+    s.chat.rev += 1
+}
+
+/// Pops the oldest message queued for `chat_id` and sends it there when that chat finishes streaming,
+/// whichever chat is on screen.
+pub fn AppState.drain_queued_chat_message(mut s: AppState, chat_id: str) {
+    if s.queued_message_count(chat_id) == 0u64 {
+        return
+    }
+    if !s.guard_mutation_for_machine(s.chat_machine_id(chat_id), "send queued message") {
+        return
+    }
+    let .Some(queue) = s.chat.queued_messages.remove(chat_id) else { return }
+    let next_text = queue[0].clone()
+    let rest: Vec<str> = []
+    for qi in 1..queue.len() {
+        rest.push(queue[qi].clone())
+    }
+    if !rest.is_empty() {
+        s.chat.queued_messages.insert(chat_id.clone(), rest)
+    }
+    let mid = s.next_id("msg")
+    let send_params = protocol.ChatSendParams {
+        chat_id: chat_id.clone(),
+        message_id: mid.clone(),
+        text: next_text.clone(),
+    }
+    let rpc_opt = s.enqueue_host_rpc_tracked(
+        s.chat_machine_id(chat_id),
+        protocol.METHOD_CHAT_SEND,
+        std.json.encode(send_params),
+        PendingRpcMeta {
+            kind: .ChatSend,
+            target_id: chat_id.clone(),
+            block_id: mid.clone(),
+            original_draft: next_text.clone(),
+        },
+    )
+    // The guard above already proved the machine takes RPCs, so the send cannot be dropped here.
+    if rpc_opt is .Some(_) {
+        s.append_block(StreamBlock {
+            block_id: mid,
+            chat_id: chat_id.clone(),
+            kind: .UserText,
+            text: next_text,
+            delivery: .Sending,
+        })
+        s.set_chat_streaming(chat_id, true)
+    }
+}
+
+pub fn AppState.mark_approval_answered(mut s: AppState, approval_id: str, label: str) {
+    guard_mark_resolved(mut s.guards, approval_id)
+    let matched_ticket_id: Option<str> = .None
+    let matched_blocks = false
+    let cleared_questions: u64 = 0u64
+    if s.chat.approval_chat_index.get_cloned_str(approval_id) is .Some(cid) {
+        if s.chat.windows.index_of_opt(cid) is .Some(idx) {
+            s.chat.windows.with_value_mut(idx) { mut w =>
+                for i in 0..w.blocks.len() {
+                    if w.blocks[i].approval_id == .Some(approval_id.clone()) {
+                        w.blocks[i].answered = true
+                        w.blocks[i].decision_label = label.clone()
+                        matched_blocks = true
+                        if w.blocks[i].questions.len() > cleared_questions {
+                            cleared_questions = w.blocks[i].questions.len()
+                        }
+                        if w.blocks[i].ticket_id is .Some(tid) {
+                            matched_ticket_id = .Some(tid.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let removed_idx: Option<u64> = .None
+    let matched_bot_id = ""
+    for i in 0..s.inbox.needs_you.len() {
+        if s.inbox.needs_you[i].approval_id == approval_id {
+            if matched_ticket_id is .None {
+                matched_ticket_id = s.inbox.needs_you[i].ticket_id.clone()
+            }
+            if s.inbox.needs_you[i].questions.len() > cleared_questions {
+                cleared_questions = s.inbox.needs_you[i].questions.len()
+            }
+            matched_bot_id = s.inbox.needs_you[i].bot_id.clone()
+            removed_idx = .Some(i)
+            break
+        }
+    }
+    if removed_idx is .Some(ix) {
+        let removed = s.inbox.needs_you.remove(ix) catch {
+            std.NotFound { .. } => return
+        }
+        let _ = move removed
+        s.inbox.needs_you_count = s.inbox.needs_you.len()
+    } else if s.inbox.needs_you_count > 0 {
+        s.inbox.needs_you_count -= 1
+    }
+    s.sync_inbox_odometer()
+    if !matched_bot_id.is_empty() {
+        s.recompute_bot_live_status(matched_bot_id)
+    }
+    let _ = s.question_text_drafts.remove(approval_id)
+    for qi in 0..cleared_questions {
+        let _ = s.question_text_drafts.remove(question_answer_key(approval_id, qi))
+    }
+    if matched_ticket_id is .Some(tid) {
+        let still_pending = for item in s.inbox.needs_you {
+            if item.ticket_id == .Some(tid.clone()) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !still_pending {
+            if s.ticket_index(tid) is .Some(tix) {
+                if s.board.tickets[tix].status == "needs_you" {
+                    let next_status = if label == "Denied" { "waiting" } else { "working" }
+                    s.board.tickets[tix].status = next_status
+                    s.board.rev += 1
+                }
+            }
+        }
+    }
+    if matched_blocks || matched_ticket_id is .None {
+        s.chat.rev += 1
+    }
+    s.inbox.rev += 1
+}
+
+pub fn AppState.set_chat_draft(mut s: AppState, draft: str) {
+    s.chat.draft = draft.clone()
+    s.chat.composer.set_text(draft)
+    s.chat.rev += 1
+}
+
+pub fn AppState.set_chat_sticky_bottom(mut s: AppState, sticky: bool) {
+    s.chat.sticky_bottom = sticky
+    s.chat.auto_scroll_bottom = sticky
+    s.chat.show_scroll_pill = !sticky
+    if sticky {
+        s.chat.unseen_count = 0u64
+    }
+    if s.chat.active_chat_id is .Some(cid) {
+        if s.chat.windows.index_of_opt(cid) is .Some(idx) {
+            s.chat.windows.with_value_mut(idx) { mut w =>
+                w.sticky_bottom = sticky
+                if sticky {
+                    w.ensure_vlist()
+                    let _ = w.vlist.scroll_to(std.i64.MAX)
+                }
+            }
+        }
+    }
+    s.warm_active_markdown_cache()
+    s.chat.rev += 1
+}
+

@@ -1,0 +1,269 @@
+/// Optional horizontal StageRail + contextual inline StageDetail drawer.
+/// Completely hidden when a ticket has zero stages so legacy tickets keep their exact layout.
+namespace desktop.views
+
+pub fn stage_status_glyph(status: str) -> str {
+    match desktop.state.normalize_ticket_stage_status_wire(status) {
+        "passed" => "✓"
+        "active" => "●"
+        "needs_you" => "!"
+        "failed" => "×"
+        "skipped" => "–"
+        _ => "○"
+    }
+}
+
+/// Returns `(bg_color, fg_color)` strictly using Warm Craft `Palette` tokens.
+pub fn stage_status_colors(status: str, p: desktop.theme.Palette) -> (u32, u32) {
+    match desktop.state.normalize_ticket_stage_status_wire(status) {
+        "passed" => (p.fill_1, p.success_text)
+        "active" => (p.fill_2, p.working)
+        "needs_you" => (p.ember_bg, p.waiting_text)
+        "failed" => (p.danger_bg, p.failed_text)
+        "skipped" => (p.fill_1, p.text_3)
+        _ => (p.fill_1, p.text_2)
+    }
+}
+
+pub fn draw_stage_rail_pill(
+    mut v: ui.View<Msg>,
+    key: str,
+    stage: desktop.state.TicketStageItem,
+    selected: bool,
+    p: desktop.theme.Palette,
+    move msg: Msg,
+) {
+    let norm = desktop.state.normalize_ticket_stage_status_wire(stage.status)
+    let (bg_u32, fg_u32) = stage_status_colors(norm, p)
+    let border_u32 = if selected {
+        p.text
+    } else if norm == "needs_you" {
+        p.ember_border
+    } else {
+        p.hairline
+    }
+    let pill_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(bg_u32)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        border: .Some(desktop.theme.color_of(border_u32)),
+        border_w: if selected { 1.5 } else { 1.0 },
+        corners: .Capsule,
+        pad: ui.Insets.xy(10.0, 4.0),
+    })
+    let glyph_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(fg_u32)),
+        font: ui_font(11.5, ui.FACE_SEMIBOLD, 1.15),
+    })
+    let name_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(if norm == "skipped" { p.text_3 } else { p.text })),
+        font: ui_font(12.0, if selected { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, 1.2),
+    })
+    let st_lbl_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(fg_u32)),
+        font: ui_font(10.5, ui.FACE_MEDIUM, 1.15),
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center, style: pill_st }) { mut v =>
+        v.on_click(move msg)
+        v.text("${key}_g", stage_status_glyph(norm), glyph_st)
+        v.text("${key}_n", stage.name, name_st)
+        v.text("${key}_s", desktop.state.ticket_stage_status_label(norm), st_lbl_st)
+    }
+}
+
+/// Interactive StageRail inside Ticket Detail. Returns immediately when `t.stages` is empty.
+pub fn draw_ticket_stage_rail(
+    s: desktop.state.AppState,
+    t: desktop.state.TicketItem,
+    p: desktop.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    if t.stages.is_empty() {
+        return
+    }
+    let rail_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.card)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets.xy(12.0, 10.0),
+    })
+    let sep_lbl_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_4)),
+        font: ui_font(11.5, ui.FACE_REGULAR, 1.0),
+    })
+    let caption_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(11.0, ui.FACE_MEDIUM, 1.25),
+    })
+    let selected_id = match s.board.selected_stage_id {
+        .Some(sid) => sid.clone()
+        .None => ""
+    }
+    let selected_stage: Option<desktop.state.TicketStageItem> = .None
+    for st in t.stages {
+        if st.stage_id == selected_id {
+            selected_stage = .Some(st.clone())
+        }
+    }
+
+    v.col("td_stage_rail_wrap", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        v.row("td_stage_rail", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, style: rail_st }) { mut v =>
+            v.text("td_stage_rail_lbl", "Stages", caption_st)
+            for i in 0..t.stages.len() {
+                let st = t.stages[i]
+                if i > 0u64 {
+                    v.text("td_st_sep_$i", "›", sep_lbl_st)
+                }
+                let is_sel = st.stage_id == selected_id
+                draw_stage_rail_pill(
+                    mut v,
+                    "td_st_pill_${st.stage_id}",
+                    st,
+                    is_sel,
+                    p,
+                    .ToggleTicketStage { stage_id: st.stage_id.clone() },
+                )
+            }
+        }
+
+        if selected_stage is .Some(st) {
+            draw_stage_detail_drawer(s, t, st, p, mut v)
+        }
+    }
+}
+
+fn draw_stage_detail_drawer(
+    s: desktop.state.AppState,
+    t: desktop.state.TicketItem,
+    st: desktop.state.TicketStageItem,
+    p: desktop.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let norm = desktop.state.normalize_ticket_stage_status_wire(st.status)
+    let (pill_bg, pill_fg) = stage_status_colors(norm, p)
+    let card_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.card_raised)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets.all(14.0),
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(13.0, ui.FACE_SEMIBOLD, 1.3),
+    })
+    let body_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_body)),
+        font: ui_font(12.5, ui.FACE_REGULAR, 1.4),
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(11.5, ui.FACE_REGULAR, 1.3),
+    })
+    let btn_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 6.0,
+        pad: ui.Insets.xy(10.0, 5.0),
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.25),
+    })
+    let primary_btn_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.text)),
+        radius: 6.0,
+        pad: ui.Insets.xy(10.0, 5.0),
+        color: .Some(desktop.theme.color_of(p.text_on)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.25),
+    })
+    let wrow_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        radius: 7.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+    })
+    let outcome_lbl = desktop.state.ticket_stage_outcome_label(st.outcome_reason)
+    let linked_workers = s.workers_for_ticket_stage(t.ticket_id, st.stage_id)
+
+    v.col("td_stage_detail_${st.stage_id}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+        v.row("td_sd_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.text("td_sd_title", st.name, title_st)
+            draw_status_pill(mut v, "td_sd_status", desktop.state.ticket_stage_status_label(norm), pill_bg, pill_fg)
+            if !outcome_lbl.is_empty() {
+                draw_status_pill(mut v, "td_sd_outcome", outcome_lbl, p.fill_1, p.text_2)
+            }
+            v.spacer("td_sd_sp", .Fill, .Fixed { pt: 1.0 })
+            v.text("td_sd_meta", "Rev ${st.revision}", muted_st)
+            v.button_styled("td_sd_close", "×", btn_st, .ToggleTicketStage { stage_id: st.stage_id.clone() })
+        }
+
+        if !st.summary.trim().is_empty() {
+            v.text("td_sd_summary", st.summary, body_st)
+        } else {
+            v.text("td_sd_summary_empty", "No stage summary recorded yet.", muted_st)
+        }
+
+        if !linked_workers.is_empty() {
+            v.col("td_sd_workers", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                v.text("td_sd_wk_lbl", "Linked attempts (${linked_workers.len()})", muted_st)
+                for i in 0..linked_workers.len() {
+                    let w = linked_workers[i]
+                    v.row("td_sd_wk_${w.worker_id}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: wrow_st }) { mut v =>
+                        v.on_click(.OpenWorker { worker_id: w.worker_id.clone() })
+                        draw_worker_glyph_motion(mut v, "td_sd_wg_${w.worker_id}", w.status, p, s.motion_pref)
+                        v.text("td_sd_wt_${w.worker_id}", w.title, body_st)
+                        v.spacer("td_sd_wsp_${w.worker_id}", .Fill, .Fixed { pt: 1.0 })
+                        v.text("td_sd_ws_${w.worker_id}", worker_status_label(w.status), muted_st)
+                    }
+                }
+            }
+        }
+
+        // The daemon rejects every stage change on a closed ticket.
+        let can_retry = t.status != "closed" && desktop.state.ticket_stage_can_retry(norm)
+        let can_skip = t.status != "closed" && desktop.state.ticket_stage_can_skip(norm)
+        if can_retry || can_skip {
+            v.row("td_sd_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                if can_retry {
+                    v.button_styled("td_sd_retry", "Retry stage", primary_btn_st, .RetryTicketStage { ticket_id: t.ticket_id.clone(), stage_id: st.stage_id.clone() })
+                }
+                if can_skip {
+                    v.button_styled("td_sd_skip", "Skip stage", btn_st, .SkipTicketStage { ticket_id: t.ticket_id.clone(), stage_id: st.stage_id.clone() })
+                }
+            }
+        }
+    }
+}
+
+/// Pure StageRail showcase for Storybook (all 6 semantic states).
+pub fn draw_stage_rail_storybook_row(p: desktop.theme.Palette, mut v: ui.View<Msg>) {
+    let stages: Vec<desktop.state.TicketStageItem> = [
+        desktop.state.TicketStageItem { stage_id: "sb-st-1", ticket_id: "sb-t", ordinal: 1u64, name: "Plan", status: "passed" },
+        desktop.state.TicketStageItem { stage_id: "sb-st-2", ticket_id: "sb-t", ordinal: 2u64, name: "Build", status: "active" },
+        desktop.state.TicketStageItem { stage_id: "sb-st-3", ticket_id: "sb-t", ordinal: 3u64, name: "Approve", status: "needs_you" },
+        desktop.state.TicketStageItem { stage_id: "sb-st-4", ticket_id: "sb-t", ordinal: 4u64, name: "Review", status: "failed" },
+        desktop.state.TicketStageItem { stage_id: "sb-st-5", ticket_id: "sb-t", ordinal: 5u64, name: "Docs", status: "skipped" },
+        desktop.state.TicketStageItem { stage_id: "sb-st-6", ticket_id: "sb-t", ordinal: 6u64, name: "Verify", status: "pending" },
+    ]
+    let rail_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.card)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets.xy(12.0, 10.0),
+    })
+    let sep_lbl_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_4)),
+        font: ui_font(11.5, ui.FACE_REGULAR, 1.0),
+    })
+    v.row("sb_stage_rail", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, style: rail_st }) { mut v =>
+        for i in 0..stages.len() {
+            if i > 0u64 {
+                v.text("sb_st_sep_$i", "›", sep_lbl_st)
+            }
+            let st = stages[i]
+            draw_stage_rail_pill(mut v, "sb_st_pill_${st.stage_id}", st, i == 2u64, p, .CloseContextMenus)
+        }
+    }
+}

@@ -1,0 +1,449 @@
+namespace daemon.skills
+
+const NOW: str = "2026-12-31T10:00:00Z"
+const LATER: str = "2026-12-31T11:00:00Z"
+const MEMORY: str = "# Memory\n\n- Keep this exact line.\n\n## DECISION log\n\n- Ship on main only.\n"
+
+fn knowledge_env(prefix: str) -> (std.r#test.TempDir, daemon.storage.Paths, bsqlite.Database) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    open_test_env(prefix)?
+}
+
+fn seed_bot(mut db: bsqlite.Database, paths: daemon.storage.Paths, bot_id: str, permission: str) -> daemon.bots.Bot needs { std.sys.Fs, std.sys.Random } fails { daemon.bots.BotAlreadyExistsError, daemon.bots.InvalidBotInputError, bsqlite.Error, std.sys.IoError } {
+    let created = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams {
+        bot_id: .Some(bot_id.clone()),
+        name: bot_id.clone(),
+        permission: permission.clone(),
+    }, NOW)?
+    daemon.storage.write_private_atomic("${created.bot.home_dir}/MEMORY.md", MEMORY)?
+    created.bot.clone()
+}
+
+fn closed_ticket(mut db: bsqlite.Database, paths: daemon.storage.Paths, bot_id: str, ticket_id: str) needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } fails { daemon.tickets.TicketAlreadyExistsError, daemon.tickets.InvalidTicketInputError, daemon.tickets.TicketNotFoundError, daemon.tickets.TicketHasActiveWorkersError, daemon.tickets.TicketDirtyWorktreeMismatchError, daemon.bots.BotNotFoundError, daemon.chats.ChatNotFoundError, bsqlite.Error } {
+    let _ = daemon.tickets.create_ticket(mut db, daemon.tickets.CreateTicketParams {
+        ticket_id: .Some(ticket_id.clone()),
+        bot_id: bot_id.clone(),
+        title: "Fix flaky export",
+    }, NOW)?
+    let _ = db.exec_params(
+        "UPDATE tickets SET report = 'Freeze the clock in export tests.' WHERE ticket_id = ?1",
+        [daemon.storage.text(ticket_id)],
+    )?
+    let _ = daemon.tickets.close_ticket_nonblocking(mut db, paths, daemon.tickets.CloseTicketParams { ticket_id: ticket_id.clone() }, NOW)?
+}
+
+fn request(bot: daemon.bots.Bot, ticket_id: str) -> KnowledgeReviewRequest {
+    KnowledgeReviewRequest { bot_id: bot.bot_id.clone(), bot_home_dir: bot.home_dir.clone(), ticket_id: ticket_id.clone() }
+}
+
+fn memory_of(bot: daemon.bots.Bot) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("${bot.home_dir}/MEMORY.md")?
+}
+
+/// Creates the approval the server would create for a review and attaches it to the change.
+fn request_owner_review(mut db: bsqlite.Database, review: KnowledgeReview) -> str needs { std.sys.Fs, std.sys.Random } fails { daemon.approvals.ApprovalAlreadyExistsError, daemon.bots.BotNotFoundError, KnowledgeChangeNotFoundError, KnowledgeChangeConflictError, bsqlite.Error } {
+    let .Some(change) = review.change else { fail KnowledgeChangeConflictError { change_id: "", reason: "review has no change" } }
+    let created = daemon.approvals.request_approval(mut db, daemon.approvals.CreateApprovalParams {
+        bot_id: change.bot_id.clone(),
+        chat_id: daemon.bots.home_chat_id(mut db, change.bot_id)?,
+        kind: protocol.APPROVAL_KIND_KNOWLEDGE_DIFF,
+        payload_json: review.approval_payload_json.clone(),
+    }, NOW)?
+    attach_knowledge_change_approval(mut db, change.change_id, created.approval.approval_id)?
+    created.approval.approval_id.clone()
+}
+
+fn answer(mut db: bsqlite.Database, approval_id: str, decision: str) needs { std.sys.Fs } fails { daemon.approvals.ApprovalNotFoundError, daemon.approvals.ApprovalAlreadyResolvedError, daemon.approvals.InvalidApprovalDecisionError, bsqlite.Error } {
+    let _ = daemon.approvals.resolve_approval_in_tx(mut db, approval_id, "{\"decision\":\"$decision\"}", LATER)?
+}
+
+fn status_of(mut db: bsqlite.Database, change_id: str) -> str needs { std.sys.Fs } fails { KnowledgeChangeNotFoundError, bsqlite.Error } {
+    load_change(mut db, change_id)?.status
+}
+
+fn apply_is_refused(mut db: bsqlite.Database, bot: daemon.bots.Bot, change_id: str) -> bool needs { std.sys.Fs } fails { KnowledgeChangeNotFoundError, bsqlite.Error, std.sys.IoError } {
+    try {
+        let _ = apply_authorized_knowledge_change(mut db, bot.home_dir, change_id, LATER)?
+        false
+    } catch {
+        KnowledgeChangeConflictError { .. } => true
+        _ => ?
+    }
+}
+
+fn revert_is_refused(mut db: bsqlite.Database, bot: daemon.bots.Bot, change_id: str) -> bool needs { std.sys.Fs } fails { KnowledgeChangeNotFoundError, bsqlite.Error, std.sys.IoError } {
+    try {
+        let _ = revert_knowledge_change(mut db, bot.home_dir, change_id, LATER)?
+        false
+    } catch {
+        KnowledgeChangeConflictError { .. } => true
+        _ => ?
+    }
+}
+
+test "an ask bot's learning is written only after the owner allows that exact change" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = knowledge_env("forjar-kc-ask-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let bot = seed_bot(mut db, paths, "bot-ask", "ask")?
+        closed_ticket(mut db, paths, bot.bot_id, "tkt-1")?
+
+        let review = run_reflect_review(mut db, request(bot, "tkt-1"), NOW)?
+        assert review.requires_owner_approval
+        assert review.events.len() == 1
+        assert review.events[0].event_type == protocol.EVENT_KNOWLEDGE_DIFF_PROPOSED
+        let .Some(change) = review.change else { fail std.sys.IoError { kind: .Other { code: 0 }, path: "no change" } }
+        assert change.status == "proposed"
+        assert change.evidence_ticket_ids == ["tkt-1"]
+        assert get_knowledge_change(mut db, protocol.KnowledgeChangeIdParams { change_id: change.change_id.clone(), bot_id: bot.bot_id.clone() })?.diff == change.diff
+        let foreign = try {
+            let _ = get_knowledge_change(mut db, protocol.KnowledgeChangeIdParams { change_id: change.change_id.clone(), bot_id: "bot-other" })?
+            false
+        } catch {
+            KnowledgeChangeNotFoundError { .. } => true
+            _ => ?
+        }
+        assert foreign
+        assert change.diff.contains("+- FB-1: Fix flaky export — Freeze the clock in export tests.")
+        assert memory_of(bot)? == MEMORY
+        assert (std.sys.Fs.lstat("${bot.home_dir}/memory/.snapshots/${change.change_id}.proposed")?.mode & 0o777) == 0o600
+        assert apply_is_refused(mut db, bot, change.change_id)?
+
+        let approval_id = request_owner_review(mut db, review)?
+        assert apply_is_refused(mut db, bot, change.change_id)?
+        answer(mut db, approval_id, "allow")?
+        authorize_knowledge_change_in_tx(mut db, change.change_id, approval_id)?
+        assert status_of(mut db, change.change_id)? == "authorized"
+
+        let applied = apply_authorized_knowledge_change(mut db, bot.home_dir, change.change_id, LATER)?
+        assert applied.change.status == "applied"
+        assert applied.change.applied_at == LATER
+        assert applied.events.len() == 1
+        let after = memory_of(bot)?
+        assert after.starts_with(MEMORY)
+        assert after.contains("## Learnings\n\n- FB-1: Fix flaky export — Freeze the clock in export tests.\n")
+
+        let again = apply_authorized_knowledge_change(mut db, bot.home_dir, change.change_id, LATER)?
+        assert again.events.len() == 0
+        assert memory_of(bot)? == after
+
+        for ev in daemon.storage.events_since(mut db, 0)? {
+            assert !(ev.event_type.starts_with("forjar.knowledge.") && ev.payload_json.contains("Keep this exact line"))
+        }
+    }
+}
+
+test "a denied or rejected proposal never reaches the file" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = knowledge_env("forjar-kc-reject-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let bot = seed_bot(mut db, paths, "bot-full", "full")?
+        closed_ticket(mut db, paths, bot.bot_id, "tkt-1")?
+        let review = run_reflect_review(mut db, request(bot, "tkt-1"), NOW)?
+        let .Some(change) = review.change else { fail std.sys.IoError { kind: .Other { code: 0 }, path: "no change" } }
+        let approval_id = request_owner_review(mut db, review)?
+        answer(mut db, approval_id, "deny")?
+
+        // Once an approval is attached it binds even a full bot.
+        assert apply_is_refused(mut db, bot, change.change_id)?
+        mark_knowledge_change_rejected(mut db, change.change_id, LATER)?
+        mark_knowledge_change_rejected(mut db, change.change_id, LATER)?
+        assert status_of(mut db, change.change_id)? == "rejected"
+        assert apply_is_refused(mut db, bot, change.change_id)?
+        assert memory_of(bot)? == MEMORY
+    }
+}
+
+test "duplicate close events dedup while a reopened and re-closed ticket gets a new proposal" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = knowledge_env("forjar-kc-dedup-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let bot = seed_bot(mut db, paths, "bot-ask", "ask")?
+        closed_ticket(mut db, paths, bot.bot_id, "tkt-1")?
+        let first = run_reflect_review(mut db, request(bot, "tkt-1"), NOW)?
+        let second = run_reflect_review(mut db, request(bot, "tkt-1"), LATER)?
+        assert !first.already_proposed
+        assert second.already_proposed
+        assert second.events.len() == 0
+        assert !second.approval_payload_json.is_empty()
+
+        let _ = daemon.tickets.reopen_ticket(mut db, daemon.tickets.ReopenTicketParams { ticket_id: "tkt-1" }, LATER)?
+        let _ = daemon.tickets.close_ticket_nonblocking(mut db, paths, daemon.tickets.CloseTicketParams { ticket_id: "tkt-1" }, LATER)?
+        let reclosed = run_reflect_review(mut db, request(bot, "tkt-1"), LATER)?
+        assert !reclosed.already_proposed
+
+        let all = list_knowledge_changes(mut db, protocol.KnowledgeChangeListParams { bot_id: bot.bot_id.clone() })?
+        assert all.len() == 2
+    }
+}
+
+test "revert restores the exact previous bytes but never clobbers a later owner edit" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = knowledge_env("forjar-kc-revert-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let bot = seed_bot(mut db, paths, "bot-full", "full")?
+        closed_ticket(mut db, paths, bot.bot_id, "tkt-1")?
+        let review = run_reflect_review(mut db, request(bot, ""), NOW)?
+        assert !review.requires_owner_approval
+        let .Some(change) = review.change else { fail std.sys.IoError { kind: .Other { code: 0 }, path: "no change" } }
+        let _ = apply_authorized_knowledge_change(mut db, bot.home_dir, change.change_id, LATER)?
+        let applied_memory = memory_of(bot)?
+
+        daemon.storage.write_private_atomic("${bot.home_dir}/MEMORY.md", "$applied_memory- Owner note.\n")?
+        assert revert_is_refused(mut db, bot, change.change_id)?
+        assert memory_of(bot)? == "$applied_memory- Owner note.\n"
+        assert status_of(mut db, change.change_id)? == "applied"
+
+        daemon.storage.write_private_atomic("${bot.home_dir}/MEMORY.md", applied_memory)?
+        let reverted = revert_knowledge_change(mut db, bot.home_dir, change.change_id, LATER)?
+        assert reverted.change.status == "reverted"
+        assert reverted.events[0].event_type == protocol.EVENT_KNOWLEDGE_DIFF_REVERTED
+        assert memory_of(bot)? == MEMORY
+    }
+}
+
+test "apply conflicts instead of writing when the target changed or became a symlink" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = knowledge_env("forjar-kc-conflict-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let bot = seed_bot(mut db, paths, "bot-full", "full")?
+        closed_ticket(mut db, paths, bot.bot_id, "tkt-1")?
+        let first = run_reflect_review(mut db, request(bot, "tkt-1"), NOW)?
+        let .Some(stale) = first.change else { fail std.sys.IoError { kind: .Other { code: 0 }, path: "no change" } }
+        daemon.storage.write_private_atomic("${bot.home_dir}/MEMORY.md", "# Memory\nedited\n")?
+        assert apply_is_refused(mut db, bot, stale.change_id)?
+        assert status_of(mut db, stale.change_id)? == "conflict"
+        assert memory_of(bot)? == "# Memory\nedited\n"
+
+        let second = run_reflect_review(mut db, request(bot, "tkt-1"), LATER)?
+        let .Some(linked) = second.change else { fail std.sys.IoError { kind: .Other { code: 0 }, path: "no change" } }
+        let outside = "${tmp.path()}/outside.md"
+        daemon.storage.write_private_atomic(outside, "# Memory\nedited\n")?
+        std.sys.Fs.remove("${bot.home_dir}/MEMORY.md")?
+        std.sys.Fs.symlink(outside, "${bot.home_dir}/MEMORY.md")?
+        assert apply_is_refused(mut db, bot, linked.change_id)?
+        assert std.sys.Fs.read_text(outside)? == "# Memory\nedited\n"
+
+        let traversal = try {
+            let _ = apply_authorized_knowledge_change(mut db, bot.home_dir, "../escape", LATER)?
+            false
+        } catch {
+            KnowledgeChangeNotFoundError { .. } => true
+            _ => ?
+        }
+        assert traversal
+    }
+}
+
+test "startup reconciliation settles interrupted applies and reverts from the live file" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = knowledge_env("forjar-kc-reconcile-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let bot = seed_bot(mut db, paths, "bot-full", "full")?
+        closed_ticket(mut db, paths, bot.bot_id, "tkt-1")?
+        let review = run_reflect_review(mut db, request(bot, "tkt-1"), NOW)?
+        let .Some(change) = review.change else { fail std.sys.IoError { kind: .Other { code: 0 }, path: "no change" } }
+        let proposed = std.sys.Fs.read_text("${bot.home_dir}/memory/.snapshots/${change.change_id}.proposed")?
+        let interrupt = "UPDATE knowledge_changes SET status = 'applying' WHERE change_id = ?1"
+        let id: [bsqlite.OwnedVal; 1] = [daemon.storage.text(change.change_id)]
+
+        // Crash before the write.
+        let _ = db.exec_params(interrupt, id)?
+        let _ = reconcile_applying_knowledge_changes(mut db, LATER)?
+        assert status_of(mut db, change.change_id)? == "failed"
+
+        // Crash after the write.
+        let _ = db.exec_params(interrupt, id)?
+        daemon.storage.write_private_atomic("${bot.home_dir}/MEMORY.md", proposed)?
+        let settled = reconcile_applying_knowledge_changes(mut db, LATER)?
+        assert settled.len() == 1
+        assert settled[0].change.status == "applied"
+        assert settled[0].events.len() == 1
+
+        // Crash in the middle of a revert, after restoring the base.
+        let _ = db.exec_params(interrupt, id)?
+        daemon.storage.write_private_atomic("${bot.home_dir}/MEMORY.md", MEMORY)?
+        let _ = reconcile_applying_knowledge_changes(mut db, LATER)?
+        assert status_of(mut db, change.change_id)? == "reverted"
+
+        // Somebody else's bytes.
+        let _ = db.exec_params(interrupt, id)?
+        daemon.storage.write_private_atomic("${bot.home_dir}/MEMORY.md", "something else\n")?
+        let _ = reconcile_applying_knowledge_changes(mut db, LATER)?
+        assert status_of(mut db, change.change_id)? == "conflict"
+    }
+}
+
+test "meditate drops repeated bullets, keeps protected decisions and flags contradictions" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = knowledge_env("forjar-kc-meditate-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let bot = seed_bot(mut db, paths, "bot-ask", "ask")?
+        let tidy = run_meditate_review(mut db, request(bot, ""), NOW)?
+        assert tidy.change.is_none()
+        assert !tidy.no_proposal_reason.is_empty()
+
+        let messy = "# Memory\n\n- Always use pnpm here.\n- always use   pnpm here\n- Never use pnpm here\n\n## DECISION log\n\n- Ship on main.\n- Ship on main.\n\n```\n- code\n- code\n```\n"
+        daemon.storage.write_private_atomic("${bot.home_dir}/MEMORY.md", messy)?
+        let review = run_meditate_review(mut db, request(bot, ""), NOW)?
+        assert memory_of(bot)? == messy
+        let .Some(change) = review.change else { fail std.sys.IoError { kind: .Other { code: 0 }, path: "no change" } }
+        let proposed = std.sys.Fs.read_text("${bot.home_dir}/memory/.snapshots/${change.change_id}.proposed")?
+        assert !proposed.contains("- always use   pnpm here")
+        assert proposed.contains("- Ship on main.\n- Ship on main.")
+        assert proposed.contains("- code\n- code")
+        assert proposed.contains("possible contradiction: \"Always use pnpm here.\" vs \"Never use pnpm here\"")
+    }
+}
+
+fn fail_stage(mut db: bsqlite.Database, ticket_id: str, stage_id: str) needs { std.sys.Fs } fails { daemon.tickets.TicketNotFoundError, daemon.tickets.InvalidTicketInputError, daemon.tickets.TicketStageNotFoundError, daemon.tickets.TicketStageConflictError, bsqlite.Error } {
+    let stages = daemon.tickets.list_ticket_stages(mut db, ticket_id)?
+    let revision: u64 = 0
+    for st in stages {
+        if st.stage_id == stage_id {
+            revision = st.revision
+        }
+    }
+    let _ = daemon.tickets.update_ticket_stage(mut db, protocol.UpdateTicketStageParams {
+        ticket_id: ticket_id.clone(),
+        stage_id: stage_id.clone(),
+        expected_revision: revision,
+        status: "failed",
+        summary: .Some("Missing test for the empty export."),
+        outcome_reason: "changes_requested",
+    }, NOW)?
+}
+
+test "ruminate needs two recurring failures and the owner, then rebinds the playbook hash reversibly" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = knowledge_env("forjar-kc-ruminate-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let bot = seed_bot(mut db, paths, "bot-full", "full")?
+        let playbook = "---\nname: review\ndescription: Review checklist\n---\n# Review\n\n- Run the tests.\n"
+        let _ = import_skill(mut db, ImportSkillParams { bot_id: bot.bot_id.clone(), name: "review", content: playbook.clone() }, NOW)?
+        let approved = approve_skill(mut db, bot.bot_id, "review", NOW)?
+        let _ = daemon.tickets.create_ticket(mut db, daemon.tickets.CreateTicketParams { ticket_id: .Some("tkt-9"), bot_id: bot.bot_id.clone(), title: "Export" }, NOW)?
+        let _ = daemon.tickets.set_ticket_stages(mut db, protocol.SetTicketStagesParams {
+            ticket_id: "tkt-9",
+            stages: [protocol.TicketStageInput { stage_id: "st-1", name: "Review" }],
+        }, NOW)?
+
+        fail_stage(mut db, "tkt-9", "st-1")?
+        let once = run_ruminate_review(mut db, request(bot, ""), NOW)?
+        assert once.change.is_none()
+        assert once.no_proposal_reason.contains("fewer than 2")
+
+        // A retried stage failing again is recurring even though the row only shows the latest attempt.
+        let revision = daemon.tickets.list_ticket_stages(mut db, "tkt-9")?[0].revision
+        let _ = daemon.tickets.retry_ticket_stage(mut db, protocol.RetryTicketStageParams { ticket_id: "tkt-9", stage_id: "st-1", expected_revision: revision }, NOW)?
+        fail_stage(mut db, "tkt-9", "st-1")?
+
+        let review = run_ruminate_review(mut db, request(bot, ""), NOW)?
+        assert review.requires_owner_approval
+        let .Some(change) = review.change else { fail std.sys.IoError { kind: .Other { code: 0 }, path: "no change" } }
+        assert change.target == "skills/review/SKILL.md"
+        assert change.base_hash == approved.content_hash
+        assert std.sys.Fs.read_text("${bot.home_dir}/skills/review/SKILL.md")? == playbook
+        assert apply_is_refused(mut db, bot, change.change_id)?
+
+        let approval_id = request_owner_review(mut db, review)?
+        answer(mut db, approval_id, "allow")?
+        let _ = apply_authorized_knowledge_change(mut db, bot.home_dir, change.change_id, LATER)?
+        let loaded = load_approved_skills_prompt_checked(mut db, bot.bot_id)
+        assert loaded.warnings.len() == 0
+        assert loaded.prompt.contains("Missing test for the empty export.")
+
+        let _ = revert_knowledge_change(mut db, bot.home_dir, change.change_id, LATER)?
+        assert std.sys.Fs.read_text("${bot.home_dir}/skills/review/SKILL.md")? == playbook
+        let restored = load_approved_skills_prompt_checked(mut db, bot.bot_id)
+        assert restored.warnings.len() == 0
+        assert !restored.prompt.contains("Missing test for the empty export.")
+
+        daemon.storage.write_private_atomic("${bot.home_dir}/skills/review/SKILL.md", "tampered\n")?
+        let tampered = try {
+            let _ = run_ruminate_review(mut db, KnowledgeReviewRequest { bot_id: bot.bot_id.clone(), bot_home_dir: bot.home_dir.clone(), dedup_key: "again" }, LATER)?
+            false
+        } catch {
+            KnowledgeChangeConflictError { .. } => true
+            _ => ?
+        }
+        assert tampered
+    }
+}
+
+test "the display diff shows only the changed hunk and truncates oversized changes" {
+    let old = "a\nb\nc\nd\ne\nf\ng\nh\n"
+    let new = "a\nb\nc\nd\nX\ne\nf\ng\nh\n"
+    let diff = bounded_knowledge_diff("MEMORY.md", old, new).text
+    assert diff == "--- a/MEMORY.md\n+++ b/MEMORY.md\n@@ -2,6 +2,7 @@\n b\n c\n d\n+X\n e\n f\n g"
+
+    let big: Vec<str> = []
+    for i in 0..500 {
+        big.push("line $i")
+    }
+    let capped = bounded_knowledge_diff("MEMORY.md", "", std.text.join(big, "\n")).text
+    assert capped.ends_with("... (diff truncated)")
+    assert capped.len() <= MAX_KNOWLEDGE_DIFF_BYTES
+}
+
+test "secret detection ignores sk- inside ordinary words" {
+    assert !looks_like_secret("Keep the task-list and disk-cache tidy")
+    assert looks_like_secret("token sk-abc123def")
+    assert looks_like_secret("KEY=sk-abc123def")
+}
+
+test "an allowed approval that is not the one attached to the change cannot authorize it" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = knowledge_env("forjar-kc-other-apr-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let bot = seed_bot(mut db, paths, "bot-ask", "ask")?
+        closed_ticket(mut db, paths, bot.bot_id, "tkt-1")?
+        let review = run_reflect_review(mut db, request(bot, "tkt-1"), NOW)?
+        let .Some(change) = review.change else { fail std.sys.IoError { kind: .Other { code: 0 }, path: "no change" } }
+        let attached = request_owner_review(mut db, review)?
+        let lookalike = daemon.approvals.request_approval(mut db, daemon.approvals.CreateApprovalParams {
+            bot_id: bot.bot_id.clone(),
+            chat_id: daemon.bots.home_chat_id(mut db, bot.bot_id)?,
+            kind: protocol.APPROVAL_KIND_KNOWLEDGE_DIFF,
+            payload_json: review.approval_payload_json.clone(),
+        }, NOW)?.approval.approval_id
+        assert lookalike != attached
+        answer(mut db, lookalike, "allow")?
+
+        let refused = try {
+            authorize_knowledge_change_in_tx(mut db, change.change_id, lookalike)?
+            false
+        } catch {
+            KnowledgeChangeConflictError { .. } => true
+            _ => ?
+        }
+        assert refused
+        assert status_of(mut db, change.change_id)? == "proposed"
+    }
+}

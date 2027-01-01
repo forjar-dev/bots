@@ -1,0 +1,249 @@
+/// Team Templates picker & Review setup preview inside CreateBot modal.
+namespace desktop.views
+
+pub fn draw_create_bot_mode_switcher(
+    mode: desktop.state.CreateBotMode,
+    p: desktop.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let wrap_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.fill_1)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        corners: .Capsule,
+        pad: ui.Insets.all(3.0),
+    })
+    let active_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.card_raised)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        corners: .Capsule,
+        pad: ui.Insets.xy(12.0, 5.0),
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(12.0, ui.FACE_SEMIBOLD, 1.25),
+    })
+    let idle_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.transparent)),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_2)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(12.0, 5.0),
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(12.0, ui.FACE_MEDIUM, 1.25),
+    })
+    let is_tpl = mode == .Template
+    v.row("av_mode_sw", ui.Box { w: .Fill, h: .Hug, gap: 4.0, justify: .Center, style: wrap_st }) { mut v =>
+        v.button_styled("av_mode_blank", "Blank bot", if !is_tpl { active_st } else { idle_st }, .SetCreateBotMode { mode: .Blank })
+        v.button_styled("av_mode_tpl", "Use a template", if is_tpl { active_st } else { idle_st }, .SetCreateBotMode { mode: .Template })
+    }
+}
+
+pub fn draw_template_card(
+    mut v: ui.View<Msg>,
+    key: str,
+    tpl: protocol.TeamTemplateDto,
+    selected: bool,
+    p: desktop.theme.Palette,
+    move msg: Msg,
+) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(if selected { p.card_raised } else { p.card })),
+        hover_bg: .Some(desktop.theme.color_of(p.fill_1)),
+        border: .Some(desktop.theme.color_of(if selected { p.text } else { p.hairline })),
+        border_w: if selected { 1.5 } else { 1.0 },
+        radius: 10.0,
+        pad: ui.Insets.xy(12.0, 10.0),
+    })
+    let name_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(12.5, ui.FACE_SEMIBOLD, 1.25),
+    })
+    let tag_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(11.5, ui.FACE_REGULAR, 1.3),
+    })
+    let count_n = tpl.profiles.len()
+    let role_lbl = if count_n == 1u64 { "1 role" } else { "$count_n roles" }
+    let skill_n = tpl.skill_names.len()
+    let skill_lbl = if skill_n == 1u64 { "1 skill" } else { "$skill_n skills" }
+
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: card_st }) { mut v =>
+        v.on_click(move msg)
+        v.row("${key}_hdr", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.text("${key}_name", tpl.name, name_st)
+            v.spacer("${key}_sp", .Fill, .Fixed { pt: 1.0 })
+            draw_status_pill(mut v, "${key}_roles", role_lbl, p.fill_1, p.text_2)
+            draw_status_pill(mut v, "${key}_skills", skill_lbl, p.fill_1, p.text_3)
+        }
+        if !tpl.tagline.is_empty() {
+            v.text("${key}_tag", tpl.tagline, tag_st)
+        }
+    }
+}
+
+pub fn draw_team_template_picker(
+    s: desktop.state.AppState,
+    p: desktop.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let label_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_3)),
+        font: ui_font(11.5, ui.FACE_MEDIUM, 1.3),
+    })
+    let body_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text_2)),
+        font: ui_font(12.0, ui.FACE_REGULAR, 1.35),
+    })
+    let strong_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.text)),
+        font: ui_font(12.0, ui.FACE_SEMIBOLD, 1.3),
+    })
+    let panel_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.card)),
+        border: .Some(desktop.theme.color_of(p.hairline)),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets.all(12.0),
+    })
+    let warn_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.ember_bg)),
+        border: .Some(desktop.theme.color_of(p.ember_border)),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 8.0),
+    })
+    let warn_txt_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.waiting_text)),
+        font: ui_font(11.5, ui.FACE_MEDIUM, 1.3),
+    })
+
+    let templates = s.visible_team_templates()
+    let selected_id = s.templates.selected_template_id
+    let cur_perm = desktop.state.normalize_permission_wire(s.avatar_draft.permission)
+
+    v.col("tpl_picker_root", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+        v.col("tpl_cards", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            for i in 0..templates.len() {
+                let tpl = templates[i]
+                let is_sel = tpl.template_id == selected_id
+                draw_template_card(
+                    mut v,
+                    "tpl_card_${tpl.template_id}",
+                    tpl,
+                    is_sel,
+                    p,
+                    .SelectTeamTemplate { template_id: tpl.template_id.clone() },
+                )
+            }
+        }
+
+        // Permission selector (defaults to "full", matching Blank bot)
+        v.row("tpl_perm_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.text("tpl_perm_lbl", "Permissions", label_st)
+            v.spacer("tpl_perm_sp", .Fill, .Fixed { pt: 1.0 })
+            choice_chip_btn(mut v, "tpl_perm_full", "Full", cur_perm == "full", p, .SetAvatarPermission { permission: "full" })
+            choice_chip_btn(mut v, "tpl_perm_ask", "Ask", cur_perm == "ask", p, .SetAvatarPermission { permission: "ask" })
+        }
+        if cur_perm == "full" {
+            draw_full_trust_note(mut v, "tpl_perm_note", p)
+        }
+
+        // Opt-in toggle for optional automations — OFF by default
+        let opt_count = match s.selected_team_template() {
+            .Some(tpl) => tpl.optional_automations.len()
+            .None => 0u64
+        }
+        if opt_count > 0u64 {
+            v.row("tpl_auto_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: panel_st }) { mut v =>
+                v.text("tpl_auto_lbl", "Enable optional automations ($opt_count)", body_st)
+                v.spacer("tpl_auto_sp", .Fill, .Fixed { pt: 1.0 })
+                let lbl = if s.templates.enable_automations { "On" } else { "Off" }
+                choice_chip_btn(mut v, "tpl_auto_toggle", lbl, s.templates.enable_automations, p, .ToggleTeamTemplateAutomations)
+            }
+        }
+
+        // Live Review setup preview panel
+        v.col("tpl_review_panel", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: panel_st }) { mut v =>
+            v.row("tpl_rev_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                v.text("tpl_rev_title", "Review setup", strong_st)
+                v.spacer("tpl_rev_sp", .Fill, .Fixed { pt: 1.0 })
+                if s.templates.preview_loading {
+                    v.text("tpl_rev_loading", "Checking…", label_st)
+                }
+            }
+            if s.templates.preview is .Some(prev) {
+                let bot_perm_lbl = if desktop.state.normalize_permission_wire(prev.bot.permission) == "full" { "Full" } else { "Ask" }
+                v.text("tpl_rev_bot", "Bot: ${prev.bot.bot_name} · ${desktop.state.cli_display_name(prev.bot.engine)} · $bot_perm_lbl", body_st)
+                let prof_names: str = ""
+                for i in 0..prev.profiles.len() {
+                    if i > 0u64 { prof_names = "${prof_names}, " }
+                    prof_names = "${prof_names}${prev.profiles[i].name}"
+                }
+                if !prof_names.is_empty() {
+                    v.text("tpl_rev_profiles", "Profiles: $prof_names", body_st)
+                }
+                let skill_list: str = ""
+                for i in 0..prev.skills.len() {
+                    if i > 0u64 { skill_list = "${skill_list}, " }
+                    skill_list = "${skill_list}${prev.skills[i]}"
+                }
+                if !skill_list.is_empty() {
+                    v.text("tpl_rev_skills", "Skills: $skill_list", body_st)
+                }
+                if !prev.permission_note.is_empty() {
+                    v.text("tpl_rev_perm_note", "Permissions: ${prev.permission_note}", label_st)
+                }
+                if !prev.optional_automations.is_empty() {
+                    let auto_state = if prev.automations.is_empty() { "off, none will be created" } else { "on, will be created" }
+                    v.text("tpl_rev_autos", "Optional automations ($auto_state):", body_st)
+                    for i in 0..prev.optional_automations.len() {
+                        let auto = prev.optional_automations[i]
+                        v.text("tpl_rev_auto_$i", "${auto.name} · ${auto.description}", label_st)
+                    }
+                } else {
+                    v.text("tpl_rev_autos_none", "Automations: None", body_st)
+                }
+
+                if !prev.conflicts.is_empty() {
+                    v.col("tpl_rev_conflicts", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: warn_st }) { mut v =>
+                        v.text("tpl_rev_conf_title", "Conflicts detected", warn_txt_st)
+                        for i in 0..prev.conflicts.len() {
+                            v.text("tpl_rev_conf_$i", prev.conflicts[i], warn_txt_st)
+                        }
+                    }
+                }
+            } else if s.selected_team_template() is .Some(tpl) {
+                let perm_lbl = if cur_perm == "full" { "Full" } else { "Ask" }
+                v.text("tpl_rev_fallback", "${tpl.profiles.len()} profiles · ${tpl.skill_names.len()} skills · $perm_lbl permission", body_st)
+                let auto_txt = if s.templates.enable_automations && !tpl.optional_automations.is_empty() {
+                    "Automations: ${tpl.optional_automations.len()} enabled"
+                } else {
+                    "Automations: None (opt-in off)"
+                }
+                v.text("tpl_rev_autos_fb", auto_txt, label_st)
+            }
+        }
+    }
+}
+
+/// Drawn outside the picker's scroll so a refused apply is never off screen.
+pub fn draw_team_template_error(
+    s: desktop.state.AppState,
+    p: desktop.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let .Some(err) = s.templates.error else { return }
+    let err_st = v.style(ui.Style {
+        bg: .Some(desktop.theme.color_of(p.danger_bg)),
+        border: .Some(desktop.theme.color_of(p.failed)),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 8.0),
+    })
+    let err_txt_st = v.style(ui.Style {
+        color: .Some(desktop.theme.color_of(p.failed_text)),
+        font: ui_font(11.5, ui.FACE_MEDIUM, 1.3),
+    })
+    v.row("tpl_err_box", ui.Box { w: .Fill, h: .Hug, style: err_st }) { mut v =>
+        v.text("tpl_err_txt", err, err_txt_st)
+    }
+}

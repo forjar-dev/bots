@@ -1,0 +1,793 @@
+/// Team Templates: an embedded, read-only catalog (Builder + Blind Reviewer, Solo Builder, Full Software Factory)
+/// that stamps a new bot with worker profiles and approved `SKILL.md` playbooks.
+/// `preview_team_template` never mutates anything; `apply_team_template` never overwrites an existing bot,
+/// profile or skill and is idempotent per `(request_id, bot_id)` through two markers in `event_log`.
+namespace daemon.bots
+
+const BUILDER_SKILL: str = "forjar-builder-playbook"
+const REVIEW_SKILL: str = "forjar-blind-review-playbook"
+const PLANNER_SKILL: str = "forjar-planner-playbook"
+const VERIFIER_SKILL: str = "forjar-verifier-playbook"
+const TEMPLATE_SKILL_SOURCE: str = "team_template"
+
+@derive(std.Eq, std.Show)
+pub struct TeamTemplateNotFoundError {
+    pub template_id: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct TeamTemplateConflictError {
+    pub reason: str
+}
+
+/// Result of `apply_team_template`; broadcast `events` (empty when `result.already_applied`).
+@derive(std.Eq, std.Show)
+pub struct TeamTemplateApplied {
+    pub result: protocol.TeamTemplateApplyResult
+    pub events: Vec<protocol.EventEnvelope>
+}
+
+/// Payload of the `forjar.bots.team_template.applying` / `.applied` markers (entity id = `bot_id`).
+@derive(std.Json, std.Eq, std.Show)
+pub struct TeamTemplateMarker {
+    pub request_id: str
+    pub template_id: str
+    pub bot_id: str
+    pub bot_name: str
+    pub engine: str = ""
+    pub model: str = ""
+    pub effort: str = ""
+    pub profile_ids: Vec<str> = []
+    pub permission: str = ""
+    pub enable_automations: bool = false
+    pub created_profile_ids: Vec<str> = []
+    pub created_skill_names: Vec<str> = []
+    pub created_wake_ids: Vec<str> = []
+}
+
+fn builder_profile() -> protocol.TeamTemplateProfileDto {
+    protocol.TeamTemplateProfileDto {
+        key: "builder",
+        name: "Builder",
+        role_prompt: "You are the Builder. Implement exactly what the ticket brief asks, in your own worktree, in small commits. Run the project's checks before you report. Report the commit you want reviewed (base and subject SHA) and what you did not verify. Never review your own work.",
+        permission: "full",
+        effort: "",
+        skill_names: [BUILDER_SKILL],
+    }
+}
+
+fn blind_reviewer_profile() -> protocol.TeamTemplateProfileDto {
+    protocol.TeamTemplateProfileDto {
+        key: "blind-reviewer",
+        name: "Blind Reviewer",
+        role_prompt: "You are the Blind Reviewer. You only see the ticket brief and the diff between base and subject commit. You never see the implementer's reasoning or summary. Judge the change against the brief and return one verdict: ok, changes_requested or insufficient_evidence, each with concrete evidence from the diff.",
+        permission: "ask",
+        effort: "high",
+        skill_names: [REVIEW_SKILL],
+    }
+}
+
+fn planner_profile() -> protocol.TeamTemplateProfileDto {
+    protocol.TeamTemplateProfileDto {
+        key: "planner",
+        name: "Planner",
+        role_prompt: "You are the Planner. Turn the ticket brief into a short plan with observable acceptance checks and the riskiest assumption first. Do not edit code.",
+        permission: "ask",
+        effort: "high",
+        skill_names: [PLANNER_SKILL],
+    }
+}
+
+fn verifier_profile() -> protocol.TeamTemplateProfileDto {
+    protocol.TeamTemplateProfileDto {
+        key: "verifier",
+        name: "Verifier",
+        role_prompt: "You are the Verifier. Run the project's verification command and the acceptance checks of the plan against the reviewed commit. Report evidence (commands and results), never opinions.",
+        permission: "full",
+        effort: "",
+        skill_names: [VERIFIER_SKILL],
+    }
+}
+
+fn solo_profile() -> protocol.TeamTemplateProfileDto {
+    protocol.TeamTemplateProfileDto {
+        key: "solo-builder",
+        name: "Solo Builder",
+        role_prompt: "You are the Solo Builder. Implement the ticket in your own worktree in small commits, run the project's checks, and report what you verified and what you did not.",
+        permission: "full",
+        effort: "",
+        skill_names: [BUILDER_SKILL],
+    }
+}
+
+fn triage_automation() -> protocol.TeamTemplateAutomationDto {
+    protocol.TeamTemplateAutomationDto {
+        key: "weekday-board-check",
+        name: "Weekday board check",
+        description: "Every weekday at 09:00 UTC the bot reviews open tickets and tells you what needs you.",
+        kind: "cron",
+        config_json: "{\"expr\":\"0 9 * * 1-5\"}",
+        prompt: "Review the open tickets and stages. Summarize what is blocked or waiting on the owner. Do not start new work.",
+    }
+}
+
+fn retro_automation() -> protocol.TeamTemplateAutomationDto {
+    protocol.TeamTemplateAutomationDto {
+        key: "friday-retro",
+        name: "Friday retro",
+        description: "Every Friday at 17:00 UTC the bot summarizes shipped work and failed stages.",
+        kind: "cron",
+        config_json: "{\"expr\":\"0 17 * * 5\"}",
+        prompt: "Summarize this week's closed tickets, failed or skipped stages and what to learn from them.",
+    }
+}
+
+/// The embedded catalog, in display order (primary template first).
+pub fn list_team_templates() -> Vec<protocol.TeamTemplateDto> {
+    [
+        protocol.TeamTemplateDto {
+            template_id: "builder-reviewer",
+            name: "Builder + Blind Reviewer",
+            tagline: "One bot builds, a blind reviewer checks.",
+            description: "A Builder profile implements tickets in isolated worktrees; a Blind Reviewer judges only the ticket brief and the diff, without the implementer's conclusions.",
+            default_role_prompt: "You coordinate a Builder and a Blind Reviewer. Delegate implementation to the Builder profile; before closing any ticket, launch the Blind Reviewer on the exact base and subject commits and act on its verdict.",
+            profiles: [builder_profile(), blind_reviewer_profile()],
+            skill_names: [BUILDER_SKILL, REVIEW_SKILL],
+            optional_automations: [triage_automation()],
+        },
+        protocol.TeamTemplateDto {
+            template_id: "solo-builder",
+            name: "Solo Builder",
+            tagline: "One bot, one builder profile.",
+            description: "The smallest setup: a single Builder profile for focused implementation work.",
+            default_role_prompt: "You delegate implementation to the Solo Builder profile and report evidence of what was verified.",
+            profiles: [solo_profile()],
+            skill_names: [BUILDER_SKILL],
+            optional_automations: [],
+        },
+        protocol.TeamTemplateDto {
+            template_id: "full-factory",
+            name: "Full Software Factory",
+            tagline: "Planner, Builder, Blind Reviewer and Verifier.",
+            description: "A four-stage factory: plan, build, blind review, verify. Pair it with optional ticket stages to track each step.",
+            default_role_prompt: "You run a software factory: plan with the Planner, build with the Builder, review with the Blind Reviewer, verify with the Verifier. Track progress with ticket stages and never skip a stage yourself; only the owner skips.",
+            profiles: [planner_profile(), builder_profile(), blind_reviewer_profile(), verifier_profile()],
+            skill_names: [PLANNER_SKILL, BUILDER_SKILL, REVIEW_SKILL, VERIFIER_SKILL],
+            optional_automations: [triage_automation(), retro_automation()],
+        },
+    ]
+}
+
+pub fn get_team_template(template_id: str) -> protocol.TeamTemplateDto fails { TeamTemplateNotFoundError } {
+    let wanted = template_id.trim()
+    for template in list_team_templates() {
+        if template.template_id == wanted {
+            return template.clone()
+        }
+    }
+    fail TeamTemplateNotFoundError { template_id: wanted.clone() }
+}
+
+/// Embedded `SKILL.md` playbook text for a template skill name (`""` for unknown names).
+pub fn team_template_skill_content(name: str) -> str {
+    match name {
+        "forjar-builder-playbook" => """
+---
+name: forjar-builder-playbook
+description: How the Builder implements a ticket safely and reports honest evidence.
+---
+
+# Builder playbook
+
+1. Read the ticket brief and the plan or acceptance checks if there are any.
+2. Work only inside your own worktree. Make small commits with clear messages.
+3. Run the project's verification command before you report. Never claim a check you did not run.
+4. Report: the base and subject commit SHAs, what changed, what you verified, what you did NOT verify.
+5. Do not review your own work and do not close the ticket. Report your progress and result to the orchestrating bot (ticket_comment): it updates the ticket stage with ticket.stage.update. Say clearly when you are blocked so it can mark the stage needs_you.
+"""
+        "forjar-blind-review-playbook" => """
+---
+name: forjar-blind-review-playbook
+description: How the Blind Reviewer judges a change from the brief and the diff only.
+---
+
+# Blind review playbook
+
+1. You receive the ticket brief and a review target: a base commit and a subject commit. Nothing else.
+2. Read the diff between base and subject. Ignore any claim about how the change was made.
+3. Judge against the brief: correctness, missing cases, risky side effects, missing tests.
+4. Return exactly one verdict:
+   - ok: the diff satisfies the brief, with the evidence you checked.
+   - changes_requested: list each concrete problem with file and line.
+   - insufficient_evidence: say what you would need to see.
+5. You never fix the code yourself and never ask the implementer for their conclusions.
+"""
+        "forjar-planner-playbook" => """
+---
+name: forjar-planner-playbook
+description: How the Planner turns a ticket brief into a short, checkable plan.
+---
+
+# Planner playbook
+
+1. Restate the goal of the ticket in one sentence.
+2. List the smallest slice that tests the riskiest assumption first.
+3. For each step write an observable acceptance check.
+4. List what is out of scope and what needs a decision from the owner.
+5. Do not edit code. Hand the plan to the Builder.
+"""
+        "forjar-verifier-playbook" => """
+---
+name: forjar-verifier-playbook
+description: How the Verifier proves a reviewed commit works.
+---
+
+# Verifier playbook
+
+1. Check out the reviewed subject commit in your own worktree.
+2. Run the project's verification command and every acceptance check of the plan.
+3. Report each command with its result. Quote failures verbatim.
+4. Return passed only when every check passed; otherwise failed with outcome execution_failed or insufficient_evidence.
+5. Never change the code under test.
+"""
+        _ => ""
+    }
+}
+
+struct TemplateInputs {
+    engine: str
+    model: str
+    effort: str
+    permission: str
+}
+
+fn normalize_inputs(raw: TemplateInputs) -> TemplateInputs {
+    let perm = raw.permission.trim()
+    let effort = raw.effort.trim()
+    TemplateInputs {
+        engine: if raw.engine.trim().is_empty() { DEFAULT_ENGINE } else { raw.engine.trim() },
+        model: raw.model.trim(),
+        // "default" is the catalog saying "no preference": it must not override a profile's own effort.
+        effort: if effort == "default" { "" } else { effort },
+        // Never upgrade silently: an unspecified permission is the restrictive one.
+        permission: if perm.is_empty() { "ask" } else { perm },
+    }
+}
+
+fn inputs_for_preview(params: protocol.TeamTemplatePreviewParams) -> TemplateInputs {
+    normalize_inputs(TemplateInputs {
+        engine: params.engine.clone(),
+        model: params.model.clone(),
+        effort: params.effort.clone(),
+        permission: params.permission.clone(),
+    })
+}
+
+fn inputs_for_apply(params: protocol.TeamTemplateApplyParams) -> TemplateInputs {
+    normalize_inputs(TemplateInputs {
+        engine: params.engine.clone(),
+        model: params.model.clone(),
+        effort: params.effort.clone(),
+        permission: params.permission.clone(),
+    })
+}
+
+fn derived_home_dir(paths: daemon.storage.Paths, bot_name: str) -> str fails { InvalidBotInputError } {
+    let slug = derive_slug(bot_name.trim(), .None)?
+    "${paths.bots_dir()}/$slug"
+}
+
+fn bot_if_exists(mut db: bsqlite.Database, bot_id: str) -> Option<Bot> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let found = try {
+        .Some(get_bot(mut db, bot_id)?)
+    } catch {
+        BotNotFoundError { .. } => .None
+        _ => ?
+    }
+    found
+}
+
+fn effective_effort(template_effort: str, requested: str) -> str {
+    if !requested.is_empty() { requested.clone() } else { template_effort.clone() }
+}
+
+fn automations_to_create(template: protocol.TeamTemplateDto, enable: bool) -> Vec<protocol.TeamTemplateAutomationDto> {
+    if enable { template.optional_automations.clone() } else { [] }
+}
+
+/// Describes what `apply_team_template` would create and every conflict that would block it.
+/// Read-only: never writes the database or the filesystem.
+pub fn preview_team_template(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    params: protocol.TeamTemplatePreviewParams,
+) -> protocol.TeamTemplatePreviewResult needs { std.sys.Fs } fails { TeamTemplateNotFoundError, bsqlite.Error, std.sys.IoError, std.Malformed } {
+    let template = get_team_template(params.template_id)?
+    let inputs = inputs_for_preview(params)
+    let conflicts: Vec<str> = []
+    let bot_id = params.bot_id.trim()
+    let bot_name = params.bot_name.trim()
+    let home_dir = ""
+
+    if bot_id.is_empty() {
+        conflicts.push("bot_id must not be empty")
+    } else {
+        try {
+            let _ = validate_identifier(bot_id, "bot_id")?
+        } catch {
+            InvalidBotInputError { reason } => conflicts.push(reason)
+        }
+    }
+    if bot_name.is_empty() {
+        conflicts.push("bot_name must not be empty")
+    } else {
+        let home_opt: Option<str> = try {
+            .Some(derived_home_dir(paths, bot_name)?)
+        } catch {
+            InvalidBotInputError { reason } => {
+                conflicts.push(reason)
+                .None
+            }
+        }
+        if home_opt is .Some(dir) {
+            home_dir = dir
+        }
+    }
+    try {
+        validate_permission(inputs.permission)?
+    } catch {
+        InvalidBotInputError { .. } => conflicts.push("permission must be 'ask' or 'full'")
+    }
+    try {
+        let _ = daemon.engines.resolve_worker_engine(inputs.engine, "", inputs.engine)?
+    } catch {
+        daemon.engines.EngineFailure { message } => conflicts.push(message)
+    }
+
+    let existing_bot: Option<Bot> = if bot_id.is_empty() { .None } else { bot_if_exists(mut db, bot_id)? }
+    if existing_bot is .Some(existing) {
+        conflicts.push("bot '${existing.bot_id}' already exists; templates never modify an existing bot")
+        for profile in template.profiles {
+            for current in daemon.workers.list_worker_profiles(mut db, existing.bot_id)? {
+                if current.name == profile.name {
+                    conflicts.push("worker profile '${profile.name}' already exists on bot '${existing.bot_id}'")
+                }
+            }
+        }
+        let skills = try {
+            daemon.skills.list_skills(mut db, existing.bot_id)?
+        } catch {
+            daemon.bots.BotNotFoundError { .. } => []
+            daemon.skills.InvalidSkillInputError { reason } => {
+                conflicts.push(reason)
+                []
+            }
+            _ => ?
+        }
+        for skill_name in template.skill_names {
+            for current in skills {
+                if current.name == skill_name {
+                    conflicts.push("skill '$skill_name' already exists on bot '${existing.bot_id}'")
+                }
+            }
+        }
+    }
+    if !bot_name.is_empty() {
+        for other in list_bots(mut db)? {
+            if other.bot_id != bot_id && other.name.lower() == bot_name.lower() {
+                conflicts.push("bot name '$bot_name' is already used by bot '${other.bot_id}'")
+            }
+            if !home_dir.is_empty() && other.bot_id != bot_id && other.home_dir == home_dir {
+                conflicts.push("bot home directory '$home_dir' is already used by bot '${other.bot_id}'")
+            }
+        }
+        if !home_dir.is_empty() && existing_bot.is_none() && std.sys.Fs.exists(home_dir)? {
+            conflicts.push("bot home directory '$home_dir' already exists on disk")
+        }
+    }
+
+    let profiles: Vec<protocol.TeamTemplateProfileDto> = []
+    for profile in template.profiles {
+        profiles.push(protocol.TeamTemplateProfileDto {
+            key: profile.key.clone(),
+            name: profile.name.clone(),
+            role_prompt: profile.role_prompt.clone(),
+            permission: profile.permission.clone(),
+            effort: effective_effort(profile.effort, inputs.effort),
+            skill_names: profile.skill_names.clone(),
+        })
+    }
+    protocol.TeamTemplatePreviewResult {
+        template_id: template.template_id.clone(),
+        bot: protocol.TeamTemplateBotPreviewDto {
+            bot_id: bot_id.clone(),
+            bot_name: bot_name.clone(),
+            role: template.name.clone(),
+            home_dir,
+            machine_id: params.machine_id.trim(),
+            engine: inputs.engine.clone(),
+            model: inputs.model.clone(),
+            effort: if inputs.effort.is_empty() { DEFAULT_EFFORT } else { inputs.effort.clone() },
+            permission: inputs.permission.clone(),
+        },
+        profiles,
+        skills: template.skill_names.clone(),
+        automations: automations_to_create(template, params.enable_automations),
+        optional_automations: template.optional_automations.clone(),
+        engine_note: "Profiles use engine '${inputs.engine}' and must stay inside the bot's worker CLIs; model and effort follow the bot unless a profile sets them.",
+        permission_note: "Bot permission '${inputs.permission}'. A profile can never exceed the bot: with 'ask' every worker runs as 'ask'.",
+        conflicts,
+    }
+}
+
+fn find_markers(
+    mut db: bsqlite.Database,
+    bot_id: str,
+) -> (Option<TeamTemplateMarker>, Option<TeamTemplateMarker>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    // Markers older than the latest deletion of this bot id belong to a bot that no longer exists.
+    let applying: Option<TeamTemplateMarker> = .None
+    let applied: Option<TeamTemplateMarker> = .None
+    for ev in daemon.storage.list_events_for_entity(mut db, bot_id)? {
+        if ev.event_type == protocol.EVENT_BOT_DELETED {
+            applying = .None
+            applied = .None
+        } else if ev.event_type == protocol.EVENT_TEAM_TEMPLATE_APPLYING || ev.event_type == protocol.EVENT_TEAM_TEMPLATE_APPLIED {
+            let decoded: Option<TeamTemplateMarker> = try {
+                .Some(std.json.decode<TeamTemplateMarker>(ev.payload_json)?)
+            } catch {
+                std.json.Bad { .. } => .None
+            }
+            if decoded is .Some(marker) {
+                if ev.event_type == protocol.EVENT_TEAM_TEMPLATE_APPLYING {
+                    applying = .Some(marker)
+                } else {
+                    applied = .Some(marker)
+                }
+            }
+        }
+    }
+    (applying, applied)
+}
+
+fn marker_json(marker: TeamTemplateMarker) -> str {
+    std.json.encode(marker)
+}
+
+fn append_marker(
+    mut db: bsqlite.Database,
+    event_type: str,
+    marker: TeamTemplateMarker,
+    now: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = daemon.storage.append_event(mut db, daemon.storage.NewEvent {
+        event_type: event_type.clone(),
+        entity_id: marker.bot_id.clone(),
+        occurred_on: now.clone(),
+        payload_json: marker_json(marker),
+    })?
+}
+
+/// Whether a retry asks for exactly what the marked request asked for.
+fn same_request(marked: TeamTemplateMarker, asked: TeamTemplateMarker) -> bool {
+    marked.request_id == asked.request_id
+        && marked.template_id == asked.template_id
+        && marked.bot_name == asked.bot_name
+        && marked.engine == asked.engine
+        && marked.model == asked.model
+        && marked.effort == asked.effort
+        && marked.profile_ids == asked.profile_ids
+        && marked.permission == asked.permission
+        && marked.enable_automations == asked.enable_automations
+}
+
+fn planned_profile_id(bot_id: str, key: str, supplied: Vec<str>, index: u64) -> str fails { InvalidBotInputError } {
+    if index < supplied.len() && !supplied[index].trim().is_empty() {
+        return validate_identifier(supplied[index].trim(), "profile_id")?
+    }
+    validate_identifier("$bot_id-$key", "profile_id")?
+}
+
+struct TemplateIds {
+    profile_ids: Vec<str>
+    wake_ids: Vec<str>
+}
+
+/// Derives and checks every id the apply will write, so a bad or taken one is refused before any side effect.
+/// Only a resume may find an id already there, and only on this same bot.
+fn plan_template_ids(
+    mut db: bsqlite.Database,
+    template: protocol.TeamTemplateDto,
+    marker: TeamTemplateMarker,
+    resuming: bool,
+) -> TemplateIds needs { std.sys.Fs } fails { TeamTemplateConflictError, InvalidBotInputError, bsqlite.Error } {
+    let profile_ids: Vec<str> = []
+    let index: u64 = 0
+    for profile in template.profiles {
+        let profile_id = planned_profile_id(marker.bot_id, profile.key, marker.profile_ids, index)?
+        index = index + 1
+        if profile_ids.contains(profile_id) {
+            fail TeamTemplateConflictError { reason: "profile_id '$profile_id' is repeated" }
+        }
+        let current: Option<daemon.workers.WorkerProfile> = try {
+            .Some(daemon.workers.get_worker_profile(mut db, profile_id)?)
+        } catch {
+            daemon.workers.WorkerProfileNotFoundError { .. } => .None
+            _ => ?
+        }
+        if current is .Some(taken) && (!resuming || taken.bot_id != marker.bot_id) {
+            fail TeamTemplateConflictError { reason: "worker profile id '$profile_id' is already used" }
+        }
+        profile_ids.push(profile_id)
+    }
+    let wake_ids: Vec<str> = []
+    let wakes = daemon.wakes.list_wakes(mut db, daemon.wakes.ListWakesParams {})?
+    for automation in automations_to_create(template, marker.enable_automations) {
+        let wake_id = validate_identifier("${marker.bot_id}-wake-${automation.key}", "wake_id")?
+        for current in wakes {
+            if current.wake_id == wake_id && (!resuming || current.bot_id != marker.bot_id) {
+                fail TeamTemplateConflictError { reason: "wake id '$wake_id' is already used" }
+            }
+        }
+        wake_ids.push(wake_id)
+    }
+    TemplateIds { profile_ids, wake_ids }
+}
+
+/// A first attempt may have died before its broadcast, so a resume publishes the bot and its home chat again
+/// under new sequence numbers (clients ignore the ones they already passed).
+fn reannounce_bot(
+    mut db: bsqlite.Database,
+    bot: Bot,
+    now: str,
+) -> Vec<protocol.EventEnvelope> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let events: Vec<protocol.EventEnvelope> = [
+        append_announcement(mut db, daemon.storage.NewEvent {
+            event_type: protocol.EVENT_BOT_CREATED,
+            entity_id: bot.bot_id.clone(),
+            occurred_on: now.clone(),
+            payload_json: std.json.encode(bot),
+        })?,
+    ]
+    for chat in daemon.chats.list_chats(mut db, .Some(bot.bot_id.clone()))? {
+        if chat.is_home {
+            events.push(append_announcement(mut db, daemon.storage.NewEvent {
+                event_type: protocol.EVENT_CHAT_CREATED,
+                entity_id: chat.chat_id.clone(),
+                occurred_on: now.clone(),
+                payload_json: home_chat_payload(chat),
+            })?)
+        }
+    }
+    events
+}
+
+fn append_announcement(
+    mut db: bsqlite.Database,
+    event: daemon.storage.NewEvent,
+) -> protocol.EventEnvelope needs { std.sys.Fs } fails { bsqlite.Error } {
+    let seq = daemon.storage.append_event(mut db, event)?
+    protocol.EventEnvelope {
+        seq,
+        event_type: event.event_type.clone(),
+        entity_id: event.entity_id.clone(),
+        occurred_on: event.occurred_on.clone(),
+        payload_json: event.payload_json.clone(),
+    }
+}
+
+/// Creates the bot, its worker profiles, approved playbook skills and (only when `enable_automations`) the optional
+/// wakes for `request_id`. Repeating the same `request_id` for the same bot returns `already_applied: true` and
+/// changes nothing; any other pre-existing bot, profile or skill is a `TeamTemplateConflictError` and is never overwritten.
+/// An interrupted apply resumes with the same `request_id`, skipping what it already created.
+pub fn apply_team_template(
+    mut db: bsqlite.Database,
+    paths: daemon.storage.Paths,
+    params: protocol.TeamTemplateApplyParams,
+    now: str,
+) -> TeamTemplateApplied needs { std.sys.Fs, std.sys.Random, std.sys.Env } fails { TeamTemplateNotFoundError, TeamTemplateConflictError, InvalidBotInputError, BotAlreadyExistsError, BotNotFoundError, daemon.workers.WorkerProfileAlreadyExistsError, daemon.workers.InvalidWorkerInputError, daemon.skills.InvalidSkillInputError, daemon.skills.SkillNotFoundError, daemon.wakes.WakeAlreadyExistsError, daemon.wakes.InvalidWakeInputError, bsqlite.Error, std.sys.IoError, std.Malformed } {
+    let template = get_team_template(params.template_id)?
+    let request_id = validate_identifier(params.request_id.trim(), "request_id")?
+    let bot_id = validate_identifier(params.bot_id.trim(), "bot_id")?
+    let bot_name = params.bot_name.trim()
+    if bot_name.is_empty() {
+        fail InvalidBotInputError { reason: "bot name must not be empty" }
+    }
+    let inputs = inputs_for_apply(params)
+    validate_permission(inputs.permission)?
+    let home_dir = derived_home_dir(paths, bot_name)?
+    if !params.home_dir.trim().is_empty() && params.home_dir.trim() != home_dir {
+        fail TeamTemplateConflictError { reason: "home_dir must be '$home_dir'; custom bot directories are not supported" }
+    }
+
+    let requested_profile_ids: Vec<str> = []
+    for raw in params.profile_ids {
+        requested_profile_ids.push(raw.trim())
+    }
+    let marker = TeamTemplateMarker {
+        request_id: request_id.clone(),
+        template_id: template.template_id.clone(),
+        bot_id: bot_id.clone(),
+        bot_name: bot_name.clone(),
+        engine: inputs.engine.clone(),
+        model: inputs.model.clone(),
+        effort: inputs.effort.clone(),
+        profile_ids: requested_profile_ids,
+        permission: inputs.permission.clone(),
+        enable_automations: params.enable_automations,
+    }
+    let (applying, applied) = find_markers(mut db, bot_id)?
+    if applied is .Some(done) {
+        if !same_request(done, marker) {
+            fail TeamTemplateConflictError { reason: "bot '$bot_id' was already created by another template request (permission '${done.permission}'); use another name to create a different one" }
+        }
+        return TeamTemplateApplied {
+            result: protocol.TeamTemplateApplyResult {
+                request_id,
+                bot_id,
+                already_applied: true,
+                created_profile_ids: done.created_profile_ids.clone(),
+                created_skill_names: done.created_skill_names.clone(),
+                created_wake_ids: done.created_wake_ids.clone(),
+            },
+            events: [],
+        }
+    }
+    let resuming = false
+    if applying is .Some(started) {
+        if !same_request(started, marker) {
+            fail TeamTemplateConflictError { reason: "bot '$bot_id' has an unfinished template request with different parameters" }
+        }
+        resuming = true
+    }
+
+    let existing_bot = bot_if_exists(mut db, bot_id)?
+    if existing_bot.is_some() && !resuming {
+        fail TeamTemplateConflictError { reason: "bot '$bot_id' already exists; templates never modify an existing bot" }
+    }
+    if existing_bot is .Some(occupant) && (occupant.name != bot_name || occupant.role != template.name || occupant.instructions != template.default_role_prompt || occupant.home_dir != home_dir) {
+        fail TeamTemplateConflictError { reason: "bot id '$bot_id' is taken by a different bot; templates never modify it" }
+    }
+    // A resume already passed the preview, and its own half-written home directory must not block it.
+    if existing_bot.is_none() && !resuming {
+        let preview = preview_team_template(mut db, paths, protocol.TeamTemplatePreviewParams {
+            template_id: template.template_id.clone(),
+            bot_id: bot_id.clone(),
+            bot_name: bot_name.clone(),
+            machine_id: params.machine_id.clone(),
+            engine: params.engine.clone(),
+            model: params.model.clone(),
+            effort: params.effort.clone(),
+            permission: params.permission.clone(),
+            enable_automations: params.enable_automations,
+        })?
+        if !preview.conflicts.is_empty() {
+            fail TeamTemplateConflictError { reason: std.text.join(preview.conflicts, "; ") }
+        }
+    }
+
+    let ids = plan_template_ids(mut db, template, marker, resuming)?
+
+    // Persist intent BEFORE any side effect so an interrupted apply can resume and never be mistaken for a foreign bot.
+    if !resuming {
+        append_marker(mut db, protocol.EVENT_TEAM_TEMPLATE_APPLYING, marker, now)?
+    }
+
+    let events: Vec<protocol.EventEnvelope> = []
+    if existing_bot is .Some(survivor) {
+        events = reannounce_bot(mut db, survivor, now)?
+    } else {
+        let created = create_bot(mut db, paths, CreateBotParams {
+            bot_id: .Some(bot_id.clone()),
+            name: bot_name.clone(),
+            role: template.name.clone(),
+            instructions: template.default_role_prompt.clone(),
+            engine: inputs.engine.clone(),
+            model: inputs.model.clone(),
+            effort: inputs.effort.clone(),
+            permission: inputs.permission.clone(),
+        }, now)?
+        for ev in created.events {
+            events.push(ev.clone())
+        }
+    }
+
+    let existing_profiles = daemon.workers.list_worker_profiles(mut db, bot_id)?
+    let index: u64 = 0
+    for profile in template.profiles {
+        let profile_id = ids.profile_ids[index].clone()
+        index = index + 1
+        let already_ours = false
+        for current in existing_profiles {
+            if current.profile_id == profile_id {
+                already_ours = true
+            }
+        }
+        if !already_ours {
+            let made = daemon.workers.create_worker_profile(mut db, protocol.CreateWorkerProfileParams {
+                profile_id: .Some(profile_id.clone()),
+                bot_id: bot_id.clone(),
+                name: profile.name.clone(),
+                role_prompt: profile.role_prompt.clone(),
+                engine: inputs.engine.clone(),
+                model: inputs.model.clone(),
+                effort: effective_effort(profile.effort, inputs.effort),
+                permission: profile.permission.clone(),
+                skill_refs_json: std.json.encode(profile.skill_names),
+            }, now)?
+            events.push(made.event)
+        }
+    }
+
+    let skill_names: Vec<str> = []
+    let existing_skills = daemon.skills.list_skills(mut db, bot_id)?
+    for skill_name in template.skill_names {
+        let content = "${team_template_skill_content(skill_name).trim()}\n"
+        // Never overwrite or approve foreign text. A pending skill that is byte-identical to the embedded
+        // playbook is one an interrupted apply did not get to approve.
+        let needs_approval = true
+        for current in existing_skills {
+            if current.name == skill_name {
+                needs_approval = current.status == "pending" && std.sys.Fs.exists(current.path)? && std.sys.Fs.read_text(current.path)? == content
+            }
+        }
+        if needs_approval {
+            let _ = daemon.skills.import_skill(mut db, daemon.skills.ImportSkillParams {
+                bot_id: bot_id.clone(),
+                name: skill_name.clone(),
+                content,
+                source: TEMPLATE_SKILL_SOURCE,
+            }, now)?
+            let _ = daemon.skills.approve_skill(mut db, bot_id, skill_name, now)?
+        }
+        skill_names.push(skill_name.clone())
+    }
+
+    let wake_index: u64 = 0
+    for automation in automations_to_create(template, params.enable_automations) {
+        let wake_id = ids.wake_ids[wake_index].clone()
+        wake_index = wake_index + 1
+        let wake_exists = false
+        for current in daemon.wakes.list_wakes(mut db, daemon.wakes.ListWakesParams { bot_id: .Some(bot_id.clone()) })? {
+            if current.wake_id == wake_id {
+                wake_exists = true
+            }
+        }
+        if !wake_exists {
+            let made = try {
+                daemon.wakes.create_wake(mut db, daemon.wakes.CreateWakeParams {
+                    wake_id: .Some(wake_id.clone()),
+                    bot_id: bot_id.clone(),
+                    name: automation.name.clone(),
+                    created_by: "owner",
+                    kind: automation.kind.clone(),
+                    config_json: automation.config_json.clone(),
+                    prompt: automation.prompt.clone(),
+                }, now)?
+            } catch {
+                daemon.tickets.TicketNotFoundError { ticket_id } =>
+                    fail TeamTemplateConflictError { reason: "ticket not found: $ticket_id" }
+                err => fail err
+            }
+            for ev in made.events {
+                events.push(ev.clone())
+            }
+        }
+    }
+
+    let finished = marker
+    finished.created_profile_ids = ids.profile_ids.clone()
+    finished.created_skill_names = skill_names.clone()
+    finished.created_wake_ids = ids.wake_ids.clone()
+    append_marker(mut db, protocol.EVENT_TEAM_TEMPLATE_APPLIED, finished, now)?
+    TeamTemplateApplied {
+        result: protocol.TeamTemplateApplyResult {
+            request_id,
+            bot_id,
+            already_applied: false,
+            created_profile_ids: ids.profile_ids.clone(),
+            created_skill_names: skill_names,
+            created_wake_ids: ids.wake_ids.clone(),
+        },
+        events,
+    }
+}

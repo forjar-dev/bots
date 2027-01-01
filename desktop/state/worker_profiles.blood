@@ -1,0 +1,245 @@
+namespace desktop.state
+
+@derive(std.Eq, std.Show)
+pub struct WorkerProfileItem {
+    pub profile_id: str
+    pub machine_id: str = "local"
+    pub bot_id: str
+    pub name: str
+    pub role_prompt: str = ""
+    pub engine: str = "claude"
+    pub model: str = ""
+    pub effort: str = ""
+    pub permission: str = "ask"
+    pub skill_refs: Vec<str> = []
+    pub revision: u64 = 1u64
+    pub created_at: str = ""
+    pub updated_at: str = ""
+}
+
+@derive(std.Eq, std.Show)
+pub struct ProfileDraft {
+    pub open: bool = false
+    pub editing_profile_id: Option<str> = .None
+    pub expected_revision: u64 = 0u64
+    pub bot_id: str = ""
+    pub name: str = ""
+    pub role_prompt: str = ""
+    pub engine: str = "claude"
+    pub model: str = ""
+    pub effort: str = ""
+    pub permission: str = "ask"
+    pub skill_refs: Vec<str> = []
+    pub error: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct ProfileSnapshotNameDto {
+    pub profile_id: str = ""
+    pub name: str = ""
+}
+
+/// Computes effective worker permission (fails closed to `"ask"` if either bot or profile is `"ask"`).
+/// Returns `(effective_wire, display_label, clamped_by_bot)`.
+pub fn effective_worker_permission_meta(bot_permission: str, profile_permission: str) -> (str, str, bool) {
+    let bot_full = normalize_permission_wire(bot_permission) == "full"
+    let prof_full = normalize_permission_wire(profile_permission) == "full"
+    if bot_full && prof_full {
+        ("full", "Full", false)
+    } else if !bot_full && prof_full {
+        ("ask", "Ask", true)
+    } else {
+        ("ask", "Ask", false)
+    }
+}
+
+pub fn parse_skill_refs_json(raw_json: str) -> Vec<str> {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() {
+        return []
+    }
+    std.json.decode<Vec<str>>(trimmed) catch {
+        std.json.Bad { .. } => []
+    }
+}
+
+pub fn encode_skill_refs_json(refs: Vec<str>) -> str {
+    std.json.encode(refs)
+}
+
+pub fn worker_profile_from_dto(dto: protocol.WorkerProfileDto, machine_id: str) -> WorkerProfileItem {
+    let mid = if machine_id.trim().is_empty() { desktop.hosts.LOCAL_MACHINE_ID } else { machine_id.trim() }
+    WorkerProfileItem {
+        profile_id: dto.profile_id.clone(),
+        machine_id: mid,
+        bot_id: dto.bot_id.clone(),
+        name: dto.name.clone(),
+        role_prompt: dto.role_prompt.clone(),
+        engine: normalize_engine_wire(dto.engine),
+        model: dto.model.clone(),
+        effort: dto.effort.clone(),
+        permission: normalize_permission_wire(dto.permission),
+        skill_refs: parse_skill_refs_json(dto.skill_refs_json),
+        revision: if dto.revision == 0u64 { 1u64 } else { dto.revision },
+        created_at: dto.created_at.clone(),
+        updated_at: dto.updated_at.clone(),
+    }
+}
+
+pub fn worker_profile_name_from_snapshot(snapshot_json: str, fallback_profile_id: str) -> str {
+    let trimmed = snapshot_json.trim()
+    if !trimmed.is_empty() {
+        let dto = std.json.decode<ProfileSnapshotNameDto>(trimmed) catch {
+            std.json.Bad { .. } => ProfileSnapshotNameDto {}
+        }
+        let clean_name = dto.name.trim()
+        if !clean_name.is_empty() {
+            return clean_name
+        }
+        let clean_id = dto.profile_id.trim()
+        if !clean_id.is_empty() {
+            return clean_id
+        }
+    }
+    fallback_profile_id.trim()
+}
+
+pub fn short_ref(raw: str, max_len: u64) -> str {
+    let trimmed = raw.trim()
+    if trimmed.len() <= max_len {
+        return trimmed
+    }
+    let end = trimmed.floor_char_boundary(max_len)
+    "${trimmed[0..end]}"
+}
+
+pub fn build_implementer_profile_draft(bot: BotItem) -> ProfileDraft {
+    let norm_eng = normalize_engine_wire(if bot.engine.trim().is_empty() { "claude" } else { bot.engine })
+    let perm = if normalize_permission_wire(bot.permission) == "full" { "full" } else { "ask" }
+    ProfileDraft {
+        open: true,
+        editing_profile_id: .None,
+        expected_revision: 0u64,
+        bot_id: bot.bot_id.clone(),
+        name: "Implementer",
+        role_prompt: "Implement the approved scope strictly inside ticket boundaries. Run relevant checks and report concise evidence.",
+        engine: norm_eng,
+        model: bot.model.clone(),
+        effort: bot.effort.clone(),
+        permission: perm,
+        skill_refs: [],
+        error: .None,
+    }
+}
+
+pub fn build_reviewer_profile_draft(bot: BotItem) -> ProfileDraft {
+    let norm_eng = normalize_engine_wire(if bot.engine.trim().is_empty() { "claude" } else { bot.engine })
+    ProfileDraft {
+        open: true,
+        editing_profile_id: .None,
+        expected_revision: 0u64,
+        bot_id: bot.bot_id.clone(),
+        name: "Reviewer",
+        role_prompt: "Perform a blind review against the contract and git diff only. Check invariants, edge cases, and test coverage without trusting prior summaries.",
+        engine: norm_eng,
+        model: bot.model.clone(),
+        effort: bot.effort.clone(),
+        permission: "ask",
+        skill_refs: [],
+        error: .None,
+    }
+}
+
+pub fn build_custom_profile_draft(bot: BotItem) -> ProfileDraft {
+    let norm_eng = normalize_engine_wire(if bot.engine.trim().is_empty() { "claude" } else { bot.engine })
+    ProfileDraft {
+        open: true,
+        editing_profile_id: .None,
+        expected_revision: 0u64,
+        bot_id: bot.bot_id.clone(),
+        name: "",
+        role_prompt: "",
+        engine: norm_eng,
+        model: bot.model.clone(),
+        effort: bot.effort.clone(),
+        permission: "ask",
+        skill_refs: [],
+        error: .None,
+    }
+}
+
+pub fn AppState.worker_profile_index_for_machine(
+    s: AppState,
+    machine_id: str,
+    profile_id: str,
+) -> Option<u64> {
+    for i in 0..s.settings.worker_profiles.len() {
+        let item = s.settings.worker_profiles[i]
+        if item.machine_id == machine_id && item.profile_id == profile_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn AppState.worker_profiles_for_bot(s: AppState, bot_id: str) -> Vec<WorkerProfileItem> {
+    let mid = s.bot_machine_id(bot_id)
+    let out: Vec<WorkerProfileItem> = []
+    for item in s.settings.worker_profiles {
+        if item.bot_id == bot_id && item.machine_id == mid {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+pub fn AppState.upsert_worker_profile(mut s: AppState, move profile: WorkerProfileItem) {
+    if profile.profile_id.is_empty() || profile.bot_id.is_empty() {
+        return
+    }
+    match s.worker_profile_index_for_machine(profile.machine_id, profile.profile_id) {
+        .Some(ix) => {
+            s.settings.worker_profiles[ix] = move profile
+        }
+        .None => {
+            s.settings.worker_profiles.push(move profile)
+        }
+    }
+    s.settings.rev += 1u64
+}
+
+pub fn AppState.remove_worker_profile_for_machine(mut s: AppState, machine_id: str, profile_id: str) {
+    let prev_len = s.settings.worker_profiles.len()
+    s.settings.worker_profiles.retain(|p| !(p.machine_id == machine_id && p.profile_id == profile_id))
+    if s.settings.worker_profiles.len() != prev_len {
+        if s.settings.profile_draft.editing_profile_id == .Some(profile_id.clone()) {
+            s.settings.profile_draft = ProfileDraft {}
+        }
+        s.settings.rev += 1u64
+    }
+}
+
+pub fn AppState.replace_worker_profiles_for_bot(
+    mut s: AppState,
+    machine_id: str,
+    bot_id: str,
+    dtos: Vec<protocol.WorkerProfileDto>,
+) {
+    let mid = if machine_id.trim().is_empty() { desktop.hosts.LOCAL_MACHINE_ID } else { machine_id.trim() }
+    s.settings.worker_profiles.retain(|p| !(p.machine_id == mid && p.bot_id == bot_id))
+    for dto in dtos {
+        if !dto.profile_id.is_empty() && !dto.bot_id.is_empty() {
+            s.settings.worker_profiles.push(worker_profile_from_dto(dto, mid))
+        }
+    }
+    s.settings.rev += 1u64
+}
+
+pub fn AppState.enqueue_worker_profiles_list(mut s: AppState, bot_id: str) {
+    if bot_id.trim().is_empty() {
+        return
+    }
+    let target_machine = s.bot_machine_id(bot_id)
+    let params = std.json.encode(protocol.ListWorkerProfilesParams { bot_id: bot_id.clone() })
+    s.enqueue_host_rpc(target_machine, protocol.METHOD_WORKER_PROFILE_LIST, params)
+}

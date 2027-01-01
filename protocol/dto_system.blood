@@ -1,0 +1,163 @@
+namespace protocol
+
+pub const TERMINAL_ID_HEX_LEN: u64 = 32
+pub const SECRET_REF_PREFIX: str = "{{secret:"
+pub const SECRET_REF_SUFFIX: str = "}}"
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct MachineCounts {
+    pub bots: u64 = 0
+    pub open_tickets: u64 = 0
+    pub active_workers: u64 = 0
+    pub active_terminals: u64 = 0
+    pub pending_approvals: u64 = 0
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct MachineInfo {
+    pub daemon_version: str = ""
+    pub protocol_version: u32 = PROTOCOL_VERSION
+    pub machine_name: str = ""
+    pub os: str = ""
+    pub arch: str = ""
+    pub detected_clis: Vec<str> = []
+    pub current_seq: u64 = 0
+    pub counts: MachineCounts = MachineCounts {}
+    pub pid: u32 = 0
+    pub socket_path: str = ""
+    pub home_dir: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct HelloParams {
+    pub protocol_version: u32 = PROTOCOL_VERSION
+    pub client_id: str
+    pub since_seq: u64 = 0
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct EngineCatalogParams {
+    pub engine: str = ""
+    pub force_refresh: bool = false
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct EngineModelDto {
+    pub id: str
+    pub label: str
+    pub efforts: Vec<str> = []
+    pub default_effort: str = ""
+}
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct EngineCapabilitiesDto {
+    pub resume: bool = true
+    pub interrupt: bool = true
+    pub system_prompt: bool = true
+    pub permissions: bool = true
+    pub mcp_stdio: bool = true
+    pub mcp_http: bool = false
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct EngineCatalogDto {
+    pub engine_id: str
+    pub display_name: str
+    pub installed: bool = false
+    pub version: str = ""
+    pub auth_status: str = "unknown"
+    pub models: Vec<EngineModelDto> = []
+    pub capabilities: EngineCapabilitiesDto = EngineCapabilitiesDto {}
+    pub refreshed_at: str = ""
+    pub last_error: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct EngineCatalogListDto {
+    pub catalogs: Vec<EngineCatalogDto> = []
+}
+
+/// Validates and decodes a strictly 32-hex-character terminal id into 16 raw bytes.
+pub fn parse_terminal_id(raw: str) -> [u8; 16] fails { InvalidFrameError } {
+    if raw.len() != TERMINAL_ID_HEX_LEN {
+        fail InvalidFrameError { reason: "terminal_id must be exactly 32 hex characters" }
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok {
+            fail InvalidFrameError { reason: "terminal_id must contain only hexadecimal characters" }
+        }
+    }
+    let decoded = std.enc.hex_decode_vec(raw) catch {
+        std.Malformed { .. } => fail InvalidFrameError { reason: "terminal_id is not valid hex" }
+    }
+    if decoded.len() != TERMINAL_ID_LEN {
+        fail InvalidFrameError { reason: "terminal_id must decode to 16 bytes" }
+    }
+    let out: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..TERMINAL_ID_LEN {
+        out[i] = decoded[i]
+    }
+    out
+}
+
+/// Encodes 16 raw terminal id bytes as 32 lowercase hex characters.
+pub fn format_terminal_id(id: [u8; 16]) -> str {
+    std.enc.hex_str(id)
+}
+
+fn ascii_upper(s: str) -> str {
+    let buf: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            buf.push(b - 32)
+        } else {
+            buf.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+fn contains_raw_bearer_token(haystack: str) -> bool {
+    let upper = ascii_upper(haystack)
+    let marker = "BEARER "
+    let pos: u64 = 0
+    while pos < upper.len() {
+        let rest = upper[pos..upper.len()]
+        let rel = rest.find(marker) catch { std.NotFound => return false }
+        let after = pos + rel + marker.len()
+        if after >= haystack.len() {
+            return true
+        }
+        let tail = haystack[after..haystack.len()]
+        if !tail.starts_with(SECRET_REF_PREFIX) {
+            return true
+        }
+        pos = after
+    }
+    false
+}
+
+/// Returns `true` when `text` contains a known plaintext secret prefix or raw Bearer token
+/// not backed by a `{{secret:KEY}}` reference.
+pub fn contains_raw_secret_pattern(text: str) -> bool {
+    let patterns: [str; 9] = [
+        "sk-",
+        "ghp_",
+        "gho_",
+        "github_pat_",
+        "lin_api_",
+        "xoxb-",
+        "xoxp-",
+        "AIza",
+        "AKIA",
+    ]
+    for pat in patterns {
+        if text.contains(pat) {
+            return true
+        }
+    }
+    contains_raw_bearer_token(text)
+}

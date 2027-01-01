@@ -1,0 +1,147 @@
+namespace daemon.cli
+
+test "render_systemd_unit emits hardened user service and rejects unsafe paths" {
+    let unit = render_systemd_unit("/usr/local/bin/forjar-botsd", "/home/alice/.forjar-bots", "/home/alice/.forjar-bots/daemon.sock")?
+    assert unit.contains("[Unit]")
+    assert unit.contains("[Service]")
+    assert unit.contains("ExecStart=/usr/local/bin/forjar-botsd serve --home /home/alice/.forjar-bots --sock /home/alice/.forjar-bots/daemon.sock")
+    assert unit.contains("Restart=on-failure")
+    assert unit.contains("RestartSec=3")
+    assert unit.contains("UMask=0077")
+    assert unit.contains("NoNewPrivileges=true")
+    assert unit.contains("PrivateTmp=true")
+    assert unit.contains("WantedBy=default.target")
+
+    // Paths containing spaces are quoted safely in ExecStart.
+    let spaced = render_systemd_unit("/opt/Forjar Bots/forjar-botsd", "/home/alice/my bots", "/tmp/forjar daemon.sock")?
+    assert spaced.contains("ExecStart=\"/opt/Forjar Bots/forjar-botsd\" serve --home \"/home/alice/my bots\" --sock \"/tmp/forjar daemon.sock\"")
+
+    // Unsafe paths must fail closed.
+    let bad_paths = [
+        "",
+        "relative/bin",
+        "/tmp/bad\nExecStart=/bin/sh",
+        "/tmp/bad\rpath",
+        "/tmp/bad\0path",
+        "/tmp/bad\"quote",
+        "/tmp/bad%h",
+        "/tmp/bad$$HOME",
+        "/tmp/bad;cmd",
+        "/tmp/bad`id`",
+    ]
+    for bad in bad_paths {
+        let rejected = try {
+            let _ = render_systemd_unit(bad, "/home/alice/.forjar-bots", "/tmp/daemon.sock")?
+            false
+        } catch {
+            FlagError { .. } => true
+        }
+        assert rejected
+    }
+}
+
+test "parse_systemd_flags parses all supported flags and rejects unknown flags" {
+    let flags = parse_systemd_flags([
+        "--home", "/tmp/fh",
+        "--sock", "/tmp/fh/daemon.sock",
+        "--bin", "/usr/local/bin/forjar-botsd",
+        "--out", "/tmp/out/forjar-botsd.service",
+        "--dry-run",
+    ])?
+    assert flags.home == .Some("/tmp/fh")
+    assert flags.sock == .Some("/tmp/fh/daemon.sock")
+    assert flags.bin == .Some("/usr/local/bin/forjar-botsd")
+    assert flags.out == .Some("/tmp/out/forjar-botsd.service")
+    assert flags.dry_run
+
+    let missing_val = try {
+        let _ = parse_systemd_flags(["--out"])?
+        false
+    } catch {
+        FlagError { .. } => true
+    }
+    assert missing_val
+
+    let unknown = try {
+        let _ = parse_systemd_flags(["--bogus"])?
+        false
+    } catch {
+        FlagError { .. } => true
+    }
+    assert unknown
+}
+
+test "write_systemd_unit creates 0600 unit file and refuses symlink targets" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-systemd-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+
+        let out_file = "${tmp.path()}/systemd/user/forjar-botsd.service"
+        let unit = render_systemd_unit("/usr/local/bin/forjar-botsd", "${tmp.path()}/home", "${tmp.path()}/home/daemon.sock")?
+        write_systemd_unit(out_file, unit)?
+        assert (std.sys.Fs.lstat(out_file)?.mode & 0o777) == 0o600
+        assert std.sys.Fs.read_text(out_file)? == unit
+
+        // Symlink target must be rejected without touching outside file.
+        let outside = "${tmp.path()}/outside.txt"
+        daemon.storage.write_private_atomic(outside, "KEEP_ME")?
+        let sym_out = "${tmp.path()}/link.service"
+        std.sys.Fs.symlink(outside, sym_out)?
+        let blocked = try {
+            write_systemd_unit(sym_out, unit)?
+            false
+        } catch {
+            FlagError { .. } => true
+            std.sys.IoError { .. } => false
+        }
+        assert blocked
+        assert std.sys.Fs.read_text(outside)? == "KEEP_ME"
+    }
+}
+
+test "write_systemd_unit rejects symlinked ancestor directories without creating target files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-systemd-symdir-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+
+        let outside_dir = "${tmp.path()}/outside"
+        daemon.storage.make_private_dir(outside_dir)?
+        let symdir = "${tmp.path()}/symdir"
+        std.sys.Fs.symlink(outside_dir, symdir)?
+
+        let unit = render_systemd_unit("/usr/local/bin/forjar-botsd", "${tmp.path()}/home", "${tmp.path()}/home/daemon.sock")?
+
+        let direct_out = "$symdir/forjar-botsd.service"
+        let direct_blocked = try {
+            write_systemd_unit(direct_out, unit)?
+            false
+        } catch {
+            FlagError { .. } => true
+            std.sys.IoError { .. } => false
+        }
+        assert direct_blocked
+        assert !std.sys.Fs.exists("$outside_dir/forjar-botsd.service")?
+
+        let nested_out = "$symdir/nested/forjar-botsd.service"
+        let nested_blocked = try {
+            write_systemd_unit(nested_out, unit)?
+            false
+        } catch {
+            FlagError { .. } => true
+            std.sys.IoError { .. } => false
+        }
+        assert nested_blocked
+        assert !std.sys.Fs.exists("$outside_dir/nested")?
+
+        let traversal_out = "${tmp.path()}/missing/../symdir/forjar-botsd.service"
+        let traversal_blocked = try {
+            write_systemd_unit(traversal_out, unit)?
+            false
+        } catch {
+            FlagError { .. } => true
+            std.sys.IoError { .. } => false
+        }
+        assert traversal_blocked
+        assert !std.sys.Fs.exists("$outside_dir/forjar-botsd.service")?
+    }
+}

@@ -1,0 +1,132 @@
+namespace daemon.wakes
+
+fn seed_cron_wake(mut db: bsqlite.Database, paths: daemon.storage.Paths, expr: str) -> Wake needs { std.sys.Fs, std.sys.Random } fails { daemon.bots.BotAlreadyExistsError, daemon.bots.InvalidBotInputError, daemon.bots.BotNotFoundError, WakeAlreadyExistsError, InvalidWakeInputError, daemon.tickets.TicketNotFoundError, bsqlite.Error, std.sys.IoError } {
+    let now = "2026-05-01T10:00:00Z"
+    let _ = daemon.bots.create_bot(mut db, paths, daemon.bots.CreateBotParams { bot_id: .Some("bot-run"), name: "Runner", permission: "full" }, now)?
+    let created = create_wake(mut db, CreateWakeParams {
+        wake_id: .Some("wake-run"),
+        bot_id: "bot-run",
+        name: "Nightly",
+        kind: "cron",
+        config_json: "{\"expr\":\"$expr\"}",
+    }, now)?
+    created.wake.clone()
+}
+
+fn start_run(mut db: bsqlite.Database, run_id: str, occurrence: str, at: str) -> WakeRunStart needs { std.sys.Fs } fails { bsqlite.Error } {
+    record_wake_run_start_in_tx(mut db, NewWakeRun { run_id: run_id.clone(), wake_id: "wake-run", occurrence_key: occurrence.clone(), started_at: at.clone() })?
+}
+
+test "a machine that slept through many cron windows recovers exactly one run for the latest one" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-runs-catchup-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let wake = seed_cron_wake(mut db, paths, "0 9 * * *")?
+        assert wake.next_run_at == .Some("2026-05-02T09:00:00Z")
+        assert bounded_cron_occurrence(wake, "2026-05-02T08:59:00Z").is_none()
+        assert bounded_cron_occurrence(wake, "2026-05-02T09:00:00Z") == .Some("2026-05-02T09:00:00Z")
+
+        let woke_at = "2026-05-09T12:30:00Z"
+        assert bounded_cron_occurrence(wake, woke_at) == .Some("2026-05-09T09:00:00Z")
+        let fired = sweep_due_wakes(mut db, woke_at)?
+        assert fired.len() == 1
+        let .Some(run) = fired[0].run else { fail std.sys.IoError { kind: .Other { code: 0 }, path: "no run" } }
+        assert run.occurrence_key == "scheduled:2026-05-09T09:00:00Z"
+        assert run.status == "running"
+        assert fired[0].wake.next_run_at == .Some("2026-05-10T09:00:00Z")
+        assert sweep_due_wakes(mut db, woke_at)?.len() == 0
+        assert list_wake_runs(mut db, "wake-run", 0)?.len() == 1
+    }
+}
+
+test "catch-up finds the latest window of a minutely and of a yearly schedule" {
+    let minutely = Wake { wake_id: "w", bot_id: "b", name: "n", kind: "cron", config_json: "{\"expr\":\"* * * * *\"}", next_run_at: .Some("2026-05-01T00:00:00Z") }
+    assert bounded_cron_occurrence(minutely, "2026-05-08T10:15:30Z") == .Some("2026-05-08T10:15:00Z")
+    let yearly = Wake { wake_id: "w", bot_id: "b", name: "n", kind: "cron", config_json: "{\"expr\":\"0 0 1 1 *\"}", next_run_at: .Some("2024-01-01T00:00:00Z") }
+    assert bounded_cron_occurrence(yearly, "2026-05-08T10:15:30Z") == .Some("2026-01-01T00:00:00Z")
+}
+
+test "an occurrence already recorded advances the schedule without waking the bot again" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-runs-dedup-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let _ = seed_cron_wake(mut db, paths, "0 9 * * *")?
+        let slot = "2026-05-02T09:00:00Z"
+        assert start_run(mut db, "run-a", "scheduled:$slot", slot)? != .AlreadyRecorded
+        assert start_run(mut db, "run-b", "scheduled:$slot", slot)? == .AlreadyRecorded
+
+        let again = fire_schedule_wake(mut db, "wake-run", slot)?
+        assert !again.fired
+        assert !again.wake_bot
+        assert again.events.len() == 0
+        assert again.wake.next_run_at == .Some("2026-05-03T09:00:00Z")
+
+        let manual = run_wake_now(mut db, "wake-run", .None, .None, slot)?
+        assert manual.fired
+        let .Some(run) = manual.run else { fail std.sys.IoError { kind: .Other { code: 0 }, path: "no run" } }
+        assert run.occurrence_key == "manual:${run.run_id}"
+    }
+}
+
+test "finished runs drive history order, the 7-day failure count and the last success" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-runs-stats-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let wake = seed_cron_wake(mut db, paths, "0 9 * * *")?
+        let _ = start_run(mut db, "run-old", "k1", "2026-05-01T09:00:00Z")?
+        let _ = start_run(mut db, "run-fail", "k2", "2026-05-19T09:00:00Z")?
+        let _ = start_run(mut db, "run-ok", "k3", "2026-05-20T09:00:00Z")?
+        let _ = finish_wake_run(mut db, WakeRunOutcome { run_id: "run-old", status: "failed", finished_at: "2026-05-01T09:01:00Z" })?
+        let failed = finish_wake_run(mut db, WakeRunOutcome { run_id: "run-fail", status: "failed", finished_at: "2026-05-19T09:01:00Z", failure_reason: "engine exited" })?
+        assert failed.event.event_type == protocol.EVENT_WAKE_RUN_UPDATED
+        assert failed.event.entity_id == "wake-run"
+        let _ = finish_wake_run(mut db, WakeRunOutcome { run_id: "run-ok", status: "succeeded", finished_at: "2026-05-20T09:02:00Z" })?
+
+        let twice = try {
+            let _ = finish_wake_run(mut db, WakeRunOutcome { run_id: "run-ok", status: "failed", finished_at: "2026-05-20T09:03:00Z" })?
+            false
+        } catch {
+            WakeRunAlreadyFinishedError { .. } => true
+            _ => ?
+        }
+        assert twice
+
+        let runs = list_wake_runs(mut db, "wake-run", 2)?
+        assert runs.len() == 2
+        assert runs[0].run_id == "run-ok"
+        assert runs[1].failure_reason == "engine exited"
+
+        let decorated = with_run_stats(mut db, [wake.clone()], "2026-05-20T10:00:00Z")?
+        assert decorated[0].failed_7d_count == 1
+        assert decorated[0].last_success_at == "2026-05-20T09:02:00Z"
+
+        let _ = delete_wake(mut db, "wake-run", "2026-05-20T10:00:00Z")?
+        assert list_wake_runs(mut db, "wake-run", 0)?.len() == 0
+    }
+}
+
+test "runs left running across a restart become uncertain instead of being retried" {
+    provide { std.sys.Host } {
+        let (tmp, paths, db) = open_test_db("forjar-runs-restart-")?
+        defer {
+            bsqlite.Database.close(move db)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+        let _ = seed_cron_wake(mut db, paths, "0 9 * * *")?
+        let _ = start_run(mut db, "run-a", "k1", "2026-05-01T09:00:00Z")?
+        let marked = mark_interrupted_wake_runs_uncertain(mut db, "2026-05-01T10:00:00Z")?
+        assert marked.len() == 1
+        assert marked[0].run.status == "uncertain"
+        assert marked[0].run.failure_reason == "daemon_restarted_while_running"
+        assert mark_interrupted_wake_runs_uncertain(mut db, "2026-05-01T10:00:00Z")?.len() == 0
+    }
+}

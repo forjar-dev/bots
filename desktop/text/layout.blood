@@ -1,0 +1,482 @@
+/// Inline text layout breaking Markdown passages into positioned lines, runs, and shades.
+namespace desktop.text
+
+pub const LINE_H: f32 = 20.0
+pub const CODE_PILL_PAD_X: f32 = 3.5
+const CODE_PILL_SIDE_W: f32 = CODE_PILL_PAD_X + 1.0
+const SHORT_CODE_ATOMIC: u64 = 32
+const TAB_W: f32 = 28.0
+const LONG_WORD: u64 = 400
+
+pub struct Run {
+    pub x: f32
+    pub w: f32
+    pub text: str
+    pub letter: Letter
+    pub tone: Tone = .Ink
+    pub link: str = ""
+    pub strong: bool = false
+    pub emphasis: bool = false
+    pub code: bool = false
+    pub strike: bool = false
+    pub from: u64
+    pub to: u64
+}
+
+pub struct Line {
+    pub top: f32
+    pub height: f32
+    pub from: u64
+    pub to: u64
+    pub runs: Vec<Run> = []
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Paint {
+    CodeBlock
+    CodeWord
+    Bar
+    Rule
+    Underline
+    Strike
+}
+
+@derive(Copy)
+pub struct Shade {
+    pub paint: Paint
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+pub struct TextLayout {
+    pub lines: Vec<Line> = []
+    pub shades: Vec<Shade> = []
+    pub plain: str = ""
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+}
+
+@derive(Copy)
+struct Placed {
+    mark: u64
+    from: u64
+    to: u64
+    x: f32
+    w: f32
+}
+
+struct Filled {
+    from: u64
+    placed: Vec<Placed>
+}
+
+struct Breaker {
+    lines: Vec<Filled> = []
+    from: u64 = 0
+    line: Vec<Placed> = []
+    x: f32 = 0.0
+}
+
+priv fn Breaker.next_line(mut b: Breaker, from: u64) {
+    b.lines.push(Filled { from: b.from, placed: std.mem.take(mut b.line) })
+    b.from = from
+    b.x = 0.0
+}
+
+@derive(Copy, std.Eq)
+enum Voice {
+    Plain
+    Strong
+    Draft
+    Title { letter: Letter }
+}
+
+priv fn letter_of(mark: Mark, voice: Voice) -> Letter {
+    if mark.code {
+        return .Code
+    }
+    if voice == .Draft {
+        return .Draft
+    }
+    if voice is .Title { letter } {
+        return letter
+    }
+    let strong = mark.strong || voice == .Strong
+    if strong && mark.emphasis {
+        .StrongEmphasis
+    } else if strong {
+        .Strong
+    } else if mark.emphasis {
+        .Emphasis
+    } else {
+        .Body
+    }
+}
+
+@derive(Copy)
+struct Column {
+    x: f32
+    width: f32
+    voice: Voice
+}
+
+priv fn is_tab(plain: str, at: u64) -> bool {
+    at < plain.len() && plain.byte(at) == '\t'
+}
+
+priv fn Breaker.put(mut b: Breaker, plain: str, mark: u64, from: u64, to: u64, w: f32) {
+    let last = b.line.len()
+    if last > 0 && b.line[last - 1].mark == mark && b.line[last - 1].to == from && !is_tab(plain, from) && !is_tab(plain, b.line[last - 1].from) {
+        b.line[last - 1].to = to
+        b.line[last - 1].w += w
+    } else {
+        b.line.push(Placed { mark, from, to, x: b.x, w })
+    }
+    b.x += w
+}
+
+priv fn code_side_extra(mark: Mark, start: u64, end: u64) -> f32 {
+    if !mark.code {
+        return 0.0
+    }
+    let left: f32 = if start == mark.from { CODE_PILL_SIDE_W } else { 0.0 }
+    let right: f32 = if end == mark.to { CODE_PILL_SIDE_W } else { 0.0 }
+    left + right
+}
+
+priv fn Breaker.place(mut b: Breaker, plain: str, marks: Vec<Mark>, first: u64, from: u64, to: u64, voice: Voice) needs { Letters } {
+    let i = first
+    while i < marks.len() && marks[i].from < to {
+        let start = std.num.max(from, marks[i].from)
+        let end = std.num.min(to, marks[i].to)
+        if start < end {
+            let w = Letters.width("${plain[start..end]}", letter_of(marks[i], voice)) + code_side_extra(marks[i], start, end)
+            b.put(plain, i, start, end, w)
+        }
+        i += 1
+    }
+}
+
+priv fn Breaker.cut_word(mut b: Breaker, plain: str, marks: Vec<Mark>, first: u64, from: u64, to: u64, column: Column) needs { Letters } {
+    let bytes = std.bytes.of_str(plain)
+    let mark = first
+    let at = from
+    while at < to {
+        while mark + 1 < marks.len() && marks[mark].to <= at {
+            mark += 1
+        }
+        let next = ui.next_utf8_cluster(bytes, at, to)
+        if next <= at {
+            next = std.num.min(at + 1, to)
+        }
+        let w = Letters.width("${plain[at..next]}", letter_of(marks[mark], column.voice)) + code_side_extra(marks[mark], at, next)
+        if b.x > 0.0 && b.x + w > column.width {
+            b.next_line(at)
+        }
+        b.put(plain, mark, at, next, w)
+        at = next
+    }
+}
+
+priv fn width_of(plain: str, marks: Vec<Mark>, first: u64, from: u64, to: u64, voice: Voice) -> f32 needs { Letters } {
+    let total: f32 = 0.0
+    let i = first
+    while i < marks.len() && marks[i].from < to {
+        let start = std.num.max(from, marks[i].from)
+        let end = std.num.min(to, marks[i].to)
+        if start < end {
+            total += Letters.width("${plain[start..end]}", letter_of(marks[i], voice)) + code_side_extra(marks[i], start, end)
+        }
+        i += 1
+    }
+    total
+}
+
+priv fn word_end(plain: str, bytes: [u8], marks: Vec<Mark>, first: u64, at: u64, end: u64, column: Column) -> u64 needs { Letters } {
+    let word = at
+    let mi = first
+    while word < end && bytes[word] != '\n' && bytes[word] != '\t' {
+        while mi + 1 < marks.len() && marks[mi].to <= word {
+            mi += 1
+        }
+        if bytes[word] == ' ' {
+            let m = marks[mi]
+            let is_short_code = m.code && m.from <= word && word < m.to && (m.to - m.from) <= SHORT_CODE_ATOMIC
+            if !is_short_code {
+                break
+            }
+            if width_of(plain, marks, mi, m.from, m.to, column.voice) > column.width {
+                break
+            }
+        }
+        word += 1
+    }
+    word
+}
+
+priv fn break_lines(plain: str, marks: Vec<Mark>, column: Column) -> Vec<Filled> needs { Letters } {
+    if marks.is_empty() {
+        return []
+    }
+    let at = marks[0].from
+    let b = Breaker { from: at }
+    let bytes = std.bytes.of_str(plain)
+    let end = marks[marks.len() - 1].to
+    let first: u64 = 0
+    while at < end {
+        while first + 1 < marks.len() && marks[first].to <= at {
+            first += 1
+        }
+        if bytes[at] == '\n' {
+            at += 1
+            b.next_line(at)
+            continue
+        }
+        if bytes[at] == '\t' {
+            if b.x > 0.0 && b.x + TAB_W > column.width {
+                b.next_line(at)
+            }
+            b.put(plain, first, at, at + 1, TAB_W)
+            at += 1
+            continue
+        }
+        let word = word_end(plain, bytes, marks, first, at, end, column)
+        let next = word
+        while next < end && bytes[next] == ' ' {
+            next += 1
+        }
+        let start = if word - at > LONG_WORD { plain.floor_char_boundary(at + LONG_WORD) } else { word }
+        let w = width_of(plain, marks, first, at, start, column.voice)
+        if start < word && w <= column.width {
+            w = width_of(plain, marks, first, at, word, column.voice)
+        }
+        if b.x > 0.0 && b.x + w > column.width {
+            b.next_line(at)
+        }
+        if w > column.width {
+            b.cut_word(plain, marks, first, at, word, column)
+            at = word
+            continue
+        }
+        b.place(plain, marks, first, at, next, column.voice)
+        at = next
+    }
+    b.next_line(end)
+    move b.lines
+}
+
+priv fn runs_of(plain: str, marks: Vec<Mark>, placed: Vec<Placed>, column: Column) -> Vec<Run> needs { Letters } {
+    let runs: Vec<Run> = []
+    for i in 0..placed.len() {
+        let p = placed[i]
+        let mark = marks[p.mark]
+        let letter = letter_of(mark, column.voice)
+        let text = "${plain[p.from..p.to]}"
+        let follows = i > 0 && placed[i - 1].to == p.from
+        let x = if follows { runs[i - 1].x + runs[i - 1].w } else { column.x + p.x }
+        let w = if is_tab(plain, p.from) { TAB_W } else { Letters.width(text, letter) + code_side_extra(mark, p.from, p.to) }
+        if text.ends_with(" ") {
+            w = std.num.clamp(column.x + column.width - x, 0.0, w)
+        }
+        let tone: Tone = if mark.link.is_empty() { mark.tone } else { .Link }
+        runs.push(Run {
+            x,
+            w,
+            text,
+            letter,
+            tone,
+            link: mark.link.clone(),
+            strong: mark.strong,
+            emphasis: mark.emphasis,
+            code: mark.code,
+            strike: mark.strike,
+            from: p.from,
+            to: p.to,
+        })
+    }
+    runs
+}
+
+priv fn TextLayout.shade_runs(mut l: TextLayout, marks: Vec<Mark>, placed: Vec<Placed>, runs: Vec<Run>, top: f32, height: f32) {
+    for i in 0..runs.len() {
+        let mark = marks[placed[i].mark]
+        let run = runs[i]
+        if mark.code {
+            l.shades.push(Shade { paint: .CodeWord, x: run.x - 2.0, y: top + 2.0, w: run.w + 4.0, h: height - 4.0 })
+        }
+        if !mark.link.is_empty() {
+            l.shades.push(Shade { paint: .Underline, x: run.x, y: top + height - 3.0, w: run.w, h: 1.0 })
+        }
+        if mark.strike {
+            l.shades.push(Shade { paint: .Strike, x: run.x, y: top + height * 0.5, w: run.w, h: 1.0 })
+        }
+    }
+}
+
+priv fn TextLayout.paragraph(mut l: TextLayout, marks: Vec<Mark>, column: Column, height: f32, in_block: bool) needs { Letters } {
+    for filled in break_lines(l.plain, marks, column) {
+        let placed = filled.placed
+        let runs = runs_of(l.plain, marks, placed, column)
+        if !in_block {
+            l.shade_runs(marks, placed, runs, l.height, height)
+        }
+        let to = if placed.is_empty() { filled.from } else { placed[placed.len() - 1].to }
+        if !runs.is_empty() {
+            l.width = std.num.max(l.width, runs[runs.len() - 1].x + runs[runs.len() - 1].w)
+        }
+        l.lines.push(Line { top: l.height, height, from: filled.from, to, runs })
+        l.height += height
+    }
+}
+
+priv fn layout_verbatim(text: str, width: f32) -> TextLayout needs { Letters } {
+    let l = TextLayout { plain: text.clone() }
+    let safe_w = std.num.max(width, 40.0)
+    l.paragraph([Mark { from: 0, to: text.len() }], Column { x: 0.0, width: safe_w, voice: .Draft }, LINE_H, false)
+    l
+}
+
+/// Extracts the leading list marker (`1. `, `• `, `☑ `, `☐ `) for `ps`, or `""` when none.
+pub fn passage_marker(doc: Document, ps: Passage) -> str {
+    if ps.marker == 0u64 {
+        return ""
+    }
+    let from = std.num.min(ps.from, doc.plain.len())
+    let to = std.num.min(from + ps.marker, doc.plain.len())
+    if from < to { "${doc.plain[from..to]}" } else { "" }
+}
+
+/// Wraps a passage's inline `marks` into visual lines at `width`, keeping punctuation attached to
+/// preceding bold/code/link spans and trimming trailing spaces only on the final run of each line.
+pub fn layout_passage_lines(plain: str, marks: Vec<Mark>, width: f32, is_heading: bool) -> Vec<Line> needs { Letters } {
+    if marks.is_empty() {
+        return []
+    }
+    let safe_w = std.num.max(width, 40.0)
+    let voice: Voice = if is_heading { .Title { letter: .Heading } } else { .Plain }
+    let column = Column { x: 0.0, width: safe_w, voice }
+    let height = if is_heading { 22.0 } else { LINE_H }
+    let out: Vec<Line> = []
+    let top: f32 = 0.0
+    for filled in break_lines(plain, marks, column) {
+        let placed = filled.placed
+        let runs = runs_of(plain, marks, placed, column)
+        let rlen = runs.len()
+        if rlen > 0u64 && !runs[rlen - 1u64].code {
+            let trimmed = runs[rlen - 1u64].text.trim_end()
+            if trimmed.is_empty() {
+                runs.truncate(rlen - 1u64)
+            } else {
+                runs[rlen - 1u64].text = trimmed
+            }
+        }
+        if runs.is_empty() {
+            continue
+        }
+        let to = placed[placed.len() - 1u64].to
+        out.push(Line { top, height, from: filled.from, to, runs })
+        top += height
+    }
+    out
+}
+
+priv fn longest_fitting(text: str, letter: Letter, width: f32) -> u64 needs { Letters } {
+    let fits: u64 = 0
+    let beyond = text.len() + 1
+    let bytes = std.bytes.of_str(text)
+    while beyond - fits > 1 {
+        let middle = ui.snap_utf8_cluster(bytes, 0, text.len(), (fits + beyond) / 2)
+        if middle <= fits {
+            middle = ui.next_utf8_cluster(bytes, fits, text.len())
+            if middle >= beyond || middle == fits {
+                break
+            }
+        }
+        if Letters.width("${text[0..middle]}", letter) <= width {
+            fits = middle
+        } else {
+            beyond = middle
+        }
+    }
+    fits
+}
+
+priv fn run_reach(run: Run, offset: u64) -> f32 needs { Letters } {
+    if offset <= run.from {
+        return 0.0
+    }
+    if offset >= run.to {
+        return run.w
+    }
+    let slice_end = std.num.min(offset - run.from, run.text.len())
+    std.num.min(Letters.width("${run.text[0..slice_end]}", run.letter), run.w)
+}
+
+priv fn line_offset_at(line: Line, x: f32) -> u64 needs { Letters } {
+    if line.runs.is_empty() {
+        return line.from
+    }
+    let at: u64 = 0
+    for i in 0..line.runs.len() {
+        if line.runs[i].x <= x {
+            at = i
+        }
+    }
+    let run = line.runs[at]
+    if run.text == "\t" {
+        return if x - run.x < run.w / 2.0 { run.from } else { run.to }
+    }
+    let near = nearest(run.text, run.letter, x - run.x)
+    if near == run.text.len() { run.to } else { run.from + near }
+}
+
+priv fn nearest(text: str, letter: Letter, x: f32) -> u64 needs { Letters } {
+    let before = longest_fitting(text, letter, x)
+    let after = ui.next_utf8_cluster(std.bytes.of_str(text), before, text.len())
+    if after == before {
+        return before
+    }
+    let middle = (Letters.width("${text[0..before]}", letter) + Letters.width("${text[0..after]}", letter)) / 2.0
+    if x < middle { before } else { after }
+}
+
+priv fn caret_at(layout: TextLayout, offset: u64) -> (u64, f32) needs { Letters } {
+    let row: u64 = 0
+    for i in 0..layout.lines.len() {
+        if layout.lines[i].from <= offset {
+            row = i
+        }
+    }
+    if row >= layout.lines.len() {
+        return (0, 0.0)
+    }
+    let x: f32 = 0.0
+    for run in layout.lines[row].runs {
+        if run.from <= offset {
+            x = run.x + run_reach(run, offset)
+        }
+    }
+    (row, x)
+}
+
+priv fn areas(layout: TextLayout, from: u64, to: u64) -> Vec<ui.Rect> needs { Letters } {
+    let out: Vec<ui.Rect> = []
+    for line in layout.lines {
+        for run in line.runs {
+            if to <= run.from || from >= run.to {
+                continue
+            }
+            let left = run.x + run_reach(run, from)
+            let right = run.x + run_reach(run, to)
+            let last = out.len()
+            if last > 0 && out[last - 1].y == line.top && left - (out[last - 1].x + out[last - 1].w) < 1.0 {
+                out[last - 1].w = right - out[last - 1].x
+            } else if right > left {
+                out.push(ui.Rect { x: left, y: line.top, w: right - left, h: line.height })
+            }
+        }
+    }
+    out
+}

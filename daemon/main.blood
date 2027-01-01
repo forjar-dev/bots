@@ -1,0 +1,8 @@
+namespace daemon
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let args = std.os.args()
+        daemon.cli.run(args.view_of())
+    }
+}

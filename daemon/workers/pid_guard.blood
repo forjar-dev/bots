@@ -1,0 +1,322 @@
+/// OS PID identity verification and non-blocking termination/escalation guards.
+namespace daemon.workers
+
+const POSIX_SIGKILL: i32 = 9
+const EXIT_POLL_MS: i64 = 20
+/// Polls granted to `SIGTERM` before `SIGKILL` (500 ms), and in total before giving up (2 s).
+const EXIT_TERM_POLLS: u64 = 25
+const EXIT_MAX_POLLS: u64 = 100
+pub const CMDLINE_FINGERPRINT_PREFIX: str = "sha256:"
+
+fn is_sha256_fingerprint(s: str) -> bool {
+    if !s.starts_with(CMDLINE_FINGERPRINT_PREFIX) || s.len() != 71 {
+        return false
+    }
+    for i in 7..71 {
+        let b = s.byte(i)
+        let is_hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !is_hex {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `"sha256:<64-lowercase-hex>"` for a non-empty command line (empty/whitespace input returns `""`).
+/// Already-fingerprinted values are returned unchanged so callers can normalize idempotently.
+pub fn cmdline_fingerprint(cmdline: str) -> str {
+    let trimmed = cmdline.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    if is_sha256_fingerprint(trimmed) {
+        return trimmed.clone()
+    }
+    "$CMDLINE_FINGERPRINT_PREFIX${daemon.storage.sha256_hex(trimmed)}"
+}
+
+/// Reads live `(proc_started_at, cmdline_fingerprint)` for `pid` from the OS.
+/// Returns `.None` if the process is gone or cannot be inspected. Raw command lines never leave this module.
+pub fn read_proc_identity(pid: u64) -> Option<ProcIdentity> needs { std.sys.Process, std.sys.Fs } {
+    if pid == 0 {
+        return .None
+    }
+    if std.os.target() == .Linux {
+        if read_linux_proc_identity(pid) is .Some(id) {
+            return .Some(id)
+        }
+    }
+    let cmd = std.sys.command("env")
+    std.sys.arg(mut cmd, "LC_ALL=C")
+    std.sys.arg(mut cmd, "ps")
+    std.sys.arg(mut cmd, "-ww")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, "lstart=,command=")
+    std.sys.arg(mut cmd, "-p")
+    std.sys.arg(mut cmd, "$pid")
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if out.status != (std.sys.Exit.Code { code: 0 }) {
+        return .None
+    }
+    parse_ps_identity(pid, out.stdout)
+}
+
+fn read_linux_proc_identity(pid: u64) -> Option<ProcIdentity> needs { std.sys.Fs } {
+    let stat_text = try {
+        std.sys.Fs.read_text("/proc/$pid/stat")?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None
+    }
+    let raw_cmd = try {
+        std.sys.Fs.read("/proc/$pid/cmdline")?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let clean_bytes: Vec<u8> = []
+    for b in raw_cmd {
+        clean_bytes.push(if b == 0u8 { 32u8 } else { b })
+    }
+    let cmd_bytes = std.text.from_utf8_lossy(clean_bytes.view_of())
+    // Extract starttime (field 22 after the closing ')' of comm).
+    let rparen: Option<u64> = .None
+    for i in 0..stat_text.len() {
+        if stat_text.byte(i) == ')' {
+            rparen = .Some(i)
+        }
+    }
+    let .Some(idx) = rparen else { return .None }
+    let after = stat_text[idx + 1..stat_text.len()].trim()
+    let fields: Vec<str> = []
+    for tok in std.text.split(after, " ") {
+        if !tok.is_empty() {
+            fields.push(tok.clone())
+        }
+    }
+    // Field 3 is index 0 after ')', so field 22 (starttime) is index 19.
+    if fields.len() <= 19 {
+        return .None
+    }
+    let starttime = fields[19].clone()
+    let cmdline = cmdline_fingerprint(cmd_bytes)
+    if starttime.is_empty() || cmdline.is_empty() {
+        return .None
+    }
+    .Some(ProcIdentity { pid, proc_started_at: starttime, cmdline })
+}
+
+/// Parses `ps -ww -o lstart=,command= -p <pid>` output into `(proc_started_at, cmdline)`.
+/// POSIX `lstart=` always emits 5 whitespace-separated tokens: `Dow Mon DD HH:MM:SS YYYY`.
+pub fn parse_ps_identity(pid: u64, stdout: str) -> Option<ProcIdentity> {
+    let line = stdout.trim()
+    if line.is_empty() {
+        return .None
+    }
+    let tokens_seen: u64 = 0
+    let in_tok = false
+    let split_at: u64 = 0
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        let is_ws = b == ' ' || b == '\t'
+        if !is_ws && !in_tok {
+            in_tok = true
+            tokens_seen += 1
+        } else if is_ws && in_tok {
+            in_tok = false
+            if tokens_seen == 5 {
+                split_at = i
+                break
+            }
+        }
+    }
+    if tokens_seen < 5 || split_at == 0 || split_at >= line.len() {
+        return .None
+    }
+    let started = line[0..split_at].trim()
+    let cmdline = cmdline_fingerprint(line[split_at..line.len()])
+    if started.is_empty() || cmdline.is_empty() {
+        return .None
+    }
+    .Some(ProcIdentity { pid, proc_started_at: started, cmdline })
+}
+
+/// Strict fail-closed PID identity check. Returns `false` if ANY field is missing or differs.
+/// When `expected.cmdline` is a `"sha256:"` fingerprint, normalizes `actual.cmdline` to a fingerprint before comparing;
+/// otherwise preserves legacy exact compare for old unhashed rows.
+pub fn verify_proc_identity(expected: ProcIdentity, actual: Option<ProcIdentity>) -> bool {
+    let .Some(act) = actual else { return false }
+    if expected.pid == 0 || act.pid != expected.pid {
+        return false
+    }
+    if expected.proc_started_at.trim().is_empty() || act.proc_started_at.trim().is_empty() || expected.cmdline.is_empty() {
+        return false
+    }
+    if act.proc_started_at != expected.proc_started_at {
+        return false
+    }
+    if expected.cmdline.starts_with(CMDLINE_FINGERPRINT_PREFIX) {
+        if !is_sha256_fingerprint(expected.cmdline) {
+            return false
+        }
+        let act_fp = if act.cmdline.starts_with(CMDLINE_FINGERPRINT_PREFIX) {
+            act.cmdline.clone()
+        } else {
+            cmdline_fingerprint(act.cmdline)
+        }
+        is_sha256_fingerprint(act_fp) && act_fp == expected.cmdline
+    } else {
+        act.cmdline == expected.cmdline
+    }
+}
+
+/// Safely initiates termination of a live worker process ONLY after strictly verifying `(pid, proc_started_at, cmdline)`.
+/// Non-blocking: sends `SIGTERM` and returns `(signal_sent, pid_mismatch_skipped, maybe_pending_kill)`.
+/// The daemon event loop escalates any still-alive returned `ProcIdentity` to `SIGKILL` after `KILL_GRACE_NS`.
+pub fn begin_terminate_worker_pid(worker: Worker) -> (bool, bool, Option<ProcIdentity>) needs { std.sys.Process, std.sys.Fs } {
+    let .Some(pid) = worker.pid else { return (false, false, .None) }
+    if pid == 0 {
+        return (false, false, .None)
+    }
+    let expected = ProcIdentity {
+        pid,
+        proc_started_at: worker.proc_started_at.clone(),
+        cmdline: worker.cmdline.clone(),
+    }
+    let actual = read_proc_identity(pid)
+    if !verify_proc_identity(expected, actual) {
+        return (false, true, .None)
+    }
+    let term_ok = try {
+        std.sys.Process.kill(pid, std.os.SIGTERM)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+    if !term_ok {
+        return (false, false, .None)
+    }
+    // Single non-blocking check right after SIGTERM; escalate asynchronously if still alive.
+    let still_alive = verify_proc_identity(expected, read_proc_identity(pid))
+    let pending: Option<ProcIdentity> = if still_alive { .Some(expected) } else { .None }
+    (true, false, pending)
+}
+
+/// Re-verifies `(pid, proc_started_at, cmdline)` and escalates a lingering worker process to `SIGKILL`.
+pub fn escalate_terminate_worker_pid(expected: ProcIdentity) -> bool needs { std.sys.Process, std.sys.Fs } {
+    if !verify_proc_identity(expected, read_proc_identity(expected.pid)) {
+        return false
+    }
+    try {
+        std.sys.Process.kill(expected.pid, POSIX_SIGKILL)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+}
+
+/// Non-blocking safe worker termination helper (sends `SIGTERM` only; zero synchronous sleep loop).
+fn safe_terminate_worker_pid(worker: Worker) -> (bool, bool) needs { std.sys.Process, std.sys.Fs } {
+    let (sent, mismatch, _pending) = begin_terminate_worker_pid(worker)
+    (sent, mismatch)
+}
+
+/// Whether any non-zombie process still belongs to the group led by `pid`. An unreadable process table
+/// counts as alive.
+fn process_group_has_members(pid: u64) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("ps")
+    std.sys.arg(mut cmd, "-A")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, "pgid=,stat=")
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return true
+    }
+    if out.status != (std.sys.Exit.Code { code: 0 }) {
+        return true
+    }
+    let wanted = "$pid"
+    for line in std.text.split(out.stdout, "\n") {
+        let row = line.trim()
+        if row.starts_with("$wanted ") && !row[wanted.len()..row.len()].trim().starts_with("Z") {
+            return true
+        }
+    }
+    false
+}
+
+fn signal_process_group(pid: u64, signal: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("kill")
+    std.sys.arg(mut cmd, signal)
+    // `--` is required: procps `kill` reads `-19999` without it as pid -1, every process of the user.
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, "-$pid")
+    // A group that is already gone is the outcome wanted here.
+    let _ = try {
+        let _ = std.sys.Process.run_status(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Blocks (at most 2 s) until the process group led by `pid` is empty, killing what remains. Only pass the
+/// pid of a group the daemon knows it owns: a child it just closed or a worker whose identity it verified.
+pub fn confirm_process_group_exited(pid: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    if pid == 0 {
+        return true
+    }
+    for _ in 0..EXIT_MAX_POLLS {
+        if !process_group_has_members(pid) {
+            return true
+        }
+        signal_process_group(pid, "-KILL")
+        std.sys.Clock.sleep(std.time.millis(EXIT_POLL_MS))
+    }
+    false
+}
+
+/// Blocks (at most 2 s) until a worker's process and its group are gone, escalating `SIGTERM` to `SIGKILL`,
+/// so nothing keeps writing into a worktree about to be removed. Only a process whose identity still matches
+/// is signalled. Returns `false` while anything of it is still running, verified or not.
+pub fn confirm_worker_process_exited(worker: Worker) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let .Some(pid) = worker.pid else { return true }
+    if pid == 0 {
+        return true
+    }
+    let expected = ProcIdentity {
+        pid,
+        proc_started_at: worker.proc_started_at.clone(),
+        cmdline: worker.cmdline.clone(),
+    }
+    let actual = read_proc_identity(pid)
+    // A different start time means the pid was reused, which cannot happen while the group has members.
+    if actual is .Some(found) && found.proc_started_at != expected.proc_started_at {
+        return true
+    }
+    // Gone, a zombie or re-exec'd: what is left in the group is not verified, so it is not signalled.
+    if !verify_proc_identity(expected, actual) {
+        return !process_group_has_members(pid)
+    }
+    let _ = try {
+        std.sys.Process.kill(pid, std.os.SIGTERM)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+    signal_process_group(pid, "-TERM")
+    for attempt in 0..EXIT_MAX_POLLS {
+        if !verify_proc_identity(expected, read_proc_identity(pid)) && !process_group_has_members(pid) {
+            return true
+        }
+        if attempt == EXIT_TERM_POLLS {
+            let _ = escalate_terminate_worker_pid(expected)
+            signal_process_group(pid, "-KILL")
+        }
+        std.sys.Clock.sleep(std.time.millis(EXIT_POLL_MS))
+    }
+    false
+}

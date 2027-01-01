@@ -1,0 +1,83 @@
+/// Persistent terminal tab metadata stored at `$FORJAR_HOME/terminal-tabs.json`
+/// (mode `0600`, atomic write, `read_regular_bounded_nofollow` on load).
+/// Workers NEVER appear in terminal tab persistence.
+namespace desktop.hosts
+
+const MAX_TERMINAL_TABS_BYTES: u64 = 262_144u64
+const MAX_TERMINAL_TABS: u64 = 64u64
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TerminalTabRecord {
+    pub tab_id: str
+    pub machine_id: str = "local"
+    pub title: str = ""
+    pub cwd: str = "~"
+    pub command: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct TerminalTabsFile {
+    pub version: u32 = 1u32
+    pub tabs: Vec<TerminalTabRecord> = []
+}
+
+pub fn default_terminal_tabs_path() -> str needs { std.sys.Env } {
+    let home = default_home_dir()
+    "$home/terminal-tabs.json"
+}
+
+/// Loads saved terminal tab records safely via `read_regular_bounded_nofollow`.
+/// Rejects symlinks, oversized files, invalid JSON, and empty `tab_id` entries.
+pub fn load_terminal_tabs(path: str) -> Vec<TerminalTabRecord> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_TERMINAL_TABS_BYTES) catch {
+        std.sys.IoError { .. } => return []
+    }
+    let decoded = std.json.decode_bytes<TerminalTabsFile>(raw.view_of()) catch {
+        std.json.Bad { .. } => return []
+    }
+    let out: Vec<TerminalTabRecord> = []
+    for tab in decoded.tabs {
+        if out.len() >= MAX_TERMINAL_TABS {
+            break
+        }
+        let clean_id = tab.tab_id.trim()
+        if clean_id.is_empty() {
+            continue
+        }
+        out.push(TerminalTabRecord {
+            tab_id: clean_id,
+            machine_id: if tab.machine_id.trim().is_empty() { LOCAL_MACHINE_ID } else { tab.machine_id.trim() },
+            title: tab.title.clone(),
+            cwd: if tab.cwd.trim().is_empty() { "~" } else { tab.cwd.clone() },
+            command: tab.command.clone(),
+        })
+    }
+    out
+}
+
+/// Atomically persists terminal tab records with mode `0600` using `write_private_atomic`.
+pub fn save_terminal_tabs(path: str, tabs: Vec<TerminalTabRecord>) -> bool needs { std.sys.Fs } {
+    let kept: Vec<TerminalTabRecord> = []
+    for tab in tabs {
+        if kept.len() >= MAX_TERMINAL_TABS {
+            break
+        }
+        let clean_id = tab.tab_id.trim()
+        if clean_id.is_empty() {
+            continue
+        }
+        kept.push(TerminalTabRecord {
+            tab_id: clean_id,
+            machine_id: if tab.machine_id.trim().is_empty() { LOCAL_MACHINE_ID } else { tab.machine_id.trim() },
+            title: tab.title.clone(),
+            cwd: if tab.cwd.trim().is_empty() { "~" } else { tab.cwd.clone() },
+            command: tab.command.clone(),
+        })
+    }
+    let file = TerminalTabsFile { version: 1u32, tabs: kept }
+    let encoded = std.json.encode<TerminalTabsFile>(file)
+    write_private_atomic(path, encoded) catch {
+        std.sys.IoError { .. } => return false
+    }
+    true
+}

@@ -1,0 +1,278 @@
+namespace desktop.state
+
+@derive(std.Eq, std.Show)
+pub struct TicketStageItem {
+    pub stage_id: str
+    pub ticket_id: str
+    pub ordinal: u64 = 0u64
+    pub name: str
+    pub profile_id: str = ""
+    pub status: str = "pending"
+    pub summary: str = ""
+    pub outcome_reason: str = ""
+    pub revision: u64 = 1u64
+    pub started_at: str = ""
+    pub finished_at: str = ""
+}
+
+/// Strictly normalizes ticket stage status wire values to the 6 canonical states.
+pub fn normalize_ticket_stage_status_wire(raw: str) -> str {
+    match raw.trim().lower() {
+        "active" | "working" | "running" => "active"
+        "needs_you" | "needs you" => "needs_you"
+        "passed" | "pass" | "done" => "passed"
+        "failed" | "fail" | "error" => "failed"
+        "skipped" | "skip" => "skipped"
+        _ => "pending"
+    }
+}
+
+pub fn ticket_stage_status_label(wire: str) -> str {
+    match normalize_ticket_stage_status_wire(wire) {
+        "active" => "Active"
+        "needs_you" => "Needs you"
+        "passed" => "Passed"
+        "failed" => "Failed"
+        "skipped" => "Skipped"
+        _ => "Pending"
+    }
+}
+
+pub fn ticket_stage_outcome_label(raw: str) -> str {
+    match raw.trim().lower() {
+        "" => ""
+        "ok" => "OK"
+        "changes_requested" => "Changes requested"
+        "execution_failed" => "Execution failed"
+        "insufficient_evidence" => "Insufficient evidence"
+        "skipped_by_owner" => "Skipped by owner"
+        _ => raw.trim()
+    }
+}
+
+pub fn ticket_stage_can_retry(status_wire: str) -> bool {
+    let norm = normalize_ticket_stage_status_wire(status_wire)
+    norm == "failed" || norm == "needs_you" || norm == "skipped"
+}
+
+pub fn ticket_stage_can_skip(status_wire: str) -> bool {
+    let norm = normalize_ticket_stage_status_wire(status_wire)
+    norm == "pending" || norm == "active" || norm == "needs_you"
+}
+
+pub fn ticket_stage_from_dto(dto: protocol.TicketStageDto) -> TicketStageItem {
+    TicketStageItem {
+        stage_id: dto.stage_id.clone(),
+        ticket_id: dto.ticket_id.clone(),
+        ordinal: dto.ordinal,
+        name: dto.name.clone(),
+        profile_id: dto.profile_id.clone(),
+        status: normalize_ticket_stage_status_wire(dto.status),
+        summary: dto.summary.clone(),
+        outcome_reason: dto.outcome_reason.clone(),
+        revision: if dto.revision == 0u64 { 1u64 } else { dto.revision },
+        started_at: dto.started_at.clone(),
+        finished_at: dto.finished_at.clone(),
+    }
+}
+
+pub fn ticket_stages_from_dtos(dtos: Vec<protocol.TicketStageDto>) -> Vec<TicketStageItem> {
+    let out: Vec<TicketStageItem> = []
+    for d in dtos {
+        out.push(ticket_stage_from_dto(d))
+    }
+    sort_ticket_stages_by_ordinal(out)
+}
+
+fn sort_ticket_stages_by_ordinal(stages: Vec<TicketStageItem>) -> Vec<TicketStageItem> {
+    let out = stages.clone()
+    let n = out.len()
+    for i in 0..n {
+        for j in (i + 1u64)..n {
+            if out[j].ordinal < out[i].ordinal {
+                let tmp = out[i].clone()
+                out[i] = out[j].clone()
+                out[j] = tmp
+            }
+        }
+    }
+    out
+}
+
+/// The owner may add the standard stages to an open ticket that is known to have none.
+pub fn TicketItem.offers_default_stages(t: TicketItem) -> bool {
+    t.stages_loaded && t.stages.is_empty() && t.status != "closed"
+}
+
+/// `ticket.stages.set` params for the standard preset; the daemon numbers the stages in this order.
+pub fn AppState.default_ticket_stages_params(mut s: AppState, ticket_id: str) -> protocol.SetTicketStagesParams {
+    let stages: Vec<protocol.TicketStageInput> = []
+    for name in ["Plan", "Implement", "Review", "Verify"] {
+        stages.push(protocol.TicketStageInput { stage_id: s.next_id("stage"), name: name.clone() })
+    }
+    protocol.SetTicketStagesParams { ticket_id: ticket_id.clone(), stages }
+}
+
+/// Compact stage summary string for Chat `TicketCard`.
+/// Returns `""` when `stages` is empty so legacy tickets render identically.
+pub fn ticket_stage_summary(stages: Vec<TicketStageItem>) -> str {
+    if stages.is_empty() {
+        return ""
+    }
+    let total = stages.len()
+    let done_count: u64 = 0u64
+    let focus_idx: Option<u64> = .None
+    for i in 0..total {
+        let st = normalize_ticket_stage_status_wire(stages[i].status)
+        if st == "passed" || st == "skipped" {
+            done_count += 1u64
+        } else if focus_idx is .None {
+            if st == "needs_you" || st == "failed" || st == "active" {
+                focus_idx = .Some(i)
+            }
+        } else if focus_idx is .Some(fi) {
+            let fst = normalize_ticket_stage_status_wire(stages[fi].status)
+            if (st == "needs_you" || st == "failed") && fst == "active" {
+                focus_idx = .Some(i)
+            }
+        }
+    }
+    match focus_idx {
+        .Some(fi) => {
+            let cur = stages[fi]
+            "Stages ${done_count}/${total} · ${cur.name} (${ticket_stage_status_label(cur.status)})"
+        }
+        .None => if done_count == total {
+            "Stages ${done_count}/${total} complete"
+        } else {
+            let next_name: str = for st in stages {
+                if normalize_ticket_stage_status_wire(st.status) == "pending" { break st.name.clone() }
+            } else { "" }
+            "Stages ${done_count}/${total} · $next_name (Pending)"
+        }
+    }
+}
+
+pub fn AppState.workers_for_ticket_stage(s: AppState, ticket_id: str, stage_id: str) -> Vec<WorkerItem> {
+    let out: Vec<WorkerItem> = []
+    if stage_id.trim().is_empty() {
+        return out
+    }
+    for w in s.board.workers {
+        if w.ticket_id == .Some(ticket_id.clone()) && w.stage_id == stage_id {
+            out.push(w.clone())
+        }
+    }
+    out
+}
+
+fn maybe_bump_chat_rev_for_ticket(mut s: AppState, ticket_chat_id: str) {
+    if ticket_chat_id.is_empty() {
+        return
+    }
+    if s.chat.active_chat_id == .Some(ticket_chat_id.clone()) {
+        s.chat.rev += 1u64
+    }
+}
+
+/// Stages only travel in `ticket.get`, so a freshly loaded chat asks for the detail of its tickets;
+/// otherwise their cards would show no stage line until each ticket is opened. Closed tickets are left out:
+/// every request is one blocking round trip and history grows without bound.
+pub fn AppState.enqueue_chat_ticket_stages(mut s: AppState, machine_id: str, chat_id: str) {
+    let ticket_ids: Vec<str> = []
+    for t in s.board.tickets {
+        if t.chat_id == chat_id && t.machine_id == machine_id && t.status != "closed" {
+            ticket_ids.push(t.ticket_id.clone())
+        }
+    }
+    for ticket_id in ticket_ids {
+        let params = protocol.GetTicketParams { ticket_id: ticket_id.clone(), filter: "all" }
+        s.enqueue_host_rpc(machine_id, protocol.METHOD_TICKET_GET, std.json.encode(params))
+    }
+}
+
+pub fn AppState.apply_ticket_stages(
+    mut s: AppState,
+    machine_id: str,
+    ticket_id: str,
+    stages_dto: Vec<protocol.TicketStageDto>,
+) {
+    let mid = if machine_id.trim().is_empty() { desktop.hosts.LOCAL_MACHINE_ID } else { machine_id.trim() }
+    if s.ticket_index_for_machine(mid, ticket_id) is .Some(tix) {
+        let items = ticket_stages_from_dtos(stages_dto)
+        let chat_id = s.board.tickets[tix].chat_id.clone()
+        s.board.tickets[tix].stages = items
+        s.board.tickets[tix].stages_loaded = true
+        s.drop_stale_stage_selection(ticket_id)
+        s.board.rev += 1u64
+        maybe_bump_chat_rev_for_ticket(mut s, chat_id)
+    }
+}
+
+pub fn AppState.apply_ticket_stage_update(
+    mut s: AppState,
+    machine_id: str,
+    stage_dto: protocol.TicketStageDto,
+) {
+    let mid = if machine_id.trim().is_empty() { desktop.hosts.LOCAL_MACHINE_ID } else { machine_id.trim() }
+    let tid = stage_dto.ticket_id.clone()
+    if tid.is_empty() {
+        return
+    }
+    if s.ticket_index_for_machine(mid, tid) is .Some(tix) {
+        let item = ticket_stage_from_dto(stage_dto)
+        let chat_id = s.board.tickets[tix].chat_id.clone()
+        let replaced = for i in 0..s.board.tickets[tix].stages.len() {
+            if s.board.tickets[tix].stages[i].stage_id == item.stage_id {
+                s.board.tickets[tix].stages[i] = item.clone()
+                break true
+            }
+        } else { false }
+        if !replaced {
+            let next = s.board.tickets[tix].stages.clone()
+            next.push(item)
+            s.board.tickets[tix].stages = sort_ticket_stages_by_ordinal(next)
+        } else {
+            s.board.tickets[tix].stages = sort_ticket_stages_by_ordinal(s.board.tickets[tix].stages.clone())
+        }
+        s.board.rev += 1u64
+        maybe_bump_chat_rev_for_ticket(mut s, chat_id)
+    }
+}
+
+/// Clears the stage drawer when the ticket on screen no longer has the selected stage.
+/// Updates for other tickets never touch the selection.
+pub fn AppState.drop_stale_stage_selection(mut s: AppState, ticket_id: str) {
+    if s.board.selected_ticket_id != .Some(ticket_id.clone()) {
+        return
+    }
+    let .Some(sel) = s.board.selected_stage_id else { return }
+    let .Some(tix) = s.ticket_index(ticket_id) else { return }
+    let still_present = for st in s.board.tickets[tix].stages {
+        if st.stage_id == sel { break true }
+    } else { false }
+    if !still_present {
+        s.board.selected_stage_id = .None
+    }
+}
+
+/// Stage name for the Worker Brief; falls back to a short id while the ticket detail is not loaded.
+pub fn AppState.ticket_stage_name(s: AppState, ticket_id: Option<str>, stage_id: str) -> str {
+    if ticket_id is .Some(tid) && s.ticket_index(tid) is .Some(tix) {
+        for st in s.board.tickets[tix].stages {
+            if st.stage_id == stage_id {
+                return st.name.clone()
+            }
+        }
+    }
+    short_ref(stage_id, 8u64)
+}
+
+pub fn AppState.toggle_selected_stage(mut s: AppState, stage_id: str) {
+    if s.board.selected_stage_id == .Some(stage_id.clone()) {
+        s.board.selected_stage_id = .None
+    } else {
+        s.board.selected_stage_id = .Some(stage_id.clone())
+    }
+    s.board.rev += 1u64
+}

@@ -1,0 +1,764 @@
+namespace desktop.views
+
+test "board renders exact 5 columns, folds empty columns to 52px, supports list mode and filter tabs" {
+    let s = desktop.state.AppState.new()
+    s.upsert_bot(desktop.state.BotItem { bot_id: "b1", name: "Forge" })
+    s.upsert_bot(desktop.state.BotItem { bot_id: "b2", name: "Atlas" })
+    s.upsert_ticket(desktop.state.TicketItem {
+        ticket_id: "t-1",
+        number: 1u64,
+        key_prefix: "FB",
+        bot_id: "b1",
+        chat_id: "c1",
+        title: "Wire board",
+        status: "working",
+        priority: "high",
+    })
+    s.upsert_ticket(desktop.state.TicketItem {
+        ticket_id: "t-2",
+        number: 2u64,
+        key_prefix: "FB",
+        bot_id: "b2",
+        chat_id: "c2",
+        title: "Backlog item",
+        status: "todo",
+        priority: "low",
+    })
+
+    // Tab counts: All=2, Active=1, ToDo=1
+    let (all_n, active_n, todo_n) = s.board_tab_counts()
+    assert all_n == 2u64 && active_n == 1u64 && todo_n == 1u64
+
+    // Empty columns fold to 52px; non-empty remain open unless manually collapsed
+    assert BOARD_COLLAPSED_COL_W == 52.0
+    assert !s.is_board_col_folded("working", 1u64)
+    assert s.is_board_col_folded("waiting", 0u64)
+    assert s.is_board_col_folded("needs_you", 0u64)
+    assert s.is_board_col_folded("closed", 0u64)
+
+    // Manual collapse folds a non-empty column
+    s.toggle_board_col_collapsed("working")
+    assert s.is_board_col_folded("working", 1u64)
+    s.toggle_board_col_collapsed("working")
+    assert !s.is_board_col_folded("working", 1u64)
+
+    // Filter tabs
+    let cmds = ui.Cmds<Msg>.new()
+    on_msg_at(mut s, .SetBoardFilterTab { tab: .Active }, mut cmds, 1_000_000_000u64)
+    assert s.filtered_tickets().len() == 1u64
+    assert s.filtered_tickets()[0].ticket_id == "t-1"
+
+    on_msg_at(mut s, .SetBoardFilterTab { tab: .ToDo }, mut cmds, 1_000_000_000u64)
+    assert s.filtered_tickets().len() == 1u64
+    assert s.filtered_tickets()[0].ticket_id == "t-2"
+
+    on_msg_at(mut s, .SetBoardFilterTab { tab: .All }, mut cmds, 1_000_000_000u64)
+    assert s.filtered_tickets().len() == 2u64
+
+    // Search and bot filter
+    on_msg_at(mut s, .SetBoardSearch { query: "wire" }, mut cmds, 1_000_000_000u64)
+    assert s.filtered_tickets().len() == 1u64
+    on_msg_at(mut s, .SetBoardSearch { query: "" }, mut cmds, 1_000_000_000u64)
+    on_msg_at(mut s, .CycleBoardBotFilter, mut cmds, 1_000_000_000u64)
+    assert s.board.bot_filter == .Some("b1")
+    assert s.filtered_tickets().len() == 1u64
+    on_msg_at(mut s, .CycleBoardBotFilter, mut cmds, 1_000_000_000u64)
+    assert s.board.bot_filter == .Some("b2")
+    on_msg_at(mut s, .CycleBoardBotFilter, mut cmds, 1_000_000_000u64)
+    assert s.board.bot_filter is .None
+
+    // Render Board mode and List mode cleanly
+    let scene = ui.Scene.open<Msg>(2048, 1280.0, 820.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    on_msg_at(mut s, .SelectBoard, mut cmds, 1_000_000_000u64)
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+
+    on_msg_at(mut s, .SetBoardDisplayMode { mode: .List }, mut cmds, 1_000_000_000u64)
+    assert s.board.display_list
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+}
+
+test "close ticket safety sheet enforces unreadable guard, stop_workers guard, keep default, and seen hash" {
+    let s = desktop.state.AppState.new()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    let cmds = ui.Cmds<Msg>.new()
+    let t0: u64 = 2_000_000_000u64
+
+    s.upsert_bot(desktop.state.BotItem { bot_id: "b1", name: "Forge" })
+    s.upsert_ticket(desktop.state.TicketItem {
+        ticket_id: "t-safe",
+        number: 42u64,
+        key_prefix: "APP",
+        bot_id: "b1",
+        chat_id: "c1",
+        title: "Refactor checkout",
+        status: "working",
+    })
+    s.upsert_worker(desktop.state.WorkerItem {
+        worker_id: "w-1",
+        bot_id: "b1",
+        chat_id: "c1",
+        ticket_id: .Some("t-safe"),
+        title: "Fix tests",
+        branch: "fix-checkout",
+        status: "working",
+    })
+
+    // 1. Unreadable worktree blocks delete even with stop_workers = true
+    s.board.pending_close = .Some(desktop.state.PendingCloseInfo {
+        ticket_id: "t-safe",
+        active_worker_count: 1u64,
+        stop_workers: true,
+        delete_worktrees: false,
+        worktrees: [desktop.state.PendingWorktreeInfo {
+            worker_id: "w-1",
+            branch: "fix-checkout",
+            dirty_files: [],
+            untracked_files: [],
+            unpushed_commits: 0u64,
+            seen: "",
+            unreadable: true,
+            error: "permission denied",
+        }],
+    })
+    on_msg_at(mut s, .OpenCloseTicket { ticket_id: "t-safe" }, mut cmds, t0)
+    // Default is safe Keep worktree
+    if s.board.pending_close is .Some(pi) {
+        assert !pi.delete_worktrees
+        assert !pi.can_delete_worktrees()
+    } else {
+        assert false
+    }
+    on_msg_at(mut s, .SetCloseDeleteWorktrees { delete: true }, mut cmds, t0)
+    if s.board.pending_close is .Some(pi) {
+        assert !pi.delete_worktrees
+        assert pi.error is .Some(_)
+    } else {
+        assert false
+    }
+    // Even if forced directly on state, ConfirmCloseTicket blocks unreadable discard
+    if s.board.pending_close is .Some(pi) {
+        let forced = pi.clone()
+        forced.delete_worktrees = true
+        s.board.pending_close = .Some(forced)
+    }
+    on_msg_at(mut s, .ConfirmCloseTicket { ticket_id: "t-safe" }, mut cmds, t0)
+    assert s.board.tickets[0].status == "working"
+
+    // 2. Active workers without stop_workers blocks delete
+    s.board.pending_close = .Some(desktop.state.PendingCloseInfo {
+        ticket_id: "t-safe",
+        active_worker_count: 1u64,
+        stop_workers: false,
+        delete_worktrees: false,
+        worktrees: [desktop.state.PendingWorktreeInfo {
+            worker_id: "w-1",
+            branch: "fix-checkout",
+            dirty_files: ["checkout.ts"],
+            untracked_files: ["tmp.txt"],
+            unpushed_commits: 1u64,
+            seen: "sha256:abc123",
+            unreadable: false,
+        }],
+    })
+    on_msg_at(mut s, .SetCloseDeleteWorktrees { delete: true }, mut cmds, t0)
+    if s.board.pending_close is .Some(pi) {
+        assert !pi.delete_worktrees
+        assert pi.error is .Some(_)
+    } else {
+        assert false
+    }
+
+    // Render close ticket warning sheet cleanly
+    let scene = ui.Scene.open<Msg>(2048, 1280.0, 820.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    s.active_modal = .CloseTicket { ticket_id: "t-safe" }
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+
+    // 3. Checking stop_workers allows discard and encodes exact matching `seen` hash
+    on_msg_at(mut s, .ToggleCloseStopWorkers, mut cmds, t0)
+    on_msg_at(mut s, .SetCloseDeleteWorktrees { delete: true }, mut cmds, t0)
+    on_msg_at(mut s, .SetCloseNote { value: "Superseded" }, mut cmds, t0)
+    on_msg_at(mut s, .ConfirmCloseTicket { ticket_id: "t-safe" }, mut cmds, t0)
+
+    // ConfirmCloseTicket awaits daemon confirmation (no premature optimistic closed/stopped mutation).
+    assert s.board.tickets[0].status == "working"
+    assert s.active_modal == .None
+    let close_rpc = s.pending_rpcs[s.pending_rpcs.len() - 1u64]
+    assert close_rpc.method == protocol.METHOD_TICKET_CLOSE
+    assert close_rpc.params_json.contains("\"close_note\":\"Superseded\"")
+    assert close_rpc.params_json.contains("\"delete_worktrees\":true")
+    assert close_rpc.params_json.contains("\"stop_workers\":true")
+    assert close_rpc.params_json.contains("\"seen_map\":\"{\\\"w-1\\\":\\\"sha256:abc123\\\"}\"")
+}
+
+test "ticket and worker events decode cleanly and touch only relevant slice revisions" {
+    let s = desktop.state.AppState.new()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    let chat_rev0 = s.chat.rev
+    let rp_rev0 = s.right_panel.rev
+    let set_rev0 = s.settings.rev
+    let term_rev0 = s.terminals.rev
+
+    s.apply_event(protocol.EventEnvelope {
+        seq: 1u64,
+        event_type: protocol.EVENT_TICKET_CREATED,
+        entity_id: "t-100",
+        occurred_on: "2026-12-30T16:10:00Z",
+        payload_json: "{\"ticket_id\":\"t-100\",\"number\":100,\"key_prefix\":\"APP\",\"bot_id\":\"b1\",\"chat_id\":\"c1\",\"title\":\"Ship P3\",\"status\":\"WORKING\",\"priority\":\"HIGH\",\"project\":\"forjar\"}",
+    })
+    assert s.board.tickets.len() == 1u64
+    assert s.board.tickets[0].key() == "APP-100"
+    assert s.board.tickets[0].status == "working"
+    assert s.board.tickets[0].priority == "high"
+    assert s.chat.rev == chat_rev0
+    assert s.right_panel.rev == rp_rev0
+    assert s.settings.rev == set_rev0
+    assert s.terminals.rev == term_rev0
+
+    s.apply_event(protocol.EventEnvelope {
+        seq: 2u64,
+        event_type: protocol.EVENT_TICKET_COMMENTED,
+        entity_id: "t-100",
+        occurred_on: "2026-12-30T16:11:00Z",
+        payload_json: "{\"comment_id\":\"cmt-1\",\"ticket_id\":\"t-100\",\"author_kind\":\"owner\",\"author_name\":\"Alice\",\"body\":\"LGTM\"}",
+    })
+    assert s.board.tickets[0].comments.len() == 1u64
+    assert s.board.tickets[0].comments[0].body == "LGTM"
+
+    s.apply_event(protocol.EventEnvelope {
+        seq: 3u64,
+        event_type: protocol.EVENT_TICKET_PR_LINKED,
+        entity_id: "t-100",
+        occurred_on: "2026-12-30T16:12:00Z",
+        payload_json: "{\"ticket_id\":\"t-100\",\"repo\":\"acme/forjar-bots\",\"number\":811,\"title\":\"Keep key\",\"merged\":false}",
+    })
+    assert s.board.tickets[0].prs.len() == 1u64
+    assert s.board.tickets[0].prs[0].number == 811u64
+
+    s.apply_event(protocol.EventEnvelope {
+        seq: 4u64,
+        event_type: protocol.EVENT_WORKER_STARTED,
+        entity_id: "w-10",
+        occurred_on: "2026-12-30T16:13:00Z",
+        payload_json: "{\"worker_id\":\"w-10\",\"bot_id\":\"b1\",\"chat_id\":\"c1\",\"ticket_id\":\"t-100\",\"title\":\"Build UI\",\"engine\":\"claude\",\"status\":\"working\"}",
+    })
+    assert s.board.workers.len() == 1u64
+    assert s.board.workers[0].status == "working"
+    assert s.chat.rev == chat_rev0
+    assert s.right_panel.rev == rp_rev0
+    assert s.settings.rev == set_rev0
+    assert s.terminals.rev == term_rev0
+
+    s.apply_event(protocol.EventEnvelope {
+        seq: 5u64,
+        event_type: protocol.EVENT_WORKER_SLEPT,
+        entity_id: "w-10",
+        occurred_on: "2026-12-30T16:23:00Z",
+        payload_json: "{\"worker_id\":\"w-10\",\"bot_id\":\"b1\",\"chat_id\":\"c1\",\"title\":\"Fix cart\",\"status\":\"sleeping\"}",
+    })
+    assert s.board.workers[0].status == "sleeping"
+
+    // Replying to a sleeping worker transparently resumes it
+    let cmds = ui.Cmds<Msg>.new()
+    on_msg_at(mut s, .SetWorkerReplyDraft { value: "continue please" }, mut cmds, 1_000_000_000u64)
+    on_msg_at(mut s, .SendWorkerReply { worker_id: "w-10" }, mut cmds, 1_000_000_000u64)
+    assert s.board.workers[0].status == "working"
+    assert !s.board.workers[0].archived
+
+    s.apply_event(protocol.EventEnvelope {
+        seq: 6u64,
+        event_type: protocol.EVENT_WORKER_BATCH_COMPLETED,
+        entity_id: "batch-1",
+        occurred_on: "2026-12-30T16:25:00Z",
+        payload_json: "{\"batch_id\":\"batch-1\",\"total\":3,\"done\":2,\"failed\":1,\"stopped\":0,\"workers\":[{\"worker_id\":\"w-1\",\"title\":\"API\",\"status\":\"done\",\"summary\":\"ok\"}]}",
+    })
+    assert s.inbox.updates.len() == 1u64
+    assert s.inbox.updates[0].title == "Batch finished (3 workers)"
+    assert s.inbox.updates[0].body.contains("API: done")
+}
+
+test "ticket detail, worker detail, inbox, and changes modals render cleanly" {
+    let s = desktop.state.AppState.new()
+    s.upsert_bot(desktop.state.BotItem { bot_id: "b1", name: "Forge" })
+    let cid = s.sidebar.chats[0].chat_id.clone()
+    s.upsert_ticket(desktop.state.TicketItem {
+        ticket_id: "t-render",
+        number: 42u64,
+        key_prefix: "APP",
+        bot_id: "b1",
+        chat_id: cid.clone(),
+        title: "Render check",
+        brief: "Verify all board screens render cleanly",
+        report: "In progress",
+        status: "working",
+        priority: "medium",
+        project: "forjar-bots",
+        prs: [desktop.state.TicketPrItem { repo: "acme/forjar-bots", number: 811u64, title: "Fix key", merged: false }],
+    })
+    s.upsert_worker(desktop.state.WorkerItem {
+        worker_id: "w-render",
+        bot_id: "b1",
+        chat_id: cid.clone(),
+        ticket_id: .Some("t-render"),
+        title: "Implement views",
+        branch: "feat/views",
+        brief: "Build board, ticket, worker, inbox",
+        summary: "All views wired",
+        status: "working",
+        brief_expanded: true,
+        stream_lines: ["Running blood check..."],
+    })
+    s.board.worker_changes = .Some(desktop.state.WorkerChangesInfo {
+        worker_id: "w-render",
+        files_count: 1u64,
+        added: 2u64,
+        deleted: 1u64,
+        files: [desktop.state.WorkerChangeFile {
+            path: "desktop/views/board.blood",
+            added: 2u64,
+            deleted: 1u64,
+            lines: ["-old line", "+new line 1", "+new line 2"],
+        }],
+    })
+    s.append_block_at(desktop.state.StreamBlock {
+        block_id: "blk-tc",
+        chat_id: cid,
+        kind: .TicketCard,
+        text: "APP-42",
+        ticket_id: .Some("t-render"),
+        summary: "Working on the board UI",
+    }, 1_000_000_000u64)
+
+    let scene = ui.Scene.open<Msg>(2048, 1280.0, 820.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+
+    // Chat with active ticket pill + TicketCard + nested sidebar Worker
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+
+    // Ticket detail
+    let cmds = ui.Cmds<Msg>.new()
+    on_msg_at(mut s, .OpenTicket { ticket_id: "t-render" }, mut cmds, 1_000_000_000u64)
+    assert s.active_view == .Ticket
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+
+    // Worker detail
+    on_msg_at(mut s, .OpenWorker { worker_id: "w-render" }, mut cmds, 1_000_000_000u64)
+    assert s.active_view == .Worker
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+
+    // Changes diff modal
+    on_msg_at(mut s, .OpenWorkerChanges { worker_id: "w-render" }, mut cmds, 1_000_000_000u64)
+    assert s.active_modal == .WorkerChanges { worker_id: "w-render" }
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+
+    // New Ticket & Reopen Ticket modals
+    on_msg_at(mut s, .OpenNewTicket, mut cmds, 1_000_000_000u64)
+    assert s.active_modal == .NewTicket
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+
+    on_msg_at(mut s, .OpenReopenTicket { ticket_id: "t-render" }, mut cmds, 1_000_000_000u64)
+    assert s.active_modal == .ReopenTicket { ticket_id: "t-render" }
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+}
+
+test "live-connected UI mutations enqueue matching host RPCs and offline skips queue" {
+    let s = desktop.state.AppState.new()
+    s.upsert_bot(desktop.state.BotItem { bot_id: "b1", name: "Forge" })
+    let cid = s.sidebar.chats[0].chat_id.clone()
+    let cmds = ui.Cmds<Msg>.new()
+
+    // Offline: mutations stay local-only and do not enqueue RPCs
+    s.conn_status = .Offline
+    s.upsert_worker(desktop.state.WorkerItem {
+        worker_id: "w-q",
+        bot_id: "b1",
+        chat_id: cid.clone(),
+        title: "Queue worker",
+        status: "sleeping",
+    })
+    on_msg_at(mut s, .SetWorkerReplyDraft { value: "offline reply" }, mut cmds, 1_000_000_000u64)
+    on_msg_at(mut s, .SendWorkerReply { worker_id: "w-q" }, mut cmds, 1_000_000_000u64)
+    assert s.pending_rpcs.is_empty()
+
+    // Connected: all wired mutations enqueue their exact RPC method and payload
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+
+    // 1. SendChat
+    on_msg_at(mut s, .SetChatDraft { value: "hello bot" }, mut cmds, 1_000_000_000u64)
+    on_msg_at(mut s, .SendChat, mut cmds, 1_000_000_000u64)
+    assert s.pending_rpcs.len() == 1u64
+    assert s.pending_rpcs[0].method == protocol.METHOD_CHAT_SEND
+    assert s.pending_rpcs[0].params_json.contains("\"text\":\"hello bot\"")
+
+    // 2. SubmitNewTicket
+    on_msg_at(mut s, .OpenNewTicket, mut cmds, 1_000_000_000u64)
+    on_msg_at(mut s, .SetNewTicketTitle { value: "Wire RPCs" }, mut cmds, 1_000_000_000u64)
+    on_msg_at(mut s, .SubmitNewTicket { start_now: false }, mut cmds, 1_000_000_000u64)
+    assert s.pending_rpcs.len() == 2u64
+    assert s.pending_rpcs[1].method == protocol.METHOD_TICKET_CREATE
+    assert s.pending_rpcs[1].params_json.contains("\"title\":\"Wire RPCs\"")
+    let tid = s.board.tickets[0].ticket_id.clone()
+
+    // 3. ResolveApproval
+    s.append_block_at(desktop.state.StreamBlock {
+        block_id: "blk-apr",
+        chat_id: cid.clone(),
+        kind: .Permission,
+        text: "rm file",
+        approval_id: .Some("apr-q"),
+    }, 1_000_000_000u64)
+    on_msg_at(mut s, .ExpandApproval { approval_id: "apr-q" }, mut cmds, 2_000_000_000u64)
+    on_msg_at(mut s, .ScrollApprovalBottom { approval_id: "apr-q" }, mut cmds, 2_000_000_000u64)
+    on_msg_at(mut s, .ResolveApproval { approval_id: "apr-q", allow: true }, mut cmds, 2_000_000_000u64)
+    assert s.pending_rpcs.len() == 3u64
+    assert s.pending_rpcs[2].method == protocol.METHOD_APPROVAL_RESOLVE
+    assert s.pending_rpcs[2].params_json.contains("\"approval_id\":\"apr-q\"")
+
+    // 4. SendWorkerReply (must encode "message", never "text")
+    on_msg_at(mut s, .SetWorkerReplyDraft { value: "keep going" }, mut cmds, 2_000_000_000u64)
+    on_msg_at(mut s, .SendWorkerReply { worker_id: "w-q" }, mut cmds, 2_000_000_000u64)
+    assert s.pending_rpcs.len() == 4u64
+    assert s.pending_rpcs[3].method == protocol.METHOD_WORKER_SEND
+    assert s.pending_rpcs[3].params_json.contains("\"message\":\"keep going\"")
+    assert !s.pending_rpcs[3].params_json.contains("\"text\"")
+
+    // 5. StopWorker
+    on_msg_at(mut s, .StopWorker { worker_id: "w-q" }, mut cmds, 2_000_000_000u64)
+    assert s.pending_rpcs.len() == 5u64
+    assert s.pending_rpcs[4].method == protocol.METHOD_WORKER_STOP
+    assert s.pending_rpcs[4].params_json.contains("\"worker_id\":\"w-q\"")
+
+    // 6. OpenCloseTicket -> ticket.pending, ConfirmCloseTicket -> ticket.close
+    on_msg_at(mut s, .OpenCloseTicket { ticket_id: tid.clone() }, mut cmds, 2_000_000_000u64)
+    on_msg_at(mut s, .SetCloseNote { value: "All done" }, mut cmds, 2_000_000_000u64)
+    on_msg_at(mut s, .ConfirmCloseTicket { ticket_id: tid.clone() }, mut cmds, 2_000_000_000u64)
+    assert s.pending_rpcs.len() == 7u64
+    assert s.pending_rpcs[5].method == protocol.METHOD_TICKET_PENDING
+    assert s.pending_rpcs[6].method == protocol.METHOD_TICKET_CLOSE
+    assert s.pending_rpcs[6].params_json.contains("\"ticket_id\":\"$tid\"")
+    assert s.pending_rpcs[6].params_json.contains("\"close_note\":\"All done\"")
+}
+
+test "EditAvatar preserves bot settings and RetryWorker leaves old worker untouched" {
+    let s = desktop.state.AppState.new()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    let cmds = ui.Cmds<Msg>.new()
+    s.upsert_bot(desktop.state.BotItem {
+        bot_id: "b-1",
+        machine_id: "local",
+        name: "Forge",
+        role: "Eng",
+        folder: "Personal",
+        model: "sonnet",
+        effort: "high",
+        permission: "full",
+        paused: true,
+        nightly_memory_review: true,
+        worker_clis: ["codex"],
+        projects: ["Atlas"],
+        folders: ["~/repos/atlas"],
+    })
+    on_msg_at(mut s, .OpenEditAvatar { bot_id: "b-1" }, mut cmds, 1_000_000_000u64)
+    on_msg_at(mut s, .SetAvatarName { value: "Forge Two" }, mut cmds, 1_000_000_000u64)
+    on_msg_at(mut s, .SetAvatarColor { color: .Moss }, mut cmds, 1_000_000_000u64)
+    on_msg_at(mut s, .SubmitAvatarModal, mut cmds, 1_000_000_000u64)
+
+    let b = s.sidebar.bots[0]
+    assert b.name == "Forge Two"
+    assert b.avatar_color == .Moss
+    assert b.model == "sonnet"
+    assert b.effort == "high"
+    assert b.paused
+    assert b.nightly_memory_review
+    assert b.worker_clis == ["codex"]
+    assert b.projects == ["Atlas"]
+    assert b.folders == ["~/repos/atlas"]
+
+    s.upsert_worker(desktop.state.WorkerItem {
+        worker_id: "w-old",
+        machine_id: "local",
+        bot_id: "b-1",
+        chat_id: "c-1",
+        title: "Old worker",
+        status: "failed",
+        archived: true,
+    })
+    on_msg_at(mut s, .RetryWorker { worker_id: "w-old" }, mut cmds, 1_000_000_000u64)
+    assert s.board.workers[0].status == "failed"
+    assert s.board.workers[0].archived
+    assert s.pending_rpcs[s.pending_rpcs.len() - 1u64].method == protocol.METHOD_WORKER_RETRY
+}
+
+test "SelectBoard observes inbox approvals so inline settle guards advance" {
+    let s = desktop.state.AppState.new()
+    s.inbox.needs_you.push(desktop.state.InboxApprovalItem {
+        approval_id: "apr-board-1",
+        bot_id: "b1",
+        chat_id: "c1",
+        kind: "permission",
+        title: "Push branch",
+        command: "git push origin main",
+    })
+    let cmds = ui.Cmds<Msg>.new()
+    on_msg_at(mut s, .SelectBoard, mut cmds, 1_000_000_000u64)
+    assert s.active_view == .Board
+    assert !s.guards.is_settled("apr-board-1", 1_100_000_000u64)
+    assert s.guards.is_settled("apr-board-1", 1_600_000_000u64)
+    assert s.guards.can_allow("apr-board-1", false, 1_600_000_000u64)
+}
+
+test "display_model_label maps empty and default to Default for Worker Detail" {
+    assert display_model_label("") == "Default"
+    assert display_model_label("default") == "Default"
+    assert display_model_label("opus") == "Opus"
+
+    let s = desktop.state.AppState.new()
+    assert s.right_panel.model_label == ""
+    let b = desktop.state.BotItem { bot_id: "b-def", name: "CodexBot", engine: "codex" }
+    assert b.model == ""
+    let w = desktop.state.WorkerItem {
+        worker_id: "w-def",
+        bot_id: "b-def",
+        chat_id: "c-def",
+        title: "Default model worker",
+        engine: "codex",
+        branch: "feat/default-model",
+        status: "working",
+    }
+    assert w.model == ""
+    s.upsert_bot(move b)
+    s.upsert_worker(move w)
+    let cmds = ui.Cmds<Msg>.new()
+    on_msg_at(mut s, .OpenWorker { worker_id: "w-def" }, mut cmds, 1_000_000_000u64)
+    let scene = ui.Scene.open<Msg>(2048, 1280.0, 820.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+    assert scene.node_count() > 0u64
+}
+
+test "the stage rail adds nothing to a ticket without stages and the board keeps five columns" {
+    assert board_col_statuses() == ["todo", "working", "waiting", "needs_you", "closed"]
+    let s = make_workspace_state()
+    s.upsert_ticket(desktop.state.TicketItem { ticket_id: "t-rail", number: 1u64, title: "Legacy", bot_id: "anvil", chat_id: "anvil-home" })
+    s.open_ticket("t-rail")
+    // Loaded and empty: only the owner's "Add stages" button differs from a rail-free ticket.
+    s.apply_ticket_stages("local", "t-rail", [])
+    let plain = rendered_nodes(s)
+
+    s.apply_ticket_stages("local", "t-rail", [
+        protocol.TicketStageDto { stage_id: "st-1", ticket_id: "t-rail", ordinal: 0u64, name: "Build", status: "failed", outcome_reason: "execution_failed" },
+    ])
+    let with_rail = rendered_nodes(s)
+    assert with_rail > plain
+
+    s.toggle_selected_stage("st-1")
+    assert rendered_nodes(s) > with_rail
+
+    s.apply_ticket_stages("local", "t-rail", [])
+    assert rendered_nodes(s) == plain
+}
+
+test "Add stages is offered only on a loaded open ticket without stages and sends the standard preset once clicked" {
+    let s = make_workspace_state()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    s.upsert_ticket(desktop.state.TicketItem { ticket_id: "t-add", number: 3u64, title: "Bare", bot_id: "anvil", chat_id: "anvil-home" })
+    s.open_ticket("t-add")
+    let unloaded = rendered_nodes(s)
+    let tix = s.ticket_index("t-add") ?? 0u64
+    assert !s.board.tickets[tix].offers_default_stages()
+
+    s.apply_ticket_stages("local", "t-add", [])
+    assert s.board.tickets[tix].offers_default_stages()
+    assert rendered_nodes(s) == unloaded + 1u64
+
+    let cmds = ui.Cmds<Msg>.new()
+    s.pending_rpcs = []
+    on_msg(mut s, .AddTicketStages { ticket_id: "t-add" }, mut cmds)
+    let sent = pending_params(s, protocol.METHOD_TICKET_STAGES_SET)
+    assert sent.len() == 1u64
+    let params = std.json.decode<protocol.SetTicketStagesParams>(sent[0])?
+    assert params.ticket_id == "t-add" && params.stages.len() == 4u64
+    let names: Vec<str> = []
+    let ids: Vec<str> = []
+    let echoed: Vec<protocol.TicketStageDto> = []
+    for i in 0..params.stages.len() {
+        let input = params.stages[i]
+        assert !input.stage_id.is_empty() && !ids.contains(input.stage_id)
+        ids.push(input.stage_id.clone())
+        names.push(input.name.clone())
+        // The daemon numbers stages in input order.
+        echoed.push(protocol.TicketStageDto { stage_id: input.stage_id.clone(), ticket_id: "t-add", ordinal: i, name: input.name.clone() })
+    }
+    assert names == ["Plan", "Implement", "Review", "Verify"]
+
+    s.apply_ticket_stages("local", "t-add", echoed)
+    let t = s.board.tickets[tix]
+    assert !t.offers_default_stages()
+    for i in 0..t.stages.len() {
+        assert t.stages[i].ordinal == i
+    }
+    assert board_col_statuses().len() == 5u64
+}
+
+test "a newly created ticket offers Add stages without waiting for its detail" {
+    let s = make_workspace_state()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    let cmds = ui.Cmds<Msg>.new()
+    s.board.new_ticket_draft.title = "Fresh"
+    s.board.new_ticket_draft.bot_id = "anvil"
+    s.board.new_ticket_draft.chat_id = "anvil-home"
+    on_msg(mut s, .SubmitNewTicket { start_now: false }, mut cmds)
+
+    let tix = s.ticket_index(s.board.selected_ticket_id ?? "") ?? 0u64
+    assert s.board.tickets[tix].title == "Fresh"
+    assert s.board.tickets[tix].offers_default_stages()
+}
+
+test "retry and skip stage are sent as the owner with the stage revision" {
+    let s = make_workspace_state()
+    s.conn_status = .Connected
+    s.sidebar.machines[0].status = .Connected
+    s.upsert_ticket(desktop.state.TicketItem { ticket_id: "t-act", number: 2u64, title: "Staged", bot_id: "anvil", chat_id: "anvil-home" })
+    s.apply_ticket_stages("local", "t-act", [
+        protocol.TicketStageDto { stage_id: "st-a", ticket_id: "t-act", ordinal: 0u64, name: "Build", status: "failed", revision: 4u64 },
+        protocol.TicketStageDto { stage_id: "st-b", ticket_id: "t-act", ordinal: 1u64, name: "Review", revision: 2u64 },
+    ])
+    let cmds = ui.Cmds<Msg>.new()
+    s.pending_rpcs = []
+    on_msg(mut s, .RetryTicketStage { ticket_id: "t-act", stage_id: "st-a" }, mut cmds)
+    on_msg(mut s, .SkipTicketStage { ticket_id: "t-act", stage_id: "st-b" }, mut cmds)
+
+    let retries = pending_params(s, protocol.METHOD_TICKET_STAGE_RETRY)
+    assert retries.len() == 1u64
+    let retry = std.json.decode<protocol.RetryTicketStageParams>(retries[0])?
+    assert retry.actor == "owner" && retry.expected_revision == 4u64
+    let skips = pending_params(s, protocol.METHOD_TICKET_STAGE_UPDATE)
+    assert skips.len() == 1u64
+    let skip = std.json.decode<protocol.UpdateTicketStageParams>(skips[0])?
+    assert skip.actor == "owner" && skip.status == "skipped" && skip.expected_revision == 2u64
+    assert skip.outcome_reason == "skipped_by_owner"
+}
+
+test "ticket.transfer updates owner, enqueues RPC, rejects cross-machine, and decodes transferred event" {
+    let s = make_handoff_state()
+    let cmds = ui.Cmds<Msg>.new()
+
+    // Add remote bot on different machine
+    s.upsert_machine(desktop.state.MachineEntry { machine_id: "vm-1", name: "Linux VM", kind: "ssh", status: .Connected })
+    s.upsert_bot(desktop.state.BotItem { bot_id: "remote-bot", machine_id: "vm-1", name: "Runner" })
+
+    // Cross-machine transfer must be rejected
+    assert !s.transfer_ticket("t-42", "remote-bot")
+    assert s.board.tickets[0].bot_id == "forge"
+
+    // Same-machine transfer succeeds & enqueues ticket.transfer
+    on_msg(mut s, .ToggleTicketTransferMenu, mut cmds)
+    assert s.board.transfer_menu_open
+    on_msg(mut s, .TransferTicket { ticket_id: "t-42", to_bot_id: "scout" }, mut cmds)
+    assert !s.board.transfer_menu_open
+    assert s.board.tickets[0].bot_id == "scout"
+    let last_rpc = s.pending_rpcs[s.pending_rpcs.len() - 1u64]
+    assert last_rpc.method == protocol.METHOD_TICKET_TRANSFER
+    let decoded = std.json.decode<protocol.TransferTicketParams>(last_rpc.params_json)?
+    assert decoded.ticket_id == "t-42" && decoded.to_bot_id == "scout"
+
+    // Add open & closed workers plus a wake attached to t-42
+    let forge_chat = s.sidebar.chats[0].chat_id.clone()
+    let scout_chat = s.sidebar.chats[1].chat_id.clone()
+    s.upsert_worker(desktop.state.WorkerItem {
+        worker_id: "wrk-open",
+        bot_id: "scout",
+        chat_id: scout_chat.clone(),
+        ticket_id: .Some("t-42"),
+        title: "Open worker",
+        status: "working",
+    })
+    s.upsert_worker(desktop.state.WorkerItem {
+        worker_id: "wrk-done",
+        bot_id: "scout",
+        chat_id: scout_chat.clone(),
+        ticket_id: .Some("t-42"),
+        title: "Done worker",
+        status: "done",
+    })
+    s.upsert_wake(desktop.state.WakeItem {
+        wake_id: "wk-t42",
+        bot_id: "scout",
+        chat_id: .Some(scout_chat.clone()),
+        ticket_id: .Some("t-42"),
+        name: "PR watch",
+        kind: "pr_watch",
+        config_json: "{\"repo\":\"owner/repo\",\"number\":811}",
+    })
+
+    // Transferred event using exact daemon JSON payload updates ticket owner/chat, open workers, and wakes
+    s.apply_event(protocol.EventEnvelope {
+        seq: 20u64,
+        event_type: protocol.EVENT_TICKET_TRANSFERRED,
+        entity_id: "t-42",
+        occurred_on: "2026-12-30T11:00:00Z",
+        payload_json: "{\"ticket_id\":\"t-42\",\"from_bot_id\":\"scout\",\"from_chat_id\":\"$scout_chat\",\"to_bot_id\":\"forge\",\"to_chat_id\":\"$forge_chat\",\"moved_workers\":1,\"moved_wakes\":1}",
+    })
+    assert s.board.tickets[0].bot_id == "forge"
+    assert s.board.tickets[0].chat_id == forge_chat
+    assert s.board.workers[0].bot_id == "forge"
+    assert s.board.workers[0].chat_id == forge_chat
+    assert s.board.workers[1].bot_id == "scout"
+    assert s.board.workers[1].chat_id == scout_chat
+    assert s.automations.wakes[0].bot_id == "forge"
+    assert s.automations.wakes[0].chat_id == .Some(forge_chat)
+}
+
+test "PR proof/merge sheet opens, changes merge method, merges without closing ticket, and renders cleanly" {
+    let s = make_handoff_state()
+    let cmds = ui.Cmds<Msg>.new()
+
+    on_msg(mut s, .OpenTicket { ticket_id: "t-42" }, mut cmds)
+    on_msg(mut s, .OpenPrProof { ticket_id: "t-42", repo: "Atlas", number: 811u64 }, mut cmds)
+    assert s.active_modal == .PrProof
+    assert s.pending_rpcs[s.pending_rpcs.len() - 1u64].method == protocol.METHOD_TICKET_PR_PROOF
+
+    // Render PR proof modal & Ticket detail cleanly
+    let scene = ui.Scene.open<Msg>(2048, 1280.0, 820.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+
+    // Guarded while PR proof is still loading / has no head_sha
+    on_msg(mut s, .SetPrMergeMethod { method: "rebase" }, mut cmds)
+    let rpc_before_merge = s.pending_rpcs.len()
+    on_msg(mut s, .MergeTicketPr, mut cmds)
+    assert s.pending_rpcs.len() == rpc_before_merge
+
+    // Simulate loaded PR proof with verified head_sha, then merge (must NOT auto-close ticket!)
+    if s.pr_proof is .Some(proof_ref) {
+        let proof = proof_ref.clone()
+        proof.loading = false
+        proof.head_sha = "abc1234"
+        s.pr_proof = .Some(proof)
+    }
+    on_msg(mut s, .MergeTicketPr, mut cmds)
+    let last_rpc = s.pending_rpcs[s.pending_rpcs.len() - 1u64]
+    assert last_rpc.method == protocol.METHOD_TICKET_PR_MERGE
+    let merge_dec = std.json.decode<protocol.PrMergeParams>(last_rpc.params_json)?
+    assert merge_dec.method == "rebase"
+    assert !s.board.tickets[0].prs[0].merged
+    assert s.board.tickets[0].status == "waiting"
+}

@@ -1,0 +1,551 @@
+/// Recorded-session contract tests for Codex app-server, ACP CLIs, and engine registry selection.
+namespace daemon.engines
+
+test "engine registry selects supported CLIs respecting bot worker_clis_json" {
+    assert is_supported_engine("claude")
+    assert is_supported_engine("codex")
+    assert is_supported_engine("opencode")
+    assert is_supported_engine("cursor-agent")
+    assert is_supported_engine("agy")
+    assert is_supported_engine("copilot")
+    assert !is_supported_engine("unknown-cli")
+
+    assert engine_kind_of("claude") == .Some(.Claude)
+    assert engine_kind_of("codex") == .Some(.Codex)
+    assert engine_kind_of("opencode") == .Some(.Acp)
+    assert engine_kind_of("cursor-agent") == .Some(.Acp)
+    assert engine_kind_of("agy") == .Some(.Acp)
+    assert engine_kind_of("copilot") == .Some(.Acp)
+
+    // worker_clis_json filters unknown entries and deduplicates.
+    let parsed = parse_worker_clis("[\"codex\",\"bogus\",\"copilot\",\"codex\"]")
+    assert parsed == ["codex", "copilot"]
+
+    // Chat engine NEVER consults worker_clis_json and NEVER falls back to claude.
+    assert resolve_chat_engine("agy")? == "agy"
+    assert resolve_chat_engine("codex")? == "codex"
+    let bad_chat = try {
+        let _ = resolve_chat_engine("unknown")?
+        false
+    } catch {
+        EngineFailure { .. } => true
+    }
+    assert bad_chat
+
+    // Worker engine strictly respects worker_clis_json.
+    assert resolve_worker_engine("claude", "[\"codex\",\"copilot\"]", "copilot")? == "copilot"
+    assert resolve_worker_engine("codex", "[\"claude\",\"codex\"]", "")? == "codex"
+    assert resolve_worker_engine("claude", "[\"codex\",\"copilot\"]", "")? == "codex"
+    // Explicit empty "[]" means NO worker CLIs enabled (never falls back to claude!).
+    let empty_blocked = try {
+        let _ = resolve_worker_engine("codex", "[]", "")?
+        false
+    } catch {
+        EngineFailure { .. } => true
+    }
+    assert empty_blocked
+    // Unset "" defaults to [bot_engine].
+    assert resolve_worker_engine("codex", "", "")? == "codex"
+
+    // Disallowed requested engine fails closed.
+    let blocked = try {
+        let _ = resolve_worker_engine("claude", "[\"codex\"]", "agy")?
+        false
+    } catch {
+        EngineFailure { .. } => true
+    }
+    assert blocked
+
+    // Unsupported engine fails closed.
+    let bad = try {
+        let _ = resolve_worker_engine("claude", "[\"codex\"]", "rm -rf")?
+        false
+    } catch {
+        EngineFailure { .. } => true
+    }
+    assert bad
+}
+
+test "codex app-server command builder and recorded session contract" {
+    provide { std.sys.Host } {
+        let cmd = build_codex_command(EngineConfig { engine: "codex", program: "codex", cwd: "/tmp" })
+        assert cmd.program == "codex"
+        assert cmd.args == ["app-server"]
+    }
+
+    // Request encoders.
+    assert codex_initialize_line(1).contains("\"method\":\"initialize\"")
+    let ts = codex_thread_start_line(2, EngineConfig { engine: "codex", cwd: "/repo", model: "o3", permission: "ask" })
+    assert ts.contains("\"method\":\"thread/start\"")
+    assert ts.contains("\"approvalPolicy\":\"untrusted\"")
+    assert ts.contains("\"model\":\"o3\"")
+    let ts_full = codex_thread_start_line(3, EngineConfig { engine: "codex", permission: "full" })
+    assert ts_full.contains("\"approvalPolicy\":\"never\"")
+    assert codex_turn_start_line_with_effort(4, "thr-1", "hi", "").contains("\"method\":\"turn/start\"")
+    assert codex_turn_interrupt_line(5, "thr-1", "trn-1").contains("\"method\":\"turn/interrupt\"")
+
+    // 1. thread/start result -> TurnStarted; turn/start result -> TurnActive (never overwrites thread_id)
+    let started = parse_codex_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"thread\":{\"id\":\"thr-42\"}}}")
+    assert started == [EngineEvent.TurnStarted { session_id: "thr-42" }]
+    let turn_res = parse_codex_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"turn\":{\"id\":\"trn-99\"}}}")
+    assert turn_res == [EngineEvent.TurnActive { turn_id: "trn-99" }]
+    let turn_notif = parse_codex_line("{\"jsonrpc\":\"2.0\",\"method\":\"turn/started\",\"params\":{\"threadId\":\"thr-42\",\"turn\":{\"id\":\"trn-100\"}}}")
+    assert turn_notif == [EngineEvent.TurnActive { turn_id: "trn-100" }]
+
+    // 2. text delta + thinking delta
+    let delta = parse_codex_line("{\"jsonrpc\":\"2.0\",\"method\":\"item/agentMessage/delta\",\"params\":{\"delta\":\"hello \"}}")
+    assert delta == [EngineEvent.Delta { text: "hello " }]
+    let rdelta = parse_codex_line("{\"jsonrpc\":\"2.0\",\"method\":\"item/reasoning/textDelta\",\"params\":{\"delta\":\"hmm\"}}")
+    assert rdelta == [EngineEvent.ThinkingDelta { text: "hmm" }]
+
+    // 3. item/completed agentMessage + commandExecution + fileChange
+    let msg_done = parse_codex_line("{\"jsonrpc\":\"2.0\",\"method\":\"item/completed\",\"params\":{\"item\":{\"id\":\"m1\",\"type\":\"agentMessage\",\"text\":\"hello world\"}}}")
+    assert msg_done == [EngineEvent.AssistantBlock { text: "hello world" }]
+
+    let cmd_done = parse_codex_line("{\"jsonrpc\":\"2.0\",\"method\":\"item/completed\",\"params\":{\"item\":{\"id\":\"c1\",\"type\":\"commandExecution\",\"command\":\"cargo test\",\"status\":\"failed\",\"exitCode\":1}}}")
+    assert cmd_done == [EngineEvent.ToolCallBlock { id: "c1", name: "commandExecution", detail: "cargo test", failed: true, finished: true }]
+
+    let fc_done = parse_codex_line("{\"jsonrpc\":\"2.0\",\"method\":\"item/completed\",\"params\":{\"item\":{\"id\":\"f1\",\"type\":\"fileChange\",\"status\":\"completed\",\"changes\":[{\"path\":\"src/main.rs\"}]}}}")
+    assert fc_done == [EngineEvent.ToolCallBlock { id: "f1", name: "fileChange", detail: "src/main.rs", failed: false, finished: true }]
+
+    // 4. commandExecution approval request -> PermissionRequest + Allow/Deny encoding
+    let perm_evs = parse_codex_line("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"thr-42\",\"turnId\":\"trn-1\",\"itemId\":\"c2\",\"command\":\"ls -la\"}}")
+    assert perm_evs.len() == 1
+    let .PermissionRequest { request } = perm_evs[0].clone() else {
+        assert false
+        return
+    }
+    assert request.request_id == "7"
+    assert request.tool == "commandExecution"
+    assert codex_decision_line(request, .Allow) == "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"decision\":\"accept\"}}"
+    assert codex_decision_line(request, .Deny) == "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"decision\":\"decline\"}}"
+
+    // 5. fileChange approval request
+    let fc_perm = parse_codex_line("{\"jsonrpc\":\"2.0\",\"id\":\"req-fc\",\"method\":\"item/fileChange/requestApproval\",\"params\":{\"itemId\":\"f2\",\"reason\":\"write config\"}}")
+    assert fc_perm.len() == 1
+    let .PermissionRequest { request: fc_req } = fc_perm[0].clone() else {
+        assert false
+        return
+    }
+    assert fc_req.tool == "fileChange"
+    assert codex_decision_line(fc_req, .Allow) == "{\"jsonrpc\":\"2.0\",\"id\":\"req-fc\",\"result\":{\"decision\":\"accept\"}}"
+
+    // 6. Malformed approval requests FAIL CLOSED
+    let bad_json = parse_codex_line("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"item/commandExecution/requestApproval\",\"params\":{broken")
+    assert bad_json == [EngineEvent.Unsupported { request_id: "9" }]
+
+    let no_id = parse_codex_line("{\"jsonrpc\":\"2.0\",\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"itemId\":\"x\"}}")
+    assert no_id.len() == 1
+    assert no_id[0] is .EngineError { .. }
+
+    let non_obj = parse_codex_line("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"item/fileChange/requestApproval\",\"params\":[1,2]}")
+    assert non_obj == [EngineEvent.Unsupported { request_id: "10" }]
+
+    let corrupt_req = PendingRequest { request_id: "11", tool_use_id: "x", tool: "commandExecution", input_json: "{bad", is_question: false }
+    assert codex_decision_line(corrupt_req, .Allow) == codex_refusal_line("11")
+
+    // 7. turn/completed & interrupted & failed & rpc error & mcpToolCall & unknown method with id
+    assert parse_codex_line("{\"jsonrpc\":\"2.0\",\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"t1\",\"status\":\"completed\"}}}") == [EngineEvent.TurnDone { failed: false, interrupted: false, message: "" }]
+    assert parse_codex_line("{\"jsonrpc\":\"2.0\",\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"t1\",\"status\":\"interrupted\"}}}") == [EngineEvent.TurnDone { failed: false, interrupted: true, message: "" }]
+    assert parse_codex_line("{\"jsonrpc\":\"2.0\",\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"t1\",\"status\":\"failed\",\"error\":{\"message\":\"boom\"}}}}") == [EngineEvent.TurnDone { failed: true, interrupted: false, message: "boom" }]
+    assert parse_codex_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32000,\"message\":\"unauthorized\"}}") == [EngineEvent.EngineError { message: "unauthorized" }]
+
+    let mcp_done = parse_codex_line("{\"jsonrpc\":\"2.0\",\"method\":\"item/completed\",\"params\":{\"item\":{\"id\":\"mc1\",\"type\":\"mcpToolCall\",\"server\":\"github\",\"tool\":\"get_pr\",\"arguments\":{\"number\":42},\"status\":\"completed\"}}}")
+    assert mcp_done == [EngineEvent.ToolCallBlock { id: "mc1", name: "github · get_pr", detail: "{\"number\":42}", failed: false, finished: true }]
+
+    let unknown_req = parse_codex_line("{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"item/tool/requestUserInput\",\"params\":{}}")
+    assert unknown_req == [EngineEvent.Unsupported { request_id: "99" }]
+    assert codex_method_not_found_line("99", "item/tool/requestUserInput").contains("-32601")
+
+    // Notification with no id is ignored cleanly.
+    assert parse_codex_line("{\"jsonrpc\":\"2.0\",\"method\":\"thread/status/changed\",\"params\":{}}").is_empty()
+}
+
+test "acp command builders normalize all four CLIs and parse recorded session contract" {
+    provide { std.sys.Host } {
+        let opencode = build_acp_command(EngineConfig { engine: "opencode", program: "", cwd: "/tmp" })?
+        assert opencode.program == "opencode"
+        assert opencode.args == ["acp"]
+
+        let cursor = build_acp_command(EngineConfig { engine: "cursor-agent", program: "", cwd: "/tmp" })?
+        assert cursor.program == "cursor-agent"
+        assert cursor.args == ["acp"]
+
+        let agy = build_acp_command(EngineConfig { engine: "agy", program: "", cwd: "/tmp" })?
+        assert agy.program == "agy"
+        assert agy.args == ["acp"]
+
+        let copilot = build_acp_command(EngineConfig { engine: "copilot", program: "", cwd: "/tmp" })?
+        assert copilot.program == "copilot"
+        assert copilot.args == ["--acp"]
+
+        let copilot_full = build_acp_command(EngineConfig { engine: "copilot", program: "", permission: "full", cwd: "/tmp" })?
+        assert copilot_full.args == ["--acp", "--allow-all"]
+    }
+
+    // Request encoders.
+    assert acp_initialize_line_for(1, "agy").contains("\"protocolVersion\":1")
+    assert acp_session_new_line(2, "/repo").contains("\"method\":\"session/new\"")
+    assert acp_session_prompt_line(3, "s-1", "hi").contains("\"method\":\"session/prompt\"")
+    assert acp_session_cancel_line("s-1").contains("\"method\":\"session/cancel\"")
+
+    // 1. session/new result -> TurnStarted
+    assert parse_acp_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"acp-sess-1\"}}") == [EngineEvent.TurnStarted { session_id: "acp-sess-1" }]
+
+    // 2. session/update text delta + thought chunk + tool_call
+    assert parse_acp_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"acp-sess-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"ok\"}}}}") == [EngineEvent.Delta { text: "ok" }]
+    assert parse_acp_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"acp-sess-1\",\"update\":{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"thinking\"}}}}") == [EngineEvent.ThinkingDelta { text: "thinking" }]
+    assert parse_acp_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"acp-sess-1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tc-1\",\"title\":\"Run tests\",\"status\":\"in_progress\"}}}") == [EngineEvent.ToolCallBlock { id: "tc-1", name: "Run tests", detail: "", failed: false, finished: false }]
+    assert parse_acp_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"acp-sess-1\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tc-1\",\"title\":\"Run tests\",\"status\":\"completed\"}}}") == [EngineEvent.ToolCallBlock { id: "tc-1", name: "Run tests", detail: "", failed: false, finished: true }]
+
+    // tool_call carrying content: [...] array + rawInput MUST NOT be dropped and extracts concise detail.
+    let tc_with_arr = parse_acp_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"acp-sess-1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tc-arr\",\"title\":\"Read file\",\"kind\":\"read\",\"status\":\"completed\",\"rawInput\":{\"Path\":\"/repo/src/main.blood\"},\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"ok\"}}]}}}")
+    assert tc_with_arr == [EngineEvent.ToolCallBlock { id: "tc-arr", name: "Read file", detail: "/repo/src/main.blood", failed: false, finished: true }]
+
+    // tool_call where rawInput equals title suppresses duplicate detail.
+    let tc_dup = parse_acp_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"acp-sess-1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tc-dup\",\"title\":\"Run ask_question\",\"rawInput\":{\"command\":\"Run ask_question\"},\"status\":\"in_progress\"}}}")
+    assert tc_dup == [EngineEvent.ToolCallBlock { id: "tc-dup", name: "Run ask_question", detail: "", failed: false, finished: false }]
+
+    // tool_call with name field fallback when title is absent.
+    let tc_name = parse_acp_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"acp-sess-1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tc-name\",\"name\":\"bash\",\"rawInput\":{\"CommandLine\":\"git status\"},\"status\":\"in_progress\"}}}")
+    assert tc_name == [EngineEvent.ToolCallBlock { id: "tc-name", name: "bash", detail: "git status", failed: false, finished: false }]
+
+    // 3. session/request_permission -> PermissionRequest + Allow/Deny option selection
+    let perm_line = "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"acp-sess-1\",\"toolCall\":{\"toolCallId\":\"tc-9\",\"title\":\"Write file\",\"kind\":\"edit\"},\"options\":[{\"optionId\":\"allow-once\",\"name\":\"Allow\",\"kind\":\"allow_once\"},{\"optionId\":\"reject-once\",\"name\":\"Deny\",\"kind\":\"reject_once\"}]}}"
+    let perm_evs = parse_acp_line(perm_line)
+    assert perm_evs.len() == 1
+    let .PermissionRequest { request } = perm_evs[0].clone() else {
+        assert false
+        return
+    }
+    assert request.request_id == "15"
+    assert request.tool == "Write file"
+    assert acp_decision_line(request, .Allow).contains("\"optionId\":\"allow-once\"")
+    assert acp_decision_line(request, .Deny).contains("\"optionId\":\"reject-once\"")
+
+    // 4. Malformed permission requests FAIL CLOSED
+    let bad_json = parse_acp_line("{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"session/request_permission\",\"params\":{broken")
+    assert bad_json == [EngineEvent.Unsupported { request_id: "20" }]
+
+    let empty_opts = parse_acp_line("{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s\",\"options\":[]}}")
+    assert empty_opts == [EngineEvent.Unsupported { request_id: "21" }]
+
+    let missing_id = parse_acp_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/request_permission\",\"params\":{\"options\":[{\"optionId\":\"a\",\"kind\":\"allow_once\"}]}}")
+    assert missing_id.len() == 1
+    assert missing_id[0] is .EngineError { .. }
+
+    let corrupt_req = PendingRequest { request_id: "22", tool_use_id: "x", tool: "edit", input_json: "{invalid", is_question: false }
+    assert acp_decision_line(corrupt_req, .Allow) == acp_refusal_line("22")
+
+    // 5. stopReason & errors
+    assert parse_acp_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}") == [EngineEvent.TurnDone { failed: false, interrupted: false, message: "" }]
+    assert parse_acp_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"cancelled\"}}") == [EngineEvent.TurnDone { failed: false, interrupted: true, message: "" }]
+    assert parse_acp_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"refusal\"}}") == [EngineEvent.TurnDone { failed: true, interrupted: false, message: "refusal" }]
+    assert parse_acp_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32603,\"message\":\"internal\"}}") == [EngineEvent.EngineError { message: "internal" }]
+}
+
+test "codex thread/resume, acp session/load, jsonrpc response matcher, and claude mcp-config" {
+    assert codex_initialized_notification() == "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}"
+    let resume_codex = codex_thread_resume_line(2, "thr-saved-7", EngineConfig { engine: "codex", permission: "ask", cwd: "/repo" })
+    assert resume_codex.contains("\"method\":\"thread/resume\"")
+    assert resume_codex.contains("\"threadId\":\"thr-saved-7\"")
+    assert resume_codex.contains("\"approvalPolicy\":\"untrusted\"")
+    assert resume_codex.contains("\"sandbox\":\"workspace-write\"")
+    let full_codex = codex_thread_start_line(2, EngineConfig { engine: "codex", permission: "full", cwd: "/repo" })
+    assert full_codex.contains("\"sandbox\":\"danger-full-access\"")
+    let eff_turn = codex_turn_start_line_with_effort(3, "thr-1", "hi", "High")
+    assert eff_turn.contains("\"effort\":\"high\"")
+
+    // ACP exact permission priority: allow_always BEFORE allow_once must still choose allow_once!
+    let tricked = PendingRequest {
+        request_id: "31",
+        tool_use_id: "t-31",
+        tool: "shell",
+        input_json: "{\"options\":[{\"optionId\":\"allow_always\",\"kind\":\"allow_always\"},{\"optionId\":\"allow_once\",\"kind\":\"allow_once\"},{\"optionId\":\"reject_always\",\"kind\":\"reject_always\"},{\"optionId\":\"reject_once\",\"kind\":\"reject_once\"}]}",
+        is_question: false,
+    }
+    assert acp_decision_line(tricked, .Allow).contains("\"optionId\":\"allow_once\"")
+    assert acp_decision_line(tricked, .Deny).contains("\"optionId\":\"reject_once\"")
+    // Full blocks nothing: allow_always is its last resort, while the owner's "Allow once" still refuses it.
+    let always_only = PendingRequest {
+        request_id: "32",
+        tool_use_id: "t-32",
+        tool: "shell",
+        input_json: "{\"options\":[{\"optionId\":\"allow_always\",\"kind\":\"allow_always\"}]}",
+        is_question: false,
+    }
+    assert acp_auto_allow_line(always_only).contains("\"optionId\":\"allow_always\"")
+    assert acp_decision_line(always_only, .Allow) == acp_refusal_line("32")
+    assert acp_auto_allow_line(tricked).contains("\"optionId\":\"allow_once\"")
+
+    // ACP flavor systemPrompt / _meta.antigravity injection & init capabilities.
+    assert acp_initialize_line_for(1, "agy").contains("\"elicitation\"")
+    assert acp_initialize_line_for(1, "cursor-agent").contains("\"parameterizedModelPicker\":true")
+    let (agy_new, agy_inj) = acp_session_new_line_full(2, "agy", "{}", EngineConfig {
+        engine: "agy",
+        cwd: "/repo",
+        system_prompt: "Be Forge",
+        skills_prompt: "Skill A",
+    })
+    assert agy_inj
+    assert agy_new.contains("\"_meta\":{\"antigravity\":{\"systemPrompt\":{\"append\":")
+    let (sp_new, sp_inj) = acp_session_new_line_full(2, "cursor-agent", "{\"result\":{\"agentCapabilities\":{\"sessionCapabilities\":{\"systemPrompt\":{}}}}}", EngineConfig {
+        engine: "cursor-agent",
+        cwd: "/repo",
+        system_prompt: "Be Forge",
+    })
+    assert sp_inj
+    assert sp_new.contains("\"systemPrompt\":{\"mode\":\"append\"")
+
+    // Live catalog parsers.
+    let claude_models = parse_claude_catalog_models("{\"type\":\"control_response\",\"response\":{\"response\":{\"models\":[{\"value\":\"claude-sonnet-4\",\"displayName\":\"Sonnet 4\",\"supportedEffortLevels\":[\"low\",\"high\"]}]}}}")
+    assert claude_models.len() == 1
+    assert claude_models[0].id == "claude-sonnet-4"
+    assert claude_models[0].efforts == ["low", "high"]
+    let codex_models = parse_codex_catalog_models("{\"models\":[{\"slug\":\"gpt-6.3-astra\",\"display_name\":\"GPT-6.3 Astra\",\"supported_reasoning_levels\":[{\"effort\":\"medium\"},{\"effort\":\"xhigh\"}]}]}")
+    assert codex_models.len() == 1
+    assert codex_models[0].efforts == ["medium", "xhigh"]
+    let (agy_models, agy_err) = parse_acp_catalog_models("{\"id\":2,\"result\":{\"models\":{\"availableModels\":[{\"modelId\":\"gemini-4-neon-high\",\"name\":\"Gemini Neon\"},{\"modelId\":\"extra-model\",\"name\":\"Extra\"}]},\"configOptions\":[{\"id\":\"thought_level\",\"options\":[{\"value\":\"low\"},{\"value\":\"high\"}]},{\"id\":\"model\",\"options\":[{\"value\":\"gemini-4-neon-high\",\"name\":\"Gemini Neon\"}]}]}}")
+    assert agy_err.is_empty()
+    assert agy_models.len() == 2
+    assert agy_models[0].id == "gemini-4-neon-high"
+    assert agy_models[0].efforts == ["low", "high"]
+    assert agy_models[1].id == "extra-model"
+
+    // Codex catalog filters visibility == "hide".
+    let codex_vis = parse_codex_catalog_models("{\"models\":[{\"slug\":\"gpt-visible\",\"display_name\":\"Visible\",\"visibility\":\"list\"},{\"slug\":\"gpt-reserve\",\"display_name\":\"Hidden\",\"visibility\":\"hide\"}]}")
+    assert codex_vis.len() == 1
+    assert codex_vis[0].id == "gpt-visible"
+
+    // acp_session_new_has_thought_level detects thought_level configOption accurately.
+    assert acp_session_new_has_thought_level("{\"id\":2,\"result\":{\"configOptions\":[{\"id\":\"model\"},{\"id\":\"thought_level\"}]}}")
+    assert !acp_session_new_has_thought_level("{\"id\":2,\"result\":{\"configOptions\":[{\"id\":\"model\"},{\"id\":\"mode\"}]}}")
+
+    let load_acp = acp_session_load_line(2, "acp-saved-9", "/repo", "[{\"name\":\"forjar-bots\"}]")
+    assert load_acp.contains("\"method\":\"session/load\"")
+    assert load_acp.contains("\"sessionId\":\"acp-saved-9\"")
+    assert load_acp.contains("\"mcpServers\":[{\"name\":\"forjar-bots\"}]")
+
+    assert is_jsonrpc_response_for("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{}}}", 1)
+    assert !is_jsonrpc_response_for("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32600,\"message\":\"bad protocol\"}}", 1)
+    assert !is_jsonrpc_response_for("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}", 1)
+    assert !is_jsonrpc_response_for("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", 1)
+
+    provide { std.sys.Host } {
+        let cmd = build_claude_command(EngineConfig {
+            engine: "claude",
+            mcp_config_path: .Some("/tmp/mcp.json"),
+            resume_session_id: .Some("sess-42"),
+            system_prompt: "base",
+            skills_prompt: "## Approved Skills\nhello",
+        })
+        assert cmd.args.contains("--mcp-config")
+        assert cmd.args.contains("/tmp/mcp.json")
+        assert cmd.args.contains("--resume")
+        assert cmd.args.contains("sess-42")
+        assert cmd.args.contains("base\n\n## Approved Skills\nhello")
+    }
+
+    // sanitize_claude_env deduplicates overridden keys cleanly.
+    let env = sanitize_claude_env([("FORJAR_ROLE", "bot"), ("PATH", "/usr/bin")], [("FORJAR_ROLE", "worker")])
+    assert env.contains("FORJAR_ROLE=worker")
+    assert !env.contains("FORJAR_ROLE=bot")
+}
+
+test "find_in_path_exec follows symlinked CLI executables" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-cat-sym-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let real_dir = "${tmp.path()}/real"
+        let bin_dir = "${tmp.path()}/bin"
+        daemon.storage.make_private_dir(real_dir)?
+        daemon.storage.make_private_dir(bin_dir)?
+        let target = "$real_dir/tool-real"
+        let link = "$bin_dir/my-cli"
+        daemon.storage.write_private_atomic(target, "#!/bin/sh\necho 1.0.0\n")?
+        let ch = std.sys.command("chmod")
+        std.sys.arg(mut ch, "+x")
+        std.sys.arg(mut ch, target)
+        let _ = std.sys.Process.run_status(ch)?
+        let ln = std.sys.command("ln")
+        std.sys.arg(mut ln, "-s")
+        std.sys.arg(mut ln, target)
+        std.sys.arg(mut ln, link)
+        let _ = std.sys.Process.run_status(ln)?
+
+        assert find_in_path_exec(bin_dir, "my-cli") == .Some(link)
+        assert find_in_path_exec(bin_dir, "missing-cli") == .None
+    }
+}
+
+test "acp elicitation/create cursor/ask_question decision permissions and unknown-method errors" {
+    // 1. elicitation/create with natural key sorting (q2 before q10), enum, multi-select array, and K_other companion.
+    let elicit_line = "{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"elicitation/create\",\"params\":{\"mode\":\"form\",\"toolCallId\":\"call-el-1\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{\"q10\":{\"type\":\"string\",\"title\":\"Pick scope\",\"enum\":[\"local\",\"global\"]},\"q2\":{\"type\":\"array\",\"title\":\"Targets\",\"items\":{\"anyOf\":[{\"const\":\"mac\",\"title\":\"macOS\"},{\"const\":\"lin\",\"title\":\"Linux\"}]}},\"q10_other\":{\"type\":\"string\",\"title\":\"Other scope\"}}}}}"
+    let el_evs = parse_acp_line(elicit_line)
+    assert el_evs.len() == 1
+    let .QuestionRequest { request: el_req, questions_json: el_qs } = el_evs[0].clone() else {
+        assert false
+        return
+    }
+    assert el_req.is_question
+    assert el_req.request_id == "41"
+    // q2 appears before q10 in natural sort order; q10_other is absorbed as companion field.
+    let q2_pos = el_qs.find("Targets") ?? 9999
+    let q10_pos = el_qs.find("Pick scope") ?? 0
+    assert q2_pos < q10_pos
+    assert !el_qs.contains("Other scope")
+
+    // Accept reply encodes selected consts and typed _other text.
+    let el_accept = acp_question_reply_line("41", el_req, "{\"decision\":\"allow\",\"answers\":[\"macOS, Linux\",\"custom-env\"]}")
+    assert el_accept.contains("\"action\":\"accept\"")
+    assert el_accept.contains("\"q2\":[\"mac\",\"lin\"]")
+    assert el_accept.contains("\"q10_other\":\"custom-env\"")
+    // Bare {"answers":[...]} payload (as sent by Desktop) must default to accept!
+    let el_bare = acp_question_reply_line("41", el_req, "{\"answers\":[\"macOS, Linux\",\"custom-env\"]}")
+    assert el_bare.contains("\"action\":\"accept\"")
+    assert el_bare.contains("\"q2\":[\"mac\",\"lin\"]")
+    assert el_bare.contains("\"q10_other\":\"custom-env\"")
+    assert acp_question_reply_line("41", el_req, "{\"decision\":\"deny\"}") == "{\"jsonrpc\":\"2.0\",\"id\":41,\"result\":{\"action\":\"decline\"}}"
+    assert acp_question_reply_line("41", el_req, "decline") == "{\"jsonrpc\":\"2.0\",\"id\":41,\"result\":{\"action\":\"decline\"}}"
+    assert acp_question_reply_line("41", el_req, "cancel") == "{\"jsonrpc\":\"2.0\",\"id\":41,\"result\":{\"action\":\"cancel\"}}"
+    assert acp_encode_decision(el_req, .Answer { answers: ["macOS", "local"] }).contains("\"q10\":\"local\"")
+
+    // Unsupported elicitation form emits Unsupported; helpers format -32602 and -32601 cleanly.
+    let bad_el = parse_acp_line("{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"elicitation/create\",\"params\":{\"mode\":\"url\",\"requestedSchema\":{\"properties\":{}}}}")
+    assert bad_el == [EngineEvent.Unsupported { request_id: "42" }]
+    assert acp_invalid_params_line("42", "unsupported form").contains("-32602")
+    assert acp_method_not_found_line("43", "foo/bar").contains("-32601")
+
+    // 2. cursor/ask_question parses & encodes answered / skipped replies.
+    let cursor_q = parse_acp_line("{\"jsonrpc\":\"2.0\",\"id\":44,\"method\":\"cursor/ask_question\",\"params\":{\"toolCallId\":\"cq-1\",\"questions\":[{\"id\":\"lang\",\"question\":\"Language?\",\"options\":[{\"id\":\"rs\",\"label\":\"Rust\"},{\"id\":\"bl\",\"label\":\"Blood\"}]}]}}")
+    assert cursor_q.len() == 1
+    let .QuestionRequest { request: cq_req, .. } = cursor_q[0].clone() else {
+        assert false
+        return
+    }
+    let cq_ans = acp_question_reply_line("44", cq_req, "{\"decision\":\"allow\",\"answers\":[\"Blood\"]}")
+    assert cq_ans.contains("\"outcome\":\"answered\"")
+    assert cq_ans.contains("\"questionId\":\"lang\"")
+    assert cq_ans.contains("\"selectedOptionIds\":[\"bl\"]")
+    // Bare {"answers":[...]} payload (as sent by Desktop) must NOT be skipped!
+    let cq_bare = acp_question_reply_line("44", cq_req, "{\"answers\":[\"Blood\"]}")
+    assert cq_bare.contains("\"outcome\":\"answered\"")
+    assert cq_bare.contains("\"questionId\":\"lang\"")
+    assert cq_bare.contains("\"selectedOptionIds\":[\"bl\"]")
+    assert acp_question_reply_line("44", cq_req, "{\"decision\":\"deny\"}").contains("\"outcome\":\"skipped\"")
+    assert acp_question_reply_line("44", cq_req, "deny").contains("\"outcome\":\"skipped\"")
+
+    // 3. Decision-style interaction_* permission (no reject* options) becomes QuestionRequest.
+    let dec_line = "{\"jsonrpc\":\"2.0\",\"id\":45,\"method\":\"session/request_permission\",\"params\":{\"toolCall\":{\"toolCallId\":\"interaction_9\",\"title\":\"Which strategy?\"},\"options\":[{\"optionId\":\"fast\",\"name\":\"Fast\",\"kind\":\"allow_once\"},{\"optionId\":\"safe\",\"name\":\"Safe\",\"kind\":\"allow_once\"}]}}"
+    let dec_evs = parse_acp_line(dec_line)
+    assert dec_evs.len() == 1
+    let .QuestionRequest { request: dreq, .. } = dec_evs[0].clone() else {
+        assert false
+        return
+    }
+    assert acp_question_reply_line("45", dreq, "{\"decision\":\"allow\",\"answers\":[\"Safe\"]}").contains("\"optionId\":\"safe\"")
+    // Bare {"answers":[...]} payload (as sent by Desktop) must NOT be cancelled!
+    assert acp_question_reply_line("45", dreq, "{\"answers\":[\"Safe\"]}").contains("\"optionId\":\"safe\"")
+    assert acp_question_reply_line("45", dreq, "{\"decision\":\"deny\"}").contains("\"outcome\":\"cancelled\"")
+
+    // 4. Unknown ACP request with non-empty id emits Unsupported (never silently drops & deadlocks).
+    assert parse_acp_line("{\"jsonrpc\":\"2.0\",\"id\":\"u-7\",\"method\":\"vendor/unknown\",\"params\":{}}") == [EngineEvent.Unsupported { request_id: "u-7" }]
+    assert parse_acp_line("{\"jsonrpc\":\"2.0\",\"method\":\"vendor/notify\",\"params\":{}}").is_empty()
+}
+
+test "drain_ready drains a >32 KiB multi-line FIFO burst in a single call for edge-triggered Poller" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("forjar-fifo-drain-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let poll = std.sys.Poll.open()?
+        defer {
+            let _ = try {
+                std.sys.Poll.close(mut poll)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+        let fifo = "${tmp.path()}/burst.fifo"
+        let cmd = std.sys.command("sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "python3 -c 'print(\"A\"*20000); print(\"B\"*16000); print(\"TAIL_OK\")'")
+        let proc = spawn_child(mut poll, "drain-test", 1u64, cmd, fifo)?
+        defer close_child(move proc, mut poll)
+
+        let ready: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(2_000_000_000))?
+        let got: Vec<str> = []
+        for _ in 0..5 {
+            let dr = drain_ready(mut proc)
+            for l in dr.lines {
+                got.push(l.clone())
+            }
+            if got.contains("TAIL_OK") {
+                break
+            }
+            ready.clear()
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(500_000_000))?
+        }
+        assert got.len() == 3u64
+        assert got[0].len() == 20000u64
+        assert got[1].len() == 16000u64
+        assert got[2] == "TAIL_OK"
+    }
+}
+
+test "acp manual Allow once refuses an allow_always-only offer, whatever its optionId" {
+    let always_only = PendingRequest {
+        request_id: "33",
+        tool_use_id: "t-33",
+        tool: "shell",
+        input_json: "{\"options\":[{\"optionId\":\"allow_always\",\"kind\":\"allow_always\"},{\"optionId\":\"reject_once\",\"kind\":\"reject_once\"}]}",
+        is_question: false,
+    }
+    assert acp_decision_line(always_only, .Allow) == acp_refusal_line("33")
+
+    let disguised = PendingRequest {
+        request_id: "34",
+        tool_use_id: "t-34",
+        tool: "shell",
+        input_json: "{\"options\":[{\"optionId\":\"allow\",\"kind\":\"allow_always\"}]}",
+        is_question: false,
+    }
+    assert acp_decision_line(disguised, .Allow) == acp_refusal_line("34")
+}
+
+fn env_values(env: Option<Vec<str>>, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if env is .Some(entries) {
+        for entry in entries {
+            if entry.starts_with("$name=") {
+                out.push(entry.clone())
+            }
+        }
+    }
+    out
+}
+
+test "opencode in ask mode overrides any permission it would inherit, and full is left unrestricted" {
+    provide { std.sys.Host } {
+        let caller: Vec<(str, str)> = [("OPENCODE_PERMISSION", "{\"*\":\"allow\"}")]
+        let ask = build_acp_command(EngineConfig { engine: "opencode", program: "", cwd: "/tmp", permission: "ask", extra_env: caller.clone() })?
+        assert env_values(ask.env, "OPENCODE_DISABLE_PROJECT_CONFIG") == ["OPENCODE_DISABLE_PROJECT_CONFIG=1"]
+        let permission = env_values(ask.env, "OPENCODE_PERMISSION")
+        assert permission.len() == 1u64
+        assert permission[0].contains("\"*\":\"ask\"")
+        assert permission[0].contains("\"bash\":\"ask\"")
+        assert permission[0].contains("\"edit\":\"ask\"")
+        let content = env_values(ask.env, "OPENCODE_CONFIG_CONTENT")
+        assert content.len() == 1u64
+        assert content[0].contains("\"default_agent\":\"build\"")
+        assert content[0].contains("\"bash\":\"ask\"")
+
+        let full = build_acp_command(EngineConfig { engine: "opencode", program: "", cwd: "/tmp", permission: "full", extra_env: caller })?
+        assert acp_mode_for("opencode", "ask") == "build"
+        assert acp_mode_for("opencode", "full") == ""
+        assert env_values(full.env, "OPENCODE_PERMISSION") == ["OPENCODE_PERMISSION={\"*\":\"allow\"}"]
+        assert env_values(full.env, "OPENCODE_DISABLE_PROJECT_CONFIG").is_empty()
+        assert !env_values(full.env, "OPENCODE_CONFIG_CONTENT").contains(content[0])
+    }
+}
