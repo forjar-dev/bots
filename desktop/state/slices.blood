@@ -183,6 +183,8 @@ pub struct SettingsSlice {
     pub pending_secret_store: Option<(str, str)> = .None
     /// Holder machine and key of a secret no connector uses any more.
     pub pending_secret_delete: Option<(str, str)> = .None
+    /// Key of a removed connector that another connector still uses: nothing is deleted.
+    pub pending_secret_kept: Option<str> = .None
     /// `false` where the platform has no credential store.
     pub has_keychain: bool = true
     pub pending_secret_sync: Option<(str, str)> = .None

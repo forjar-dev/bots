@@ -375,6 +375,7 @@ Connector configuration references `{{secret:KEY}}`. The daemon reads values fro
 them to a daemon with `secrets.set`. They are never written to `data.db`, `MEMORY.md` or Git.
 Removing the last connector that uses a secret deletes it (Keychain and local daemon) only for a
 bot on this computer; for a bot on another machine no key is deleted and the app says where it stays.
+While another connector uses the secret nothing is deleted, and the app says this Mac still has it.
 
 ---
 

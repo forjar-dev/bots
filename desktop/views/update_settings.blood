@@ -386,8 +386,10 @@ fn handle_remove_bot_connector(mut s: desktop.state.AppState, move bot_id: str, 
     }
     let maybe_ref = s.find_connector_secret_ref(bot_id, connector_id)
     if maybe_ref is .Some(sref) {
-        if !s.any_other_connector_uses_secret(bot_id, connector_id, sref) {
-            if desktop.hosts.extract_secret_key(sref) is .Some(key) {
+        if desktop.hosts.extract_secret_key(sref) is .Some(key) {
+            if s.any_other_connector_uses_secret(bot_id, connector_id, sref) {
+                s.settings.pending_secret_kept = .Some(key)
+            } else {
                 s.settings.pending_secret_delete = .Some((target_machine.clone(), key))
             }
         }
